@@ -112,23 +112,80 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
         self.assertTrue(torch.isfinite(log_p).all())
         torch.testing.assert_close(x_0_rec, x_0, rtol=0.0, atol=1e-5)
 
-    def test_interior_gradients_remain_finite_across_alpha_sigma_handoff(self) -> None:
-        orig_sched = VPScheduler(beta_min=0.1, beta_max=20.0)
+    def test_alpha_sigma_handoff_matches_closed_form_and_vp_jvp_at_r_one(self) -> None:
+        # 1. Exact closed-form u and grad_x across the r = 0.5 handoff (alpha_r == sigma_r).
+        orig_sched = CosineScheduler()
         new_sched = CondOTScheduler()
-        target = torch.tensor([[1.0, -2.0]], dtype=torch.float64)
+        target = torch.tensor([[2.0, -1.5]], dtype=torch.float64)
+        x_0 = target - 1.0
         base_model = _ExactGaussianVelocity(orig_sched, target)
         st_model = ScheduleTransformedModel(
             velocity_model=base_model,
             original_scheduler=orig_sched,
             new_scheduler=new_sched,
         )
-        # Span across r = 0.5 where alpha_r > sigma_r switches branches.
-        r = torch.tensor([0.1, 0.49, 0.5, 0.51, 0.9], dtype=torch.float64)
-        x = torch.ones((5, 2), dtype=torch.float64, requires_grad=True)
-        u = st_model(x=x, t=r)
-        (grad_x,) = torch.autograd.grad(u.sum(), (x,))
-        self.assertTrue(torch.isfinite(u).all())
-        self.assertTrue(torch.isfinite(grad_x).all())
+        r_mid = torch.tensor([0.49, 0.5, 0.51], dtype=torch.float64, requires_grad=True)
+        r_out = new_sched(r_mid.detach())
+        x_mid = (
+            r_out.alpha_t[:, None] * target + r_out.sigma_t[:, None] * x_0
+        ).requires_grad_(True)
+        u_mid = st_model(x=x_mid, t=r_mid)
+        expected_u = r_out.d_alpha_t[:, None] * target + r_out.d_sigma_t[:, None] * x_0
+        torch.testing.assert_close(u_mid, expected_u, rtol=0.0, atol=1e-12)
+        (gx_mid,) = torch.autograd.grad(u_mid.sum(), (x_mid,), retain_graph=True)
+        # d_log_s_r(r) = d/dr log(hypot(r, 1 - r)) = (2r - 1) / (r^2 + (1 - r)^2)
+        # (since Cosine has unit norm so s_r = hypot(alpha_r, sigma_r)).
+        r_vals = r_mid.detach()
+        expected_gx = ((2.0 * r_vals - 1.0) / (r_vals**2 + (1.0 - r_vals) ** 2))[
+            :, None
+        ].expand_as(x_mid)
+        torch.testing.assert_close(gx_mid, expected_gx, rtol=0.0, atol=1e-12)
+
+        # 2. Backward and forward-mode JVP at r = 1 for LinearVP, VP(0.1, 20), VP(0, 20) -> CondOT
+        # and built-in identity transforms VP -> VP and LinearVP -> LinearVP.
+        class XPlusT(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x + unsqueeze_to_match(t, x)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        eps = 1e-6
+        vp_cases = (
+            ("LinearVP->CondOT", LinearVPScheduler(), CondOTScheduler()),
+            ("VP(0.1,20)->CondOT", VPScheduler(0.1, 20.0), CondOTScheduler()),
+            ("VP(0,20)->CondOT", VPScheduler(0.0, 20.0), CondOTScheduler()),
+            ("VP->VP", VPScheduler(0.1, 20.0), VPScheduler(0.1, 20.0)),
+            ("LinearVP->LinearVP", LinearVPScheduler(), LinearVPScheduler()),
+        )
+        for dev in devices:
+            x_pt = torch.full((1, 1), 0.3, device=dev, dtype=torch.float64)
+            r1 = torch.ones(1, device=dev, dtype=torch.float64)
+            for name, orig_s, new_s in vp_cases:
+                with self.subTest(case=name, device=dev):
+                    st_vp = ScheduleTransformedModel(XPlusT(), orig_s, new_s)
+
+                    def eval_fn(rr: torch.Tensor) -> torch.Tensor:
+                        return st_vp(x=x_pt, t=rr).squeeze()
+
+                    r_req = r1.clone().requires_grad_(True)
+                    val = eval_fn(r_req)
+                    (g_bwd,) = torch.autograd.grad(val, (r_req,))
+                    jvp_val = torch.func.jvp(eval_fn, (r1,), (torch.ones_like(r1),))[1]
+                    fd = (eval_fn(r1) - eval_fn(r1 - eps)) / eps
+
+                    self.assertTrue(torch.isfinite(val).all())
+                    self.assertTrue(torch.isfinite(g_bwd).all())
+                    self.assertTrue(torch.isfinite(jvp_val).all())
+                    torch.testing.assert_close(
+                        g_bwd.squeeze(), jvp_val.squeeze(), rtol=0.0, atol=1e-10
+                    )
+                    torch.testing.assert_close(
+                        jvp_val.squeeze(), fd.squeeze(), rtol=0.0, atol=1e-3
+                    )
 
     def test_backward_dr_at_endpoint_r_one_for_condot_and_cosine_pairs(self) -> None:
         class LinearXTModel(ModelWrapper):

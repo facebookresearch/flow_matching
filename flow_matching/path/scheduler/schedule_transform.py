@@ -13,8 +13,26 @@ from flow_matching.path.scheduler.scheduler import (
     LinearVPScheduler,
     PolynomialConvexScheduler,
     Scheduler,
+    VPScheduler,
 )
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
+
+
+def _is_identical_builtin_scheduler(orig: Scheduler, new: Scheduler) -> bool:
+    orig_type = type(orig)
+    if orig_type is not type(new):
+        return False
+    if orig_type in (CondOTScheduler, CosineScheduler, LinearVPScheduler):
+        return True
+    if orig_type is PolynomialConvexScheduler:
+        assert isinstance(orig, PolynomialConvexScheduler) and isinstance(
+            new, PolynomialConvexScheduler
+        )
+        return orig.n == new.n
+    if orig_type is VPScheduler:
+        assert isinstance(orig, VPScheduler) and isinstance(new, VPScheduler)
+        return orig.beta_min == new.beta_min and orig.beta_max == new.beta_max
+    return False
 
 
 def _promote_float_dtypes(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
@@ -156,64 +174,141 @@ class ScheduleTransformedModel(ModelWrapper):
         acc_dtype = torch.float64 if r_dtype == torch.float64 else torch.float32
         r = r_orig.to(dtype=acc_dtype)
 
-        r_scheduler_output = self.new_scheduler(t=r)
-
-        alpha_r = r_scheduler_output.alpha_t
-        sigma_r = r_scheduler_output.sigma_t
-        d_alpha_r = r_scheduler_output.d_alpha_t
-        d_sigma_r = r_scheduler_output.d_sigma_t
-
-        # Restrict closed-form inverses to exact built-in scheduler types so
-        # user subclasses overriding __call__/snr_inverse are never bypassed.
         orig_type = type(self.original_scheduler)
-        if orig_type is LinearVPScheduler:
-            # For LinearVP, alpha_t = t and sigma_t = sqrt(1 - t^2) satisfy
-            # alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow
-            # directly from (alpha_r, sigma_r) without calling LinearVP's
-            # singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.
-            s_r = torch.hypot(alpha_r, sigma_r)
-            s_r_sq = s_r * s_r
-            t_acc = alpha_r / s_r
-            dt_r = (
-                sigma_r * (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (s_r_sq * s_r)
-            )
-            d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
+        if _is_identical_builtin_scheduler(self.original_scheduler, self.new_scheduler):
+            t_acc = r
+            s_r = torch.ones_like(r)
+            dt_r = torch.ones_like(r)
+            d_log_s_r = torch.zeros_like(r)
         else:
-            if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
-                t_acc = self.original_scheduler.kappa_inverse(
-                    alpha_r / (alpha_r + sigma_r)
+            r_scheduler_output = self.new_scheduler(t=r)
+
+            alpha_r = r_scheduler_output.alpha_t
+            sigma_r = r_scheduler_output.sigma_t
+            d_alpha_r = r_scheduler_output.d_alpha_t
+            d_sigma_r = r_scheduler_output.d_sigma_t
+
+            # Restrict closed-form inverses to exact built-in scheduler types so
+            # user subclasses overriding __call__/snr_inverse are never bypassed.
+            if orig_type is LinearVPScheduler:
+                # For LinearVP, alpha_t = t and sigma_t = sqrt(1 - t^2) satisfy
+                # alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow
+                # directly from (alpha_r, sigma_r) without calling LinearVP's
+                # singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.
+                s_r = torch.hypot(alpha_r, sigma_r)
+                s_r_sq = s_r * s_r
+                t_acc = alpha_r / s_r
+                dt_r = (
+                    sigma_r
+                    * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                    / (s_r_sq * s_r)
                 )
-            elif orig_type is CosineScheduler:
-                t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
+                d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
+            elif orig_type is VPScheduler:
+                # For VP, alpha_t = exp(-T/2) and sigma_t = sqrt(1 - exp(-T)) also
+                # satisfy alpha_t^2 + sigma_t^2 = 1, so s_r and T = log(1 + (sigma/alpha)^2)
+                # avoid snr_inverse(+inf) and singular d_sigma_t at r = 1.
+                assert isinstance(self.original_scheduler, VPScheduler)
+                b = self.original_scheduler.beta_min
+                B = self.original_scheduler.beta_max
+                s_r = torch.hypot(alpha_r, sigma_r)
+                s_r_sq = s_r * s_r
+                d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
+                near_one = alpha_r >= sigma_r
+                safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
+                z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
+                z2 = z * z
+                T_near1 = torch.log1p(z2)
+                safe_a0 = torch.where(near_one, torch.ones_like(alpha_r), alpha_r)
+                T_near0 = 2.0 * (torch.log(s_r) - torch.log(safe_a0))
+                T = torch.where(near_one, T_near1, T_near0)
+                if b == 0 and B > 0:
+                    # Cancel sigma_r analytically via g(z^2) = log1p(z^2) / z^2.
+                    is_small_z = z2 < 1e-2
+                    sz2 = torch.where(is_small_z, z2, torch.zeros_like(z2))
+                    poly_g = 1.0 + sz2 * (
+                        -0.5
+                        + sz2
+                        * (
+                            1.0 / 3.0
+                            + sz2
+                            * (-0.25 + sz2 * (0.2 + sz2 * (-1.0 / 6.0 + sz2 / 7.0)))
+                        )
+                    )
+                    safe_z2 = torch.where(is_small_z, torch.ones_like(z2), z2)
+                    g = torch.where(is_small_z, poly_g, torch.log1p(safe_z2) / safe_z2)
+                    sqrt_g = torch.sqrt(g)
+                    sqrt_2_over_B = (2.0 / B) ** 0.5
+                    q_near1 = sqrt_2_over_B * z * sqrt_g
+                    dt_near1 = (
+                        sqrt_2_over_B
+                        * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                        / (s_r_sq * sqrt_g)
+                    )
+                    safe_T0 = torch.where(near_one, torch.ones_like(T), T)
+                    q_near0 = torch.sqrt(2.0 * safe_T0 / B)
+                    dt_near0 = (
+                        2.0
+                        * sigma_r
+                        * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                        / (safe_a0 * s_r_sq * (B * q_near0))
+                    )
+                    q = torch.where(near_one, q_near1, q_near0)
+                    dt_r = torch.where(near_one, dt_near1, dt_near0)
+                    t_acc = 1.0 - q
+                else:
+                    disc = b * b + 2.0 * (B - b) * T
+                    denom = b + torch.sqrt(disc)
+                    q = 2.0 * T / denom
+                    t_acc = 1.0 - q
+                    dT_dq = (B - b) * q + b
+                    safe_a = torch.where(
+                        alpha_r == 0, torch.ones_like(alpha_r), alpha_r
+                    )
+                    dt_r = (
+                        2.0
+                        * sigma_r
+                        * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                        / (safe_a * s_r_sq * dT_dq)
+                    )
             else:
-                t_acc = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
+                if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
+                    t_acc = self.original_scheduler.kappa_inverse(
+                        alpha_r / (alpha_r + sigma_r)
+                    )
+                elif orig_type is CosineScheduler:
+                    t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
+                else:
+                    t_acc = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
 
-            t_scheduler_output = self.original_scheduler(t=t_acc)
+                t_scheduler_output = self.original_scheduler(t=t_acc)
 
-            alpha_t = t_scheduler_output.alpha_t
-            sigma_t = t_scheduler_output.sigma_t
-            d_alpha_t = t_scheduler_output.d_alpha_t
-            d_sigma_t = t_scheduler_output.d_sigma_t
+                alpha_t = t_scheduler_output.alpha_t
+                sigma_t = t_scheduler_output.sigma_t
+                d_alpha_t = t_scheduler_output.d_alpha_t
+                d_sigma_t = t_scheduler_output.d_sigma_t
 
-            # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
-            # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
-            use_alpha = alpha_r > sigma_r
-            safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
-            safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
-            safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
-            safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
+                # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
+                # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
+                use_alpha = alpha_r > sigma_r
+                safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
+                safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
+                safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
+                safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
 
-            s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
+                s_r = torch.where(
+                    use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t
+                )
 
-            dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
-                s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
-            )
+                dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
+                    s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
+                )
 
-            d_log_s_r = torch.where(
-                use_alpha,
-                d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
-                d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
-            )
+                d_log_s_r = torch.where(
+                    use_alpha,
+                    d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
+                    d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
+                )
 
         s_r = unsqueeze_to_match(s_r, x)
         d_log_s_r = unsqueeze_to_match(d_log_s_r, x)
