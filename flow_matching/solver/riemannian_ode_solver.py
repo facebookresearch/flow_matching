@@ -69,7 +69,8 @@ class RiemannianODESolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
-            ValueError: If ``time_grid`` is 0-D or has non-singleton trailing dimensions.
+            ValueError: If ``time_grid`` is 0-D or has non-singleton trailing dimensions,
+                or if ``step_size`` is not positive.
         """
         step_fns = {
             "euler": _euler_step,
@@ -101,6 +102,8 @@ class RiemannianODESolver(Solver):
             n_steps = len(time_grid) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
+            if not step_size > 0:
+                raise ValueError(f"step_size must be positive, got {step_size}.")
             t_init = time_grid[0].item()
             t_final = time_grid[-1].item()
             assert (

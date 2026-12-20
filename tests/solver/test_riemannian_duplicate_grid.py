@@ -233,23 +233,41 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
         self,
     ) -> None:
         solver = RiemannianODESolver(Euclidean(), _StateTimeField())
-        # Column grid (N, 1) works and keeps gradient shape.
+        # Unsorted column grid (N, 1) sorts cleanly and matches exact closed form (main crashes).
+        solver_ones = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
         t_col = torch.tensor(
-            [[0.0], [0.5], [1.0]], dtype=torch.float64, requires_grad=True
+            [[1.0], [0.0], [0.5]], dtype=torch.float64, requires_grad=True
         )
         x0 = torch.zeros((2, 3), dtype=torch.float64)
-        y_col = solver.sample(
+        y_col = solver_ones.sample(
             x_init=x0,
             step_size=None,
-            method="midpoint",
+            method="euler",
             time_grid=t_col,
             return_intermediates=True,
             enable_grad=True,
         )
         self.assertEqual(y_col.shape, (3, 2, 3))
+        torch.testing.assert_close(
+            y_col[:, 0, 0],
+            torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
+            rtol=0.0,
+            atol=1e-12,
+        )
         (g_col,) = torch.autograd.grad(y_col[-1].sum(), (t_col,))
         self.assertEqual(g_col.shape, (3, 1))
         self.assertTrue(torch.isfinite(g_col).all())
+
+        # Non-positive step_size must raise ValueError in both return modes.
+        for bad_step in (-0.1, 0.0, float("nan")):
+            for ret_inter in (False, True):
+                with self.assertRaises(ValueError):
+                    solver_ones.sample(
+                        x0,
+                        step_size=bad_step,
+                        time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+                        return_intermediates=ret_inter,
+                    )
 
         # Reject 0-D and genuinely multivalued grids.
         with self.assertRaises(ValueError):
@@ -335,12 +353,13 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
             with self.subTest(case="sphere_initial_proj", device=dev):
                 s_sp = RiemannianODESolver(Sphere(), ZeroField())
                 out = s_sp.sample(
-                    torch.tensor([[3.0, 4.0, 0.0]], device=dev),
+                    torch.tensor([[0.6, 0.8, 0.0]], device=dev),
                     step_size=None,
                     projx=True,
-                    time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                    time_grid=torch.tensor([0.0, 0.0, 1.0], device=dev),
                     return_intermediates=True,
                 )
+                self.assertTrue(torch.isfinite(out).all())
                 torch.testing.assert_close(
                     out[0],
                     torch.tensor([[0.6, 0.8, 0.0]], device=dev),
@@ -354,9 +373,11 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     torch.tensor([[5.0, 5.5]], device=dev),
                     step_size=None,
                     projx=False,
-                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                    time_grid=torch.tensor([0.0, 0.0, 1.0], device=dev),
                     return_intermediates=True,
                 )
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertTrue((out >= 0.0).all() and (out < 2.0 * torch.pi).all())
                 expected_end = torch.remainder(
                     torch.tensor([[8.0, 8.5]], device=dev), 2.0 * torch.pi
                 )
