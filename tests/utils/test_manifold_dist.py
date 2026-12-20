@@ -63,6 +63,23 @@ class TestManifoldDist(unittest.TestCase):
                     d, torch.tensor([5.0 * scale], dtype=dtype), rtol=1e-2, atol=0.0
                 )
 
+        # Scaled large-magnitude loss backward must stay finite without intermediate overflow.
+        for dev in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            with self.subTest(scaled_loss_dev=dev):
+                y_big = torch.tensor(
+                    [3e19, 4e19], dtype=torch.float32, device=dev, requires_grad=True
+                )
+                d_big = m.dist(torch.zeros_like(y_big), y_big)
+                loss_big = (d_big - 4e19).square()
+                (g_big,) = torch.autograd.grad(loss_big, (y_big,))
+                self.assertTrue(torch.isfinite(g_big).all())
+                torch.testing.assert_close(
+                    g_big,
+                    torch.tensor([1.2e19, 1.6e19], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+
         # Infinite coordinate returns +inf; NaN coordinates propagate NaN (never silent 0).
         d_inf = m.dist(torch.tensor([[float("inf"), 0.0]]), torch.tensor([[0.0, 0.0]]))
         self.assertTrue(torch.isinf(d_inf).all() and (d_inf > 0).all())

@@ -13,8 +13,10 @@ from torch import Tensor
 from flow_matching.utils.manifolds.manifold import (
     _promoted_float_dtype,
     _safe_l2_norm,
+    Euclidean,
     Manifold,
 )
+from flow_matching.utils.manifolds.sphere import Sphere
 
 
 class ProductManifold(Manifold):
@@ -185,11 +187,19 @@ class ProductManifold(Manifold):
     @staticmethod
     def _uses_custom_dist(manifold: Manifold) -> bool:
         cls = type(manifold)
-        dist_owner = next((c for c in cls.__mro__ if "dist" in c.__dict__), Manifold)
-        comp_owner = next(
-            (c for c in cls.__mro__ if "_dist_components" in c.__dict__), Manifold
+        if (
+            cls.dist is Manifold.dist
+            or cls.dist is Euclidean.dist
+            or cls.dist is Sphere.dist
+            or cls.dist is ProductManifold.dist
+        ):
+            return False
+        return (
+            cls._dist_components is Manifold._dist_components
+            or cls._dist_components is Euclidean._dist_components
+            or cls._dist_components is Sphere._dist_components
+            or cls._dist_components is ProductManifold._dist_components
         )
-        return dist_owner is not comp_owner and issubclass(dist_owner, comp_owner)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         out_dtype = _promoted_float_dtype(x, y)

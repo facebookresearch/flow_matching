@@ -42,7 +42,7 @@ def _exact_mixed_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
 
 
 def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
-    if x.is_complex() or y.is_complex():
+    if x.dtype.is_complex or y.dtype.is_complex:
         raise TypeError("Manifold.dist does not support complex tensors.")
     out_dtype = torch.promote_types(x.dtype, y.dtype)
     if not out_dtype.is_floating_point:
@@ -50,24 +50,48 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     return out_dtype
 
 
+class _SafeL2NormFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, v: Tensor) -> Tensor:  # type: ignore[override]
+        max_abs = v.abs().amax(dim=-1, keepdim=True)
+        is_finite_nz = (max_abs > 0) & torch.isfinite(max_abs)
+        safe_scale = torch.where(is_finite_nz, max_abs, torch.ones_like(max_abs))
+        scaled = v / safe_scale
+        sq = scaled.square().sum(dim=-1)
+        max_out = max_abs.squeeze(-1)
+        has_nan = torch.isnan(v).any(dim=-1)
+        is_inf = torch.isinf(max_out) & ~has_nan
+        has_sq = (sq > 0) & ~is_inf & ~has_nan
+        safe_sq = torch.where(has_sq, sq, torch.ones_like(sq))
+        finite_norm = torch.where(
+            has_sq, max_out * torch.sqrt(safe_sq), torch.zeros_like(sq)
+        )
+        out = torch.where(is_inf, max_out, finite_norm)
+        out = torch.where(has_nan, torch.full_like(out, float("nan")), out)
+        ctx.save_for_backward(v, safe_scale, has_sq, is_inf, has_nan)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> Tensor:  # type: ignore[override]
+        v, safe_scale, has_sq, is_inf, has_nan = ctx.saved_tensors
+        # Compute unit direction u / ||u|| in [-1, 1] directly so grad_output is
+        # never multiplied by safe_scale before dividing back down (preventing
+        # intermediate overflow on large-scale losses while keeping 2nd-order
+        # autograd / Hessians smooth and exact).
+        has_sq_u = has_sq.unsqueeze(-1)
+        u = v / safe_scale
+        sq = u.square().sum(dim=-1, keepdim=True)
+        safe_sq = torch.where(has_sq_u, sq, torch.ones_like(sq))
+        unit = torch.where(has_sq_u, u / torch.sqrt(safe_sq), torch.zeros_like(u))
+        grad_v = grad_output.unsqueeze(-1) * unit
+        non_finite = (is_inf | has_nan).unsqueeze(-1)
+        return torch.where(non_finite, torch.full_like(grad_v, float("nan")), grad_v)
+
+
 def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     """Overflow-, underflow-, and zero-gradient-safe L2 norm along the last axis."""
-    max_abs = v.abs().amax(dim=-1, keepdim=True)
-    is_finite_nz = (max_abs > 0) & torch.isfinite(max_abs)
-    safe_scale = torch.where(is_finite_nz, max_abs.detach(), torch.ones_like(max_abs))
-    scaled = v / safe_scale
-    sq = scaled.square().sum(dim=-1, keepdim=keepdim)
-    scale_out = max_abs.detach() if keepdim else max_abs.detach().squeeze(-1)
-    max_out = max_abs if keepdim else max_abs.squeeze(-1)
-    has_nan = torch.isnan(v).any(dim=-1, keepdim=keepdim)
-    is_inf = torch.isinf(max_out) & ~has_nan
-    has_sq = (sq > 0) & ~is_inf & ~has_nan
-    safe_sq = torch.where(has_sq, sq, torch.ones_like(sq))
-    finite_norm = torch.where(
-        has_sq, scale_out * torch.sqrt(safe_sq), torch.zeros_like(sq)
-    )
-    out = torch.where(is_inf, max_out, finite_norm)
-    return torch.where(has_nan, torch.full_like(out, float("nan")), out)
+    out: Tensor = _SafeL2NormFn.apply(v)  # type: ignore[assignment]
+    return out.unsqueeze(-1) if keepdim else out
 
 
 class Manifold(nn.Module, metaclass=abc.ABCMeta):
