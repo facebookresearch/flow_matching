@@ -16,6 +16,7 @@ Manifold classes for logarithmic and exponential map projections.
 
    Manifold
    Euclidean
+   ProductManifold
    Sphere
    FlatTorus
 

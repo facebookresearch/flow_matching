@@ -1,0 +1,179 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+from typing import cast, Iterator, Tuple
+
+import torch
+import torch.nn as nn
+from torch import Tensor
+
+from flow_matching.utils.manifolds.manifold import Manifold
+
+
+class ProductManifold(Manifold):
+    r"""Cartesian product manifold :math:`\mathcal{M}_1 \times \dots \times \mathcal{M}_K`.
+
+    Points and tangent vectors are stored as concatenated tensors along the last
+    dimension, with slice sizes given by each factor manifold's ambient dimension.
+
+    Args:
+        *manifolds_and_dims (Tuple[Manifold, int]): Pairs of ``(manifold, dim)``
+            defining each component manifold and its ambient dimension along the
+            last tensor axis.
+
+    Raises:
+        ValueError: If no manifold pairs are given, any pair does not have
+            length 2, any dimension is not a positive integer, or a nested
+            ``ProductManifold`` has a mismatched ``total_dim``.
+        TypeError: If any first element is not a ``Manifold`` instance or any
+            dimension is not an exact ``int``.
+
+    Example:
+        .. code-block:: python
+
+            from flow_matching.utils.manifolds import (
+                Euclidean,
+                FlatTorus,
+                ProductManifold,
+                Sphere,
+            )
+
+            manifold = ProductManifold((Sphere(), 3), (FlatTorus(), 2), (Euclidean(), 4))
+    """
+
+    def __init__(self, *manifolds_and_dims: Tuple[Manifold, int]) -> None:
+        super().__init__()
+        if len(manifolds_and_dims) == 0:
+            raise ValueError(
+                "ProductManifold requires at least one (manifold, dim) pair."
+            )
+
+        manifolds = []
+        dims = []
+        for idx, pair in enumerate(manifolds_and_dims):
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise ValueError(
+                    f"Component {idx} must be a (manifold, dim) tuple of length 2."
+                )
+            manifold, dim = pair
+            if not isinstance(manifold, Manifold):
+                raise TypeError(
+                    f"Component {idx} manifold must be a Manifold instance, got {type(manifold).__name__}."
+                )
+            if type(dim) is not int:
+                raise TypeError(
+                    f"Component {idx} dim must be an int, got {type(dim).__name__}."
+                )
+            if dim < 1:
+                raise ValueError(
+                    f"Component {idx} dim must be a positive integer, got {dim}."
+                )
+            if isinstance(manifold, ProductManifold) and manifold.total_dim != dim:
+                raise ValueError(
+                    f"Component {idx} nested ProductManifold has total_dim={manifold.total_dim}, "
+                    f"which does not match declared dim={dim}."
+                )
+            manifolds.append(manifold)
+            dims.append(dim)
+
+        self.manifolds = nn.ModuleList(manifolds)
+        self.dims: Tuple[int, ...] = tuple(dims)
+        self.total_dim: int = sum(dims)
+
+    def _iter_manifolds(self) -> Iterator[Manifold]:
+        if len(self.manifolds) != len(self.dims):
+            raise ValueError(
+                f"Expected {len(self.dims)} factor manifolds, found {len(self.manifolds)}."
+            )
+        for m in self.manifolds:
+            yield cast(Manifold, m)
+
+    def _split(self, x: Tensor) -> Tuple[Tensor, ...]:
+        if x.ndim < 1 or x.shape[-1] != self.total_dim:
+            raise ValueError(
+                f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(x.shape)}."
+            )
+        return torch.split(x, list(self.dims), dim=-1)
+
+    def _split_pair(
+        self, a: Tensor, b: Tensor
+    ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
+        if a.ndim < 1 or a.shape[-1] != self.total_dim:
+            raise ValueError(
+                f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(a.shape)}."
+            )
+        if b.ndim < 1 or b.shape[-1] != self.total_dim:
+            raise ValueError(
+                f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(b.shape)}."
+            )
+        a_b, b_b = torch.broadcast_tensors(a, b)
+        split_sizes = list(self.dims)
+        return (
+            torch.split(a_b, split_sizes, dim=-1),
+            torch.split(b_b, split_sizes, dim=-1),
+        )
+
+    def expmap(self, x: Tensor, u: Tensor) -> Tensor:
+        r"""Compute the product exponential map component-wise.
+
+        Args:
+            x (Tensor): Point on the product manifold with shape ``(..., total_dim)``.
+            u (Tensor): Tangent vector at ``x`` with shape ``(..., total_dim)``.
+
+        Returns:
+            Tensor: Transported point on the product manifold.
+        """
+        xs, us = self._split_pair(x, u)
+        return torch.cat(
+            [m.expmap(xi, ui) for m, xi, ui in zip(self._iter_manifolds(), xs, us)],
+            dim=-1,
+        )
+
+    def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        r"""Compute the product logarithmic map component-wise.
+
+        Args:
+            x (Tensor): Base point on the product manifold with shape ``(..., total_dim)``.
+            y (Tensor): Target point on the product manifold with shape ``(..., total_dim)``.
+
+        Returns:
+            Tensor: Tangent vector at ``x`` pointing toward ``y``.
+        """
+        xs, ys = self._split_pair(x, y)
+        return torch.cat(
+            [m.logmap(xi, yi) for m, xi, yi in zip(self._iter_manifolds(), xs, ys)],
+            dim=-1,
+        )
+
+    def projx(self, x: Tensor) -> Tensor:
+        """Project a point onto the product manifold component-wise.
+
+        Args:
+            x (Tensor): Ambient tensor with shape ``(..., total_dim)``.
+
+        Returns:
+            Tensor: Projected point on the product manifold.
+        """
+        xs = self._split(x)
+        return torch.cat(
+            [m.projx(xi) for m, xi in zip(self._iter_manifolds(), xs)], dim=-1
+        )
+
+    def proju(self, x: Tensor, u: Tensor) -> Tensor:
+        """Project a vector onto the product tangent space at ``x`` component-wise.
+
+        Args:
+            x (Tensor): Point on the product manifold with shape ``(..., total_dim)``.
+            u (Tensor): Ambient vector with shape ``(..., total_dim)``.
+
+        Returns:
+            Tensor: Projected tangent vector at ``x``.
+        """
+        xs, us = self._split_pair(x, u)
+        return torch.cat(
+            [m.proju(xi, ui) for m, xi, ui in zip(self._iter_manifolds(), xs, us)],
+            dim=-1,
+        )

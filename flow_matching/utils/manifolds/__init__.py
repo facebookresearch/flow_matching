@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from .manifold import Euclidean, Manifold
+from .product import ProductManifold
 from .sphere import Sphere
 from .torus import FlatTorus
 from .utils import geodesic
@@ -12,6 +13,7 @@ from .utils import geodesic
 __all__ = [
     "Euclidean",
     "Manifold",
+    "ProductManifold",
     "Sphere",
     "FlatTorus",
     "geodesic",
