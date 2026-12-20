@@ -483,6 +483,65 @@ class UNetModel(nn.Module):
     _target_: str = "lib.models.gd_unet.UNetModel"
     time_factor: float = 1.0
 
+    _TIME_FACTOR_STATE_KEY = "_time_factor"
+    _LEGACY_TIME_EMBED_KEYS = (
+        "time_embed.0.weight",
+        "time_embed.0.bias",
+        "time_embed.2.weight",
+        "time_embed.2.bias",
+    )
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if not self.ignore_time:
+            destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
+                self.time_factor, dtype=torch.float64
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        has_full_legacy_time_embed = all(
+            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+        )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if key in state_dict:
+            if key in unexpected_keys:
+                unexpected_keys.remove(key)
+            if not self.ignore_time:
+                loaded_val = state_dict[key]
+                if not isinstance(loaded_val, torch.Tensor) or loaded_val.numel() != 1:
+                    error_msgs.append(
+                        f"Invalid {key} in state_dict: expected scalar tensor."
+                    )
+                    return
+                _, validated_tf = validate_timestep_embedding_params(
+                    dim=self.model_channels,
+                    max_period=10000,
+                    time_factor=float(loaded_val.item()),
+                )
+                self.time_factor = validated_tf
+            return
+
+        if not self.ignore_time and has_full_legacy_time_embed:
+            self.time_factor = 1.0
+
     def __post_init__(self):
         super().__init__()
 

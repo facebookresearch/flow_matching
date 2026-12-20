@@ -349,7 +349,11 @@ class TestTimestepScaling(unittest.TestCase):
                 for p in unet_default.parameters():
                     if p.abs().max().item() == 0.0:
                         p.normal_(0.0, 0.2)
-            state = {k: v.clone() for k, v in unet_default.state_dict().items()}
+            state = {
+                k: v.clone()
+                for k, v in unet_default.state_dict().items()
+                if not k.endswith("_time_factor")
+            }
             unet_scaled = unet_mod.UNetModel(
                 in_channels=3,
                 model_channels=32,
@@ -360,7 +364,9 @@ class TestTimestepScaling(unittest.TestCase):
                 use_scale_shift_norm=True,
                 time_factor=1000.0,
             )
-            unet_scaled.load_state_dict(state, strict=True)
+            with torch.no_grad():
+                for name, p in unet_scaled.named_parameters():
+                    p.copy_(state[name])
             unet_default.eval()
             unet_scaled.eval()
 
@@ -378,6 +384,61 @@ class TestTimestepScaling(unittest.TestCase):
                 out_scaled, out_default_at_scaled_t, rtol=1e-5, atol=1e-5
             )
             self.assertGreater((out_scaled - out_default).abs().max().item(), 1e-3)
+
+            # Resuming a time_factor=1000.0 UNetModel (plain and EMA-wrapped) into a
+            # default time_factor=1.0 model via state_dict restores 1000.0 and gives
+            # bitwise-identical outputs without repeating --time_factor 1000.
+            scaled_sd = {k: v.clone() for k, v in unet_scaled.state_dict().items()}
+            resumed_default = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+            )
+            resumed_default.load_state_dict(scaled_sd, strict=True)
+            resumed_default.eval()
+            self.assertEqual(resumed_default.time_factor, 1000.0)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(resumed_default(x, t), out_scaled))
+
+            # EMA wrapper persists and restores time_factor cleanly.
+            ema_mod = importlib.import_module("models.ema")
+            ema_src = ema_mod.EMA(model=unet_scaled)
+            ema_sd = {k: v.clone() for k, v in ema_src.state_dict().items()}
+            ema_dst = ema_mod.EMA(
+                model=unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    use_scale_shift_norm=True,
+                )
+            )
+            ema_dst.load_state_dict(ema_sd, strict=True)
+            self.assertEqual(ema_dst.model.time_factor, 1000.0)
+
+            # Loading a legacy checkpoint (no _time_factor key) into a time_factor=1000.0
+            # model restores legacy time_factor=1.0 automatically.
+            legacy_into_scaled = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+                time_factor=1000.0,
+            )
+            legacy_into_scaled.load_state_dict(state, strict=True)
+            legacy_into_scaled.eval()
+            self.assertEqual(legacy_into_scaled.time_factor, 1.0)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(legacy_into_scaled(x, t), out_default))
 
             # Legacy positional arguments must preserve existing field binding (image_size=32, time_factor=1.0).
             unet_pos = unet_mod.UNetModel(

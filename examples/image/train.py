@@ -164,6 +164,20 @@ def _run(args: argparse.Namespace) -> None:
         loss_scaler=loss_scaler,
         lr_schedule=lr_schedule,
     )
+    restored_unet = (
+        model_without_ddp.model
+        if hasattr(model_without_ddp, "model")
+        else model_without_ddp
+    )
+    if hasattr(restored_unet, "time_factor"):
+        restored_tf = float(restored_unet.time_factor)
+        if restored_tf != args.time_factor:
+            args.time_factor = restored_tf
+            if args.output_dir and distributed_mode.is_main_process():
+                with open(
+                    Path(args.output_dir) / "args.json", "w", encoding="utf-8"
+                ) as f:
+                    json.dump(vars(args), f, indent=2)
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
