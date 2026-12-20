@@ -22,7 +22,7 @@ from models.nn import (
     conv_nd,
     linear,
     normalization,
-    timestep_embedding,
+    timestep_embedding_unchecked,
     validate_timestep_embedding_params,
     zero_module,
 )
@@ -685,7 +685,7 @@ class UNetModel(nn.Module):
 
         hs = []
         emb = self.time_embed(
-            timestep_embedding(
+            timestep_embedding_unchecked(
                 timesteps, self.model_channels, time_factor=self.time_factor
             ).to(x)
         )

@@ -9,12 +9,14 @@
 # which is released under MIT license
 
 import math
-import struct
 
 import torch
 from torch import nn, Tensor
 
+# Pure-Python IEEE-754 float32 bounds (no struct.pack so torch.compile fullgraph
+# traces cleanly across PyTorch 2.x releases).
 _FP32_MAX = float(torch.finfo(torch.float32).max)
+_FP32_HALF_MIN_SUBNORMAL = 2.0**-150
 _SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
 _LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
 
@@ -35,13 +37,7 @@ def _validate_embedding_params(
     max_period_f = _validate_positive_number(max_period, "max_period")
     time_factor_f = _validate_positive_number(time_factor, "time_factor")
 
-    try:
-        tf_fp32 = struct.unpack("!f", struct.pack("!f", time_factor_f))[0]
-    except OverflowError as exc:
-        raise ValueError(
-            f"time_factor must be representable in float32, got {time_factor}."
-        ) from exc
-    if tf_fp32 == 0.0 or not math.isfinite(tf_fp32):
+    if time_factor_f <= _FP32_HALF_MIN_SUBNORMAL or time_factor_f > _FP32_MAX:
         raise ValueError(
             f"time_factor must be non-zero and finite in float32, got {time_factor}."
         )
@@ -51,22 +47,8 @@ def _validate_embedding_params(
         max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
         if (
             max_log_freq > _LOG_SAFE_FP32_PHASE_MAX
-            or (math.log(tf_fp32) + max_log_freq) > _LOG_SAFE_FP32_PHASE_MAX
+            or (math.log(time_factor_f) + max_log_freq) > _LOG_SAFE_FP32_PHASE_MAX
         ):
-            raise ValueError(
-                f"Combination of time_factor={time_factor}, max_period={max_period}, "
-                f"and dim={dim} overflows float32 sinusoidal phase."
-            )
-        try:
-            max_phase_fp32 = struct.unpack(
-                "!f", struct.pack("!f", tf_fp32 * math.exp(max_log_freq))
-            )[0]
-        except OverflowError as exc:
-            raise ValueError(
-                f"Combination of time_factor={time_factor}, max_period={max_period}, "
-                f"and dim={dim} overflows float32 sinusoidal phase."
-            ) from exc
-        if not math.isfinite(max_phase_fp32) or max_phase_fp32 > _SAFE_FP32_PHASE_MAX:
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."
@@ -74,10 +56,28 @@ def _validate_embedding_params(
     return max_period_f, time_factor_f
 
 
+def _timestep_embedding_unchecked(
+    time: Tensor, dim: int, max_period: float, time_factor: float
+) -> Tensor:
+    half = dim // 2
+    freqs = torch.exp(
+        -math.log(max_period)
+        * torch.arange(start=0, end=half, dtype=torch.float32)
+        / half
+    ).to(device=time.device)
+    args = (time[:, None].float() * time_factor) * freqs[None]
+    embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+    if dim % 2:
+        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+    return embedding
+
+
 class TimestepEmbedder(nn.Module):
     """
     Embeds scalar timesteps into vector representations.
     """
+
+    _time_factor_buffer: Tensor
 
     def __init__(
         self,
@@ -98,6 +98,59 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        self.register_buffer(
+            "_time_factor_buffer",
+            torch.tensor(self.time_factor, dtype=torch.float64),
+        )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        key = prefix + "_time_factor_buffer"
+        has_mlp_keys = any(k.startswith(prefix + "mlp.") for k in state_dict)
+        if key in state_dict:
+            loaded_tf = float(state_dict[key].item())
+            _, validated_tf = _validate_embedding_params(
+                dim=self.frequency_embedding_size,
+                max_period=self.max_period,
+                time_factor=loaded_tf,
+            )
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+            self.time_factor = validated_tf
+            self._time_factor_buffer.fill_(validated_tf)
+            return
+
+        # Legacy checkpoint without _time_factor_buffer: preserve unscaled 1.0
+        # timestep convention on automatic resume and strict state_dict loads.
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if key in missing_keys:
+            missing_keys.remove(key)
+        if has_mlp_keys:
+            self.time_factor = 1.0
+            self._time_factor_buffer.fill_(1.0)
 
     @staticmethod
     def timestep_embedding(
@@ -119,22 +172,12 @@ class TimestepEmbedder(nn.Module):
         max_period_f, time_factor_f = _validate_embedding_params(
             dim=dim, max_period=max_period, time_factor=time_factor
         )
-        half = dim // 2
-        freqs = torch.exp(
-            -math.log(max_period_f)
-            * torch.arange(start=0, end=half, dtype=torch.float32)
-            / half
-        ).to(device=time.device)
-        args = (time[:, None].float() * time_factor_f) * freqs[None]
-        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-        if dim % 2:
-            embedding = torch.cat(
-                [embedding, torch.zeros_like(embedding[:, :1])], dim=-1
-            )
-        return embedding
+        return _timestep_embedding_unchecked(
+            time=time, dim=dim, max_period=max_period_f, time_factor=time_factor_f
+        )
 
     def forward(self, time: Tensor) -> Tensor:
-        t_freq = self.timestep_embedding(
+        t_freq = _timestep_embedding_unchecked(
             time=time,
             dim=self.frequency_embedding_size,
             max_period=self.max_period,

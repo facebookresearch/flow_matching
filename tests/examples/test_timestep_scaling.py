@@ -214,32 +214,84 @@ class TestTimestepScaling(unittest.TestCase):
             legacy_model = transformer_mod.Transformer(
                 vocab_size=32, masked=True, config=base_cfg
             )
-            saved_state = {k: v.clone() for k, v in legacy_model.state_dict().items()}
+            # Simulate a legacy pre-PR checkpoint (no _time_factor_buffer in state_dict)
+            # with non-zero weights (as after AdamW training steps).
+            with torch.no_grad():
+                for p in legacy_model.parameters():
+                    p.normal_(0.0, 0.1)
+            legacy_sd = {
+                k: v.clone()
+                for k, v in legacy_model.state_dict().items()
+                if not k.endswith("_time_factor_buffer")
+            }
             explicit_legacy = transformer_mod.Transformer(
                 vocab_size=32,
                 masked=True,
                 config={**base_cfg, "time_factor": 1.0},
             )
-            new_model = transformer_mod.Transformer(
+            resumed_from_new_cfg = transformer_mod.Transformer(
                 vocab_size=32, masked=True, config=new_cfg
             )
-            explicit_legacy.load_state_dict(saved_state, strict=True)
-            new_model.load_state_dict(saved_state, strict=True)
+            fresh_new_model = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=new_cfg
+            )
+            with torch.no_grad():
+                for name, p in fresh_new_model.named_parameters():
+                    p.copy_(legacy_sd[name])
+
+            # Strict load of legacy checkpoint into BOTH legacy-config and new-config models
+            # succeeds and preserves legacy time_factor=1.0 (automatic resume safety).
+            explicit_legacy.load_state_dict(legacy_sd, strict=True)
+            resumed_from_new_cfg.load_state_dict(legacy_sd, strict=True)
 
             self.assertEqual(legacy_model.time_embedding.time_factor, 1.0)
-            self.assertEqual(new_model.time_embedding.time_factor, 1000.0)
+            self.assertEqual(explicit_legacy.time_embedding.time_factor, 1.0)
+            self.assertEqual(resumed_from_new_cfg.time_embedding.time_factor, 1.0)
+            self.assertEqual(fresh_new_model.time_embedding.time_factor, 1000.0)
 
             with torch.no_grad():
                 emb_legacy = legacy_model.time_embedding(t)
                 emb_explicit_legacy = explicit_legacy.time_embedding(t)
-                emb_new = new_model.time_embedding(t)
+                emb_resumed = resumed_from_new_cfg.time_embedding(t)
+                emb_fresh_new = fresh_new_model.time_embedding(t)
                 emb_legacy_at_scaled_t = legacy_model.time_embedding(t * 1000.0)
 
             self.assertTrue(torch.equal(emb_legacy, emb_explicit_legacy))
+            self.assertTrue(torch.equal(emb_legacy, emb_resumed))
             torch.testing.assert_close(
-                emb_new, emb_legacy_at_scaled_t, rtol=0.0, atol=1e-5
+                emb_fresh_new, emb_legacy_at_scaled_t, rtol=0.0, atol=1e-5
             )
-            self.assertGreater((emb_new - emb_legacy).abs().max().item(), 1e-2)
+            self.assertGreater((emb_fresh_new - emb_legacy).abs().max().item(), 1e-2)
+
+            # New-run checkpoint saves _time_factor_buffer=1000.0 and restores 1000.0 on resume.
+            new_sd = {k: v.clone() for k, v in fresh_new_model.state_dict().items()}
+            resumed_new = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=base_cfg
+            )
+            resumed_new.load_state_dict(new_sd, strict=True)
+            self.assertEqual(resumed_new.time_embedding.time_factor, 1000.0)
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(resumed_new.time_embedding(t), emb_fresh_new)
+                )
+
+            # Partial strict=False load without time_embedding keys leaves time_factor intact.
+            partial_model = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=new_cfg
+            )
+            partial_model.load_state_dict(
+                {"vocab_embed.weight": legacy_sd["vocab_embed.weight"]}, strict=False
+            )
+            self.assertEqual(partial_model.time_embedding.time_factor, 1000.0)
+
+            # Compiled TimestepEmbedder forward stays fullgraph-clean (no struct calls).
+            compiled_emb = torch.compile(
+                fresh_new_model.time_embedding, backend="aot_eager", fullgraph=True
+            )
+            with torch.no_grad():
+                torch.testing.assert_close(
+                    compiled_emb(t), emb_fresh_new, rtol=0.0, atol=0.0
+                )
 
     def test_image_unet_time_factor_default_and_scaling(self) -> None:
         with _import_image_unet() as unet_mod, torch.random.fork_rng(devices=[]):
@@ -388,6 +440,7 @@ class TestTimestepScaling(unittest.TestCase):
         for bad_period, bad_tf in (
             (0.01, 1e38),
             (0.001, 5.240097595374605e35),
+            (0.123, 4.771176262462429e37),
         ):
             with self.subTest(bad_period=bad_period, bad_tf=bad_tf):
                 with self.assertRaises(ValueError):

@@ -9,7 +9,6 @@ Taken from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion
 """
 
 import math
-import struct
 
 import torch as th
 import torch.nn as nn
@@ -105,6 +104,12 @@ def normalization(channels):
     return GroupNorm32(32, channels)
 
 
+_FP32_MAX = float(th.finfo(th.float32).max)
+_FP32_HALF_MIN_SUBNORMAL = 2.0**-150
+_SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
+_LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
+
+
 def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
     if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
         raise TypeError(
@@ -121,45 +126,35 @@ def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
 
     max_period_f = float(max_period)
     time_factor_f = float(time_factor)
-    try:
-        tf_fp32 = struct.unpack("!f", struct.pack("!f", time_factor_f))[0]
-    except OverflowError as exc:
-        raise ValueError(
-            f"time_factor must be representable in float32, got {time_factor}."
-        ) from exc
-    if tf_fp32 == 0.0 or not math.isfinite(tf_fp32):
+    if time_factor_f <= _FP32_HALF_MIN_SUBNORMAL or time_factor_f > _FP32_MAX:
         raise ValueError(
             f"time_factor must be non-zero and finite in float32, got {time_factor}."
         )
 
     half = dim // 2
     if half > 0:
-        safe_fp32_phase_max = float(th.finfo(th.float32).max) * (1.0 - 1e-5)
-        log_safe_fp32_max = math.log(safe_fp32_phase_max)
         max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
         if (
-            max_log_freq > log_safe_fp32_max
-            or (math.log(tf_fp32) + max_log_freq) > log_safe_fp32_max
+            max_log_freq > _LOG_SAFE_FP32_PHASE_MAX
+            or (math.log(time_factor_f) + max_log_freq) > _LOG_SAFE_FP32_PHASE_MAX
         ):
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."
             )
-        try:
-            max_phase_fp32 = struct.unpack(
-                "!f", struct.pack("!f", tf_fp32 * math.exp(max_log_freq))
-            )[0]
-        except OverflowError as exc:
-            raise ValueError(
-                f"Combination of time_factor={time_factor}, max_period={max_period}, "
-                f"and dim={dim} overflows float32 sinusoidal phase."
-            ) from exc
-        if not math.isfinite(max_phase_fp32) or max_phase_fp32 > safe_fp32_phase_max:
-            raise ValueError(
-                f"Combination of time_factor={time_factor}, max_period={max_period}, "
-                f"and dim={dim} overflows float32 sinusoidal phase."
-            )
     return max_period_f, time_factor_f
+
+
+def timestep_embedding_unchecked(timesteps, dim, max_period=10000.0, time_factor=1.0):
+    half = dim // 2
+    freqs = th.exp(
+        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
+    ).to(device=timesteps.device)
+    args = (timesteps[:, None].float() * time_factor) * freqs[None]
+    embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
+    if dim % 2:
+        embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
+    return embedding
 
 
 def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
@@ -177,15 +172,12 @@ def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
     max_period_f, time_factor_f = validate_timestep_embedding_params(
         dim=dim, max_period=max_period, time_factor=time_factor
     )
-    half = dim // 2
-    freqs = th.exp(
-        -math.log(max_period_f) * th.arange(start=0, end=half, dtype=th.float32) / half
-    ).to(device=timesteps.device)
-    args = (timesteps[:, None].float() * time_factor_f) * freqs[None]
-    embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
-    if dim % 2:
-        embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
-    return embedding
+    return timestep_embedding_unchecked(
+        timesteps=timesteps,
+        dim=dim,
+        max_period=max_period_f,
+        time_factor=time_factor_f,
+    )
 
 
 def checkpoint(func, inputs, params, flag):
