@@ -321,6 +321,28 @@ class TestTextRotaryCache(unittest.TestCase):
                     )
                     self.assertFalse(torch.equal(r_mut(x_bf)[0], dst_r(x_bf)[0]))
 
+                    # Compiled call (both cold-first and after warm eager cache) must
+                    # clear any pre-warmed eager cache so post-compiled eager calls
+                    # never observe a stale cache.
+                    r_cmp_warm = rotary_mod.Rotary(dim=32).to(device)
+                    _ = r_cmp_warm(x_f32[:, :32])
+                    self.assertIsNotNone(r_cmp_warm.cos_cached)
+                    compiled_warm = torch.compile(
+                        r_cmp_warm, backend="aot_eager", fullgraph=True
+                    )
+                    try:
+                        c_cw, _ = compiled_warm(x_f32[:, :32])
+                        self.assertIsNone(r_cmp_warm.cos_cached)
+                        # Re-warm eagerly, then replay the ALREADY-COMPILED graph:
+                        # epilogue side-effect must still clear the eager cache.
+                        _ = r_cmp_warm(x_f32[:, :32])
+                        self.assertIsNotNone(r_cmp_warm.cos_cached)
+                        c_cw2, _ = compiled_warm(x_f32[:, :32])
+                        self.assertIsNone(r_cmp_warm.cos_cached)
+                        self.assertTrue(torch.equal(c_cw, c_cw2))
+                    finally:
+                        torch._dynamo.reset()
+
                     # Constructing/casting/assigning Rotary inside torch.inference_mode()
                     # must not fail on inference-tensor _version access.
                     with torch.inference_mode():
