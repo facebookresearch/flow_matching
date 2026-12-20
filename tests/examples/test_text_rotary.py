@@ -8,12 +8,15 @@ import copy
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from contextlib import contextmanager
 from typing import Iterator
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _TEXT_DIR = os.path.join(_REPO_ROOT, "examples", "text")
@@ -44,6 +47,74 @@ def _load_rotary_module() -> Iterator[types.ModuleType]:
                 sys.modules.pop("einops", None)
             else:
                 sys.modules["einops"] = prev_einops
+
+
+def _ddp_rotary_worker(rank: int, world_size: int, tmpdir: str) -> None:
+    store_path = os.path.join(tmpdir, "gloo_store")
+    with _load_rotary_module() as rotary_mod:
+
+        class _Wrap(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.ones(1))
+                self.rot = rotary_mod.Rotary(dim=32)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                cos, _ = self.rot(x)
+                return cos * self.scale
+
+        model = _Wrap()
+        x = torch.zeros(1, 64, 3, 2, 32)
+        # Pre-warm eager cache before DDP starts.
+        _ = model(x)
+
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"file://{store_path}",
+            rank=rank,
+            world_size=world_size,
+        )
+        try:
+            # Phase 1: default DDP(broadcast_buffers=True) syncs rank 0 -> rank 1
+            # and clears any pre-warmed eager cache.
+            ddp = torch.nn.parallel.DistributedDataParallel(model)
+            _ = ddp(x)
+            assert model.rot.cos_cached is None
+            if rank == 0:
+                with torch.no_grad():
+                    model.rot.inv_freq.copy_(
+                        rotary_mod.Rotary(dim=32, base=500).inv_freq
+                    )
+            out_ddp = ddp(x).detach()
+            assert model.rot.cos_cached is None
+
+            # Phase 2: version-preserving collective broadcast (matching PyTorch
+            # builds where DDP wraps buffer broadcasts in _unsafe_preserve_version_counter).
+            if rank == 0:
+                with torch.no_grad():
+                    model.rot.inv_freq.copy_(
+                        rotary_mod.Rotary(dim=32, base=250).inv_freq
+                    )
+            dist.broadcast(model.rot.inv_freq, src=0)
+            ddp_nobuf = torch.nn.parallel.DistributedDataParallel(
+                model, broadcast_buffers=False
+            )
+            out_bcast = ddp_nobuf(x).detach()
+            assert model.rot.cos_cached is None
+            dist.barrier()
+        finally:
+            dist.destroy_process_group()
+
+        # Post-teardown single-rank forward must not reuse any stale pre-DDP cache.
+        out_post = model(x).detach()
+        torch.save(
+            {
+                "out_ddp": out_ddp,
+                "out_bcast": out_bcast,
+                "out_post": out_post,
+            },
+            os.path.join(tmpdir, f"rank_{rank}.pt"),
+        )
 
 
 class TestTextRotaryCache(unittest.TestCase):
@@ -426,6 +497,27 @@ class TestTextRotaryCache(unittest.TestCase):
             torch.testing.assert_close(sin_cuda.cpu(), sin_cpu, rtol=1e-5, atol=1e-6)
             # Cache must remain rank-local (never registered as a DDP buffer).
             self.assertEqual(list(rotary.state_dict().keys()), ["inv_freq"])
+
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(),
+        "Requires Gloo distributed backend",
+    )
+    def test_rotary_ddp_broadcast_and_post_teardown_sync(self) -> None:
+        with _load_rotary_module() as rotary_mod, tempfile.TemporaryDirectory() as tmpdir:
+            x = torch.zeros(1, 64, 3, 2, 32)
+            ref_cos_500, _ = rotary_mod.Rotary(dim=32, base=500)(x)
+            ref_cos_250, _ = rotary_mod.Rotary(dim=32, base=250)(x)
+
+            mp.spawn(_ddp_rotary_worker, args=(2, tmpdir), nprocs=2, join=True)
+
+            r0 = torch.load(os.path.join(tmpdir, "rank_0.pt"), weights_only=True)
+            r1 = torch.load(os.path.join(tmpdir, "rank_1.pt"), weights_only=True)
+            self.assertTrue(torch.equal(r0["out_ddp"], ref_cos_500))
+            self.assertTrue(torch.equal(r1["out_ddp"], ref_cos_500))
+            self.assertTrue(torch.equal(r0["out_bcast"], ref_cos_250))
+            self.assertTrue(torch.equal(r1["out_bcast"], ref_cos_250))
+            self.assertTrue(torch.equal(r0["out_post"], ref_cos_250))
+            self.assertTrue(torch.equal(r1["out_post"], ref_cos_250))
 
 
 if __name__ == "__main__":
