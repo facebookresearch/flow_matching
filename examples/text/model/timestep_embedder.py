@@ -9,9 +9,13 @@
 # which is released under MIT license
 
 import math
+import struct
 
 import torch
 from torch import nn, Tensor
+
+_FP32_MAX = float(torch.finfo(torch.float32).max)
+_LOG_FP32_MAX = math.log(_FP32_MAX)
 
 
 def _validate_positive_number(value: float, name: str) -> float:
@@ -19,12 +23,54 @@ def _validate_positive_number(value: float, name: str) -> float:
         raise TypeError(
             f"{name} must be a positive number, got {type(value).__name__}."
         )
-    max_fp32 = torch.finfo(torch.float32).max
-    if not math.isfinite(value) or value <= 0 or value > max_fp32:
-        raise ValueError(
-            f"{name} must be positive and representable in float32, got {value}."
-        )
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be positive and finite, got {value}.")
     return float(value)
+
+
+def _validate_embedding_params(
+    dim: int, max_period: float, time_factor: float
+) -> tuple[float, float]:
+    max_period_f = _validate_positive_number(max_period, "max_period")
+    time_factor_f = _validate_positive_number(time_factor, "time_factor")
+
+    try:
+        tf_fp32 = struct.unpack("!f", struct.pack("!f", time_factor_f))[0]
+    except OverflowError as exc:
+        raise ValueError(
+            f"time_factor must be representable in float32, got {time_factor}."
+        ) from exc
+    if tf_fp32 == 0.0 or not math.isfinite(tf_fp32):
+        raise ValueError(
+            f"time_factor must be non-zero and finite in float32, got {time_factor}."
+        )
+
+    half = dim // 2
+    if half > 0:
+        max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
+        if (
+            max_log_freq > _LOG_FP32_MAX
+            or (math.log(tf_fp32) + max_log_freq) > _LOG_FP32_MAX
+        ):
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            )
+        try:
+            max_phase_fp32 = struct.unpack(
+                "!f", struct.pack("!f", tf_fp32 * math.exp(max_log_freq))
+            )[0]
+        except OverflowError as exc:
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            ) from exc
+        if not math.isfinite(max_phase_fp32):
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            )
+    return max_period_f, time_factor_f
 
 
 class TimestepEmbedder(nn.Module):
@@ -40,8 +86,11 @@ class TimestepEmbedder(nn.Module):
         time_factor: float = 1000.0,
     ):
         super().__init__()
-        self.max_period = _validate_positive_number(max_period, "max_period")
-        self.time_factor = _validate_positive_number(time_factor, "time_factor")
+        self.max_period, self.time_factor = _validate_embedding_params(
+            dim=frequency_embedding_size,
+            max_period=max_period,
+            time_factor=time_factor,
+        )
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=True),
             nn.SiLU(),
@@ -66,15 +115,16 @@ class TimestepEmbedder(nn.Module):
             so continuous ``[0, 1]`` timesteps span the full frequency spectrum.
         :return: an (N, D) Tensor of positional embeddings.
         """
-        max_period = _validate_positive_number(max_period, "max_period")
-        time_factor = _validate_positive_number(time_factor, "time_factor")
+        max_period_f, time_factor_f = _validate_embedding_params(
+            dim=dim, max_period=max_period, time_factor=time_factor
+        )
         half = dim // 2
         freqs = torch.exp(
-            -math.log(max_period)
+            -math.log(max_period_f)
             * torch.arange(start=0, end=half, dtype=torch.float32)
             / half
         ).to(device=time.device)
-        args = (time[:, None].float() * time_factor) * freqs[None]
+        args = (time[:, None].float() * time_factor_f) * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
             embedding = torch.cat(

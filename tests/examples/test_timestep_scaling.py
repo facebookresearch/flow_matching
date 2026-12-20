@@ -316,7 +316,7 @@ class TestTimestepScaling(unittest.TestCase):
             self.assertEqual(unet_pos.image_size, 32)
             self.assertEqual(unet_pos.time_factor, 1.0)
 
-            for bad_tf in (0.0, 1e39):
+            for bad_tf in (0.0, 1e-50, 1e39):
                 with self.assertRaises(ValueError):
                     unet_mod.UNetModel(
                         in_channels=3,
@@ -365,11 +365,51 @@ class TestTimestepScaling(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.TimestepEmbedder(hidden_size=16, time_factor=bad)
             with self.assertRaises(ValueError):
-                mod.TimestepEmbedder.timestep_embedding(t, dim=16, max_period=bad)
-            with self.assertRaises(ValueError):
                 nn_mod.timestep_embedding(t, dim=16, time_factor=bad)
+
+        for bad_period in (0.0, -10.0, float("inf"), float("nan"), 1e-45):
             with self.assertRaises(ValueError):
-                nn_mod.timestep_embedding(t, dim=16, max_period=bad)
+                mod.TimestepEmbedder.timestep_embedding(
+                    t, dim=32, max_period=bad_period
+                )
+            with self.assertRaises(ValueError):
+                nn_mod.timestep_embedding(t, dim=32, max_period=bad_period)
+
+        # Factors that round to 0 in float32 must fail loud before training.
+        with self.assertRaises(ValueError):
+            mod.TimestepEmbedder(hidden_size=16, time_factor=1e-50)
+        with self.assertRaises(ValueError):
+            mod.TimestepEmbedder.timestep_embedding(t, dim=32, time_factor=1e-50)
+        with self.assertRaises(ValueError):
+            nn_mod.timestep_embedding(t, dim=32, time_factor=1e-50)
+
+        # Unsafe combined (max_period < 1, large time_factor) phase overflow must fail loud.
+        with self.assertRaises(ValueError):
+            mod.TimestepEmbedder(
+                hidden_size=16,
+                frequency_embedding_size=32,
+                max_period=0.01,
+                time_factor=1e38,
+            )
+        with self.assertRaises(ValueError):
+            mod.TimestepEmbedder.timestep_embedding(
+                t, dim=32, max_period=0.01, time_factor=1e38
+            )
+        with self.assertRaises(ValueError):
+            nn_mod.timestep_embedding(t, dim=32, max_period=0.01, time_factor=1e38)
+
+        # Safe max_period < 1 combinations remain supported with finite embeddings.
+        t_pair = torch.tensor([0.0, 1.0])
+        emb_sub_text = mod.TimestepEmbedder.timestep_embedding(
+            t_pair, dim=32, max_period=0.01, time_factor=1.0
+        )
+        emb_sub_img = nn_mod.timestep_embedding(
+            t_pair, dim=32, max_period=0.01, time_factor=1.0
+        )
+        self.assertTrue(torch.isfinite(emb_sub_text).all())
+        self.assertTrue(torch.isfinite(emb_sub_img).all())
+        self.assertGreater((emb_sub_text[1] - emb_sub_text[0]).abs().max().item(), 0.5)
+        torch.testing.assert_close(emb_sub_text, emb_sub_img, rtol=0.0, atol=0.0)
 
         for bad_type in (True, "1000"):
             with self.assertRaises(TypeError):

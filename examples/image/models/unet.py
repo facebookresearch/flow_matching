@@ -23,6 +23,7 @@ from models.nn import (
     linear,
     normalization,
     timestep_embedding,
+    validate_timestep_embedding_params,
     zero_module,
 )
 
@@ -485,22 +486,9 @@ class UNetModel(nn.Module):
     def __post_init__(self):
         super().__init__()
 
-        if isinstance(self.time_factor, bool) or not isinstance(
-            self.time_factor, (int, float)
-        ):
-            raise TypeError(
-                f"time_factor must be a positive number, got {type(self.time_factor).__name__}."
-            )
-        max_fp32 = torch.finfo(torch.float32).max
-        if (
-            not math.isfinite(self.time_factor)
-            or self.time_factor <= 0
-            or self.time_factor > max_fp32
-        ):
-            raise ValueError(
-                f"time_factor must be positive and representable in float32, got {self.time_factor}."
-            )
-        self.time_factor = float(self.time_factor)
+        _, self.time_factor = validate_timestep_embedding_params(
+            dim=self.model_channels, max_period=10000, time_factor=self.time_factor
+        )
 
         if self.with_fourier_features:
             self.in_channels += 12

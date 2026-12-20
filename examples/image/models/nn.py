@@ -9,6 +9,7 @@ Taken from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion
 """
 
 import math
+import struct
 
 import torch as th
 import torch.nn as nn
@@ -104,6 +105,62 @@ def normalization(channels):
     return GroupNorm32(32, channels)
 
 
+def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
+    if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
+        raise TypeError(
+            f"max_period must be a positive number, got {type(max_period).__name__}."
+        )
+    if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
+        raise TypeError(
+            f"time_factor must be a positive number, got {type(time_factor).__name__}."
+        )
+    if not math.isfinite(max_period) or max_period <= 0:
+        raise ValueError(f"max_period must be positive and finite, got {max_period}.")
+    if not math.isfinite(time_factor) or time_factor <= 0:
+        raise ValueError(f"time_factor must be positive and finite, got {time_factor}.")
+
+    max_period_f = float(max_period)
+    time_factor_f = float(time_factor)
+    try:
+        tf_fp32 = struct.unpack("!f", struct.pack("!f", time_factor_f))[0]
+    except OverflowError as exc:
+        raise ValueError(
+            f"time_factor must be representable in float32, got {time_factor}."
+        ) from exc
+    if tf_fp32 == 0.0 or not math.isfinite(tf_fp32):
+        raise ValueError(
+            f"time_factor must be non-zero and finite in float32, got {time_factor}."
+        )
+
+    half = dim // 2
+    if half > 0:
+        log_fp32_max = math.log(float(th.finfo(th.float32).max))
+        max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
+        if (
+            max_log_freq > log_fp32_max
+            or (math.log(tf_fp32) + max_log_freq) > log_fp32_max
+        ):
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            )
+        try:
+            max_phase_fp32 = struct.unpack(
+                "!f", struct.pack("!f", tf_fp32 * math.exp(max_log_freq))
+            )[0]
+        except OverflowError as exc:
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            ) from exc
+        if not math.isfinite(max_phase_fp32):
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            )
+    return max_period_f, time_factor_f
+
+
 def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
     """
     Create sinusoidal timestep embeddings.
@@ -116,28 +173,14 @@ def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
                         compatibility with released image checkpoints.
     :return: an [N x dim] Tensor of positional embeddings.
     """
-    if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
-        raise TypeError(
-            f"max_period must be a positive number, got {type(max_period).__name__}."
-        )
-    if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
-        raise TypeError(
-            f"time_factor must be a positive number, got {type(time_factor).__name__}."
-        )
-    max_fp32 = th.finfo(th.float32).max
-    if not math.isfinite(max_period) or max_period <= 0 or max_period > max_fp32:
-        raise ValueError(
-            f"max_period must be positive and representable in float32, got {max_period}."
-        )
-    if not math.isfinite(time_factor) or time_factor <= 0 or time_factor > max_fp32:
-        raise ValueError(
-            f"time_factor must be positive and representable in float32, got {time_factor}."
-        )
+    max_period_f, time_factor_f = validate_timestep_embedding_params(
+        dim=dim, max_period=max_period, time_factor=time_factor
+    )
     half = dim // 2
     freqs = th.exp(
-        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
+        -math.log(max_period_f) * th.arange(start=0, end=half, dtype=th.float32) / half
     ).to(device=timesteps.device)
-    args = (timesteps[:, None].float() * float(time_factor)) * freqs[None]
+    args = (timesteps[:, None].float() * time_factor_f) * freqs[None]
     embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
     if dim % 2:
         embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
