@@ -39,15 +39,17 @@ def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> T
 
 
 def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
-    """`input_tensor` is a 1d vector of length equal to the batch size of `expand_to`,
-    expand `input_tensor` to have the same shape as `expand_to` along all remaining dimensions.
+    """Expand a 1-D per-example tensor to match the shape of ``expand_to``.
+
+    Reshapes ``input_tensor`` from ``(batch_size,)`` to ``(batch_size, 1, ..., 1)``
+    and broadcasts it across all trailing dimensions of ``expand_to``.
 
     Args:
-        input_tensor (Tensor): (batch_size,).
-        expand_to (Tensor): (batch_size, ...).
+        input_tensor (Tensor): 1-D tensor of shape ``(batch_size,)``.
+        expand_to (Tensor): Target tensor of shape ``(batch_size, ...)``.
 
     Returns:
-        Tensor: (batch_size, ...).
+        Tensor: Broadcast view with shape matching ``expand_to``.
     """
     assert input_tensor.ndim == 1, "Input tensor must be a 1d vector."
     assert (
