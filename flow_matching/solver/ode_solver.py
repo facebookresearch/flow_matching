@@ -27,6 +27,135 @@ class ODESolver(Solver):
         super().__init__()
         self.velocity_model = velocity_model
 
+    def _integrate_with_divergence(
+        self,
+        x_start: Tensor,
+        step_size: Optional[float],
+        method: str,
+        atol: float,
+        rtol: float,
+        time_grid: Tensor,
+        exact_divergence: bool,
+        enable_grad: bool,
+        allow_unused_x: bool,
+        model_extras: dict,
+    ) -> Tuple[Tensor, Tensor, torch.dtype]:
+        if type(allow_unused_x) is not bool:
+            raise TypeError(
+                f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
+            )
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError(
+                "Likelihood computation requires autograd for divergence; "
+                "use torch.no_grad() instead of torch.inference_mode()."
+            )
+        time_grid = time_grid.to(x_start.device)
+        state_dtype = x_start.dtype
+        compute_dtype = (
+            torch.float32
+            if state_dtype in (torch.float16, torch.bfloat16)
+            else state_dtype
+        )
+
+        # Fix the random projection for the Hutchinson divergence estimator
+        if not exact_divergence:
+            z = (
+                torch.randn(x_start.shape, device=x_start.device, dtype=compute_dtype)
+                < 0
+            ).to(dtype=compute_dtype) * 2.0 - 1.0
+
+        def ode_func(x, t):
+            return self.velocity_model(x=x, t=t, **model_extras)
+
+        def dynamics_func(t, states):
+            xt = states[0]
+            with torch.set_grad_enabled(True):
+                xt.requires_grad_()
+                xt_model = (
+                    xt.to(dtype=state_dtype) if state_dtype != compute_dtype else xt
+                )
+                ut = ode_func(xt_model, t)
+                if ut.dtype != compute_dtype:
+                    ut = ut.to(dtype=compute_dtype)
+
+                if exact_divergence:
+                    # Compute exact divergence over the flattened non-batch dimensions
+                    div = torch.zeros(
+                        xt.shape[0], device=xt.device, dtype=compute_dtype
+                    )
+                    ut_flat = ut.flatten(start_dim=1)
+                    n_coords = ut_flat.shape[1]
+                    for i in range(n_coords):
+                        need_retain = enable_grad or (i < n_coords - 1)
+                        g = gradient(
+                            ut_flat[:, i],
+                            xt,
+                            create_graph=enable_grad,
+                            retain_graph=need_retain,
+                            allow_unused=allow_unused_x,
+                        )
+                        g = g.flatten(start_dim=1)[:, i]
+                        if not enable_grad:
+                            g = g.detach()
+                        div += g
+                else:
+                    # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
+                    ut_dot_z = torch.einsum(
+                        "ij,ij->i", ut.flatten(start_dim=1), z.flatten(start_dim=1)
+                    )
+                    grad_ut_dot_z = gradient(
+                        ut_dot_z,
+                        xt,
+                        create_graph=enable_grad,
+                        allow_unused=allow_unused_x,
+                    )
+                    div = torch.einsum(
+                        "ij,ij->i",
+                        grad_ut_dot_z.flatten(start_dim=1),
+                        z.flatten(start_dim=1),
+                    )
+
+            if not enable_grad:
+                ut = ut.detach()
+                div = div.detach()
+            return ut, div
+
+        ode_opts = {"step_size": step_size} if step_size is not None else {}
+
+        with torch.set_grad_enabled(enable_grad):
+            x_init_compute = (
+                x_start.to(dtype=compute_dtype)
+                if state_dtype != compute_dtype
+                else x_start
+            )
+            y_init = (
+                x_init_compute,
+                torch.zeros(
+                    x_start.shape[0], device=x_start.device, dtype=compute_dtype
+                ),
+            )
+            sol, log_det = odeint(
+                dynamics_func,
+                y_init,
+                time_grid,
+                method=method,
+                options=ode_opts,
+                atol=atol,
+                rtol=rtol,
+            )
+
+        return sol, log_det, compute_dtype
+
+    @staticmethod
+    def _validate_log_p0(source_log_p: Tensor, batch_size: int) -> Tensor:
+        if source_log_p.shape == (batch_size,):
+            return source_log_p
+        if batch_size == 1 and source_log_p.ndim == 0:
+            return source_log_p
+        raise ValueError(
+            f"log_p0 must return shape {(batch_size,)}, got {tuple(source_log_p.shape)}."
+        )
+
     def sample(
         self,
         x_init: Tensor,
@@ -37,8 +166,13 @@ class ODESolver(Solver):
         time_grid: Tensor = torch.tensor([0.0, 1.0]),
         return_intermediates: bool = False,
         enable_grad: bool = False,
+        log_p0: Optional[Callable[[Tensor], Tensor]] = None,
+        exact_divergence: bool = False,
+        allow_unused_x: bool = False,
         **model_extras,
-    ) -> Union[Tensor, Sequence[Tensor]]:
+    ) -> Union[
+        Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]
+    ]:
         r"""Solve the ODE with the velocity field.
 
         Example:
@@ -51,7 +185,7 @@ class ODESolver(Solver):
 
             class DummyModel(ModelWrapper):
                 def __init__(self):
-                    super().__init__(None)
+                    super().__init__(torch.nn.Identity())
 
                 def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
                     return torch.ones_like(x) * 3.0 * t**2
@@ -70,14 +204,51 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
-            time_grid (Tensor): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. May specify a descending time_grid to solve in the reverse direction. Defaults to torch.tensor([0.0, 1.0]).
+            time_grid (Tensor): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
+            log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
+            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Defaults to False.
+            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             **model_extras: Additional input for the model.
 
+        Raises:
+            AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
+                at 0.0 and end at 1.0.
+
         Returns:
-            Union[Tensor, Sequence[Tensor]]: The last timestep when return_intermediates=False, otherwise all values specified in time_grid.
+            Union[Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if log_p0 is not None:
+            if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
+                raise AssertionError(
+                    f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
+                )
+            state_dtype = x_init.dtype
+            sol, log_det, compute_dtype = self._integrate_with_divergence(
+                x_start=x_init,
+                step_size=step_size,
+                method=method,
+                atol=atol,
+                rtol=rtol,
+                time_grid=time_grid,
+                exact_divergence=exact_divergence,
+                enable_grad=enable_grad,
+                allow_unused_x=allow_unused_x,
+                model_extras=model_extras,
+            )
+            with torch.set_grad_enabled(enable_grad):
+                x_source = (
+                    x_init.to(dtype=compute_dtype)
+                    if state_dtype != compute_dtype
+                    else x_init
+                )
+                source_log_p = self._validate_log_p0(log_p0(x_source), x_init.shape[0])
+                log_likelihood = source_log_p - log_det[-1]
+                returned = sol if return_intermediates else sol[-1]
+                if state_dtype != compute_dtype:
+                    returned = returned.to(dtype=state_dtype)
+            return returned, log_likelihood
 
         time_grid = time_grid.to(x_init.device)
 
@@ -115,11 +286,12 @@ class ODESolver(Solver):
         return_intermediates: bool = False,
         exact_divergence: bool = False,
         enable_grad: bool = False,
+        allow_unused_x: bool = False,
         **model_extras,
     ) -> Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]:
-        r"""Solve for log likelihood given a target sample at :math:`t=0`.
+        r"""Solve for log likelihood given a target sample at :math:`t=1`.
 
-        Works similarly to sample, but solves the ODE in reverse to compute the log-likelihood. The velocity model must be differentiable with respect to x.
+        Works similarly to sample, but solves the ODE in reverse to compute the log-likelihood. The velocity model must be differentiable with respect to x (unless ``allow_unused_x=True`` for x-independent translation fields).
         The function assumes log_p0 is the log probability of the source distribution at :math:`t=0`.
 
         Args:
@@ -133,94 +305,39 @@ class ODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
+            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             **model_extras: Additional input for the model.
+
+        Raises:
+            AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: Samples at time_grid and log likelihood values of given x_1.
         """
-        assert (
-            time_grid[0] == 1.0 and time_grid[-1] == 0.0
-        ), f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
-        time_grid = time_grid.to(x_1.device)
-
-        state_dtype = x_1.dtype
-        compute_dtype = (
-            torch.float32
-            if state_dtype in (torch.float16, torch.bfloat16)
-            else state_dtype
-        )
-
-        # Fix the random projection for the Hutchinson divergence estimator
-        if not exact_divergence:
-            z = (torch.randn(x_1.shape, device=x_1.device, dtype=compute_dtype) < 0).to(
-                dtype=compute_dtype
-            ) * 2.0 - 1.0
-
-        def ode_func(x, t):
-            return self.velocity_model(x=x, t=t, **model_extras)
-
-        def dynamics_func(t, states):
-            xt = states[0]
-            with torch.set_grad_enabled(True):
-                xt.requires_grad_()
-                xt_model = (
-                    xt.to(dtype=state_dtype) if state_dtype != compute_dtype else xt
-                )
-                ut = ode_func(xt_model, t)
-                if ut.dtype != compute_dtype:
-                    ut = ut.to(dtype=compute_dtype)
-
-                if exact_divergence:
-                    # Compute exact divergence over the flattened non-batch dimensions
-                    div = torch.zeros(
-                        xt.shape[0], device=xt.device, dtype=compute_dtype
-                    )
-                    ut_flat = ut.flatten(start_dim=1)
-                    for i in range(ut_flat.shape[1]):
-                        g = gradient(ut_flat[:, i], xt, create_graph=True)
-                        g = g.flatten(start_dim=1)[:, i]
-                        if not enable_grad:
-                            g = g.detach()
-                        div += g
-                else:
-                    # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
-                    ut_dot_z = torch.einsum(
-                        "ij,ij->i", ut.flatten(start_dim=1), z.flatten(start_dim=1)
-                    )
-                    grad_ut_dot_z = gradient(ut_dot_z, xt, create_graph=enable_grad)
-                    div = torch.einsum(
-                        "ij,ij->i",
-                        grad_ut_dot_z.flatten(start_dim=1),
-                        z.flatten(start_dim=1),
-                    )
-
-            if not enable_grad:
-                ut = ut.detach()
-                div = div.detach()
-            return ut, div
-
-        x_init = x_1.to(dtype=compute_dtype) if state_dtype != compute_dtype else x_1
-        y_init = (
-            x_init,
-            torch.zeros(x_1.shape[0], device=x_1.device, dtype=compute_dtype),
-        )
-        ode_opts = {"step_size": step_size} if step_size is not None else {}
-
-        with torch.set_grad_enabled(enable_grad):
-            sol, log_det = odeint(
-                dynamics_func,
-                y_init,
-                time_grid,
-                method=method,
-                options=ode_opts,
-                atol=atol,
-                rtol=rtol,
+        if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
+            raise AssertionError(
+                f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
             )
 
-        x_source = sol[-1]
-        source_log_p = log_p0(x_source)
-        log_likelihood = source_log_p + log_det[-1]
-        returned = sol if return_intermediates else x_source
-        if state_dtype != compute_dtype:
-            returned = returned.to(dtype=state_dtype)
+        state_dtype = x_1.dtype
+        sol, log_det, compute_dtype = self._integrate_with_divergence(
+            x_start=x_1,
+            step_size=step_size,
+            method=method,
+            atol=atol,
+            rtol=rtol,
+            time_grid=time_grid,
+            exact_divergence=exact_divergence,
+            enable_grad=enable_grad,
+            allow_unused_x=allow_unused_x,
+            model_extras=model_extras,
+        )
+
+        with torch.set_grad_enabled(enable_grad):
+            x_source = sol[-1]
+            source_log_p = self._validate_log_p0(log_p0(x_source), x_1.shape[0])
+            log_likelihood = source_log_p + log_det[-1]
+            returned = sol if return_intermediates else x_source
+            if state_dtype != compute_dtype:
+                returned = returned.to(dtype=state_dtype)
         return returned, log_likelihood
