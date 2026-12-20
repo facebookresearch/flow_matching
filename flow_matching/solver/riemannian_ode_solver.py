@@ -97,9 +97,12 @@ class RiemannianODESolver(Solver):
             ) > step_size, f"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
 
             n_steps = math.ceil((t_final - t_init) / step_size)
+            t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
+            time_grid = time_grid.to(dtype=t_dtype)
             t_discretization = torch.tensor(
-                [step_size * i for i in range(n_steps)] + [t_final],
+                [t_init + step_size * i for i in range(n_steps)] + [t_final],
                 device=x_init.device,
+                dtype=t_dtype,
             )
         # ---
         t0s = t_discretization[:-1]

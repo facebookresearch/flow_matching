@@ -152,19 +152,30 @@ class VPScheduler(Scheduler):
         B = self.beta_max
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
         dT = -(1 - t) * (B - b) - b
+        variance = -torch.expm1(-T)
 
         return SchedulerOutput(
             alpha_t=torch.exp(-0.5 * T),
-            sigma_t=torch.sqrt(1 - torch.exp(-T)),
+            sigma_t=torch.sqrt(variance),
             d_alpha_t=-0.5 * dT * torch.exp(-0.5 * T),
-            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(1 - torch.exp(-T)),
+            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(variance),
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
-        T = -torch.log(snr**2 / (snr**2 + 1))
+        log_snr = torch.log(snr)
+        T = torch.logaddexp(torch.zeros_like(log_snr), -2.0 * log_snr)
         b = self.beta_min
         B = self.beta_max
-        t = 1 - ((-b + torch.sqrt(b**2 + 2 * (B - b) * T)) / (B - b))
+        is_special = (T == 0) | torch.isinf(T)
+        safe_T = torch.where(is_special, torch.zeros_like(T), T)
+        denom = b + torch.sqrt(b**2 + 2 * (B - b) * safe_T)
+        safe_denom = torch.where(denom == 0, torch.ones_like(denom), denom)
+        q = torch.where(
+            T == 0,
+            torch.zeros_like(T),
+            torch.where(torch.isinf(T), T, 2 * safe_T / safe_denom),
+        )
+        t = 1 - q
         return t
 
 
