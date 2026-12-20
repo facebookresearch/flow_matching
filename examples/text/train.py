@@ -6,6 +6,7 @@
 
 import datetime
 import os
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -20,6 +21,49 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import GPT2TokenizerFast
 from utils import checkpointing, logging
+
+
+def _apply_resume_optim_state(
+    cfg: Any,
+    state: TrainState,
+    optimizer: optim.Optimizer,
+    orig_opt_hparams: list,
+) -> None:
+    """Restore persisted LR schedule unless overridden, then apply explicit optim overrides."""
+    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    if state.optim_schedule is not None:
+        for sched_key in ("lr", "warmup", "eta_min_ratio"):
+            if (
+                sched_key not in explicit_optim_overrides
+                and sched_key in state.optim_schedule
+            ):
+                cfg.optim[sched_key] = state.optim_schedule[sched_key]
+        state.optim_schedule = {
+            "lr": float(cfg.optim.lr),
+            "warmup": int(cfg.optim.warmup),
+            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
+        }
+    if explicit_optim_overrides:
+        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
+            for field in ("lr", "eps", "weight_decay", "fused"):
+                if field in explicit_optim_overrides and field in hparams:
+                    g[field] = hparams[field]
+            if (
+                "beta1" in explicit_optim_overrides
+                or "beta2" in explicit_optim_overrides
+            ) and "betas" in g:
+                cur_b1, cur_b2 = g["betas"]
+                new_b1 = (
+                    hparams["betas"][0]
+                    if "beta1" in explicit_optim_overrides
+                    else cur_b1
+                )
+                new_b2 = (
+                    hparams["betas"][1]
+                    if "beta2" in explicit_optim_overrides
+                    else cur_b2
+                )
+                g["betas"] = (new_b1, new_b2)
 
 
 def run_train(rank: int, cfg: OmegaConf) -> None:
@@ -94,42 +138,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             cfg.get("require_resume_checkpoint", False) or cfg.get("load_dir", False)
         ),
     )
-    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
-    if state.optim_schedule is not None:
-        # Preserve persisted base LR schedule across repeated resumes unless the
-        # caller explicitly overrode that schedule field on this resume.
-        for sched_key in ("lr", "warmup", "eta_min_ratio"):
-            if (
-                sched_key not in explicit_optim_overrides
-                and sched_key in state.optim_schedule
-            ):
-                cfg.optim[sched_key] = state.optim_schedule[sched_key]
-        state.optim_schedule = {
-            "lr": float(cfg.optim.lr),
-            "warmup": int(cfg.optim.warmup),
-            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
-        }
-    if explicit_optim_overrides:
-        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
-            for field in ("lr", "eps", "weight_decay", "fused"):
-                if field in explicit_optim_overrides and field in hparams:
-                    g[field] = hparams[field]
-            if (
-                "beta1" in explicit_optim_overrides
-                or "beta2" in explicit_optim_overrides
-            ) and "betas" in g:
-                cur_b1, cur_b2 = g["betas"]
-                new_b1 = (
-                    hparams["betas"][0]
-                    if "beta1" in explicit_optim_overrides
-                    else cur_b1
-                )
-                new_b2 = (
-                    hparams["betas"][1]
-                    if "beta2" in explicit_optim_overrides
-                    else cur_b2
-                )
-                g["betas"] = (new_b1, new_b2)
+    _apply_resume_optim_state(cfg, state, optimizer, orig_opt_hparams)
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 

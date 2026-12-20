@@ -752,6 +752,202 @@ class TestTextExampleFixes(unittest.TestCase):
                     merged_cfg.training.extra = 99
                 self.assertEqual(merged_cfg.training.extra, 99)
 
+    def test_train_resume_preserves_overridden_lr_schedule_across_two_resumes(
+        self,
+    ) -> None:
+        """Behavioral 2-resume proof: train.py applies saved optim_schedule to real steps."""
+
+        @dataclass
+        class _SplitState:
+            dataset: Any
+            sampler: Any
+
+        @dataclass
+        class _DataState:
+            train: _SplitState
+            test: _SplitState
+
+        class _OptimCfg(dict):
+            def __getattr__(self, name: str) -> Any:
+                return self[name]
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                self[name] = value
+
+        class _RunCfg(dict):
+            @property
+            def optim(self) -> _OptimCfg:
+                return self["optim"]
+
+        class _NoOpLogger:
+            def log_lr(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+        class _ZeroSource:
+            def sample_like(self, tensor_like: torch.Tensor) -> torch.Tensor:
+                return torch.zeros_like(tensor_like)
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.emb = torch.nn.Embedding(4, 4)
+                self.head = torch.nn.Linear(4, 4)
+
+            def forward(self, x_t: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+                return self.head(self.emb(x_t))
+
+        data_utils = _load_module_from_file(
+            "_text_data_utils_lr2", os.path.join(_TEXT_DIR, "data", "utils.py")
+        )
+        data_stub = types.ModuleType("data")
+        data_stub.DataState = _DataState  # type: ignore[attr-defined]
+        data_stub.data = types.ModuleType("data.data")  # type: ignore[attr-defined]
+        model_stub = types.ModuleType("model")
+        model_stub.Transformer = object  # type: ignore[attr-defined]
+        tf_stub = types.ModuleType("transformers")
+        tf_stub.GPT2TokenizerFast = object  # type: ignore[attr-defined]
+        tf_tok_stub = types.ModuleType("transformers.tokenization_utils")
+        tf_tok_stub.PreTrainedTokenizer = object  # type: ignore[attr-defined]
+        oc_stub = types.ModuleType("omegaconf")
+        oc_stub.OmegaConf = object  # type: ignore[attr-defined]
+        oc_dc_stub = types.ModuleType("omegaconf.dictconfig")
+        oc_dc_stub.DictConfig = object  # type: ignore[attr-defined]
+        utils_stub = types.ModuleType("utils")
+        log_stub = types.ModuleType("utils.logging")
+        log_stub.TrainLogger = object  # type: ignore[attr-defined]
+        ckpt_stub = types.ModuleType("utils.checkpointing")
+        utils_stub.logging = log_stub  # type: ignore[attr-defined]
+        utils_stub.checkpointing = ckpt_stub  # type: ignore[attr-defined]
+
+        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        with _scoped_text_env(
+            {
+                "data": data_stub,
+                "data.data": data_stub.data,
+                "model": model_stub,
+                "transformers": tf_stub,
+                "transformers.tokenization_utils": tf_tok_stub,
+                "omegaconf": oc_stub,
+                "omegaconf.dictconfig": oc_dc_stub,
+                "utils": utils_stub,
+                "utils.logging": log_stub,
+                "utils.checkpointing": ckpt_stub,
+            }
+        ), torch.random.fork_rng(
+            devices=rng_devices
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            torch.default_generator.manual_seed(610)
+            train_entry = importlib.import_module("train")
+            step_mod = importlib.import_module("logic.training")
+            state_mod = importlib.import_module("logic.state")
+            path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=1.0))
+            loss_fn = torch.nn.CrossEntropyLoss()
+            scaler = torch.amp.GradScaler("cuda", enabled=False)
+            ds = torch.utils.data.TensorDataset(torch.arange(8))
+
+            def _make_state(lr_val: float, step_val: int, sched_dict: dict):
+                m = _TinyModel()
+                opt = torch.optim.AdamW(m.parameters(), lr=lr_val)
+                s_tr = data_utils.StatefulDistributedSampler(
+                    ds, num_replicas=1, rank=0, shuffle=False
+                )
+                s_te = data_utils.StatefulDistributedSampler(
+                    ds, num_replicas=1, rank=0, shuffle=False
+                )
+                st = state_mod.TrainState(
+                    model=m,
+                    optimizer=opt,
+                    step=step_val,
+                    data_state=_DataState(
+                        _SplitState(None, s_tr), _SplitState(None, s_te)
+                    ),
+                    scaler=scaler,
+                    optim_schedule=sched_dict,
+                )
+                hparams = [
+                    {
+                        k: g[k]
+                        for k in ("lr", "betas", "eps", "weight_decay", "fused")
+                        if k in g
+                    }
+                    for g in opt.param_groups
+                ]
+                return st, opt, hparams
+
+            ckpt_path = Path(tmpdir) / "checkpoints" / "checkpoint.pth"
+            # Initial run saved at step=3 with base lr=0.0003.
+            st0, _, _ = _make_state(
+                0.0003, 3, {"lr": 0.0003, "warmup": 1, "eta_min_ratio": 0.1}
+            )
+            st0.save_checkpoint(ckpt_path, rank=0)
+
+            # Resume #1: override optim.lr=0.002, n_iters=3 -> step 3 LR = 0.0002.
+            cfg1 = _RunCfg(
+                optim=_OptimCfg(
+                    lr=0.002,
+                    warmup=1,
+                    n_iters=3,
+                    eta_min_ratio=0.1,
+                    log_lr_every=1,
+                    grad_clip=1.0,
+                ),
+                _resume_optim_overrides=["lr"],
+            )
+            st1, opt1, hp1 = _make_state(
+                0.002, 1, {"lr": 0.002, "warmup": 1, "eta_min_ratio": 0.1}
+            )
+            st1.restore_checkpoint(ckpt_path, torch.device("cpu"), rank=0)
+            train_entry._apply_resume_optim_state(cfg1, st1, opt1, hp1)
+            step_mod.step(
+                state=st1,
+                loss_fn=loss_fn,
+                path=path,
+                scaler=scaler,
+                iterator=iter([{"input_ids": torch.zeros((2, 4), dtype=torch.long)}]),
+                device=torch.device("cpu"),
+                source_distribution=_ZeroSource(),
+                logger=_NoOpLogger(),
+                training=True,
+                optim_params=cfg1.optim,
+                time_epsilon=0.0,
+            )
+            self.assertAlmostEqual(opt1.param_groups[0]["lr"], 0.0002, places=8)
+            st1.step = 4
+            st1.save_checkpoint(ckpt_path, rank=0)
+
+            # Resume #2: original .hydra config lr=0.0003 with ONLY n_iters=4 changed
+            # (no optim.lr override) -> must keep saved base lr=0.002 -> step 4 LR=0.0002!
+            cfg2 = _RunCfg(
+                optim=_OptimCfg(
+                    lr=0.0003,
+                    warmup=1,
+                    n_iters=4,
+                    eta_min_ratio=0.1,
+                    log_lr_every=1,
+                    grad_clip=1.0,
+                ),
+            )
+            st2, opt2, hp2 = _make_state(
+                0.0003, 1, {"lr": 0.0003, "warmup": 1, "eta_min_ratio": 0.1}
+            )
+            st2.restore_checkpoint(ckpt_path, torch.device("cpu"), rank=0)
+            train_entry._apply_resume_optim_state(cfg2, st2, opt2, hp2)
+            step_mod.step(
+                state=st2,
+                loss_fn=loss_fn,
+                path=path,
+                scaler=scaler,
+                iterator=iter([{"input_ids": torch.zeros((2, 4), dtype=torch.long)}]),
+                device=torch.device("cpu"),
+                source_distribution=_ZeroSource(),
+                logger=_NoOpLogger(),
+                training=True,
+                optim_params=cfg2.optim,
+                time_epsilon=0.0,
+            )
+            self.assertAlmostEqual(cfg2.optim.lr, 0.002, places=8)
+            self.assertAlmostEqual(opt2.param_groups[0]["lr"], 0.0002, places=8)
+
 
 if __name__ == "__main__":
     unittest.main()
