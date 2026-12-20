@@ -1,0 +1,178 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import math
+import unittest
+from typing import List, Tuple
+
+import torch
+from flow_matching.loss import MixturePathGeneralizedKL
+from flow_matching.path import MixtureDiscreteProbPath
+from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+
+
+def _scalar_generalized_kl_oracle(
+    logits_row: List[float], x1_val: int, xt_val: int, k_t: float, dk_t: float
+) -> Tuple[float, List[float]]:
+    """Independent scalar math oracle for MixturePathGeneralizedKL."""
+    max_l = max(logits_row)
+    exps = [math.exp(v - max_l) for v in logits_row]
+    z = sum(exps)
+    probs = [e / z for e in exps]
+    log_probs = [v - max_l - math.log(z) for v in logits_row]
+
+    jump_coeff = dk_t / (1.0 - k_t)
+    delta = 1.0 if xt_val == x1_val else 0.0
+    loss_val = -jump_coeff * (probs[xt_val] - delta + (1.0 - delta) * log_probs[x1_val])
+
+    grads = []
+    for j, p_j in enumerate(probs):
+        d_p_xt = probs[xt_val] * ((1.0 if j == xt_val else 0.0) - p_j)
+        d_log_x1 = (1.0 if j == x1_val else 0.0) - p_j
+        grads.append(-jump_coeff * (d_p_xt + (1.0 - delta) * d_log_x1))
+    return loss_val, grads
+
+
+class TestMixturePathGeneralizedKL(unittest.TestCase):
+    def test_matches_independent_scalar_oracle_values_and_gradients(self) -> None:
+        schedulers = [
+            ("cond_ot", CondOTScheduler(), lambda t: (t, 1.0)),
+            ("poly_2", PolynomialConvexScheduler(n=2.0), lambda t: (t**2, 2.0 * t)),
+            (
+                "poly_3",
+                PolynomialConvexScheduler(n=3.0),
+                lambda t: (t**3, 3.0 * t**2),
+            ),
+        ]
+        shapes = [(3, 4), (2, 2, 3)]
+        vocab = 5
+        for sched_name, scheduler, coeff_fn in schedulers:
+            path = MixtureDiscreteProbPath(scheduler=scheduler)
+            for shape in shapes:
+                for reduction in ("none", "mean", "sum"):
+                    for dtype in (torch.float32, torch.float64):
+                        with self.subTest(
+                            scheduler=sched_name,
+                            shape=shape,
+                            reduction=reduction,
+                            dtype=dtype,
+                        ):
+                            with torch.random.fork_rng(devices=[]):
+                                torch.default_generator.manual_seed(17)
+                                logits_data = torch.randn(*shape, vocab, dtype=dtype)
+                                x_1 = torch.randint(0, vocab, shape)
+                                x_t = torch.randint(0, vocab, shape)
+                                # Force both aligned and unaligned coordinates.
+                                x_t.reshape(-1)[0] = x_1.reshape(-1)[0]
+                                x_t.reshape(-1)[-1] = (x_1.reshape(-1)[-1] + 1) % vocab
+                                t = torch.linspace(0.15, 0.85, shape[0], dtype=dtype)
+
+                            logits = logits_data.clone().requires_grad_(True)
+                            loss_fn = MixturePathGeneralizedKL(
+                                path=path, reduction=reduction
+                            )
+                            actual = loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+
+                            # Compute independent scalar oracle element-by-element.
+                            n_elem = x_1.numel()
+                            per_batch = n_elem // shape[0]
+                            flat_logits = logits_data.reshape(n_elem, vocab).tolist()
+                            flat_x1 = x_1.reshape(-1).tolist()
+                            flat_xt = x_t.reshape(-1).tolist()
+                            t_list = t.tolist()
+
+                            expected_losses = []
+                            expected_grads = []
+                            for idx in range(n_elem):
+                                b_idx = idx // per_batch
+                                k_t, dk_t = coeff_fn(t_list[b_idx])
+                                l_val, g_row = _scalar_generalized_kl_oracle(
+                                    flat_logits[idx],
+                                    flat_x1[idx],
+                                    flat_xt[idx],
+                                    k_t,
+                                    dk_t,
+                                )
+                                expected_losses.append(l_val)
+                                expected_grads.append(g_row)
+
+                            expected_elem = torch.tensor(
+                                expected_losses, dtype=dtype
+                            ).reshape(shape)
+                            expected_grad = torch.tensor(
+                                expected_grads, dtype=dtype
+                            ).reshape(*shape, vocab)
+
+                            tol = 1e-5 if dtype == torch.float32 else 1e-11
+                            if reduction == "none":
+                                self.assertEqual(actual.shape, shape)
+                                torch.testing.assert_close(
+                                    actual, expected_elem, rtol=tol, atol=tol
+                                )
+                                (grad,) = torch.autograd.grad(actual.sum(), logits)
+                                torch.testing.assert_close(
+                                    grad, expected_grad, rtol=tol, atol=tol
+                                )
+                            elif reduction == "sum":
+                                self.assertEqual(actual.shape, torch.Size([]))
+                                torch.testing.assert_close(
+                                    actual, expected_elem.sum(), rtol=tol, atol=tol
+                                )
+                                (grad,) = torch.autograd.grad(actual, logits)
+                                torch.testing.assert_close(
+                                    grad, expected_grad, rtol=tol, atol=tol
+                                )
+                            else:
+                                self.assertEqual(actual.shape, torch.Size([]))
+                                torch.testing.assert_close(
+                                    actual, expected_elem.mean(), rtol=tol, atol=tol
+                                )
+                                (grad,) = torch.autograd.grad(actual, logits)
+                                torch.testing.assert_close(
+                                    grad,
+                                    expected_grad / n_elem,
+                                    rtol=tol,
+                                    atol=tol,
+                                )
+
+    def test_non_negativity_and_exact_optimum_at_true_posterior(self) -> None:
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        vocab = 6
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(99)
+            logits = torch.randn(4, 8, vocab, dtype=torch.float64)
+            x_1 = torch.randint(0, vocab, (4, 8))
+            x_t = torch.randint(0, vocab, (4, 8))
+            t = torch.tensor([0.1, 0.3, 0.6, 0.9], dtype=torch.float64)
+
+        # Generalized KL is always >= 0 for every coordinate (Bregman non-negativity).
+        losses = loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+        self.assertTrue((losses >= -1e-12).all())
+
+        # Placing probability ~1 on x_1 achieves the exact minimum loss of 0.
+        perfect_logits = torch.full((4, 8, vocab), -40.0, dtype=torch.float64)
+        perfect_logits.scatter_(-1, x_1.unsqueeze(-1), 40.0)
+        perfect_loss = loss_fn(logits=perfect_logits, x_1=x_1, x_t=x_t, t=t)
+        torch.testing.assert_close(
+            perfect_loss, torch.zeros_like(perfect_loss), rtol=0.0, atol=1e-12
+        )
+
+    def test_invalid_reduction_raises(self) -> None:
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="invalid")
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(101)
+            logits = torch.randn(2, 3, 4)
+            x_1 = torch.randint(0, 4, (2, 3))
+            x_t = torch.randint(0, 4, (2, 3))
+        t = torch.tensor([0.2, 0.7])
+        with self.assertRaises(ValueError):
+            loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+
+
+if __name__ == "__main__":
+    unittest.main()
