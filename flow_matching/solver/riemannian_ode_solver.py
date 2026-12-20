@@ -158,26 +158,63 @@ class RiemannianODESolver(Solver):
             xts = []
             i_ret = 0
 
+        # Under transformed/compiled execution where dynamic deduplication is
+        # skipped, propagate the last element of each duplicate run right-to-left
+        # in fixed shape so gradients match eager keep_last, and guard zero-width
+        # steps before calling the velocity field.
+        t_eval = t_discretization
+        if step_size is None and in_transform and len(t_eval) > 1:
+            t_list = list(t_eval.unbind(0))
+            for idx in range(len(t_list) - 2, -1, -1):
+                t_list[idx] = torch.where(
+                    t_list[idx] == t_list[idx + 1], t_list[idx + 1], t_list[idx]
+                )
+            t_eval = torch.stack(t_list, dim=0)
+            t0s = t_eval[:-1]
+
+        if len(t_eval) > 1:
+            nz_steps = t_eval[1:] != t_eval[:-1]
+            all_equal = ~nz_steps.any()
+            first_nz_idx = nz_steps.to(dtype=torch.int64).argmax()
+            # Use an actual nonzero step start when one exists so zero-width steps
+            # never probe unseen interior points; for all-equal endpoint grids
+            # ([0, 0] or [1, 1]), avoid endpoint singularities at 0 and 1.
+            t_all_eq = torch.where(
+                (t_eval[0] == 0) | (t_eval[0] == 1),
+                torch.full_like(t_eval[0], 0.5),
+                t_eval[0],
+            )
+            first_nz_t = torch.gather(
+                t_eval[:-1], 0, first_nz_idx.unsqueeze(0)
+            ).squeeze(0)
+            t_anchor = torch.where(all_equal, t_all_eq, first_nz_t).detach()
+        else:
+            all_equal = None
+            t_anchor = t_eval[0].detach()
+
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
-            if len(t_discretization) == 1:
+            if len(t_eval) == 1:
                 if projx:
                     xt = self.manifold.projx(xt)
                 xt = xt.clone()
                 if return_intermediates:
                     xts = [xt.clone() for _ in range(len(time_grid))]
-            for t0, t1 in zip(t0s, t_discretization[1:]):
+            for t0, t1 in zip(t0s, t_eval[1:]):
                 dt = t1 - t0
+                is_zero = dt == 0
+                safe_t0 = torch.where(is_zero, t_anchor, t0)
+                safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
                 xt_next = step_fn(
                     velocity_func,
                     xt,
-                    t0,
-                    dt,
+                    safe_t0,
+                    safe_dt,
                     manifold=self.manifold,
                     projx=projx,
                     proju=proju,
                 )
-                xt_next = torch.where(dt == 0, xt, xt_next)
+                xt_next = torch.where(is_zero, xt, xt_next)
                 if return_intermediates:
                     while (
                         i_ret < len(time_grid)
@@ -189,6 +226,8 @@ class RiemannianODESolver(Solver):
                         )
                         i_ret += 1
                 xt = xt_next
+            if all_equal is not None and projx:
+                xt = torch.where(all_equal, self.manifold.projx(xt), xt)
 
         if return_intermediates:
             return torch.stack(xts, dim=0)
