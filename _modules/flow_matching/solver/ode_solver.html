@@ -502,10 +502,20 @@
         <span class="k">assert</span> <span class="p">(</span>
             <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span>
         <span class="p">),</span> <span class="sa">f</span><span class="s2">"Time grid must start at 1.0 and end at 0.0. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
+        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+
+        <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="n">compute_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+            <span class="k">if</span> <span class="n">state_dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">state_dtype</span>
+        <span class="p">)</span>
 
         <span class="c1"># Fix the random projection for the Hutchinson divergence estimator</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">exact_divergence</span><span class="p">:</span>
-            <span class="n">z</span> <span class="o">=</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn_like</span><span class="p">(</span><span class="n">x_1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span> <span class="o">*</span> <span class="mf">2.0</span> <span class="o">-</span> <span class="mf">1.0</span>
+            <span class="n">z</span> <span class="o">=</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+                <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span>
+            <span class="p">)</span> <span class="o">*</span> <span class="mf">2.0</span> <span class="o">-</span> <span class="mf">1.0</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">ode_func</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">):</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
@@ -514,13 +524,22 @@
             <span class="n">xt</span> <span class="o">=</span> <span class="n">states</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
             <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="kc">True</span><span class="p">):</span>
                 <span class="n">xt</span><span class="o">.</span><span class="n">requires_grad_</span><span class="p">()</span>
-                <span class="n">ut</span> <span class="o">=</span> <span class="n">ode_func</span><span class="p">(</span><span class="n">xt</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="n">xt_model</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span> <span class="k">else</span> <span class="n">xt</span>
+                <span class="p">)</span>
+                <span class="n">ut</span> <span class="o">=</span> <span class="n">ode_func</span><span class="p">(</span><span class="n">xt_model</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">ut</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span><span class="p">:</span>
+                    <span class="n">ut</span> <span class="o">=</span> <span class="n">ut</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span>
 
                 <span class="k">if</span> <span class="n">exact_divergence</span><span class="p">:</span>
-                    <span class="c1"># Compute exact divergence</span>
-                    <span class="n">div</span> <span class="o">=</span> <span class="mi">0</span>
-                    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]):</span>
-                        <span class="n">g</span> <span class="o">=</span> <span class="n">gradient</span><span class="p">(</span><span class="n">ut</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span> <span class="n">xt</span><span class="p">,</span> <span class="n">create_graph</span><span class="o">=</span><span class="kc">True</span><span class="p">)[:,</span> <span class="n">i</span><span class="p">]</span>
+                    <span class="c1"># Compute exact divergence over the flattened non-batch dimensions</span>
+                    <span class="n">div</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+                        <span class="n">xt</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">xt</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span>
+                    <span class="p">)</span>
+                    <span class="n">ut_flat</span> <span class="o">=</span> <span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+                    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]):</span>
+                        <span class="n">g</span> <span class="o">=</span> <span class="n">gradient</span><span class="p">(</span><span class="n">ut_flat</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span> <span class="n">xt</span><span class="p">,</span> <span class="n">create_graph</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+                        <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)[:,</span> <span class="n">i</span><span class="p">]</span>
                         <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
                             <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
                         <span class="n">div</span> <span class="o">+=</span> <span class="n">g</span>
@@ -541,7 +560,11 @@
                 <span class="n">div</span> <span class="o">=</span> <span class="n">div</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
             <span class="k">return</span> <span class="n">ut</span><span class="p">,</span> <span class="n">div</span>
 
-        <span class="n">y_init</span> <span class="o">=</span> <span class="p">(</span><span class="n">x_1</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">))</span>
+        <span class="n">x_init</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span> <span class="k">else</span> <span class="n">x_1</span>
+        <span class="n">y_init</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">x_init</span><span class="p">,</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">),</span>
+        <span class="p">)</span>
         <span class="n">ode_opts</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
 
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
@@ -557,11 +580,11 @@
 
         <span class="n">x_source</span> <span class="o">=</span> <span class="n">sol</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
         <span class="n">source_log_p</span> <span class="o">=</span> <span class="n">log_p0</span><span class="p">(</span><span class="n">x_source</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">sol</span><span class="p">,</span> <span class="n">source_log_p</span> <span class="o">+</span> <span class="n">log_det</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">sol</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">source_log_p</span> <span class="o">+</span> <span class="n">log_det</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span></div>
+        <span class="n">log_likelihood</span> <span class="o">=</span> <span class="n">source_log_p</span> <span class="o">+</span> <span class="n">log_det</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">returned</span> <span class="o">=</span> <span class="n">sol</span> <span class="k">if</span> <span class="n">return_intermediates</span> <span class="k">else</span> <span class="n">x_source</span>
+        <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span><span class="p">:</span>
+            <span class="n">returned</span> <span class="o">=</span> <span class="n">returned</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">returned</span><span class="p">,</span> <span class="n">log_likelihood</span></div>
 </div>
 
 </pre></div>
