@@ -9,6 +9,11 @@ from torch import Tensor
 
 _EXACT_FLOAT64_INT_LIMIT = 1 << 53
 _UINT64_DTYPE = getattr(torch, "uint64", None)
+_UINT16_32_DTYPES = tuple(
+    dt
+    for dt in (getattr(torch, "uint16", None), getattr(torch, "uint32", None))
+    if dt is not None
+)
 
 
 def _is_in_transform(tensor: Tensor) -> bool:
@@ -124,4 +129,8 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
 
     nearest_indices = distances.argmin(dim=1)
 
+    if t_discretization.dtype in _UINT16_32_DTYPES:
+        return t_discretization.to(dtype=torch.int64)[nearest_indices].to(
+            dtype=t_discretization.dtype
+        )
     return t_discretization[nearest_indices]

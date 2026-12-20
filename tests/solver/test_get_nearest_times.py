@@ -260,6 +260,48 @@ class TestGetNearestTimes(unittest.TestCase):
                     out_big.item(), torch.tensor(-2e38, dtype=torch.float32).item()
                 )
 
+    def test_uint16_and_uint32_queries_and_candidates_work_on_cpu_and_cuda(
+        self,
+    ) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        uint_dtypes = [
+            dt
+            for name in ("uint16", "uint32")
+            if (dt := getattr(torch, name, None)) is not None
+        ]
+        for dev in devices:
+            for udt in uint_dtypes:
+                max_val = torch.iinfo(udt).max
+                with self.subTest(device=dev, dtype=udt):
+                    # Candidate side (including exact tie and max value).
+                    out_cand = get_nearest_times(
+                        torch.tensor([1, 3, max_val], device=dev, dtype=torch.int64),
+                        torch.tensor([0, 2, 3, max_val], device=dev, dtype=udt),
+                    )
+                    self.assertEqual(out_cand.dtype, udt)
+                    self.assertEqual(out_cand.tolist(), [0, 3, max_val])
+
+                    # Float query with uint16/uint32 candidates.
+                    out_flt = get_nearest_times(
+                        torch.tensor([0.9, 2.6], device=dev, dtype=torch.float32),
+                        torch.tensor([0, 2, 3], device=dev, dtype=udt),
+                    )
+                    self.assertEqual(out_flt.dtype, udt)
+                    self.assertEqual(out_flt.tolist(), [0, 3])
+
+                    # Query side with float candidates.
+                    out_q = get_nearest_times(
+                        torch.tensor([0, 2], device=dev, dtype=udt),
+                        torch.tensor([0.25, 1.75], device=dev, dtype=torch.float32),
+                    )
+                    self.assertEqual(out_q.dtype, torch.float32)
+                    torch.testing.assert_close(
+                        out_q,
+                        torch.tensor([0.25, 1.75], device=dev, dtype=torch.float32),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
