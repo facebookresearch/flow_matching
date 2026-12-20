@@ -57,7 +57,7 @@ setuptools.setup(
     extras_require={
         "dev": [
             "pre-commit",
-            "black==22.6.0",
+            "black==26.10.1",
             "usort==1.0.4",
             "ufmt==2.3.0",
             "flake8==7.0.0",
