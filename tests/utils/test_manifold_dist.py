@@ -450,6 +450,62 @@ class TestManifoldDist(unittest.TestCase):
             self.assertEqual(d_cuda.device.type, "cuda")
             torch.testing.assert_close(d_cuda.cpu(), ref, rtol=1e-6, atol=1e-6)
 
+    def test_dist_torch_func_transforms_vmap_grad_jvp_hessian(self) -> None:
+        manifolds = [
+            ("euclidean", Euclidean()),
+            ("product_ee", ProductManifold((Euclidean(), 1), (Euclidean(), 1))),
+        ]
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for name, m in manifolds:
+            for dev in devices:
+                with self.subTest(manifold=name, device=dev):
+                    zeros_b = torch.zeros(3, 2, device=dev)
+                    pts_b = torch.tensor([[3.0, 4.0]], device=dev).expand(3, 2)
+                    v_out = torch.func.vmap(m.dist)(zeros_b, pts_b)
+                    torch.testing.assert_close(
+                        v_out, torch.full((3,), 5.0, device=dev), rtol=1e-6, atol=1e-6
+                    )
+
+                    z0 = torch.zeros(2, dtype=torch.float64, device=dev)
+                    pt = torch.tensor([3.0, 4.0], dtype=torch.float64, device=dev)
+                    g_out = torch.func.grad(lambda z: m.dist(z0, z))(pt)
+                    torch.testing.assert_close(
+                        g_out,
+                        torch.tensor([0.6, 0.8], dtype=torch.float64, device=dev),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+
+                    jvp_res = torch.func.jvp(
+                        lambda z: m.dist(z0, z),
+                        (pt,),
+                        (torch.ones_like(pt),),
+                    )
+                    val, tang = jvp_res[0], jvp_res[1]
+                    torch.testing.assert_close(
+                        val,
+                        torch.tensor(5.0, dtype=torch.float64, device=dev),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        tang,
+                        torch.tensor(1.4, dtype=torch.float64, device=dev),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+
+                    y_pc = torch.tensor([0.0, 2.0], dtype=torch.float64, device=dev)
+                    h_out = torch.func.hessian(lambda z: m.dist(z0, z))(y_pc)
+                    torch.testing.assert_close(
+                        h_out,
+                        torch.tensor(
+                            [[0.5, 0.0], [0.0, 0.0]], dtype=torch.float64, device=dev
+                        ),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
