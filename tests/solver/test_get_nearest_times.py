@@ -24,7 +24,6 @@ class TestGetNearestTimes(unittest.TestCase):
                 expected = torch.tensor([0.0, 0.25, 0.75, 1.0], dtype=dtype)
                 torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
 
-        # Integer and unsigned integer tensors.
         for int_dtype in (torch.uint8, torch.int32, torch.int64):
             with self.subTest(int_dtype=int_dtype):
                 grid = torch.tensor([1, 4, 9], dtype=int_dtype)
@@ -35,7 +34,6 @@ class TestGetNearestTimes(unittest.TestCase):
                     out, torch.tensor([0, 3, 10], dtype=int_dtype), rtol=0, atol=0
                 )
 
-        # Mixed floating dtypes preserve t_discretization.dtype.
         grid_f32 = torch.tensor([0.1, 0.6, 0.9], dtype=torch.float32)
         disc_f64 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
         out_mixed = get_nearest_times(grid_f32, disc_f64)
@@ -82,8 +80,11 @@ class TestGetNearestTimes(unittest.TestCase):
     def test_low_precision_and_large_int64_do_not_round_away_nearest_neighbor(
         self,
     ) -> None:
-        # fp16 / bf16 queries must compute distances in >= float32 so small grid offsets are not rounded away.
-        for dtype, offset in ((torch.float16, 2.0**-13), (torch.bfloat16, 2.0**-10)):
+        for dtype, offset in (
+            (torch.float16, 2.0**-13),
+            (torch.bfloat16, 2.0**-10),
+            (torch.float32, 2.0**-26),
+        ):
             with self.subTest(dtype=dtype):
                 query = torch.tensor([0.875], dtype=dtype)
                 disc = torch.tensor([0.0, offset], dtype=dtype)
@@ -91,7 +92,6 @@ class TestGetNearestTimes(unittest.TestCase):
                 self.assertEqual(out.dtype, dtype)
                 torch.testing.assert_close(out, disc[1:2], rtol=0.0, atol=0.0)
 
-        # Mixed fp16 query with int64 grid must resolve exact match without rounding to neighbor.
         out_mixed = get_nearest_times(
             torch.tensor([2048.0], dtype=torch.float16),
             torch.tensor([2049, 2048], dtype=torch.int64),
@@ -99,7 +99,6 @@ class TestGetNearestTimes(unittest.TestCase):
         self.assertEqual(out_mixed.dtype, torch.int64)
         self.assertEqual(out_mixed.item(), 2048)
 
-        # Pure int64 around 2**53 must keep 1-unit resolution without float64 rounding.
         big = 1 << 53
         out_int64 = get_nearest_times(
             torch.tensor([big + 1], dtype=torch.int64),
@@ -108,12 +107,64 @@ class TestGetNearestTimes(unittest.TestCase):
         self.assertEqual(out_int64.dtype, torch.int64)
         self.assertEqual(out_int64.item(), big + 1)
 
-        # Exact tie selects the first matching grid entry.
         out_tie = get_nearest_times(
             torch.tensor([0.5], dtype=torch.float32),
             torch.tensor([0.0, 1.0], dtype=torch.float32),
         )
         self.assertEqual(out_tie.item(), 0.0)
+
+    def test_extreme_int64_mixed_range_rejection_and_empty_query_autograd(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        i64_min = torch.iinfo(torch.int64).min
+        i64_max = torch.iinfo(torch.int64).max
+        big = 1 << 53
+        for dev in devices:
+            with self.subTest(device=dev):
+                out_min = get_nearest_times(
+                    torch.tensor([0], device=dev, dtype=torch.int64),
+                    torch.tensor([i64_min, 0], device=dev, dtype=torch.int64),
+                )
+                self.assertEqual(out_min.item(), 0)
+
+                out_max = get_nearest_times(
+                    torch.tensor([i64_max], device=dev, dtype=torch.int64),
+                    torch.tensor([i64_min, i64_max - 2], device=dev, dtype=torch.int64),
+                )
+                self.assertEqual(out_max.item(), i64_max - 2)
+
+                out_neg = get_nearest_times(
+                    torch.tensor([0], device=dev, dtype=torch.int64),
+                    torch.tensor([-1e-30, 0.0], device=dev, dtype=torch.float64),
+                )
+                self.assertEqual(out_neg.item(), 0.0)
+
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([float(big)], device=dev, dtype=torch.float64),
+                        torch.tensor([big + 1, big], device=dev, dtype=torch.int64),
+                    )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([-(big + 1)], device=dev, dtype=torch.int64),
+                        torch.tensor(
+                            [0.0, float(-big)], device=dev, dtype=torch.float64
+                        ),
+                    )
+
+                disc_grad = torch.tensor(
+                    [0.0, 0.5, 1.0],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                empty_out = get_nearest_times(
+                    torch.empty(0, device=dev, dtype=torch.float32), disc_grad
+                )
+                self.assertTrue(empty_out.requires_grad)
+                (g_disc,) = torch.autograd.grad(empty_out.sum(), (disc_grad,))
+                torch.testing.assert_close(
+                    g_disc, torch.zeros_like(disc_grad), rtol=0.0, atol=0.0
+                )
 
 
 if __name__ == "__main__":
