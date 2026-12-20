@@ -378,15 +378,16 @@
 
 <span class="sd">    .. math::</span>
 
-<span class="sd">        X_t = \psi_t(X_0 | X_1) = \exp_{X_1}(\kappa_t \log_{X_1}(X_0)),</span>
+<span class="sd">        X_t = \psi_t(X_0 | X_1) = \exp_{X_0}(\alpha_t \log_{X_0}(X_1)),</span>
 
-<span class="sd">    where :math:`X_t` is the transformed data point at time `t`, :math:`X_0` and :math:`X_1` are the source and target data points, respectively, and :math:`\kappa_t` is a scheduler.</span>
+<span class="sd">    where :math:`X_t` is the transformed data point at time `t`, :math:`X_0` and :math:`X_1` are the source and target data points, respectively, and :math:`\alpha_t = \kappa_t` is provided by a convex scheduler.</span>
 
-<span class="sd">    The scheduler is responsible for providing the time-dependent :math:`\kappa_t` and must be differentiable.</span>
+<span class="sd">    The scheduler is responsible for providing the time-dependent :math:`\alpha_t` and must be differentiable.</span>
 
 <span class="sd">    Using ``GeodesicProbPath`` in the flow matching framework:</span>
 
 <span class="sd">    .. code-block:: python</span>
+
 <span class="sd">        # Instantiates a manifold</span>
 <span class="sd">        manifold = FlatTorus()</span>
 
@@ -398,21 +399,21 @@
 <span class="sd">        mse_loss = torch.nn.MSELoss()</span>
 
 <span class="sd">        for x_1 in dataset:</span>
-<span class="sd">            # Sets x_0 to random noise</span>
-<span class="sd">            x_0 = torch.randn()</span>
+<span class="sd">            # Sets x_0 to random noise on the manifold</span>
+<span class="sd">            x_0 = manifold.projx(torch.randn_like(x_1))</span>
 
 <span class="sd">            # Sets t to a random value in [0,1]</span>
-<span class="sd">            t = torch.rand()</span>
+<span class="sd">            t = torch.rand(x_1.shape[0], device=x_1.device)</span>
 
-<span class="sd">            # Samples the conditional path :math:`X_t \sim p_t(X_t|X_0,X_1)`</span>
+<span class="sd">            # Samples the conditional path X_t ~ p_t(X_t | X_0, X_1)</span>
 <span class="sd">            path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)</span>
 
 <span class="sd">            # Computes the MSE loss w.r.t. the velocity</span>
-<span class="sd">            loss = mse_loss(path_sample.dx_t, my_model(x_t, t))</span>
+<span class="sd">            loss = mse_loss(path_sample.dx_t, my_model(path_sample.x_t, t))</span>
 <span class="sd">            loss.backward()</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        scheduler (ConvexScheduler): The scheduler that provides :math:`\kappa_t`.</span>
+<span class="sd">        scheduler (ConvexScheduler): The scheduler that provides :math:`\alpha_t`.</span>
 <span class="sd">        manifold (Manifold): The manifold on which the probability path is defined.</span>
 
 <span class="sd">    """</span>
@@ -426,8 +427,8 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PathSample</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from the Riemannian probability path with geodesic interpolation:</span>
 
-<span class="sd">        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`\kappa_t`.</span>
-<span class="sd">        | return :math:`X_0, X_1, X_t = \exp_{X_1}(\kappa_t \log_{X_1}(X_0))`, and the conditional velocity at :math:`X_t, \dot{X}_t`.</span>
+<span class="sd">        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`\alpha_t`.</span>
+<span class="sd">        | return :math:`X_0, X_1, X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))`, and the conditional velocity at :math:`X_t, \dot{X}_t`.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_0 (Tensor): source data point, shape (batch_size, ...).</span>
@@ -498,7 +499,7 @@
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

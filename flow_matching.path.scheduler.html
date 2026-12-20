@@ -330,9 +330,12 @@
 </details></li>
 <li class="toctree-l1 current active has-children"><a class="current reference internal" href="#"><code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code></a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 </ul>
@@ -344,12 +347,20 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 </ul>
 </details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.unsqueeze_to_match.html">unsqueeze_to_match</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.gradient.html">gradient</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.categorical.html">categorical</a></li>
+</ul>
+</details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.model_wrapper.ModelWrapper.html">ModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.manifolds.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.manifolds</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.manifolds.Manifold.html">Manifold</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.manifolds.Euclidean.html">Euclidean</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.manifolds.Sphere.html">Sphere</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.manifolds.FlatTorus.html">FlatTorus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.manifolds.geodesic.html">geodesic</a></li>
@@ -417,12 +428,18 @@
                   
   <section id="flow-matching-path-scheduler">
 <h1><code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code><a class="headerlink" href="#flow-matching-path-scheduler" title="Link to this heading">#</a></h1>
-<section id="scheduler">
-<h2>Scheduler<a class="headerlink" href="#scheduler" title="Link to this heading">#</a></h2>
+<section id="schedulers">
+<h2>Schedulers<a class="headerlink" href="#schedulers" title="Link to this heading">#</a></h2>
 <div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
 <tbody>
 <tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler" title="flow_matching.path.scheduler.Scheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">Scheduler</span></code></a></p></td>
 <td><p>Base Scheduler class.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.ConvexScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ConvexScheduler</span></code></a></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput" title="flow_matching.path.scheduler.SchedulerOutput"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SchedulerOutput</span></code></a></p></td>
+<td><p>Represents a sample of a conditional-flow generated probability path.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler" title="flow_matching.path.scheduler.CondOTScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CondOTScheduler</span></code></a></p></td>
 <td><p>CondOT Scheduler.</p></td>
@@ -433,7 +450,10 @@
 <tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler" title="flow_matching.path.scheduler.VPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">VPScheduler</span></code></a></p></td>
 <td><p>Variance Preserving Scheduler.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler" title="flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler" title="flow_matching.path.scheduler.LinearVPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code></a></p></td>
+<td><p>Linear Variance Preserving Scheduler.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler" title="flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a></p></td>
 <td><p>Polynomial Scheduler.</p></td>
 </tr>
 </tbody>
@@ -442,7 +462,7 @@
 </section>
 <section id="scheduletransformedmodel">
 <h2>ScheduleTransformedModel<a class="headerlink" href="#scheduletransformedmodel" title="Link to this heading">#</a></h2>
-<p>ScheduleTransformedModel wraps a given model and converts its scheduler</p>
+<p><code class="docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code> wraps a velocity model and transforms it between schedulers.</p>
 <div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
 <tbody>
 <tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.ScheduleTransformedModel.html#flow_matching.path.scheduler.ScheduleTransformedModel" title="flow_matching.path.scheduler.ScheduleTransformedModel"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ScheduleTransformedModel</span></code></a></p></td>
@@ -501,7 +521,7 @@
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scheduler">Scheduler</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#schedulers">Schedulers</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scheduletransformedmodel">ScheduleTransformedModel</a></li>
 </ul>
   </nav></div>
@@ -540,7 +560,7 @@
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

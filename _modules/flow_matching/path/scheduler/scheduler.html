@@ -368,6 +368,8 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 
+<div class="viewcode-block" id="SchedulerOutput">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput">[docs]</a>
 <span class="nd">@dataclass</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">SchedulerOutput</span><span class="p">:</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a sample of a conditional-flow generated probability path.</span>
@@ -383,7 +385,8 @@
     <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"help"</span><span class="p">:</span> <span class="s2">"alpha_t"</span><span class="p">})</span>
     <span class="n">sigma_t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"help"</span><span class="p">:</span> <span class="s2">"sigma_t"</span><span class="p">})</span>
     <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"help"</span><span class="p">:</span> <span class="s2">"Derivative of alpha_t."</span><span class="p">})</span>
-    <span class="n">d_sigma_t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"help"</span><span class="p">:</span> <span class="s2">"Derivative of sigma_t."</span><span class="p">})</span>
+    <span class="n">d_sigma_t</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">metadata</span><span class="o">=</span><span class="p">{</span><span class="s2">"help"</span><span class="p">:</span> <span class="s2">"Derivative of sigma_t."</span><span class="p">})</span></div>
+
 
 
 <div class="viewcode-block" id="Scheduler">
@@ -420,6 +423,8 @@
 
 
 
+<div class="viewcode-block" id="ConvexScheduler">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ConvexScheduler</span><span class="p">(</span><span class="n">Scheduler</span><span class="p">):</span>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
@@ -433,6 +438,8 @@
 <span class="sd">        """</span>
         <span class="o">...</span>
 
+<div class="viewcode-block" id="ConvexScheduler.kappa_inverse">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler.kappa_inverse">[docs]</a>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">kappa_inverse</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">kappa</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""</span>
@@ -444,8 +451,11 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: t, shape (...)</span>
 <span class="sd">        """</span>
-        <span class="o">...</span>
+        <span class="o">...</span></div>
 
+
+<div class="viewcode-block" id="ConvexScheduler.snr_inverse">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler.snr_inverse">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">snr_inverse</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">snr</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""</span>
 <span class="sd">        Computes :math:`t` from the signal-to-noise ratio :math:`\frac{\alpha_t}{\sigma_t}`.</span>
@@ -458,7 +468,9 @@
 <span class="sd">        """</span>
         <span class="n">kappa_t</span> <span class="o">=</span> <span class="n">snr</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">snr</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">kappa_inverse</span><span class="p">(</span><span class="n">kappa</span><span class="o">=</span><span class="n">kappa_t</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">kappa_inverse</span><span class="p">(</span><span class="n">kappa</span><span class="o">=</span><span class="n">kappa_t</span><span class="p">)</span></div>
+</div>
+
 
 
 <div class="viewcode-block" id="CondOTScheduler">
@@ -557,6 +569,8 @@
 
 
 
+<div class="viewcode-block" id="LinearVPScheduler">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">LinearVPScheduler</span><span class="p">(</span><span class="n">Scheduler</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Linear Variance Preserving Scheduler."""</span>
 
@@ -568,8 +582,12 @@
             <span class="n">d_sigma_t</span><span class="o">=-</span><span class="n">t</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="o">**</span><span class="mi">2</span><span class="p">)</span> <span class="o">**</span> <span class="mf">0.5</span><span class="p">,</span>
         <span class="p">)</span>
 
+<div class="viewcode-block" id="LinearVPScheduler.snr_inverse">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler.snr_inverse">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">snr_inverse</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">snr</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">snr</span><span class="o">**</span><span class="mi">2</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">snr</span><span class="o">**</span><span class="mi">2</span><span class="p">))</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">snr</span><span class="o">**</span><span class="mi">2</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">snr</span><span class="o">**</span><span class="mi">2</span><span class="p">))</span></div>
+</div>
+
 
 
 <div class="viewcode-block" id="CosineScheduler">
@@ -633,7 +651,7 @@
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

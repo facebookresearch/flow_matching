@@ -330,9 +330,12 @@
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.path.scheduler.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 </ul>
@@ -344,12 +347,20 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 </ul>
 </details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.unsqueeze_to_match.html">unsqueeze_to_match</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.gradient.html">gradient</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.categorical.html">categorical</a></li>
+</ul>
+</details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.model_wrapper.ModelWrapper.html">ModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.manifolds.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.manifolds</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html">Manifold</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Euclidean.html">Euclidean</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html">Sphere</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.FlatTorus.html">FlatTorus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.geodesic.html">geodesic</a></li>
@@ -422,18 +433,43 @@
 <h1>GeodesicProbPath<a class="headerlink" href="#geodesicprobpath" title="Link to this heading">#</a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="flow_matching.path.GeodesicProbPath">
-<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.</span></span><span class="sig-name descname"><span class="pre">GeodesicProbPath</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">scheduler</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ConvexScheduler</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">manifold</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold" title="flow_matching.utils.manifolds.manifold.Manifold"><span class="pre">Manifold</span></a></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/geodesic.html#GeodesicProbPath"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.GeodesicProbPath" title="Link to this definition">#</a></dt>
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.</span></span><span class="sig-name descname"><span class="pre">GeodesicProbPath</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">scheduler</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.scheduler.ConvexScheduler"><span class="pre">ConvexScheduler</span></a></span></em>, <em class="sig-param"><span class="n"><span class="pre">manifold</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold" title="flow_matching.utils.manifolds.manifold.Manifold"><span class="pre">Manifold</span></a></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/geodesic.html#GeodesicProbPath"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.GeodesicProbPath" title="Link to this definition">#</a></dt>
 <dd><p>The <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code> class represents a specific type of probability path where the transformation between distributions is defined through the geodesic path.
 Mathematically, a geodesic path can be represented as:</p>
 <div class="math">
-\[X_t = \psi_t(X_0 | X_1) = \exp_{X_1}(\kappa_t \log_{X_1}(X_0)),\]</div>
-<p>where <span class="math">\(X_t\)</span> is the transformed data point at time <cite>t</cite>, <span class="math">\(X_0\)</span> and <span class="math">\(X_1\)</span> are the source and target data points, respectively, and <span class="math">\(\kappa_t\)</span> is a scheduler.</p>
-<p>The scheduler is responsible for providing the time-dependent <span class="math">\(\kappa_t\)</span> and must be differentiable.</p>
+\[X_t = \psi_t(X_0 | X_1) = \exp_{X_0}(\alpha_t \log_{X_0}(X_1)),\]</div>
+<p>where <span class="math">\(X_t\)</span> is the transformed data point at time <cite>t</cite>, <span class="math">\(X_0\)</span> and <span class="math">\(X_1\)</span> are the source and target data points, respectively, and <span class="math">\(\alpha_t = \kappa_t\)</span> is provided by a convex scheduler.</p>
+<p>The scheduler is responsible for providing the time-dependent <span class="math">\(\alpha_t\)</span> and must be differentiable.</p>
 <p>Using <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code> in the flow matching framework:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiates a manifold</span>
+<span class="n">manifold</span> <span class="o">=</span> <span class="n">FlatTorus</span><span class="p">()</span>
+
+<span class="c1"># Instantiates a scheduler</span>
+<span class="n">scheduler</span> <span class="o">=</span> <span class="n">CondOTScheduler</span><span class="p">()</span>
+
+<span class="c1"># Instantiates a probability path</span>
+<span class="n">my_path</span> <span class="o">=</span> <span class="n">GeodesicProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">manifold</span><span class="p">)</span>
+<span class="n">mse_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">MSELoss</span><span class="p">()</span>
+
+<span class="k">for</span> <span class="n">x_1</span> <span class="ow">in</span> <span class="n">dataset</span><span class="p">:</span>
+    <span class="c1"># Sets x_0 to random noise on the manifold</span>
+    <span class="n">x_0</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn_like</span><span class="p">(</span><span class="n">x_1</span><span class="p">))</span>
+
+    <span class="c1"># Sets t to a random value in [0,1]</span>
+    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+
+    <span class="c1"># Samples the conditional path X_t ~ p_t(X_t | X_0, X_1)</span>
+    <span class="n">path_sample</span> <span class="o">=</span> <span class="n">my_path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
+
+    <span class="c1"># Computes the MSE loss w.r.t. the velocity</span>
+    <span class="n">loss</span> <span class="o">=</span> <span class="n">mse_loss</span><span class="p">(</span><span class="n">path_sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">,</span> <span class="n">my_model</span><span class="p">(</span><span class="n">path_sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">))</span>
+    <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+</pre></div>
+</div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>scheduler</strong> (<em>ConvexScheduler</em>) – The scheduler that provides <span class="math">\(\kappa_t\)</span>.</p></li>
+<li><p><strong>scheduler</strong> (<a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.ConvexScheduler"><em>ConvexScheduler</em></a>) – The scheduler that provides <span class="math">\(\alpha_t\)</span>.</p></li>
 <li><p><strong>manifold</strong> (<a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold" title="flow_matching.utils.manifolds.Manifold"><em>Manifold</em></a>) – The manifold on which the probability path is defined.</p></li>
 </ul>
 </dd>
@@ -443,8 +479,8 @@ Mathematically, a geodesic path can be represented as:</p>
 <span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html#flow_matching.path.path_sample.PathSample" title="flow_matching.path.path_sample.PathSample"><span class="pre">PathSample</span></a></span></span><a class="reference internal" href="../_modules/flow_matching/path/geodesic.html#GeodesicProbPath.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.GeodesicProbPath.sample" title="Link to this definition">#</a></dt>
 <dd><p>Sample from the Riemannian probability path with geodesic interpolation:</p>
 <div class="line-block">
-<div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span> and a scheduler <span class="math">\(\kappa_t\)</span>.</div>
-<div class="line">return <span class="math">\(X_0, X_1, X_t = \exp_{X_1}(\kappa_t \log_{X_1}(X_0))\)</span>, and the conditional velocity at <span class="math">\(X_t, \dot{X}_t\)</span>.</div>
+<div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span> and a scheduler <span class="math">\(\alpha_t\)</span>.</div>
+<div class="line">return <span class="math">\(X_0, X_1, X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))\)</span>, and the conditional velocity at <span class="math">\(X_t, \dot{X}_t\)</span>.</div>
 </div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
@@ -555,7 +591,7 @@ Mathematically, a geodesic path can be represented as:</p>
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

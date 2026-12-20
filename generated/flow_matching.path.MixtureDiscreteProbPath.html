@@ -330,9 +330,12 @@
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.path.scheduler.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 </ul>
@@ -344,12 +347,20 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 </ul>
 </details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.unsqueeze_to_match.html">unsqueeze_to_match</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.gradient.html">gradient</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.categorical.html">categorical</a></li>
+</ul>
+</details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.model_wrapper.ModelWrapper.html">ModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.manifolds.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.manifolds</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html">Manifold</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Euclidean.html">Euclidean</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html">Sphere</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.FlatTorus.html">FlatTorus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.geodesic.html">geodesic</a></li>
@@ -422,7 +433,7 @@
 <h1>MixtureDiscreteProbPath<a class="headerlink" href="#mixturediscreteprobpath" title="Link to this heading">#</a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="flow_matching.path.MixtureDiscreteProbPath">
-<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.</span></span><span class="sig-name descname"><span class="pre">MixtureDiscreteProbPath</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">scheduler</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ConvexScheduler</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/mixture.html#MixtureDiscreteProbPath"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.MixtureDiscreteProbPath" title="Link to this definition">#</a></dt>
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.</span></span><span class="sig-name descname"><span class="pre">MixtureDiscreteProbPath</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">scheduler</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.scheduler.ConvexScheduler"><span class="pre">ConvexScheduler</span></a></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/mixture.html#MixtureDiscreteProbPath"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.MixtureDiscreteProbPath" title="Link to this definition">#</a></dt>
 <dd><p>The <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code> class defines a factorized discrete probability path.</p>
 <p>This path remains constant at the source data point <span class="math">\(X_0\)</span> until a random time, determined by the scheduler, when it flips to the target data point <span class="math">\(X_1\)</span>.
 The scheduler determines the flip probability using the parameter <span class="math">\(\sigma_t\)</span>, which is a function of time <cite>t</cite>. Specifically, <span class="math">\(\sigma_t\)</span> represents the probability of remaining at <span class="math">\(X_0\)</span>, while <span class="math">\(1 - \sigma_t\)</span> is the probability of flipping to <span class="math">\(X_1\)</span>:</p>
@@ -455,19 +466,17 @@ The scheduler determines the flip probability using the parameter <span class="m
 </div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>scheduler</strong> (<em>ConvexScheduler</em>) – The scheduler that provides <span class="math">\(\sigma_t\)</span>.</p>
+<dd class="field-odd"><p><strong>scheduler</strong> (<a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.ConvexScheduler"><em>ConvexScheduler</em></a>) – The scheduler that provides <span class="math">\(\sigma_t\)</span>.</p>
 </dd>
 </dl>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.MixtureDiscreteProbPath.sample">
 <span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="flow_matching.path.path_sample.DiscretePathSample.html#flow_matching.path.path_sample.DiscretePathSample" title="flow_matching.path.path_sample.DiscretePathSample"><span class="pre">DiscretePathSample</span></a></span></span><a class="reference internal" href="../_modules/flow_matching/path/mixture.html#MixtureDiscreteProbPath.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.MixtureDiscreteProbPath.sample" title="Link to this definition">#</a></dt>
-<dd><dl>
-<dt>Sample from the affine probability path:</dt><dd><div class="line-block">
-<div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span> and a scheduler <span class="math">\((\alpha_t,\sigma_t)\)</span>.</div>
+<dd><p>Sample from the discrete mixture probability path:</p>
+<div class="line-block">
+<div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span> and a convex scheduler <span class="math">\((\alpha_t,\sigma_t)\)</span> with <span class="math">\(\sigma_t = 1 - \alpha_t\)</span>.</div>
 <div class="line">return <span class="math">\(X_0, X_1, t\)</span>, and <span class="math">\(X_t \sim p_t\)</span>.</div>
 </div>
-</dd>
-</dl>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -477,7 +486,7 @@ The scheduler determines the flip probability using the parameter <span class="m
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>a conditional sample at <span class="math">\(X_t ~ p_t\)</span>.</p>
+<dd class="field-even"><p>a conditional sample at <span class="math">\(X_t \sim p_t\)</span>.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p><a class="reference internal" href="flow_matching.path.path_sample.DiscretePathSample.html#flow_matching.path.path_sample.DiscretePathSample" title="flow_matching.path.path_sample.DiscretePathSample">DiscretePathSample</a></p>
@@ -603,7 +612,7 @@ The scheduler determines the flip probability using the parameter <span class="m
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

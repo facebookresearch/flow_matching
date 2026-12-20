@@ -424,16 +424,18 @@
 <div class="viewcode-block" id="MixtureDiscreteProbPath.sample">
 <a class="viewcode-back" href="../../../generated/flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath.sample">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">DiscretePathSample</span><span class="p">:</span>
-<span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from the affine probability path:</span>
-<span class="sd">            | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`(\alpha_t,\sigma_t)`.</span>
-<span class="sd">            | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from the discrete mixture probability path:</span>
+
+<span class="sd">        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a convex scheduler :math:`(\alpha_t,\sigma_t)` with :math:`\sigma_t = 1 - \alpha_t`.</span>
+<span class="sd">        | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.</span>
+
 <span class="sd">        Args:</span>
 <span class="sd">            x_0 (Tensor): source data point, shape (batch_size, ...).</span>
 <span class="sd">            x_1 (Tensor): target data point, shape (batch_size, ...).</span>
 <span class="sd">            t (Tensor): times in [0,1], shape (batch_size).</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            DiscretePathSample: a conditional sample at :math:`X_t ~ p_t`.</span>
+<span class="sd">            DiscretePathSample: a conditional sample at :math:`X_t \sim p_t`.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">assert_sample_shape</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 
@@ -519,7 +521,7 @@
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

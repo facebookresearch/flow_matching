@@ -446,20 +446,35 @@
 
 
 
+<div class="viewcode-block" id="Euclidean">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">Euclidean</span><span class="p">(</span><span class="n">Manifold</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""The Euclidean manifold."""</span>
 
+<div class="viewcode-block" id="Euclidean.expmap">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.expmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">expmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">x</span> <span class="o">+</span> <span class="n">u</span>
+        <span class="k">return</span> <span class="n">x</span> <span class="o">+</span> <span class="n">u</span></div>
 
+
+<div class="viewcode-block" id="Euclidean.logmap">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.logmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">y</span> <span class="o">-</span> <span class="n">x</span>
+        <span class="k">return</span> <span class="n">y</span> <span class="o">-</span> <span class="n">x</span></div>
 
+
+<div class="viewcode-block" id="Euclidean.projx">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.projx">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">projx</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">x</span>
+        <span class="k">return</span> <span class="n">x</span></div>
 
+
+<div class="viewcode-block" id="Euclidean.proju">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.proju">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">proju</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">u</span>
+        <span class="k">return</span> <span class="n">u</span></div>
+</div>
+
 </pre></div>
 
                 </article>
@@ -501,7 +516,7 @@
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>

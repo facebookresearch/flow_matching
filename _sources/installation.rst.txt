@@ -1,33 +1,37 @@
 Installation
 ============
 
-This repository requires Python 3.9 and Pytorch 2.1 or greater. To install the latest version run:
+This repository requires Python 3.9 and PyTorch 2.1 or greater. To install the latest release run:
 
-::
-    
+.. code-block:: bash
+
     pip install flow-matching
 
 Development
------------------
+-----------
 
-To create a conda environment with all required dependencies, run:
+Install the package in editable mode with development tools:
 
-::
-    
+.. code-block:: bash
+
+    pip install -e ".[dev]"
+
+Or create a conda environment with all required dependencies:
+
+.. code-block:: bash
+
     conda env create -f environment.yml
     conda activate flow_matching
-
-Install pre-commit hook. This will ensure that all linting is done on each commit
-
-::
-    
-    pre-commit install
-    conda activate flow_matching
-
-
-Install the `flow_matching` package in an editable mode:
-
-::
-    
     pip install -e .
 
+Install the pre-commit hooks so formatting and lint checks run on each commit:
+
+.. code-block:: bash
+
+    pre-commit install
+
+Run the test suite locally:
+
+.. code-block:: bash
+
+    python -m unittest discover tests -v

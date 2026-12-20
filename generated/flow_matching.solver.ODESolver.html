@@ -330,9 +330,12 @@
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.path.scheduler.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path.scheduler</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 </ul>
@@ -344,12 +347,20 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 </ul>
 </details></li>
+<li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.unsqueeze_to_match.html">unsqueeze_to_match</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.gradient.html">gradient</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.categorical.html">categorical</a></li>
+</ul>
+</details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.model_wrapper.ModelWrapper.html">ModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.manifolds.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.manifolds</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Manifold.html">Manifold</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Euclidean.html">Euclidean</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html">Sphere</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.FlatTorus.html">FlatTorus</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.manifolds.geodesic.html">geodesic</a></li>
@@ -602,7 +613,7 @@ The function assumes log_p0 is the log probability of the source distribution at
 
   <p class="copyright">
     
-      © Copyright 2024 Meta Platforms, Inc.
+      © Copyright 2024-2026 Meta Platforms, Inc..
       <br/>
     
   </p>
