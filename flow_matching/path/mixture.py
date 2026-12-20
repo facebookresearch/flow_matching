@@ -109,13 +109,7 @@ class MixtureDiscreteProbPath(ProbPath):
         Returns:
             Tensor: velocity.
         """
-        if x_t.dtype not in (
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-        ):
+        if x_t.dtype == torch.bool or x_t.is_floating_point() or x_t.is_complex():
             raise TypeError(
                 f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
             )
