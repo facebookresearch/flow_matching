@@ -57,7 +57,20 @@ class TrainLogger:
             self._init_wandb()
 
     def _init_text_logger(self, rank: int):
-        log_path = self.log_dir / self.cfg.logging.log_file_name
+        log_file_name = self.cfg.logging.log_file_name
+        if (
+            not isinstance(log_file_name, str)
+            or not log_file_name
+            or "\x00" in log_file_name
+            or Path(log_file_name).is_absolute()
+        ):
+            raise ValueError(f"Unsafe log_file_name: {log_file_name!r}")
+        base_dir = Path(self.log_dir).resolve()
+        log_path = (base_dir / log_file_name).resolve()
+        if not log_path.is_relative_to(base_dir) or log_path == base_dir:
+            raise ValueError(
+                f"Resolved log path {log_path} escapes log directory {base_dir}."
+            )
         self._logger = get_logger(log_path=log_path, rank=rank)
 
     def _init_wandb(
@@ -78,7 +91,9 @@ class TrainLogger:
             dir=self.log_dir,
             entity=self.cfg.logging.entity,
             resume="allow",
-            config=OmegaConf.to_container(self.cfg, resolve=True),
+            # Keep resolve=False so untrusted checkpoint configs cannot invoke
+            # OmegaConf resolvers such as ${oc.env:...} during W&B logging.
+            config=OmegaConf.to_container(self.cfg, resolve=False),
         )
 
     def log_metric(self, value: float, name: str, stage: bool, step: int) -> None:

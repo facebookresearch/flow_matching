@@ -8,6 +8,7 @@ import logging
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import torch
 from training.distributed_mode import is_main_process
@@ -27,8 +28,15 @@ def _load_checkpoint(resume: str) -> Dict[str, Any]:
         if hasattr(torch.serialization, "safe_globals")
         else nullcontext()
     )
+    parsed = urlparse(resume)
+    scheme = parsed.scheme.lower()
     with safe_ctx:
-        if resume.startswith(("http://", "https://")):
+        if "://" in resume or scheme in ("http", "https", "ftp", "ftps", "file"):
+            if scheme != "https" or not parsed.hostname:
+                raise ValueError(
+                    f"Insecure or unsupported checkpoint URL {resume!r}; "
+                    "use an 'https://' URL or a local file path."
+                )
             return torch.hub.load_state_dict_from_url(
                 resume, map_location="cpu", check_hash=True, weights_only=True
             )
