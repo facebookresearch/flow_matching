@@ -182,11 +182,42 @@ class ProductManifold(Manifold):
             dim=-1,
         )
 
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        out_dtype = _promoted_float_dtype(x, y)
+        both_float = x.is_floating_point() and y.is_floating_point()
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64 or not both_float
+            else torch.float32
+        )
+        xs, ys = self._split_pair(x, y)
+        parts = []
+        for m, xi, yi in zip(self._iter_manifolds(), xs, ys):
+            if (
+                type(m).dist is not Manifold.dist
+                and type(m)._dist_components is Manifold._dist_components
+            ):
+                # Custom user Manifold subclass overriding dist() directly.
+                part = m.dist(
+                    xi.to(dtype=acc_dtype) if both_float else xi,
+                    yi.to(dtype=acc_dtype) if both_float else yi,
+                    keepdim=True,
+                )
+            else:
+                part = m._dist_components(
+                    xi.to(dtype=acc_dtype) if both_float else xi,
+                    yi.to(dtype=acc_dtype) if both_float else yi,
+                )
+            parts.append(part.to(dtype=acc_dtype))
+        return torch.cat(parts, dim=-1)
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute the product geodesic distance :math:`\sqrt{\sum_i d_i(x_i, y_i)^2}`.
 
-        Delegates to each factor manifold's :meth:`dist` so cut-locus points
-        (such as antipodes on :class:`Sphere`) retain exact geodesic distances.
+        Combines smooth factor distance components before applying a single outer
+        L2 norm so cut-locus points (such as antipodes on :class:`Sphere`) retain
+        exact geodesic distances and partial-coincidence second derivatives stay
+        intact.
 
         Args:
             x (Tensor): Point on the product manifold with shape ``(..., total_dim)``.
@@ -198,17 +229,5 @@ class ProductManifold(Manifold):
             Tensor: Product geodesic distances with promoted floating-point dtype.
         """
         out_dtype = _promoted_float_dtype(x, y)
-        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-        both_float = x.is_floating_point() and y.is_floating_point()
-        xs, ys = self._split_pair(x, y)
-        factor_dists = [
-            m.dist(
-                xi.to(dtype=acc_dtype) if both_float else xi,
-                yi.to(dtype=acc_dtype) if both_float else yi,
-                keepdim=True,
-            ).to(dtype=acc_dtype)
-            for m, xi, yi in zip(self._iter_manifolds(), xs, ys)
-        ]
-        return _safe_l2_norm(torch.cat(factor_dists, dim=-1), keepdim=keepdim).to(
-            dtype=out_dtype
-        )
+        components = self._dist_components(x, y)
+        return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)

@@ -210,6 +210,112 @@ class TestManifoldDist(unittest.TestCase):
             atol=1e-6,
         )
 
+        # Mixed integer + trainable float32 near 2**24 preserves exact distance=1 and grad=-1.
+        for dev in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            with self.subTest(mixed_int_float_dev=dev):
+                x_i64 = torch.tensor([2**24 + 1], dtype=torch.int64, device=dev)
+                y_f32 = torch.tensor(
+                    [float(2**24)], dtype=torch.float32, device=dev, requires_grad=True
+                )
+                d_mix = Euclidean().dist(x_i64, y_f32)
+                self.assertEqual(d_mix.dtype, torch.float32)
+                torch.testing.assert_close(
+                    d_mix, torch.tensor(1.0, device=dev), rtol=0.0, atol=1e-6
+                )
+                (g_mix,) = torch.autograd.grad(d_mix, (y_f32,))
+                torch.testing.assert_close(
+                    g_mix, torch.tensor([-1.0], device=dev), rtol=0.0, atol=1e-6
+                )
+
+                pm_mix = ProductManifold((Euclidean(), 1), (FlatTorus(), 1))
+                x_pm = torch.tensor([[2**24 + 1, 0]], dtype=torch.int64, device=dev)
+                y_pm = torch.tensor(
+                    [[float(2**24), 0.0]],
+                    dtype=torch.float32,
+                    device=dev,
+                    requires_grad=True,
+                )
+                d_pm_mix = pm_mix.dist(x_pm, y_pm)
+                torch.testing.assert_close(
+                    d_pm_mix, torch.tensor([1.0], device=dev), rtol=0.0, atol=1e-6
+                )
+                (g_pm_mix,) = torch.autograd.grad(d_pm_mix.sum(), (y_pm,))
+                torch.testing.assert_close(
+                    g_pm_mix,
+                    torch.tensor([[-1.0, 0.0]], device=dev),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
+        # Partial-coincidence Hessian: ProductManifold preserves curvature of a coincident factor!
+        pm_ee = ProductManifold((Euclidean(), 1), (Euclidean(), 1))
+        for dev in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            with self.subTest(partial_coincidence_hessian_dev=dev):
+                y_pc = torch.tensor([0.0, 2.0], dtype=torch.float64, device=dev)
+                h_pm = torch.autograd.functional.hessian(
+                    lambda z: pm_ee.dist(torch.zeros_like(z), z), y_pc
+                )
+                h_ref = torch.autograd.functional.hessian(
+                    lambda z: Euclidean().dist(torch.zeros_like(z), z), y_pc
+                )
+                expected_h = torch.tensor(
+                    [[0.5, 0.0], [0.0, 0.0]], dtype=torch.float64, device=dev
+                )
+                torch.testing.assert_close(h_pm, expected_h, rtol=1e-12, atol=1e-12)
+                torch.testing.assert_close(h_pm, h_ref, rtol=1e-12, atol=1e-12)
+
+                # Coincident Sphere factor paired with non-zero Euclidean factor also keeps smooth Hessian.
+                pm_se = ProductManifold((Sphere(), 3), (Euclidean(), 1))
+                x_se = torch.tensor(
+                    [1.0, 0.0, 0.0, 0.0], dtype=torch.float64, device=dev
+                )
+                y_se = torch.tensor(
+                    [1.0, 0.0, 0.0, 2.0], dtype=torch.float64, device=dev
+                )
+                h_se = torch.autograd.functional.hessian(
+                    lambda z: pm_se.dist(x_se, z), y_se
+                )
+                torch.testing.assert_close(
+                    h_se[1, 1],
+                    torch.tensor(0.5, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    h_se[2, 2],
+                    torch.tensor(0.5, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # Custom user Manifold subclass overriding dist() directly still works in ProductManifold.
+                class _CustomDistOnly(Manifold):
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return x + u
+
+                    def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                        return y - x
+
+                    def projx(self, x: torch.Tensor) -> torch.Tensor:
+                        return x
+
+                    def proju(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return u
+
+                    def dist(
+                        self, x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+                    ) -> torch.Tensor:
+                        return 3.0 * (y - x).abs().sum(dim=-1, keepdim=keepdim)
+
+                pm_custom = ProductManifold((_CustomDistOnly(), 1), (Euclidean(), 1))
+                d_pm_c = pm_custom.dist(
+                    torch.tensor([[0.0, 0.0]], device=dev),
+                    torch.tensor([[1.0, 4.0]], device=dev),
+                )
+                torch.testing.assert_close(
+                    d_pm_c, torch.tensor([5.0], device=dev), rtol=1e-6, atol=1e-6
+                )
+
         # Complex tensors fail loud on all built-in manifolds.
         for manifold_obj in (Euclidean(), FlatTorus(), Sphere(), pm):
             dim = (

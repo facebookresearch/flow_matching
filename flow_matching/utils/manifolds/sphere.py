@@ -66,6 +66,38 @@ class Sphere(Manifold):
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u - (x * u).sum(dim=-1, keepdim=True) * x
 
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        # Smooth vector c(x, y) with ||c(x, y)||_2 == 2 * atan2(||y - x||, ||y + x||)
+        # everywhere, including exact antipodes (||c|| == pi) and coincident points
+        # (smooth polynomial in r^2 / s^2 with no sqrt(0) kink so product-manifold
+        # partial-coincidence Hessians remain exact).
+        diff = y - x
+        diff_sq = diff.square().sum(dim=-1, keepdim=True)
+        sum_sq = (y + x).square().sum(dim=-1, keepdim=True)
+        has_sum = sum_sq > 0
+        is_small = has_sum & (diff_sq <= 1e-6 * sum_sq)
+
+        safe_sum_sq = torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))
+        safe_diff_sq = torch.where(
+            ~is_small & (diff_sq > 0), diff_sq, torch.ones_like(diff_sq)
+        )
+
+        ratio_sq = torch.where(
+            is_small, diff_sq / safe_sum_sq, torch.zeros_like(diff_sq)
+        )
+        ratio_small = (2.0 / torch.sqrt(safe_sum_sq)) * (
+            1.0 - ratio_sq / 3.0 + (ratio_sq * ratio_sq) / 5.0
+        )
+
+        norm_diff = torch.sqrt(safe_diff_sq)
+        norm_sum = torch.where(
+            has_sum, torch.sqrt(safe_sum_sq), torch.zeros_like(sum_sq)
+        )
+        ratio_large = (2.0 * torch.atan2(norm_diff, norm_sum)) / norm_diff
+
+        ratio = torch.where(is_small, ratio_small, ratio_large)
+        return diff * ratio
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32

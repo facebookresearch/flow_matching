@@ -106,6 +106,9 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        return self.logmap(x, y)
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute geodesic distance :math:`d(x, y)` on the manifold.
 
@@ -124,11 +127,16 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
             Tensor: Geodesic distances with promoted floating-point dtype.
         """
         out_dtype = _promoted_float_dtype(x, y)
-        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64
+            or not (x.is_floating_point() and y.is_floating_point())
+            else torch.float32
+        )
         x_acc = x.to(dtype=acc_dtype)
         y_acc = y.to(dtype=acc_dtype)
-        tangent = self.logmap(x_acc, y_acc)
-        return _safe_l2_norm(tangent, keepdim=keepdim).to(dtype=out_dtype)
+        components = self._dist_components(x_acc, y_acc)
+        return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)
 
 
 class Euclidean(Manifold):
@@ -146,23 +154,32 @@ class Euclidean(Manifold):
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u
 
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        if type(self).logmap is Euclidean.logmap:
+            if not x.is_floating_point() and not y.is_floating_point():
+                # Use exact int64 differences for same-sign pairs (cannot overflow and
+                # preserves deltas above float32 precision) and float64 differences for
+                # opposite-sign pairs (cannot cancel and avoids int64 wraparound).
+                xi = x.to(dtype=torch.int64)
+                yi = y.to(dtype=torch.int64)
+                same_sign = (xi >= 0) == (yi >= 0)
+                return torch.where(
+                    same_sign,
+                    (yi - xi).to(dtype=torch.float64),
+                    yi.to(dtype=torch.float64) - xi.to(dtype=torch.float64),
+                )
+            if not x.is_floating_point() or not y.is_floating_point():
+                # Mixed integer + float (e.g. int64 2**24+1 vs float32 2**24): widen
+                # both operands to float64 before subtracting so precision and gradients
+                # are preserved.
+                return y.to(dtype=torch.float64) - x.to(dtype=torch.float64)
+        return super()._dist_components(x, y)
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         out_dtype = _promoted_float_dtype(x, y)
-        if (
-            type(self).logmap is Euclidean.logmap
-            and not x.is_floating_point()
-            and not y.is_floating_point()
+        if type(self).logmap is Euclidean.logmap and (
+            not x.is_floating_point() or not y.is_floating_point()
         ):
-            # Use exact int64 differences for same-sign pairs (cannot overflow and
-            # preserves deltas above float32 precision) and float64 differences for
-            # opposite-sign pairs (cannot cancel and avoids int64 wraparound).
-            xi = x.to(dtype=torch.int64)
-            yi = y.to(dtype=torch.int64)
-            same_sign = (xi >= 0) == (yi >= 0)
-            diff = torch.where(
-                same_sign,
-                (yi - xi).to(dtype=torch.float64),
-                yi.to(dtype=torch.float64) - xi.to(dtype=torch.float64),
-            )
+            diff = self._dist_components(x, y)
             return _safe_l2_norm(diff, keepdim=keepdim).to(dtype=out_dtype)
         return super().dist(x, y, keepdim=keepdim)
