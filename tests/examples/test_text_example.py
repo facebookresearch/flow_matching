@@ -422,7 +422,9 @@ class TestTextExampleFixes(unittest.TestCase):
     def test_stateful_sampler_multiworker_consumed_cursor_and_compiled_unwrap(
         self,
     ) -> None:
-        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        rng_devices = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
         with torch.random.fork_rng(devices=rng_devices):
             torch.default_generator.manual_seed(505)
             data_utils = _load_module_from_file(
@@ -1175,7 +1177,9 @@ class TestTextExampleFixes(unittest.TestCase):
         utils_stub.logging = log_stub  # type: ignore[attr-defined]
         utils_stub.checkpointing = ckpt_stub  # type: ignore[attr-defined]
 
-        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        rng_devices = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
         with _scoped_text_env(
             {
                 "data": data_pkg_stub,
@@ -1440,7 +1444,9 @@ class TestTextExampleFixes(unittest.TestCase):
         utils_stub.logging = log_stub  # type: ignore[attr-defined]
         utils_stub.checkpointing = ckpt_stub  # type: ignore[attr-defined]
 
-        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        rng_devices = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
         with _scoped_text_env(
             {
                 "data": data_stub,
