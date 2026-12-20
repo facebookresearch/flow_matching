@@ -1,6 +1,6 @@
 # AGENTS.md — `flow_matching/` Core Library
 
-This directory contains the installable Python package. Keep every module self-contained, well-typed, Google-docstring compliant (`pydoclint --style=google flow_matching`), and free of external dependencies beyond `numpy`, `torch`, `torchdiffeq`, and optional `tqdm`.
+This directory contains the installable Python package implementing the algorithms and notation in *Flow Matching Guide and Code* ([arXiv:2412.06264](https://arxiv.org/pdf/2412.06264)). Keep every module self-contained, well-typed, Google-docstring compliant (`pydoclint --style=google flow_matching`), and free of external dependencies beyond `numpy`, `torch`, `torchdiffeq`, and optional `tqdm`.
 
 ## Subpackage Architecture & Dependency Direction
 
@@ -45,21 +45,21 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 ### `flow_matching/path/`
 - `ProbPath.sample(x_0, x_1, t)` validates `t.ndim == 1` and `t.shape[0] == x_0.shape[0] == x_1.shape[0]`.
 - `AffineProbPath` provides 6 conversions between `(x_1, epsilon, velocity)`: `target_to_velocity`, `epsilon_to_velocity`, `velocity_to_target`, `epsilon_to_target`, `velocity_to_epsilon`, `target_to_epsilon`. Always broadcast 1-D per-example `t` coefficients along trailing non-batch axes (e.g., via `unsqueeze_to_match`) so `(B, D)` with `B == D` never broadcasts across feature columns.
-- `GeodesicProbPath` expects `x_0, x_1` with trailing manifold ambient dimension `D`, i.e., `(B, ..., D)`. Note that `geodesic(manifold, x_0, x_1)` shoots from `x_0` to `x_1` (`expmap(x_0, alpha_t * logmap(x_0, x_1))`).
+- `GeodesicProbPath` shoots from `x_0` to `x_1` (`expmap(x_0, alpha_t * logmap(x_0, x_1))`). Test `(B, D)` and `(B, N, D)` separately: expanding `t` across `N` before `vmap` can break the one-dimensional time input to `geodesic` (issue #73).
 - `MixtureDiscreteProbPath` requires a `ConvexScheduler`. `posterior_to_velocity(posterior_logits, x_t, t)` applies softmax to logits and returns a CTMC rate tensor whose last-axis sum is 0.
 
 ### `flow_matching/loss/generalized_loss.py`
 - `MixturePathGeneralizedKL` evaluates:
   $$\ell_i(x_1, x_t, t) = -\frac{\dot{\kappa}_t}{1 - \kappa_t}\left[p_{1|t}(x_t^i \mid x_t) - \delta_{x_1^i}(x_t^i) + \bigl(1 - \delta_{x_1^i}(x_t^i)\bigr)\log p_{1|t}(x_1^i \mid x_t)\right].$$
 - **Performance & numerics traps:**
-  - Avoid computing `torch.exp(log_p_1t)` on the full `(B, L, V)` tensor before `torch.gather` (on large vocabularies like `V = 50257`, gathering first saves >3 GB VRAM with identical values and gradients).
-  - Avoid `0 * (-inf) = NaN` when `x_t == x_1` and `logits[..., x_1] == -inf` by using `torch.where(x_t != x_1, log_p_1t_x1, 0)`.
-  - Under `bfloat16`, $p_{1|t}(x_t^i \mid x_t) > 0.998$ rounds to `1.0` and hides `(1 - p) / (1 - t)` penalties; upcast logits to `float32` for accurate ELBO / KL loss.
+  - When you need only indexed probabilities, gather the log probabilities before `exp`. A full probability buffer costs `B * L * V * element_size` bytes. Verify peak allocation, values, and gradients at the target shape and dtype.
+  - For masked targets, select the log term with `torch.where(x_t != x_1, log_p_1t_x1, 0)` before arithmetic to avoid `0 * (-inf)`.
+  - In `bfloat16`, a probability near one can round to one. Compare against `float32` when checking the aligned-token penalty near the endpoint.
 
 ### `flow_matching/solver/`
 - `ODESolver`: wraps `torchdiffeq.odeint`.
   - `sample` accepts ascending or descending `time_grid`, optional `step_size` (`None` for adaptive solvers like `dopri5` or explicit grid stepping), `return_intermediates`, and `enable_grad`.
-  - `compute_likelihood` asserts `time_grid[0] == 1.0 and time_grid[-1] == 0.0`. Keep `ut` and `g` flattened over `start_dim=1` for `exact_divergence=True` so image/tensor states `(B, C, H, W)` work; preserve `x_1.dtype` and `x_1.device` for `z`, `y_init`, and `time_grid`; avoid `create_graph=True` when `enable_grad=False`.
+  - `compute_likelihood` requires a grid from `1.0` to `0.0`. The current exact trace indexes `ut[:, i]` and the gradient as if the state were 2-D. For tensor events, flatten both over `start_dim=1` before indexing. Match `z` and the initial log-density state to `x_1`'s dtype and device. Move `time_grid` to that device without narrowing its precision. Use `retain_graph` for repeated coordinate gradients in inference, not `create_graph=True`.
 - `MixtureDiscreteEulerSolver`: runs `@torch.no_grad()` Euler CTMC sampling.
   - `model` must return **probabilities** (post-softmax), not raw logits.
   - `source_distribution_p` (shape `[vocabulary_size]`) is required whenever `div_free != 0`. Keep it on `x_init.device` (prefer `register_buffer`).
@@ -73,9 +73,12 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 - `Sphere`: watch `acos` clamping in `dist`, `sin(r)/r` (`torch.sinc(r / torch.pi)`) at `u = 0` in `expmap`, and `EPS` dictionary keys for `float16`/`bfloat16`.
 - `FlatTorus`: lives on $[0, 2\pi)^D$; `logmap` uses `atan2(sin(y - x), cos(y - x))` for shortest signed displacement across the $0 / 2\pi$ seam.
 
-## Public API & Documentation Checklist
+## Numerics, Performance & Public API Checklist
 
-Whenever you add, rename, or change a public class/function/parameter in `flow_matching/`:
-1. Update `__all__` in the package's `__init__.py`.
-2. Keep Google-style docstrings strictly valid for `pydoclint --style=google flow_matching` (`Args`, `Returns`, `Raises` must match signature).
-3. Update the matching `.rst` file in `docs/source/` (see [docs/AGENTS.md](../docs/AGENTS.md)).
+- **Event shapes:** Support arbitrary non-batch event shapes `(B, D)`, `(B, L, D)`, and `(B, C, H, W)`. Never assume states are 2-D `(B, D)`.
+- **Boundary stability:** Prefer `-torch.expm1(-T)` over `1 - torch.exp(-T)`, `torch.expm1(log_p)` over `torch.exp(log_p) - 1`, `torch.log1p` / `F.softplus` over unstable SNR squaring, and `torch.where` masking before `0 * (-inf)`. Verify both forward values and reverse-mode autograd gradients at $t = 0$, $t = 1$, coincident points ($x = y$), and zero tangents ($u = 0$).
+- **Device, dtype & compile:** Preserve input `dtype` and `device`, use `register_buffer` for persistent tensors on `nn.Module`/`Solver` subclasses, avoid per-step GPU-CPU syncs (`.item()`, `tensor.sum() > 0`, `t in time_grid`), and keep core `ProbPath`, `Scheduler`, and `Loss` forward paths compatible with `torch.compile(..., fullgraph=True)`.
+- **Public API & docs:** Whenever you add, rename, or change a public class/function/parameter in `flow_matching/`:
+  1. Update `__all__` in the package's `__init__.py`.
+  2. Keep Google-style docstrings strictly valid for `pydoclint --style=google flow_matching` (`Args`, `Returns`, `Raises` must match signature).
+  3. Update the matching `.rst` file in `docs/source/` (see [docs/AGENTS.md](../docs/AGENTS.md)).

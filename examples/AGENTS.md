@@ -30,7 +30,7 @@ examples/
 
 ## Notebooks (`examples/*.ipynb`)
 
-- **GPU CI contract:** `.github/workflows/notebooks.yaml` executes every top-level `examples/*.ipynb` sequentially on a single T4 GPU (`4-core-ubuntu-gpu-t4`) with `--ExecutePreprocessor.timeout=600` per notebook.
+- **GPU CI contract:** On push, `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4`. The 600-second timeout applies to each executed cell, not the whole notebook. The workflow prints CUDA availability; it does not require the notebook to use CUDA.
 - **Rules for notebook edits:**
   - Always use `device = "cuda:0" if torch.cuda.is_available() else "cpu"` — **never** hardcode `cuda:6` or multi-GPU indices.
   - Keep end-to-end runtime well under 600s on a single T4 GPU.
@@ -58,11 +58,11 @@ examples/
 
 - **Import style:** Scripts assume `examples/text/` is on `sys.path` (`from data...`, `from logic...`, `from model...`, `from utils...`). Note `data/__init__.py` imports `.data`, which pulls in `datasets` at package import time.
 - **Precision & ELBO traps:**
-  - `model/transformer.py:251` runs `torch.amp.autocast("cuda", dtype=torch.bfloat16)` and returns `bfloat16` logits. Passing `bfloat16` logits directly to `MixturePathGeneralizedKL` rounds $p_{1|t}(x_t \mid x_t) > 0.998$ to `1.0`, whereas `logic/evaluate.py:29` casts to `.float()` (`float32`), exposing `1 / (1 - t)` penalties.
-  - `scripts/eval.py:149` prints `torch.exp(elbo / num_elements)`, which is the **perplexity upper bound** ($\exp(-\text{ELBO}/L)$), not raw ELBO in nats.
+  - `model/transformer.py:251` uses CUDA autocast with `bfloat16`. Near-one probabilities can round to `1.0` and hide terms in `MixturePathGeneralizedKL`. `logic/evaluate.py:29` casts logits to `float32` before computing the loss. Compare the same logits and times in both dtypes.
+  - `scripts/eval.py:149` labels `torch.exp(elbo / num_elements)` as ELBO. This is an exponentiated per-token generalized KL estimate, not raw ELBO in nats. A finite, truncated estimate need not bound the true perplexity on each run.
 - **Known traps to be aware of before editing:**
   - `logic/state.py:62`: calls `self._data_state.test.load_state_dict(...)` (missing `.sampler` -> `AttributeError` on resume).
-  - `logic/evaluate.py:105-109`: rebinds `discretization` across batches, shrinking stratification spacing on every batch.
+  - `logic/evaluate.py:105-109`: each batch shifts and scales the previous grid instead of starting from the original grid. This can make the gaps uneven.
   - `run_train.py:27`: calls non-existent `checkpointing.load_hydra_config_from_run` (actual function: `load_cfg_from_path`).
   - `train.py:194`: `if state.step == num_train_steps` after `while state.step <= num_train_steps` is always `False` (final checkpoint skipped).
   - `utils/checkpointing.py:51`: unconditionally overwrites `ckpt_dir` with `checkpoints/checkpoint.pth`.

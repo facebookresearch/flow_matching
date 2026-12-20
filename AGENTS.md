@@ -1,8 +1,8 @@
 # AGENTS.md — `facebookresearch/flow_matching`
 
-Guide for coding agents navigating and modifying `flow_matching`, Meta FAIR's PyTorch library accompanying *Flow Matching Guide and Code* ([arXiv:2412.06264](https://arxiv.org/abs/2412.06264)).
+Guide for coding agents navigating and modifying `flow_matching`, the PyTorch library accompanying *Flow Matching Guide and Code* ([arXiv:2412.06264](https://arxiv.org/pdf/2412.06264)). All theoretical context, notation, and mathematical derivations for this codebase come from that guide.
 
-Read the nearest subdirectory `AGENTS.md` and `.llms/rules/*.md` before editing code.
+Read the nearest subdirectory `AGENTS.md` before editing code.
 
 ## Repository Map
 
@@ -12,24 +12,24 @@ Read the nearest subdirectory `AGENTS.md` and `.llms/rules/*.md` before editing 
 | `tests/` | `unittest` / `pytest` test suite (`tests/path/`, `tests/solver/`, `tests/utils/`, and target directories `tests/loss/`, `tests/examples/` for new tests). | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.llms/rules/` | Modular rules for math/numerics, testing/CI, and PR/repo hygiene. | [math-and-numerics.md](.llms/rules/math-and-numerics.md), [testing-and-ci.md](.llms/rules/testing-and-ci.md), [pr-and-repo-hygiene.md](.llms/rules/pr-and-repo-hygiene.md) |
-| `.github/workflows/` | `ci.yaml` (format, flake8, unittest + coverage, pydoclint, Sphinx docs) and `notebooks.yaml` (GPU execution of `examples/*.ipynb`, 600s timeout). | — |
+| `.github/workflows/` | `ci.yaml` (format, flake8, unittest + coverage, pydoclint, Sphinx docs) and `notebooks.yaml` (GPU runner on push for `examples/*.ipynb`, 600s per cell). | — |
 
 ## Core Mathematical Conventions
 
 Always preserve these time and direction conventions across all core modules and examples:
 - **Time horizon:** $t \in [0, 1]$, where $t = 0$ is the **source** distribution ($X_0$, typically Gaussian noise, uniform tokens, or mask tokens) and $t = 1$ is the **target / data** distribution ($X_1$).
 - **Continuous affine path (`AffineProbPath`):** $X_t = \alpha_t X_1 + \sigma_t X_0$, $\dot{X}_t = \dot{\alpha}_t X_1 + \dot{\sigma}_t X_0$, with $\alpha_0 = 0, \sigma_0 = 1$ and $\alpha_1 = 1, \sigma_1 = 0$ (except `VPScheduler`, where $\alpha_0 = e^{-T(0)/2} > 0$ and $\sigma_0 = \sqrt{1 - e^{-T(0)}} < 1$).
-- **Discrete mixture path (`MixtureDiscreteProbPath`):** Factorized categorical path with $P(X_t = X_0) = \sigma_t = 1 - \kappa_t$ and $P(X_t = X_1) = \kappa_t = \alpha_t$ using a `ConvexScheduler`.
+- **Discrete mixture path (`MixtureDiscreteProbPath`):** Given the endpoints and time, each coordinate independently selects the target token with probability $\kappa_t = \alpha_t$ and the source token with probability $1 - \kappa_t$. These are selection probabilities, not probabilities that the whole state equals an endpoint. A coordinate with identical source and target tokens always equals both.
 - **Riemannian geodesic path (`GeodesicProbPath`):** $X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))$ with conditional velocity $\dot{X}_t \in T_{X_t}\mathcal{M}$ computed by `torch.func.jvp`.
 - **Likelihood direction (`ODESolver.compute_likelihood`):** Integrates **backward** from `time_grid[0] == 1.0` to `time_grid[-1] == 0.0`, returning `(x_0_or_traj, log_p0(x_0) + log_det[-1])`.
 
 ## Commands (Test, Lint, Format, Docs)
 
-Core dependencies (`setup.py`): `numpy`, `torch` (`>=2.1` per `README.md`), `torchdiffeq` (`>=0.2.4` required for `heun3`). Optional: `tqdm` (required for `verbose=True` tests and progress bars). Python target in current CI: `>=3.9`.
+`setup.py` lists `numpy`, `torch`, and `torchdiffeq` without version constraints. Use PyTorch 2.1 or newer per `README.md` and `torchdiffeq>=0.2.4` for `heun3`. `tqdm` is optional for installation but required for `verbose=True`. CI uses Python 3.9 from `environment.yml`.
 
 ```bash
-# Run full unit test suite (exact CI command)
+# Exact CI command. For whole-package coverage, use --source=flow_matching
+# instead of --include; the latter can omit modules that tests never import.
 coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
 coverage report -m
 
@@ -48,16 +48,17 @@ pydoclint --style=google flow_matching
 flake8 tests
 mypy --follow-imports=silent tests/  # optional; note `flow_matching/` currently has 7 pre-existing mypy errors
 
-# Build Sphinx docs
+# Build Sphinx docs after installing the dependencies in docs/deps.yml
 cd docs && PYTHONPATH=../:. make html
 ```
 
-## Non-Negotiable Architecture Rules
+## Non-Negotiable Architecture & PR Rules
 
-1. **Keep `flow_matching/` minimal and composable:** The library intentionally provides small, composable primitives (`ProbPath`, `Scheduler`, `Solver`, `ModelWrapper`, `Manifold`, `Loss`). Do not add heavy training frameworks or third-party dependencies (`einops`, `transformers`, `hydra`, `torchvision`) to `flow_matching/`.
-2. **Respect the `CC-by-NC` license:** Every Python source file in `flow_matching/` and `tests/` carries the Meta `CC-by-NC` license header. Do not copy non-compatible code without attribution and license alignment.
-3. **Never touch `docs/deploy.py` to push directly:** GitHub Pages deployment is handled by `.github/workflows/ci.yaml`.
-4. **Preserve Python 3.9 syntax compatibility** (unless Python floor is explicitly bumped in `setup.py` and `.github/workflows/ci.yaml`): avoid PEP 604 `X | Y` unions without `from __future__ import annotations`, `match`/`case`, and `zip(..., strict=True)`.
+1. **Keep `flow_matching/` minimal and composable:** The library intentionally provides small, composable primitives (`ProbPath`, `Scheduler`, `Solver`, `ModelWrapper`, `Manifold`, `Loss`). Do not add heavy training frameworks or third-party dependencies (`einops`, `transformers`, `datasets`, `omegaconf`, `hydra`, `torchvision`, `torchmetrics`, `wandb`, `submitit`) to `flow_matching/`.
+2. **Respect the repository license (`LICENSE`):** Every Python source file in `flow_matching/` and `tests/` carries the repository's `CC-by-NC` license header. When updating packaging (`setup.py` or a future `pyproject.toml`), restrict `packages` to `flow_matching*` (`setup.py:56` currently calls un-excluded `find_packages()`) and align Trove classifiers with `LICENSE` (`setup.py:73` currently carries a stale MIT classifier).
+3. **One logical change per PR:** Keep bug fixes, refactors, and formatting sweeps separate; never push directly to `main`; never commit machine-specific paths or hardcoded non-zero CUDA ordinals (`cuda:6`).
+4. **Never touch `docs/deploy.py` to push directly:** GitHub Pages deployment is handled by `.github/workflows/ci.yaml`.
+5. **Preserve Python 3.9 syntax compatibility** (unless the Python floor is explicitly bumped in `setup.py` and `.github/workflows/ci.yaml`): avoid PEP 604 `X | Y` unions without `from __future__ import annotations`, `match`/`case`, and `zip(..., strict=True)`.
 
 ## Known Pitfalls to Watch For
 
