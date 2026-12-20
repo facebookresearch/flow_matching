@@ -238,6 +238,18 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                         self.assertTrue(torch.isfinite(g).all())
                         self.assertEqual(g[0].item(), 0.0)
 
+    def test_complex_and_bool_time_fall_through_to_standard_path(self) -> None:
+        sched = VPScheduler(beta_min=0.0, beta_max=20.0)
+        z = torch.tensor([0.25 + 0.5j], dtype=torch.complex128)
+        out_z = sched(z)
+        self.assertTrue(out_z.alpha_t.dtype.is_complex)
+        expected_T = 0.5 * (1.0 - z) ** 2 * 20.0
+        torch.testing.assert_close(
+            out_z.alpha_t, torch.exp(-0.5 * expected_T), rtol=0.0, atol=1e-12
+        )
+        with self.assertRaises(RuntimeError):
+            sched(torch.tensor([True]))
+
 
 if __name__ == "__main__":
     unittest.main()

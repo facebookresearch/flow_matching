@@ -157,7 +157,7 @@ class VPScheduler(Scheduler):
     def __call__(self, t: Tensor) -> SchedulerOutput:
         b = self.beta_min
         B = self.beta_max
-        if b == 0 and B > 0:
+        if b == 0 and B > 0 and t.dtype != torch.bool and not t.dtype.is_complex:
             # Promote low-precision intermediates to >= float32 so scaled backward
             # passes and large beta_max do not overflow at t = 1.
             out_dtype = (
