@@ -176,10 +176,11 @@ class ScheduleTransformedModel(ModelWrapper):
 
         orig_type = type(self.original_scheduler)
         if _is_identical_builtin_scheduler(self.original_scheduler, self.new_scheduler):
+            zero_r = 0.0 * r
             t_acc = r
-            s_r = torch.ones_like(r)
-            dt_r = torch.ones_like(r)
-            d_log_s_r = torch.zeros_like(r)
+            s_r = 1.0 + zero_r
+            dt_r = 1.0 + zero_r
+            d_log_s_r = zero_r
         else:
             r_scheduler_output = self.new_scheduler(t=r)
 

@@ -528,6 +528,40 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
             torch.promote_types = orig_promote
             torch._dynamo.reset()
 
+    def test_builtin_identity_shortcut_preserves_r_grad_for_time_independent_model(
+        self,
+    ) -> None:
+        class TimeIndepModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for sched in (
+                CondOTScheduler(),
+                CosineScheduler(),
+                LinearVPScheduler(),
+                VPScheduler(),
+            ):
+                with self.subTest(device=dev, scheduler=type(sched).__name__):
+                    st = ScheduleTransformedModel(TimeIndepModel(), sched, sched)
+                    x = torch.tensor(
+                        [[0.3]], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    r = torch.tensor(
+                        [0.35], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    u = st(x=x, t=r)
+                    (gr,) = torch.autograd.grad(u.sum(), (r,))
+                    torch.testing.assert_close(
+                        gr, torch.zeros_like(r), rtol=0.0, atol=1e-12
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
