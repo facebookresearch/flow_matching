@@ -30,9 +30,7 @@ class Sphere(Manifold):
         return torch.where(cond, exp, retr)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
-        orig_dtype = torch.promote_types(x.dtype, y.dtype)
-        if not orig_dtype.is_floating_point:
-            orig_dtype = torch.get_default_dtype()
+        orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
         x_acc = x.to(dtype=acc_dtype)
         y_acc = y.to(dtype=acc_dtype)

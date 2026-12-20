@@ -42,12 +42,21 @@ def _exact_mixed_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
 
 
 def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
-    if x.dtype.is_complex or y.dtype.is_complex:
+    """Pure-Python real-to-float dtype promotion (avoids torch.promote_types Dynamo breaks)."""
+    dx, dy = x.dtype, y.dtype
+    if dx.is_complex or dy.is_complex:
         raise TypeError("Manifold.dist does not support complex tensors.")
-    out_dtype = torch.promote_types(x.dtype, y.dtype)
-    if not out_dtype.is_floating_point:
+    if dx == dy:
+        return dx if dx.is_floating_point else torch.get_default_dtype()
+    if not dx.is_floating_point and not dy.is_floating_point:
         return torch.get_default_dtype()
-    return out_dtype
+    if not dx.is_floating_point:
+        return dy
+    if not dy.is_floating_point:
+        return dx
+    if dx == torch.float64 or dy == torch.float64:
+        return torch.float64
+    return torch.float32
 
 
 def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
