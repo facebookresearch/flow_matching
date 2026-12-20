@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 
 import torch
@@ -11,7 +12,9 @@ import torch
 from flow_matching.path.scheduler import (
     CondOTScheduler,
     CosineScheduler,
+    LinearVPScheduler,
     PolynomialConvexScheduler,
+    SchedulerOutput,
     ScheduleTransformedModel,
     VPScheduler,
 )
@@ -179,6 +182,185 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                             rtol=0.0,
                             atol=1e-12,
                         )
+
+    def test_linear_vp_to_cosine_near_endpoint_and_custom_subclass_identity(
+        self,
+    ) -> None:
+        class LinearXTModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x + unsqueeze_to_match(t, x)
+
+        class CosineSquaredScheduler(CosineScheduler):
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                base = super().__call__(t * t)
+                return SchedulerOutput(
+                    alpha_t=base.alpha_t,
+                    sigma_t=base.sigma_t,
+                    d_alpha_t=base.d_alpha_t * (2.0 * t),
+                    d_sigma_t=base.d_sigma_t * (2.0 * t),
+                )
+
+            def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                return torch.sqrt(super().snr_inverse(snr))
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        r_val = 0.9998
+        angle = 0.5 * math.pi * r_val
+        expected_v = (0.5 * math.pi) * math.cos(angle) * (1.0 + math.sin(angle))
+        expected_dv = ((0.5 * math.pi) ** 2) * (
+            math.cos(angle) ** 2 - math.sin(angle) * (1.0 + math.sin(angle))
+        )
+
+        for dev in devices:
+            for dtype, v_atol, g_atol in (
+                (torch.float32, 1e-6, 1e-4),
+                (torch.float64, 1e-12, 1e-12),
+            ):
+                with self.subTest(case="linear_vp_to_cosine", device=dev, dtype=dtype):
+                    st_lvp = ScheduleTransformedModel(
+                        velocity_model=LinearXTModel(),
+                        original_scheduler=LinearVPScheduler(),
+                        new_scheduler=CosineScheduler(),
+                    )
+                    x = torch.ones((1, 1), device=dev, dtype=dtype)
+                    r = torch.tensor(
+                        [r_val], device=dev, dtype=dtype, requires_grad=True
+                    )
+                    v = st_lvp(x=x, t=r)
+                    (dv,) = torch.autograd.grad(v.sum(), (r,))
+                    self.assertTrue(torch.isfinite(v).all())
+                    self.assertTrue(torch.isfinite(dv).all())
+                    torch.testing.assert_close(
+                        v,
+                        torch.tensor([[expected_v]], device=dev, dtype=dtype),
+                        rtol=0.0,
+                        atol=v_atol,
+                    )
+                    torch.testing.assert_close(
+                        dv,
+                        torch.tensor([expected_dv], device=dev, dtype=dtype),
+                        rtol=0.0,
+                        atol=g_atol,
+                    )
+
+            with self.subTest(case="cosine_subclass_identity", device=dev):
+                sub_sched = CosineSquaredScheduler()
+                st_sub = ScheduleTransformedModel(
+                    velocity_model=LinearXTModel(),
+                    original_scheduler=sub_sched,
+                    new_scheduler=sub_sched,
+                )
+                x = torch.ones((1, 1), device=dev, dtype=torch.float64)
+                r = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                v = st_sub(x=x, t=r)
+                (dv,) = torch.autograd.grad(v.sum(), (r,))
+                torch.testing.assert_close(
+                    v,
+                    torch.tensor([[1.5]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    dv,
+                    torch.tensor([1.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+    def test_fp16_full_image_reduction_backward_does_not_overflow(self) -> None:
+        class LinearXTImageModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x + t[:, None, None, None]
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        cases = (
+            (
+                "condot_identity",
+                CondOTScheduler(),
+                (1, 4, 64, 64),
+                0.125,
+                1.125,
+                16384.0,
+            ),
+            (
+                "condot_to_poly2",
+                PolynomialConvexScheduler(n=2.0),
+                (1, 3, 64, 64),
+                0.5,
+                1.25,
+                43008.0,
+            ),
+        )
+        for dev in devices:
+            for name, new_sched, shape, r_val, exp_val, exp_grad in cases:
+                with self.subTest(device=dev, case=name):
+                    st = ScheduleTransformedModel(
+                        velocity_model=LinearXTImageModel(),
+                        original_scheduler=CondOTScheduler(),
+                        new_scheduler=new_sched,
+                    )
+                    x = torch.ones(shape, device=dev, dtype=torch.float16)
+                    r = torch.tensor(
+                        [r_val], device=dev, dtype=torch.float16, requires_grad=True
+                    )
+                    out = st(x=x, t=r)
+                    self.assertEqual(out.dtype, torch.float16)
+                    torch.testing.assert_close(
+                        out,
+                        torch.full(shape, exp_val, device=dev, dtype=torch.float16),
+                        rtol=0.0,
+                        atol=1e-3,
+                    )
+                    (grad_r,) = torch.autograd.grad(out.sum(), (r,))
+                    self.assertTrue(torch.isfinite(grad_r).all())
+                    torch.testing.assert_close(
+                        grad_r,
+                        torch.tensor([exp_grad], device=dev, dtype=torch.float16),
+                        rtol=0.0,
+                        atol=64.0,
+                    )
+
+    def test_higher_precision_model_output_is_not_narrowed(self) -> None:
+        class DoubleLargeModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x.double() * 1e50
+
+        st = ScheduleTransformedModel(
+            velocity_model=DoubleLargeModel(),
+            original_scheduler=CondOTScheduler(),
+            new_scheduler=CondOTScheduler(),
+        )
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                x = torch.ones((1, 1), device=dev, dtype=torch.float32)
+                t = torch.tensor([0.5], device=dev, dtype=torch.float32)
+                out = st(x=x, t=t)
+                self.assertEqual(out.dtype, torch.float64)
+                self.assertTrue(torch.isfinite(out).all())
+                torch.testing.assert_close(
+                    out,
+                    torch.tensor([[1e50]], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
 
 
 if __name__ == "__main__":

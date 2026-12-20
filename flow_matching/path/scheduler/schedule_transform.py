@@ -8,9 +8,10 @@ import torch
 from torch import Tensor
 
 from flow_matching.path.scheduler.scheduler import (
-    ConvexScheduler,
+    CondOTScheduler,
     CosineScheduler,
     LinearVPScheduler,
+    PolynomialConvexScheduler,
     Scheduler,
 )
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
@@ -119,7 +120,17 @@ class ScheduleTransformedModel(ModelWrapper):
         Returns:
             Tensor: The transformed velocity.
         """
-        r = t
+        r_orig = t
+        # Compute scale/time coefficients in >= float32 for reduced-precision inputs
+        # so large spatial reductions do not overflow intermediate backward terms
+        # before cancellation.
+        r_dtype = r_orig.dtype
+        acc_dtype = (
+            torch.promote_types(r_dtype, torch.float32)
+            if r_orig.is_floating_point()
+            else torch.float32
+        )
+        r = r_orig.to(dtype=acc_dtype)
 
         r_scheduler_output = self.new_scheduler(t=r)
 
@@ -128,46 +139,77 @@ class ScheduleTransformedModel(ModelWrapper):
         d_alpha_r = r_scheduler_output.d_alpha_t
         d_sigma_r = r_scheduler_output.d_sigma_t
 
-        if isinstance(self.original_scheduler, ConvexScheduler):
-            t = self.original_scheduler.kappa_inverse(alpha_r / (alpha_r + sigma_r))
-        elif isinstance(self.original_scheduler, CosineScheduler):
-            t = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
-        elif isinstance(self.original_scheduler, LinearVPScheduler):
-            t = alpha_r / torch.hypot(alpha_r, sigma_r)
+        # Restrict closed-form inverses to exact built-in scheduler types so
+        # user subclasses overriding __call__/snr_inverse are never bypassed.
+        orig_type = type(self.original_scheduler)
+        if orig_type is LinearVPScheduler:
+            # For LinearVP, alpha_t = t and sigma_t = sqrt(1 - t^2) satisfy
+            # alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow
+            # directly from (alpha_r, sigma_r) without calling LinearVP's
+            # singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.
+            s_r = torch.hypot(alpha_r, sigma_r)
+            s_r_sq = s_r * s_r
+            t_acc = alpha_r / s_r
+            dt_r = (
+                sigma_r * (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (s_r_sq * s_r)
+            )
+            d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
         else:
-            t = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
+            if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
+                t_acc = self.original_scheduler.kappa_inverse(
+                    alpha_r / (alpha_r + sigma_r)
+                )
+            elif orig_type is CosineScheduler:
+                t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
+            else:
+                t_acc = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
 
-        t_scheduler_output = self.original_scheduler(t=t)
+            t_scheduler_output = self.original_scheduler(t=t_acc)
 
-        alpha_t = t_scheduler_output.alpha_t
-        sigma_t = t_scheduler_output.sigma_t
-        d_alpha_t = t_scheduler_output.d_alpha_t
-        d_sigma_t = t_scheduler_output.d_sigma_t
+            alpha_t = t_scheduler_output.alpha_t
+            sigma_t = t_scheduler_output.sigma_t
+            d_alpha_t = t_scheduler_output.d_alpha_t
+            d_sigma_t = t_scheduler_output.d_sigma_t
 
-        # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
-        # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
-        use_alpha = alpha_r > sigma_r
-        safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
-        safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
-        safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
-        safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
+            # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
+            # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
+            use_alpha = alpha_r > sigma_r
+            safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
+            safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
+            safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
+            safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
 
-        s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
+            s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
 
-        dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
-            s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
-        )
+            dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
+                s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
+            )
 
-        d_log_s_r = torch.where(
-            use_alpha,
-            d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
-            d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
-        )
+            d_log_s_r = torch.where(
+                use_alpha,
+                d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
+                d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
+            )
 
         s_r = unsqueeze_to_match(s_r, x)
         d_log_s_r = unsqueeze_to_match(d_log_s_r, x)
         dt_r = unsqueeze_to_match(dt_r, x)
-        u_t = self.model(x=x / s_r, t=t, **extras)
-        u_r = d_log_s_r * x + dt_r * s_r * u_t
+
+        t_model = t_acc.to(dtype=r_dtype) if r_orig.is_floating_point() else t_acc
+        comb_dtype = torch.promote_types(x.dtype, acc_dtype)
+        x_in = (x.to(dtype=comb_dtype) / s_r).to(
+            dtype=torch.promote_types(x.dtype, r_dtype)
+        )
+        u_t = self.model(x=x_in, t=t_model, **extras)
+        out_dtype = torch.promote_types(
+            torch.promote_types(x.dtype, r_dtype), u_t.dtype
+        )
+        u_comb_dtype = torch.promote_types(comb_dtype, u_t.dtype)
+        u_r = (
+            d_log_s_r.to(dtype=u_comb_dtype) * x.to(dtype=u_comb_dtype)
+            + dt_r.to(dtype=u_comb_dtype)
+            * s_r.to(dtype=u_comb_dtype)
+            * u_t.to(dtype=u_comb_dtype)
+        ).to(dtype=out_dtype)
 
         return u_r
