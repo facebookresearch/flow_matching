@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import importlib.util
 import os
 import sys
@@ -176,9 +177,7 @@ class TestTextRotaryCache(unittest.TestCase):
                         # self & fresh instance, assign=False & assign=True) must have
                         # ZERO reload drift!
                         for assign_flag in (False, True):
-                            sd_direct = {
-                                k: v.clone() for k, v in rotary.state_dict().items()
-                            }
+                            sd_direct = copy.deepcopy(rotary.state_dict())
                             rotary.load_state_dict(sd_direct, assign=assign_flag)
                             c_self, s_self = rotary(x_low)
                             self.assertEqual(c_self.dtype, low_dtype)
@@ -191,14 +190,41 @@ class TestTextRotaryCache(unittest.TestCase):
                                 )
                             )
                             src_parent = torch.nn.Sequential(rotary)
-                            sd_parent = {
-                                k: v.clone() for k, v in src_parent.state_dict().items()
-                            }
+                            sd_parent = copy.deepcopy(src_parent.state_dict())
                             fresh_parent.load_state_dict(sd_parent, assign=assign_flag)
                             c_fp, s_fp = fresh_parent[0](x_low)
                             self.assertEqual(c_fp.dtype, low_dtype)
                             self.assertTrue(torch.equal(c_fp, cos_low))
                             self.assertTrue(torch.equal(s_fp, sin_low))
+
+                        # Loading a genuine FP32 checkpoint with assign=True into a
+                        # low-precision module must adopt FP32 output dtype (both with
+                        # metadata and for legacy plain dicts); assign=False keeps low_dtype.
+                        fp32_src = rotary_mod.Rotary(dim=32, base=500).to(device)
+                        fp32_cos_ref, fp32_sin_ref = fp32_src(x_f32)
+                        for fp32_sd in (
+                            copy.deepcopy(fp32_src.state_dict()),
+                            {"inv_freq": fp32_src.inv_freq.detach().clone()},
+                        ):
+                            r_mixed_asgn = rotary_mod.Rotary(dim=32).to(
+                                device=device, dtype=low_dtype
+                            )
+                            r_mixed_asgn.load_state_dict(
+                                copy.deepcopy(fp32_sd), assign=True
+                            )
+                            c_ma, s_ma = r_mixed_asgn(x_f32)
+                            self.assertEqual(c_ma.dtype, torch.float32)
+                            self.assertTrue(torch.equal(c_ma, fp32_cos_ref))
+                            self.assertTrue(torch.equal(s_ma, fp32_sin_ref))
+
+                            r_mixed_copy = rotary_mod.Rotary(dim=32).to(
+                                device=device, dtype=low_dtype
+                            )
+                            r_mixed_copy.load_state_dict(
+                                copy.deepcopy(fp32_sd), assign=False
+                            )
+                            c_mc, _ = r_mixed_copy(x_low)
+                            self.assertEqual(c_mc.dtype, low_dtype)
 
                         # Partial strict=False load omitting inv_freq must preserve
                         # authoritative float32 inv_freq accuracy.

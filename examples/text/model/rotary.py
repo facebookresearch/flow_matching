@@ -15,6 +15,15 @@ from einops import repeat
 from torch import Tensor
 
 
+def _rotary_state_dict_metadata_hook(
+    module: "Rotary", destination, prefix: str, local_metadata
+) -> None:
+    if isinstance(local_metadata, dict):
+        local_metadata["rotary_out_dtype"] = str(module._out_dtype).removeprefix(
+            "torch."
+        )
+
+
 class Rotary(torch.nn.Module):
     """
     From: https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
@@ -33,6 +42,7 @@ class Rotary(torch.nn.Module):
         self.sin_cached = None
         self._inv_freq_cached = None
         self._inv_freq_version_cached = None
+        self._register_state_dict_hook(_rotary_state_dict_metadata_hook)
 
     def _clear_cache(self) -> None:
         self.seq_len_cached = None
@@ -80,8 +90,50 @@ class Rotary(torch.nn.Module):
                 )
         return self
 
-    def _load_from_state_dict(self, *args, **kwargs) -> None:
-        super()._load_from_state_dict(*args, **kwargs)
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        raw_inv_freq = state_dict.get(prefix + "inv_freq")
+        prev_errors = len(error_msgs)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        # On assign=True, adopt the source checkpoint's output dtype from
+        # metadata (falling back to the incoming tensor dtype for legacy/plain
+        # dicts); ordinary assign=False keeps the destination dtype.
+        assign_to_params_buffers = bool(
+            isinstance(local_metadata, dict)
+            and local_metadata.get("assign_to_params_buffers", False)
+        )
+        if (
+            assign_to_params_buffers
+            and isinstance(raw_inv_freq, torch.Tensor)
+            and len(error_msgs) == prev_errors
+            and raw_inv_freq.shape == self.inv_freq.shape
+        ):
+            saved_dtype_name = local_metadata.get("rotary_out_dtype")
+            saved_dtype = (
+                getattr(torch, saved_dtype_name, None)
+                if isinstance(saved_dtype_name, str)
+                else None
+            )
+            if isinstance(saved_dtype, torch.dtype):
+                self._out_dtype = saved_dtype
+            else:
+                self._out_dtype = raw_inv_freq.dtype
         if self.inv_freq.dtype not in (torch.float32, torch.float64):
             with torch.inference_mode(False), torch.no_grad():
                 self.inv_freq = self.inv_freq.to(dtype=torch.float32)
@@ -121,15 +173,20 @@ class Rotary(torch.nn.Module):
 
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
-        # Under torch.compile or multi-rank DDP, run the pure stateless path:
-        # avoids graph breaks / attribute mutations while compiling, and avoids
-        # stale caches if DDP broadcasts `inv_freq` mid-run with preserved
-        # version counters (`_unsafe_preserve_version_counter`).
-        if torch.compiler.is_compiling() or (
+        # Under torch.compile, run a pure stateless tensor-only path with no
+        # attribute mutations or is_inference() checks so fullgraph=True works
+        # across PyTorch versions for both cold and warm caches.
+        if torch.compiler.is_compiling():
+            return self._build_cos_sin(seq_len, x.device)
+        # Under multi-rank DDP, clear any pre-warmed eager cache and rebuild
+        # statelessly so mid-run DDP buffer broadcasts (which preserve tensor
+        # version counters) never leave a stale cache during or after DDP.
+        if (
             torch.distributed.is_available()
             and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         ):
+            self._clear_cache()
             return self._build_cos_sin(seq_len, x.device)
 
         inv_freq = self.inv_freq
