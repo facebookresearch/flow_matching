@@ -54,31 +54,46 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     """Overflow-, underflow-, and zero-gradient-safe L2 norm along the last axis.
 
     Uses pure PyTorch ops (compatible with ``torch.func`` transforms and
-    ``torch.compile(..., fullgraph=True)``) in ``float64`` so every finite
-    ``float32``/``float16``/``bfloat16`` input avoids scaling-factor backward
-    overflow while extreme ``float64`` magnitudes (``> 1e150`` or ``< 1e-150``)
-    still avoid squaring overflow and underflow.
+    ``torch.compile(..., fullgraph=True)``) in ``float64``. Large ``float64``
+    magnitudes (``> 1e150``) scale by ``sqrt(max_abs)`` so both forward
+    squaring (up to ``~1e307``) and quadratic-loss backward products (such as
+    ``y = [3e154, 4e154]``, ``(d - 4e154)^2``) stay finite; tiny magnitudes
+    (``< 1e-150``) scale by ``max_abs`` to avoid subnormal underflow; non-finite
+    rows are sanitized before division so unselected ``inf``/``NaN`` batch rows
+    never leak ``NaN`` gradients.
     """
     orig_dtype = v.dtype
     v64 = v.to(dtype=torch.float64) if orig_dtype != torch.float64 else v
-    max_abs = v64.abs().amax(dim=-1, keepdim=True)
-    need_scale = torch.isfinite(max_abs) & (
-        (max_abs > 1e150) | ((max_abs > 0) & (max_abs < 1e-150))
+    has_nan = torch.isnan(v64).any(dim=-1, keepdim=True)
+    is_inf_row = torch.isinf(v64).any(dim=-1, keepdim=True) & ~has_nan
+    finite_row = ~(has_nan | is_inf_row)
+    safe_v = torch.where(finite_row, v64, torch.zeros_like(v64))
+
+    max_abs = safe_v.abs().amax(dim=-1, keepdim=True)
+    is_huge = max_abs > 1e150
+    is_tiny = (max_abs > 0) & (max_abs < 1e-150)
+    safe_huge_sqrt = torch.sqrt(
+        torch.where(is_huge, max_abs.detach(), torch.ones_like(max_abs))
     )
-    safe_scale = torch.where(need_scale, max_abs.detach(), torch.ones_like(max_abs))
-    scaled = v64 / safe_scale
+    safe_scale = torch.where(
+        is_huge,
+        safe_huge_sqrt,
+        torch.where(is_tiny, max_abs.detach(), torch.ones_like(max_abs)),
+    )
+    scaled = safe_v / safe_scale
     sq = scaled.square().sum(dim=-1, keepdim=keepdim)
     scale_out = safe_scale if keepdim else safe_scale.squeeze(-1)
-    max_out = max_abs if keepdim else max_abs.squeeze(-1)
-    has_nan = torch.isnan(v64).any(dim=-1, keepdim=keepdim)
-    is_inf = torch.isinf(max_out) & ~has_nan
-    has_sq = (sq > 0) & ~is_inf & ~has_nan
+    has_nan_out = has_nan if keepdim else has_nan.squeeze(-1)
+    is_inf_out = is_inf_row if keepdim else is_inf_row.squeeze(-1)
+    has_sq = sq > 0
     safe_sq = torch.where(has_sq, sq, torch.ones_like(sq))
     finite_norm = torch.where(
         has_sq, scale_out * torch.sqrt(safe_sq), torch.zeros_like(sq)
     )
-    out = torch.where(is_inf, max_out, finite_norm)
-    out = torch.where(has_nan, torch.full_like(out, float("nan")), out)
+    out = torch.where(
+        is_inf_out, torch.full_like(finite_norm, float("inf")), finite_norm
+    )
+    out = torch.where(has_nan_out, torch.full_like(out, float("nan")), out)
     return out.to(dtype=orig_dtype) if orig_dtype != torch.float64 else out
 
 

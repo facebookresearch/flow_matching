@@ -63,22 +63,66 @@ class TestManifoldDist(unittest.TestCase):
                     d, torch.tensor([5.0 * scale], dtype=dtype), rtol=1e-2, atol=0.0
                 )
 
-        # Scaled large-magnitude loss backward must stay finite without intermediate overflow.
+        # Scaled large-magnitude loss backward must stay finite without intermediate overflow
+        # across both FP32 (3e19, 4e19) and extreme FP64 (3e154, 4e154).
         for dev in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
-            with self.subTest(scaled_loss_dev=dev):
-                y_big = torch.tensor(
-                    [3e19, 4e19], dtype=torch.float32, device=dev, requires_grad=True
+            for dtype, s in ((torch.float32, 1e19), (torch.float64, 1e154)):
+                with self.subTest(scaled_loss_dev=dev, dtype=dtype, scale=s):
+                    y_big = torch.tensor(
+                        [3.0 * s, 4.0 * s],
+                        dtype=dtype,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    d_big = m.dist(torch.zeros_like(y_big), y_big)
+                    loss_big = (d_big - 4.0 * s).square()
+                    (g_big,) = torch.autograd.grad(loss_big, (y_big,))
+                    self.assertTrue(torch.isfinite(g_big).all())
+                    torch.testing.assert_close(
+                        g_big,
+                        torch.tensor([1.2 * s, 1.6 * s], dtype=dtype, device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+
+            # Unselected inf/NaN batch rows must not leak NaN gradients into masked backward.
+            with self.subTest(unselected_inf_row_dev=dev):
+                x_rows = torch.tensor(
+                    [[0.0, 0.0], [float("inf"), 0.0]], device=dev, requires_grad=True
                 )
-                d_big = m.dist(torch.zeros_like(y_big), y_big)
-                loss_big = (d_big - 4e19).square()
-                (g_big,) = torch.autograd.grad(loss_big, (y_big,))
-                self.assertTrue(torch.isfinite(g_big).all())
+                y_rows = torch.tensor(
+                    [[3.0, 4.0], [0.0, 0.0]], device=dev, requires_grad=True
+                )
+                d_rows = m.dist(x_rows, y_rows)
+                self.assertTrue(torch.isinf(d_rows[1]) and d_rows[1] > 0)
+                gx_rows, gy_rows = torch.autograd.grad(d_rows[0], (x_rows, y_rows))
+                self.assertTrue(torch.isfinite(gx_rows).all())
+                self.assertTrue(torch.isfinite(gy_rows).all())
                 torch.testing.assert_close(
-                    g_big,
-                    torch.tensor([1.2e19, 1.6e19], dtype=torch.float32, device=dev),
-                    rtol=1e-5,
-                    atol=0.0,
+                    gx_rows,
+                    torch.tensor([[-0.6, -0.8], [0.0, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
                 )
+
+                # Sphere.dist must propagate NaN and inf-vs-inf as NaN (never silent 0.0).
+                s_man = Sphere()
+                d_s_nan = s_man.dist(
+                    torch.tensor([[float("nan"), 0.0, 0.0]], device=dev),
+                    torch.tensor([[1.0, 0.0, 0.0]], device=dev),
+                )
+                d_s_inf = s_man.dist(
+                    torch.tensor([[float("inf"), 0.0, 0.0]], device=dev),
+                    torch.tensor([[float("inf"), 0.0, 0.0]], device=dev),
+                )
+                self.assertTrue(torch.isnan(d_s_nan).all())
+                self.assertTrue(torch.isnan(d_s_inf).all())
+                pm_s = ProductManifold((Sphere(), 3), (Euclidean(), 1))
+                d_pm_s_nan = pm_s.dist(
+                    torch.tensor([[float("nan"), 0.0, 0.0, 0.0]], device=dev),
+                    torch.tensor([[1.0, 0.0, 0.0, 1.0]], device=dev),
+                )
+                self.assertTrue(torch.isnan(d_pm_s_nan).all())
 
         # Infinite coordinate returns +inf; NaN coordinates propagate NaN (never silent 0).
         d_inf = m.dist(torch.tensor([[float("inf"), 0.0]]), torch.tensor([[0.0, 0.0]]))

@@ -71,9 +71,15 @@ class Sphere(Manifold):
         # everywhere, including exact antipodes (||c|| == pi) and coincident points
         # (smooth polynomial in r^2 / s^2 with no sqrt(0) kink so product-manifold
         # partial-coincidence Hessians remain exact).
-        diff = y - x
+        non_finite = (~torch.isfinite(x)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y)
+        ).any(dim=-1, keepdim=True)
+        safe_x = torch.where(non_finite, torch.zeros_like(x), x)
+        safe_y = torch.where(non_finite, torch.zeros_like(y), y)
+
+        diff = safe_y - safe_x
         diff_sq = diff.square().sum(dim=-1, keepdim=True)
-        sum_sq = (y + x).square().sum(dim=-1, keepdim=True)
+        sum_sq = (safe_y + safe_x).square().sum(dim=-1, keepdim=True)
         has_sum = sum_sq > 0
         is_small = has_sum & (diff_sq <= 1e-6 * sum_sq)
 
@@ -96,7 +102,8 @@ class Sphere(Manifold):
         ratio_large = (2.0 * torch.atan2(norm_diff, norm_sum)) / norm_diff
 
         ratio = torch.where(is_small, ratio_small, ratio_large)
-        return diff * ratio
+        out = diff * ratio
+        return torch.where(non_finite, torch.full_like(out, float("nan")), out)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)
@@ -104,8 +111,14 @@ class Sphere(Manifold):
         x_acc = x.to(dtype=acc_dtype)
         y_acc = y.to(dtype=acc_dtype)
 
-        diff_sq = (x_acc - y_acc).square().sum(dim=-1, keepdim=keepdim)
-        sum_sq = (x_acc + y_acc).square().sum(dim=-1, keepdim=keepdim)
+        non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y_acc)
+        ).any(dim=-1, keepdim=True)
+        safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
+        safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
+
+        diff_sq = (safe_x - safe_y).square().sum(dim=-1, keepdim=keepdim)
+        sum_sq = (safe_x + safe_y).square().sum(dim=-1, keepdim=keepdim)
         has_diff = diff_sq > 0
         has_sum = sum_sq > 0
         norm_diff = torch.where(
@@ -118,4 +131,7 @@ class Sphere(Manifold):
             torch.sqrt(torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))),
             torch.zeros_like(sum_sq),
         )
-        return (2.0 * torch.atan2(norm_diff, norm_sum)).to(dtype=orig_dtype)
+        out = 2.0 * torch.atan2(norm_diff, norm_sum)
+        non_finite_out = non_finite if keepdim else non_finite.squeeze(-1)
+        out = torch.where(non_finite_out, torch.full_like(out, float("nan")), out)
+        return out.to(dtype=orig_dtype)
