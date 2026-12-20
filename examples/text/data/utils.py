@@ -99,9 +99,16 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         if self._YIELDED not in state_dict:
             raise ValueError("Invalid state_dict")
-        if state_dict[self._YIELDED] < 0:
-            raise ValueError("Cannot load state_dict with negative yielded value")
-        cursor = int(state_dict[self._YIELDED])
-        self.yielded = cursor
-        self.next_yielded = cursor
-        self.consumed = cursor
+        raw = state_dict[self._YIELDED]
+        if type(raw) is not int:
+            raise ValueError(
+                f"Sampler cursor must be an exact int, got {type(raw).__name__}: {raw!r}"
+            )
+        total = len(self)
+        if raw < 0 or raw > total:
+            raise ValueError(
+                f"Sampler cursor {raw} is out of bounds for split length {total}"
+            )
+        self.yielded = raw
+        self.next_yielded = raw
+        self.consumed = raw

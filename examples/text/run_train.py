@@ -73,6 +73,9 @@ def _delete_dotted_key(cfg: DictConfig, spec: str) -> None:
     del node[leaf]
 
 
+_OPTIM_OVERRIDE_FIELDS = ("lr", "beta1", "beta2", "eps", "weight_decay", "fused")
+
+
 def resolve_resume_config(
     cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
 ) -> Tuple[DictConfig, str]:
@@ -84,6 +87,7 @@ def resolve_resume_config(
             f"Explicit resume checkpoint does not exist: {ckpt_path}"
         )
     loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    explicit_optim_overrides = []
     if task_overrides:
         struct_flags = _snapshot_struct_flags(loaded_cfg)
         _set_struct_recursive(loaded_cfg, False)
@@ -95,8 +99,19 @@ def resolve_resume_config(
                 if item.startswith("~"):
                     _delete_dotted_key(loaded_cfg, item[1:])
                 elif "=" in item:
-                    override_cfg = OmegaConf.from_dotlist([item.lstrip("+")])
+                    clean_item = item.lstrip("+")
+                    key_name = clean_item.split("=", 1)[0]
+                    if key_name.startswith("optim."):
+                        opt_field = key_name.split(".", 1)[1]
+                        if (
+                            opt_field in _OPTIM_OVERRIDE_FIELDS
+                            and opt_field not in explicit_optim_overrides
+                        ):
+                            explicit_optim_overrides.append(opt_field)
+                    override_cfg = OmegaConf.from_dotlist([clean_item])
                     loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
+            if explicit_optim_overrides:
+                loaded_cfg._resume_optim_overrides = explicit_optim_overrides
         finally:
             _restore_struct_flags(loaded_cfg, struct_flags)
     return loaded_cfg, work_dir
@@ -105,7 +120,8 @@ def resolve_resume_config(
 @hydra.main(version_base=None, config_path="configs", config_name="config")
 def main(cfg: DictConfig):
     hydra_cfg = HydraConfig.get()
-    if "load_dir" in cfg:
+    is_resume = "load_dir" in cfg
+    if is_resume:
         cfg, work_dir = resolve_resume_config(
             cfg, task_overrides=hydra_cfg.overrides.task
         )
@@ -119,10 +135,7 @@ def main(cfg: DictConfig):
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
-        if "load_dir" in hydra_cfg.overrides.task or any(
-            item.lstrip("+~").startswith("load_dir=")
-            for item in hydra_cfg.overrides.task
-        ):
+        if is_resume:
             cfg.require_resume_checkpoint = True
 
     port = 12346

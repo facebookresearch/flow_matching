@@ -269,12 +269,71 @@ class TestImageExampleComponents(unittest.TestCase):
                 atol=1e-5,
             )
 
-            # Constructing and evaluating EMA wholly inside torch.inference_mode() must succeed.
+            # Constructing and evaluating EMA wholly inside torch.inference_mode(),
+            # and loading with assign=True + update_ema() inside inference_mode(), must succeed.
             with torch.random.fork_rng(devices=[]), torch.inference_mode():
                 torch.default_generator.manual_seed(410)
-                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 2), decay=0.9)
+                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
                 inf_ema.eval()
                 inf_ema.train()
+                inf_state = {
+                    "num_updates": torch.tensor(0),
+                    "model.weight": torch.zeros(1, 2),
+                    "model.bias": torch.tensor([10.0]),
+                    "shadow_params.0": torch.zeros(1, 2),
+                    "shadow_params.1": torch.tensor([2.0]),
+                }
+                inf_ema.load_state_dict(inf_state, assign=True)
+                inf_ema.update_ema()
+                torch.testing.assert_close(
+                    inf_ema.shadow_params[1],
+                    torch.tensor([94.0 / 11.0]),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+            # Backup reuse must reallocate on dtype change (fp16 -> fp32 must not truncate).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(411)
+                dtype_ema = ema_mod.EMA(torch.nn.Linear(2, 1, bias=False), decay=0.9)
+            dtype_ema.half()
+            dtype_ema.eval()
+            dtype_ema.train()
+            dtype_ema.float()
+            exact_val = torch.tensor(
+                [[1.0003000498, 2.0007000000]], dtype=torch.float32
+            )
+            with torch.no_grad():
+                dtype_ema.model.weight.copy_(exact_val)
+            dtype_ema.eval()
+            dtype_ema.train()
+            torch.testing.assert_close(
+                dtype_ema.model.weight, exact_val, rtol=0.0, atol=0.0
+            )
+
+            # load_state_dict during eval() must refresh backups from incoming live
+            # weights (10.0) and activate incoming shadow weights (2.0), not stale (3.0).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(412)
+                eval_load_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                eval_load_ema.model.bias.fill_(3.0)
+            eval_load_ema.eval()
+            eval_load_state = {
+                "num_updates": torch.tensor(0),
+                "model.weight": torch.zeros(1, 2),
+                "model.bias": torch.tensor([10.0]),
+                "shadow_params.0": torch.zeros(1, 2),
+                "shadow_params.1": torch.tensor([2.0]),
+            }
+            eval_load_ema.load_state_dict(eval_load_state)
+            torch.testing.assert_close(
+                eval_load_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            eval_load_ema.train()
+            torch.testing.assert_close(
+                eval_load_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
 
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
@@ -538,14 +597,17 @@ class TestImageExampleComponents(unittest.TestCase):
                         start_epoch=0,
                         eval_only=False,
                     )
+                    so_scaler = _DummyScaler(1.0)
                     ls_mod.load_model(
                         args=so_args,
                         model_without_ddp=wo_target,
                         optimizer=wo_opt,
-                        loss_scaler=_DummyScaler(1.0),
+                        loss_scaler=so_scaler,
                         lr_schedule=wo_sched,
                     )
                     self.assertEqual(so_args.start_epoch, 0)
+                    self.assertEqual(wo_sched.last_epoch, 0)
+                    self.assertEqual(so_scaler.scale, 1.0)
 
                     # Disabled CPU scaler's empty {} state_dict must not crash when
                     # loaded into an enabled GradScaler.
@@ -717,6 +779,29 @@ class TestImageExampleComponents(unittest.TestCase):
                 if created:
                     dist_mod.cleanup_distributed_mode()
                 mock_destroy.assert_not_called()
+
+            # Explicit --device cuda:0 with stale LOCAL_RANK=3 on a caller-owned group
+            # must respect explicit device index 0 rather than failing with invalid ordinal.
+            if torch.cuda.is_available():
+                cuda_args = argparse.Namespace(
+                    device="cuda:0", world_size=1, dist_url="env://", distributed=False
+                )
+                with patch.dict(
+                    os.environ, {"LOCAL_RANK": "3"}, clear=False
+                ), patch.object(
+                    dist_mod.dist, "is_initialized", return_value=True
+                ), patch.object(
+                    dist_mod.dist, "get_rank", return_value=0
+                ), patch.object(
+                    dist_mod.dist, "get_world_size", return_value=2
+                ):
+                    os.environ.pop("RANK", None)
+                    os.environ.pop("WORLD_SIZE", None)
+                    os.environ.pop("SLURM_PROCID", None)
+                    created_cuda = dist_mod.init_distributed_mode(cuda_args)
+                    self.assertFalse(created_cuda)
+                    self.assertTrue(cuda_args.distributed)
+                    self.assertEqual(cuda_args.gpu, 0)
 
     @unittest.skipUnless(
         _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"

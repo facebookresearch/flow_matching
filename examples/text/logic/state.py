@@ -87,20 +87,21 @@ class TrainState:
         if ckpt_path.exists():
             loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
 
-            version = loaded_state.get("checkpoint_version", 1)
-            if version < CHECKPOINT_FORMAT_VERSION:
+            version = loaded_state.get("checkpoint_version")
+            if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
                 raise ValueError(
-                    f"Checkpoint at {ckpt_path} uses legacy format v{version} "
-                    "(which stored completed step and prefetched sampler cursors) "
-                    "and cannot be resumed without repeating steps or skipping data."
+                    f"Checkpoint at {ckpt_path} has unsupported format version "
+                    f"{version!r} (expected exact v{CHECKPOINT_FORMAT_VERSION})."
                 )
 
             saved_world_size = loaded_state.get("world_size")
             current_world_size = self._current_world_size()
-            if (
-                saved_world_size is not None
-                and int(saved_world_size) != current_world_size
-            ):
+            if type(saved_world_size) is not int or saved_world_size <= 0:
+                raise ValueError(
+                    f"Checkpoint at {ckpt_path} has invalid world_size "
+                    f"{saved_world_size!r}; expected a positive integer."
+                )
+            if saved_world_size != current_world_size:
                 raise ValueError(
                     f"Checkpoint at {ckpt_path} was saved with "
                     f"world_size={saved_world_size}, but current run has "
@@ -108,9 +109,16 @@ class TrainState:
                     "would replay or skip partitioned data."
                 )
 
+            saved_step = loaded_state.get("step")
+            if type(saved_step) is not int or saved_step < 1:
+                raise ValueError(
+                    f"Checkpoint at {ckpt_path} has invalid step {saved_step!r}; "
+                    "expected a positive integer."
+                )
+
             self.optimizer.load_state_dict(loaded_state["optimizer"])
             self._unwrap_model().load_state_dict(loaded_state["model"])
-            self.step = loaded_state["step"]
+            self.step = saved_step
             self._data_state.test.sampler.load_state_dict(loaded_state["test_sampler"])
             self._data_state.train.sampler.load_state_dict(
                 loaded_state["train_sampler"]

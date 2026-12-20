@@ -39,12 +39,16 @@ def init_distributed_mode(args) -> bool:
         args.distributed = True
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
-        default_gpu = (
-            args.rank % torch.cuda.device_count() if torch.cuda.is_available() else 0
-        )
-        args.gpu = int(os.environ.get("LOCAL_RANK", default_gpu))
-        if torch.cuda.is_available() and torch.device(args.device).type == "cuda":
+        req_dev = torch.device(args.device)
+        if torch.cuda.is_available() and req_dev.type == "cuda":
+            args.gpu = (
+                req_dev.index
+                if req_dev.index is not None
+                else torch.cuda.current_device()
+            )
             torch.cuda.set_device(args.gpu)
+        else:
+            args.gpu = 0
         logger.info(
             "Using caller-initialized process group (rank %d/%d, gpu=%d)",
             args.rank,

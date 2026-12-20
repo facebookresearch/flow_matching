@@ -583,25 +583,34 @@ class TestTextExampleFixes(unittest.TestCase):
                     self.assertFalse(torch.equal(rank1_draw, expected_draw))
                     self.assertFalse(torch.equal(rank1_draw, rank2_draw))
 
-                    # Legacy unversioned v1 checkpoint must fail clearly on resume.
-                    legacy_v1 = Path(tmpdir) / "checkpoints" / "legacy_v1.pth"
-                    v1_payload = dict(saved)
-                    v1_payload.pop("checkpoint_version", None)
-                    torch.save(v1_payload, legacy_v1)
-                    with self.assertRaises(ValueError):
-                        ts2.restore_checkpoint(
-                            legacy_v1, device=torch.device("cpu"), rank=0
-                        )
-
-                    # Changing world_size (e.g. 2 -> 1 rank) must fail clearly on resume.
-                    ws2_ckpt = Path(tmpdir) / "checkpoints" / "ws2.pth"
-                    ws2_payload = dict(saved)
-                    ws2_payload["world_size"] = 2
-                    torch.save(ws2_payload, ws2_ckpt)
-                    with self.assertRaises(ValueError):
-                        ts2.restore_checkpoint(
-                            ws2_ckpt, device=torch.device("cpu"), rank=0
-                        )
+                    # Legacy v1, future v3, missing/fractional world_size, fractional
+                    # step, and out-of-bounds/fractional sampler cursors must all fail.
+                    for bad_name, mutator in (
+                        ("legacy_v1", lambda p: p.pop("checkpoint_version", None)),
+                        ("future_v3", lambda p: p.__setitem__("checkpoint_version", 3)),
+                        ("missing_ws", lambda p: p.pop("world_size", None)),
+                        ("frac_ws", lambda p: p.__setitem__("world_size", 1.5)),
+                        ("ws2", lambda p: p.__setitem__("world_size", 2)),
+                        ("frac_step", lambda p: p.__setitem__("step", 2.5)),
+                        (
+                            "oob_cursor",
+                            lambda p: p.__setitem__("train_sampler", {"yielded": 42}),
+                        ),
+                        (
+                            "frac_cursor",
+                            lambda p: p.__setitem__("train_sampler", {"yielded": 2.75}),
+                        ),
+                    ):
+                        bad_ckpt = Path(tmpdir) / "checkpoints" / f"{bad_name}.pth"
+                        bad_payload = dict(saved)
+                        mutator(bad_payload)
+                        torch.save(bad_payload, bad_ckpt)
+                        with self.subTest(bad_case=bad_name), self.assertRaises(
+                            ValueError
+                        ):
+                            ts2.restore_checkpoint(
+                                bad_ckpt, device=torch.device("cpu"), rank=0
+                            )
 
                     # Missing explicit checkpoint with require_exists=True must fail fast.
                     missing_ckpt = Path(tmpdir) / "checkpoints" / "typo.pth"
@@ -715,6 +724,25 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertTrue(OmegaConf.is_struct(merged_cfg))
                 self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
                 self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
+                self.assertNotIn("_resume_optim_overrides", merged_cfg)
+                # Explicit optimizer overrides are recorded individually so a later
+                # resume without optimizer overrides does not clobber saved state.
+                with patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ):
+                    opt_cfg, _ = run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=[
+                            "+load_dir=" + tmpdir,
+                            "optim.lr=5e-4",
+                            "optim.weight_decay=0.123",
+                        ],
+                    )
+                self.assertEqual(
+                    list(opt_cfg._resume_optim_overrides), ["lr", "weight_decay"]
+                )
                 with open_dict(merged_cfg):
                     merged_cfg.training.extra = 99
                 self.assertEqual(merged_cfg.training.extra, 99)

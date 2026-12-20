@@ -89,8 +89,28 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             cfg.get("require_resume_checkpoint", False) or cfg.get("load_dir", False)
         ),
     )
-    for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
-        g.update(hparams)
+    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    if explicit_optim_overrides:
+        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
+            for field in ("lr", "eps", "weight_decay", "fused"):
+                if field in explicit_optim_overrides and field in hparams:
+                    g[field] = hparams[field]
+            if (
+                "beta1" in explicit_optim_overrides
+                or "beta2" in explicit_optim_overrides
+            ) and "betas" in g:
+                cur_b1, cur_b2 = g["betas"]
+                new_b1 = (
+                    hparams["betas"][0]
+                    if "beta1" in explicit_optim_overrides
+                    else cur_b1
+                )
+                new_b2 = (
+                    hparams["betas"][1]
+                    if "beta2" in explicit_optim_overrides
+                    else cur_b2
+                )
+                g["betas"] = (new_b1, new_b2)
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 

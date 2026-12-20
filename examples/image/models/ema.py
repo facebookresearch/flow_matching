@@ -12,6 +12,19 @@ from torch.nn import Module, Parameter, ParameterList
 logger = logging.getLogger(__name__)
 
 
+def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
+    if not module.training:
+        # Loaded model weights represent incoming live parameters; refresh backups
+        # from them and keep loaded EMA shadow weights active during eval().
+        with torch.inference_mode(False), torch.no_grad():
+            module.backup_params = [
+                param.detach().clone() for param in module._tracked_params()
+            ]
+        module.copy_to_model()
+    else:
+        module.backup_params = []
+
+
 class EMA(Module):
     def __init__(self, model: Module, decay: float = 0.999):
         super().__init__()
@@ -34,6 +47,7 @@ class EMA(Module):
                 ]
             )
         self.backup_params: List[torch.Tensor] = []
+        self.register_load_state_dict_post_hook(_ema_post_load_state_dict)
 
     def _tracked_params(self) -> List[Parameter]:
         return [self.model.get_parameter(name) for name in self._tracked_param_names]
@@ -55,12 +69,17 @@ class EMA(Module):
         return super().train(mode)
 
     def update_ema(self) -> None:
-        with torch.inference_mode(False), torch.no_grad():
+        with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
             self.num_updates += 1
-            num_updates = self.num_updates.item()
-            decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
-            for shadow, param in zip(self.shadow_params, self._tracked_params()):
-                param_val = param.detach().clone() if param.is_inference() else param
+        num_updates = self.num_updates.item()
+        decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
+        for shadow, param in zip(self.shadow_params, self._tracked_params()):
+            with torch.inference_mode(shadow.is_inference()), torch.no_grad():
+                param_val = (
+                    param.detach().clone()
+                    if (param.is_inference() and not shadow.is_inference())
+                    else param
+                )
                 shadow.sub_((1 - decay) * (shadow - param_val))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
@@ -78,7 +97,10 @@ class EMA(Module):
         tracked = self._tracked_params()
         with torch.inference_mode(False), torch.no_grad():
             if len(self.backup_params) == len(tracked) and all(
-                not b.is_inference() and b.shape == p.shape and b.device == p.device
+                not b.is_inference()
+                and b.shape == p.shape
+                and b.device == p.device
+                and b.dtype == p.dtype
                 for p, b in zip(tracked, self.backup_params)
             ):
                 for param, backup in zip(tracked, self.backup_params):

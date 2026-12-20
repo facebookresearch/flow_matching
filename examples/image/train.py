@@ -133,7 +133,12 @@ def _run(args: argparse.Namespace) -> None:
     ).to(device)
     model_without_ddp = model
     if args.distributed:
-        ddp_kwargs = {"device_ids": [args.gpu]} if device.type == "cuda" else {}
+        model_device = next(model.parameters()).device
+        ddp_kwargs = (
+            {"device_ids": [model_device.index]}
+            if model_device.type == "cuda" and model_device.index is not None
+            else {}
+        )
         model = torch.nn.parallel.DistributedDataParallel(
             model, find_unused_parameters=True, **ddp_kwargs
         )
