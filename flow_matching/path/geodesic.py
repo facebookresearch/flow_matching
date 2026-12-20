@@ -22,15 +22,16 @@ class GeodesicProbPath(ProbPath):
 
     .. math::
 
-        X_t = \psi_t(X_0 | X_1) = \exp_{X_1}(\kappa_t \log_{X_1}(X_0)),
+        X_t = \psi_t(X_0 | X_1) = \exp_{X_0}(\alpha_t \log_{X_0}(X_1)),
 
-    where :math:`X_t` is the transformed data point at time `t`, :math:`X_0` and :math:`X_1` are the source and target data points, respectively, and :math:`\kappa_t` is a scheduler.
+    where :math:`X_t` is the transformed data point at time `t`, :math:`X_0` and :math:`X_1` are the source and target data points, respectively, and :math:`\alpha_t = \kappa_t` is provided by a convex scheduler.
 
-    The scheduler is responsible for providing the time-dependent :math:`\kappa_t` and must be differentiable.
+    The scheduler is responsible for providing the time-dependent :math:`\alpha_t` and must be differentiable.
 
     Using ``GeodesicProbPath`` in the flow matching framework:
 
     .. code-block:: python
+
         # Instantiates a manifold
         manifold = FlatTorus()
 
@@ -42,21 +43,21 @@ class GeodesicProbPath(ProbPath):
         mse_loss = torch.nn.MSELoss()
 
         for x_1 in dataset:
-            # Sets x_0 to random noise
-            x_0 = torch.randn()
+            # Sets x_0 to random noise on the manifold
+            x_0 = manifold.projx(torch.randn_like(x_1))
 
             # Sets t to a random value in [0,1]
-            t = torch.rand()
+            t = torch.rand(x_1.shape[0], device=x_1.device)
 
-            # Samples the conditional path :math:`X_t \sim p_t(X_t|X_0,X_1)`
+            # Samples the conditional path X_t ~ p_t(X_t | X_0, X_1)
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
 
             # Computes the MSE loss w.r.t. the velocity
-            loss = mse_loss(path_sample.dx_t, my_model(x_t, t))
+            loss = mse_loss(path_sample.dx_t, my_model(path_sample.x_t, t))
             loss.backward()
 
     Args:
-        scheduler (ConvexScheduler): The scheduler that provides :math:`\kappa_t`.
+        scheduler (ConvexScheduler): The scheduler that provides :math:`\alpha_t`.
         manifold (Manifold): The manifold on which the probability path is defined.
 
     """
@@ -68,8 +69,8 @@ class GeodesicProbPath(ProbPath):
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the Riemannian probability path with geodesic interpolation:
 
-        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`\kappa_t`.
-        | return :math:`X_0, X_1, X_t = \exp_{X_1}(\kappa_t \log_{X_1}(X_0))`, and the conditional velocity at :math:`X_t, \dot{X}_t`.
+        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`\alpha_t`.
+        | return :math:`X_0, X_1, X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))`, and the conditional velocity at :math:`X_t, \dot{X}_t`.
 
         Args:
             x_0 (Tensor): source data point, shape (batch_size, ...).

@@ -66,16 +66,18 @@ class MixtureDiscreteProbPath(ProbPath):
         self.scheduler = scheduler
 
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> DiscretePathSample:
-        r"""Sample from the affine probability path:
-            | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`(\alpha_t,\sigma_t)`.
-            | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.
+        r"""Sample from the discrete mixture probability path:
+
+        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a convex scheduler :math:`(\alpha_t,\sigma_t)` with :math:`\sigma_t = 1 - \alpha_t`.
+        | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.
+
         Args:
             x_0 (Tensor): source data point, shape (batch_size, ...).
             x_1 (Tensor): target data point, shape (batch_size, ...).
             t (Tensor): times in [0,1], shape (batch_size).
 
         Returns:
-            DiscretePathSample: a conditional sample at :math:`X_t ~ p_t`.
+            DiscretePathSample: a conditional sample at :math:`X_t \sim p_t`.
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
 

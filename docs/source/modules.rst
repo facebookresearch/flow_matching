@@ -1,5 +1,5 @@
 API Reference
-===============================
+=============
 
 .. toctree::
    :maxdepth: 2
@@ -8,5 +8,6 @@ API Reference
    flow_matching.path
    flow_matching.path.scheduler
    flow_matching.solver
+   flow_matching.utils
    flow_matching.utils.model_wrapper
    flow_matching.utils.manifolds

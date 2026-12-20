@@ -1,9 +1,9 @@
 ``flow_matching.path.scheduler``
-=================================
+================================
 
 .. currentmodule:: flow_matching.path.scheduler
 
-Scheduler
+Schedulers
 ----------
 
 .. autosummary::
@@ -12,15 +12,18 @@ Scheduler
    :template: classtemplate.rst
 
    Scheduler
+   ConvexScheduler
+   SchedulerOutput
    CondOTScheduler
    CosineScheduler
    VPScheduler
+   LinearVPScheduler
    PolynomialConvexScheduler
 
 ScheduleTransformedModel
 ------------------------
 
-ScheduleTransformedModel wraps a given model and converts its scheduler
+``ScheduleTransformedModel`` wraps a velocity model and transforms it between schedulers.
 
 .. autosummary::
    :toctree: generated

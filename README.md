@@ -3,97 +3,152 @@
 # Flow Matching
 
 [![arXiv](assets/arXiv-2412.06264-red.svg)](https://arxiv.org/abs/2412.06264)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://facebookresearch.github.io/flow_matching/)
 [![CI](https://github.com/facebookresearch/flow_matching/actions/workflows/ci.yaml/badge.svg)](https://github.com/facebookresearch/flow_matching/actions/workflows/ci.yaml)
-[![Coverage](https://github.com/facebookresearch/flow_matching/raw/refs/heads/gh-pages/coverage/coverage-badge.svg)](https://stunning-potato-4k4z71e.pages.github.io/coverage/)
+[![Coverage](https://github.com/facebookresearch/flow_matching/raw/refs/heads/gh-pages/coverage/coverage-badge.svg)](https://facebookresearch.github.io/flow_matching/coverage/)
 [![License: CC BY-NC 4.0](assets/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
 [![PyPI](https://img.shields.io/pypi/v/flow-matching)](https://pypi.org/project/flow-matching/)
 
-
 </div>
 
-`flow_matching` is a PyTorch library for Flow Matching algorithms, featuring continuous and discrete implementations. It includes examples for both text and image modalities. This repository is part of [Flow Matching Guide and Codebase](https://arxiv.org/abs/2412.06264).
+`flow_matching` is a PyTorch library for Flow Matching algorithms, featuring continuous, discrete, and Riemannian implementations along with image and text training examples. It accompanies [Flow Matching Guide and Code](https://arxiv.org/abs/2412.06264).
 
+Browse the full [API documentation and rendered notebooks](https://facebookresearch.github.io/flow_matching/).
 
 ![](./assets/teaser.png)
 
 ## Installation
 
-This repository requires Python 3.9 and Pytorch 2.1 or greater. To install the latest version run:
+This repository requires Python 3.9 and PyTorch 2.1 or greater. To install the latest release from PyPI:
+
+```bash
+pip install flow-matching
 ```
-pip install flow_matching
+
+## Quickstart
+
+Minimal continuous Flow Matching training step and ODE sampling with `CondOTProbPath` and `ODESolver`:
+
+```python
+import torch
+from flow_matching.path import CondOTProbPath
+from flow_matching.solver import ODESolver
+from flow_matching.utils import ModelWrapper
+
+
+class VelocityNet(ModelWrapper):
+    def __init__(self, dim: int) -> None:
+        super().__init__(
+            torch.nn.Sequential(
+                torch.nn.Linear(dim + 1, 64),
+                torch.nn.SiLU(),
+                torch.nn.Linear(64, dim),
+            )
+        )
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
+        t_in = t.expand(x.shape[0], 1) if t.ndim == 0 else t.reshape(-1, 1)
+        return self.model(torch.cat([x, t_in], dim=-1))
+
+
+# 1. Sample a conditional path X_t = t * X_1 + (1 - t) * X_0 and compute velocity loss
+path = CondOTProbPath()
+velocity_model = VelocityNet(dim=2)
+x_0 = torch.randn(32, 2)  # source (noise)
+x_1 = torch.randn(32, 2) + 2.0  # target (data)
+t = torch.rand(32)
+sample = path.sample(x_0=x_0, x_1=x_1, t=t)
+loss = torch.nn.functional.mse_loss(velocity_model(sample.x_t, sample.t), sample.dx_t)
+loss.backward()
+
+# 2. Integrate the learned ODE from t = 0 to t = 1
+solver = ODESolver(velocity_model=velocity_model)
+with torch.no_grad():
+    generated = solver.sample(x_init=torch.randn(16, 2), step_size=0.05, method="midpoint")
 ```
 
 ## Repository structure
 
-The core and example folders are structured in the following way:
+The repository is organized as follows:
+
 ```bash
 .
-├── flow_matching                  # Core library
-│   ├── loss                       # Loss functions
-│   │   └── ...
-│   ├── path                       # Path and schedulers
-│   │   ├── ...
-│   │   └── scheduler              # Schedulers and transformations
-│   │       └── ...
-│   ├── solver                     # Solvers for continuous and discrete flows
-│   │   └── ...
-│   └── utils
-│       └── ...
-└── examples                       # Synthetic, image, and text examples
-    ├── ...
-    ├── image
-    │       └── ...
-    └── text 
-            └── ...
+├── flow_matching                  # Core PyTorch library
+│   ├── loss                       # Discrete generalized KL loss
+│   ├── path                       # Affine, discrete mixture, and Riemannian geodesic paths
+│   │   └── scheduler              # Schedulers and schedule transformations
+│   ├── solver                     # ODE, discrete Euler CTMC, and Riemannian ODE solvers
+│   └── utils                      # ModelWrapper, manifolds, and tensor utilities
+├── examples                       # 2D notebooks, image trainer, and text trainer
+│   ├── *.ipynb                    # Standalone, 2D continuous/discrete/Riemannian/CNF-MLE notebooks
+│   ├── image                      # CIFAR-10 and face-blurred ImageNet training (continuous & discrete)
+│   └── text                       # FineWeb-EDU / WikiText-103 discrete flow matching Transformer
+├── tests                          # Unit, analytic oracle, CUDA parity, and example smoke tests
+└── docs                           # Sphinx API reference and notebook gallery
 ```
 
 ## Development
 
-To create a conda environment with all required dependencies, run:
-```
-conda env create -f environment.yml
-conda activate flow_matching
+Install in editable mode with development tools:
+
+```bash
+pip install -e ".[dev]"
 ```
 
-Install pre-commit hook. This will ensure that all linting is done on each commit
+Or create the conda environment from `environment.yml`:
+
+```bash
+conda env create -f environment.yml
+conda activate flow_matching
+pip install -e .
 ```
+
+Install pre-commit hooks to run formatting and lint checks on commit:
+
+```bash
 pre-commit install
 ```
 
-Install the `flow_matching` package in an editable mode:
-```
-pip install -e .
+Run tests and linters locally:
+
+```bash
+python -m unittest discover tests -v
+pytest -q tests  # optional, if pytest is installed
+ufmt check flow_matching/ examples/
+flake8 flow_matching tests
+pydoclint --style=google flow_matching
 ```
 
 ## FAQ
 
 #### I want to train a Flow Matching model, where can I find the training code?
 
-We provide [training examples](examples). Under this folder, you can find synthetic data for [continuous](examples/2d_flow_matching.ipynb), [discrete](examples/2d_discrete_flow_matching.ipynb), and [Riemannian](examples/2d_riemannian_flow_matching_flat_torus.ipynb) Flow Matching. We also provide full training [examples](examples/image) (continuous and discrete) on CIFAR10 and face-blurred ImageNet, and a scalable discrete Flow Matching example for [text modeling](examples/text).
+See [examples/](examples/README.md). It includes 2D synthetic notebooks for [continuous](examples/2d_flow_matching.ipynb), [discrete](examples/2d_discrete_flow_matching.ipynb), [maximum-likelihood CNF](examples/2d_cnf_maximum_likelihood.ipynb), and Riemannian ([flat torus](examples/2d_riemannian_flow_matching_flat_torus.ipynb) and [sphere](examples/2d_riemannian_flow_matching_sphere.ipynb)) Flow Matching, plus standalone notebooks ([continuous](examples/standalone_flow_matching.ipynb), [discrete](examples/standalone_discrete_flow_matching.ipynb)). It also includes full training pipelines for [images](examples/image) (continuous and discrete on CIFAR-10 and face-blurred ImageNet) and [text](examples/text) (discrete Flow Matching on FineWeb-EDU / WikiText-103).
 
 #### Do you release pre-trained models?
 
-In this version, we don't release pre-trained models. All models under [examples](examples) can be trained from scratch by a single running command. 
+In this version, we do not release pre-trained models. All models under [examples/](examples) can be trained from scratch with a single command.
 
 #### How to contribute to this codebase?
+
 Please follow the [contribution guide](CONTRIBUTING.md).
 
 ## License
 
-The code in this repository is CC BY-NC licensed. See the [LICENSE](LICENSE) for details.
+The code in this repository is CC BY-NC 4.0 licensed. See [LICENSE](LICENSE) for details.
 
 ## Citation
 
-If you found this repository useful, please cite the following.
+If you found this repository useful, please cite the following:
 
-```
+```bibtex
 @misc{lipman2024flowmatchingguidecode,
-      title={Flow Matching Guide and Code}, 
+      title={Flow Matching Guide and Code},
       author={Yaron Lipman and Marton Havasi and Peter Holderrieth and Neta Shaul and Matt Le and Brian Karrer and Ricky T. Q. Chen and David Lopez-Paz and Heli Ben-Hamu and Itai Gat},
       year={2024},
       eprint={2412.06264},
       archivePrefix={arXiv},
       primaryClass={cs.LG},
-      url={https://arxiv.org/abs/2412.06264}, 
+      url={https://arxiv.org/abs/2412.06264},
 }
 ```

@@ -11,17 +11,21 @@ BUILDDIR      = build
 ROOT_DIR:=$(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
 links:
-	mkdir -p source/notebooks && ln -sfn $(ROOT_DIR)/../examples/standalone_flow_matching.ipynb source/notebooks/standalone_flow_matching.ipynb
-	mkdir -p source/notebooks && ln -sfn $(ROOT_DIR)/../examples/2d_discrete_flow_matching.ipynb source/notebooks/2d_discrete_flow_matching.ipynb
-	mkdir -p source/notebooks && ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_flat_torus.ipynb source/notebooks/2d_riemannian_flow_matching_flat_torus.ipynb
-	mkdir -p source/notebooks && ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_sphere.ipynb source/notebooks/2d_riemannian_flow_matching_sphere.ipynb
-	ln -sfn $(ROOT_DIR)/../assets/teaser.png  source/_images/teaser.png
+	mkdir -p source/notebooks
+	ln -sfn $(ROOT_DIR)/../examples/standalone_flow_matching.ipynb source/notebooks/standalone_flow_matching.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/standalone_discrete_flow_matching.ipynb source/notebooks/standalone_discrete_flow_matching.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_flow_matching.ipynb source/notebooks/2d_flow_matching.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_cnf_maximum_likelihood.ipynb source/notebooks/2d_cnf_maximum_likelihood.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_discrete_flow_matching.ipynb source/notebooks/2d_discrete_flow_matching.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_flat_torus.ipynb source/notebooks/2d_riemannian_flow_matching_flat_torus.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_sphere.ipynb source/notebooks/2d_riemannian_flow_matching_sphere.ipynb
+	ln -sfn $(ROOT_DIR)/../assets/teaser.png source/_images/teaser.png
 
 # Put it first so that "make" without argument is like "make help".
 help:
 	@$(SPHINXBUILD) -M help "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
 
-.PHONY: help Makefile
+.PHONY: help Makefile links serve
 
 %: export PYTHONPATH=../:./
 
@@ -29,9 +33,6 @@ help:
 # "make mode" option.  $(O) is meant as a shortcut for $(SPHINXOPTS).
 %: Makefile	links
 	@$(SPHINXBUILD) -M $@ "$(SOURCEDIR)" "$(BUILDDIR)" $(SPHINXOPTS) $(O)
-
-deploy:	html
-	python deploy.py
 
 serve:
 	uvicorn server:app --reload --reload-include 'build/html/*.html'
