@@ -131,6 +131,37 @@ class RiemannianODESolver(Solver):
             xts = []
             i_ret = 0
 
+        # For return_intermediates=True with a fixed, non-trainable explicit
+        # grid in eager mode, emit repeated terminal snapshots from the
+        # preceding nonzero step (matching main and avoiding evaluating an
+        # undefined endpoint field on a trailing zero-width step).
+        use_eager_while = return_intermediates and step_size is not None
+        if (
+            return_intermediates
+            and step_size is None
+            and not (enable_grad and time_grid.requires_grad)
+            and len(t_discretization) > 1
+        ):
+            is_compiling_fn = getattr(
+                getattr(torch, "compiler", None), "is_compiling", None
+            )
+            if is_compiling_fn is None:
+                is_compiling_fn = torch._dynamo.is_compiling
+            in_transform = (
+                is_compiling_fn()
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+                or (
+                    torch.autograd.forward_ad.unpack_dual(t_discretization).tangent
+                    is not None
+                )
+                or (
+                    t_discretization.is_cuda
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            )
+            use_eager_while = not in_transform
+
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
             if len(t_discretization) == 1:
@@ -151,11 +182,7 @@ class RiemannianODESolver(Solver):
                     proju=proju,
                 )
                 if return_intermediates:
-                    if step_size is None:
-                        # Emit one snapshot per explicit grid entry via interp so
-                        # manifold projection/wrapping and true-division dtype
-                        # promotion match main while duplicate-time gradients
-                        # agree identically with return_intermediates=False.
+                    if not use_eager_while:
                         if i_ret == 0:
                             xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
                             i_ret = 1
@@ -173,6 +200,8 @@ class RiemannianODESolver(Solver):
                                 )
                             )
                             i_ret += 1
+                        if i_ret >= len(time_grid):
+                            break
                 xt = xt_next
 
         if return_intermediates:

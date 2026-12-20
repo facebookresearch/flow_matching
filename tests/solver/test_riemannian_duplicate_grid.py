@@ -377,6 +377,86 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     )
                     self.assertEqual(out.dtype, exp_dt)
 
+    def test_nontrainable_repeated_terminal_time_avoids_singular_endpoint_call(
+        self,
+    ) -> None:
+        class CondOTTargetField(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return (1.0 - x) / (1.0 - t)
+
+        solver = RiemannianODESolver(Euclidean(), CondOTTargetField())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                x0 = torch.zeros((1, 1), device=dev, requires_grad=True)
+                y = solver.sample(
+                    x0,
+                    None,
+                    method="euler",
+                    time_grid=torch.tensor([0.0, 1.0, 1.0], device=dev),
+                    return_intermediates=True,
+                    enable_grad=True,
+                )
+                torch.testing.assert_close(
+                    y.flatten(),
+                    torch.tensor([0.0, 1.0, 1.0], device=dev),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+                (gx,) = torch.autograd.grad(y.sum(), (x0,))
+                torch.testing.assert_close(
+                    gx, torch.ones((1, 1), device=dev), rtol=0.0, atol=1e-6
+                )
+
+    def test_native_forward_ad_dual_time_grid_matches_right_finite_difference(
+        self,
+    ) -> None:
+        solver = RiemannianODESolver(Euclidean(), _StateTimeField())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            x0 = torch.tensor([[0.3, -0.7, 0.5]], device=dev, dtype=torch.float64)
+            g = torch.tensor([0.0, 0.7, 1.0, 1.0], device=dev, dtype=torch.float64)
+            v = torch.tensor([0.0, 0.0, 0.0, 1.0], device=dev, dtype=torch.float64)
+            for enable_grad in (False, True):
+                with self.subTest(device=dev, enable_grad=enable_grad):
+                    with torch.autograd.forward_ad.dual_level():
+                        dual_g = torch.autograd.forward_ad.make_dual(g, v)
+                        y_final = solver.sample(
+                            x0,
+                            None,
+                            method="euler",
+                            time_grid=dual_g,
+                            return_intermediates=False,
+                            enable_grad=enable_grad,
+                        )
+                        y_inter = solver.sample(
+                            x0,
+                            None,
+                            method="euler",
+                            time_grid=dual_g,
+                            return_intermediates=True,
+                            enable_grad=enable_grad,
+                        )
+                        t_final = torch.autograd.forward_ad.unpack_dual(
+                            y_final.sum()
+                        ).tangent
+                        t_inter = torch.autograd.forward_ad.unpack_dual(
+                            y_inter[-1].sum()
+                        ).tangent
+                    assert t_final is not None and t_inter is not None
+                    torch.testing.assert_close(t_inter, t_final, rtol=0.0, atol=1e-12)
+                    torch.testing.assert_close(
+                        t_inter,
+                        torch.tensor(4.534749102, device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-5,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
