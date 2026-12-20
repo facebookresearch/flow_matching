@@ -457,6 +457,118 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         atol=1e-5,
                     )
 
+    def test_fixed_shape_return_intermediates_handles_trailing_duplicate_under_capture_compile_and_vmap(
+        self,
+    ) -> None:
+        class CondOTTargetField(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return (1.0 - x) / (1.0 - t)
+
+        solver = RiemannianODESolver(Euclidean(), CondOTTargetField())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+                g_dup = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float32)
+                exp_dup = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float32)
+
+                # vmap
+                out_v = torch.vmap(
+                    lambda g: solver.sample(
+                        x0, None, time_grid=g, return_intermediates=True
+                    )
+                )(g_dup.unsqueeze(0))
+                torch.testing.assert_close(
+                    out_v.flatten(), exp_dup, rtol=0.0, atol=1e-6
+                )
+
+                # fullgraph compile (forward and x-backward)
+                try:
+                    torch._dynamo.reset()
+                    f_c = torch.compile(
+                        lambda x, g: solver.sample(
+                            x,
+                            None,
+                            time_grid=g,
+                            return_intermediates=True,
+                            enable_grad=True,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    x_req = torch.zeros(
+                        (1, 1), device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    out_c = f_c(x_req, g_dup)
+                    torch.testing.assert_close(
+                        out_c.flatten(), exp_dup, rtol=0.0, atol=1e-6
+                    )
+                    (gx_c,) = torch.autograd.grad(out_c.sum(), (x_req,))
+                    torch.testing.assert_close(
+                        gx_c,
+                        torch.ones((1, 1), device=dev, dtype=torch.float32),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+        # CUDA-graph capture and replay across [0, 1, 1] -> [0, 0.5, 1] -> [0, 1, 1] in one buffer.
+        if torch.cuda.is_available():
+            x_gpu = torch.zeros((1, 1), device="cuda", dtype=torch.float32)
+            g_buf = torch.tensor([0.0, 1.0, 1.0], device="cuda", dtype=torch.float32)
+            ref_dup = solver.sample(
+                x_gpu, None, time_grid=g_buf, return_intermediates=True
+            )
+            torch.testing.assert_close(
+                ref_dup.flatten(),
+                torch.tensor([0.0, 1.0, 1.0], device="cuda"),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                solver.sample(x_gpu, None, time_grid=g_buf, return_intermediates=True)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out_buf = solver.sample(
+                    x_gpu, None, time_grid=g_buf, return_intermediates=True
+                )
+
+            # Replay [0, 1, 1]
+            graph.replay()
+            torch.testing.assert_close(
+                out_buf.flatten(),
+                torch.tensor([0.0, 1.0, 1.0], device="cuda"),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            # Mutate g_buf in place to [0, 0.5, 1] and replay
+            g_buf[1] = 0.5
+            graph.replay()
+            torch.testing.assert_close(
+                out_buf.flatten(),
+                torch.tensor([0.0, 0.5, 1.0], device="cuda"),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            # Mutate g_buf back to [0, 1, 1] and replay
+            g_buf[1] = 1.0
+            graph.replay()
+            torch.testing.assert_close(
+                out_buf.flatten(),
+                torch.tensor([0.0, 1.0, 1.0], device="cuda"),
+                rtol=0.0,
+                atol=1e-6,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

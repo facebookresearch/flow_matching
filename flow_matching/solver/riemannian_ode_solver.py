@@ -131,36 +131,50 @@ class RiemannianODESolver(Solver):
             xts = []
             i_ret = 0
 
-        # For return_intermediates=True with a fixed, non-trainable explicit
-        # grid in eager mode, emit repeated terminal snapshots from the
-        # preceding nonzero step (matching main and avoiding evaluating an
-        # undefined endpoint field on a trailing zero-width step).
+        # For return_intermediates=True with a fixed, non-differentiable explicit
+        # grid:
+        # - In eager mode, emit snapshots through the while loop and break once
+        #   all requested timestamps are emitted (matching main and skipping
+        #   trailing zero-width steps).
+        # - Under fixed-shape execution (CUDA-graph capture, torch.compile, vmap,
+        #   tracing), mask zero-width steps with the on-trajectory (x_init, t[0])
+        #   pair before calling step_fn so trailing duplicates stay finite in both
+        #   forward and x-backward without GPU-CPU syncs.
+        # Differentiable time_grid inputs (requires_grad, forward_ad dual, or
+        # functorch grad) keep all zero-width steps unmasked so one-sided
+        # finite-difference partials match exactly.
         use_eager_while = return_intermediates and step_size is not None
-        if (
-            return_intermediates
-            and step_size is None
-            and not (enable_grad and time_grid.requires_grad)
-            and len(t_discretization) > 1
-        ):
+        mask_zero_width = False
+        if return_intermediates and step_size is None and len(t_discretization) > 1:
             is_compiling_fn = getattr(
                 getattr(torch, "compiler", None), "is_compiling", None
             )
             if is_compiling_fn is None:
                 is_compiling_fn = torch._dynamo.is_compiling
-            in_transform = (
-                is_compiling_fn()
-                or torch.jit.is_tracing()
-                or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+            is_compiling = is_compiling_fn()
+            time_diff_active = (
+                (enable_grad and time_grid.requires_grad)
                 or (
                     torch.autograd.forward_ad.unpack_dual(t_discretization).tangent
                     is not None
                 )
                 or (
-                    t_discretization.is_cuda
-                    and torch.cuda.is_current_stream_capturing()
+                    not is_compiling
+                    and torch._C._functorch.is_gradtrackingtensor(t_discretization)
                 )
             )
-            use_eager_while = not in_transform
+            if not time_diff_active:
+                in_transform = (
+                    is_compiling
+                    or torch.jit.is_tracing()
+                    or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+                    or (
+                        t_discretization.is_cuda
+                        and torch.cuda.is_current_stream_capturing()
+                    )
+                )
+                use_eager_while = not in_transform
+                mask_zero_width = in_transform
 
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
@@ -172,15 +186,31 @@ class RiemannianODESolver(Solver):
                     xts = [xt.clone() for _ in range(len(time_grid))]
             for t0, t1 in zip(t0s, t_discretization[1:]):
                 dt = t1 - t0
-                xt_next = step_fn(
-                    velocity_func,
-                    xt,
-                    t0,
-                    dt,
-                    manifold=self.manifold,
-                    projx=projx,
-                    proju=proju,
-                )
+                if mask_zero_width:
+                    is_zero = dt == 0
+                    safe_xt = torch.where(is_zero, x_init.detach(), xt)
+                    safe_t0 = torch.where(is_zero, t_discretization[0].detach(), t0)
+                    safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
+                    xt_next = step_fn(
+                        velocity_func,
+                        safe_xt,
+                        safe_t0,
+                        safe_dt,
+                        manifold=self.manifold,
+                        projx=projx,
+                        proju=proju,
+                    )
+                    xt_next = torch.where(is_zero, xt, xt_next)
+                else:
+                    xt_next = step_fn(
+                        velocity_func,
+                        xt,
+                        t0,
+                        dt,
+                        manifold=self.manifold,
+                        projx=projx,
+                        proju=proju,
+                    )
                 if return_intermediates:
                     if not use_eager_while:
                         if i_ret == 0:
