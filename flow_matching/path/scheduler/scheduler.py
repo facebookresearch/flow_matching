@@ -160,8 +160,10 @@ class VPScheduler(Scheduler):
         if b == 0 and B > 0:
             # Promote low-precision intermediates to >= float32 so scaled backward
             # passes and large beta_max do not overflow at t = 1.
-            orig_dtype = t.dtype
-            acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+            out_dtype = (
+                t.dtype if t.dtype.is_floating_point else torch.get_default_dtype()
+            )
+            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
             t_acc = t.to(dtype=acc_dtype)
             T = 0.5 * (1 - t_acc) ** 2 * B
             dT = -(1 - t_acc) * B
@@ -196,19 +198,13 @@ class VPScheduler(Scheduler):
             )
             d_sigma_t = sign * sqrt_half_B * torch.exp(-T) * torch.sqrt(ratio)
             alpha_t = torch.exp(-0.5 * T)
-            d_alpha_t = -0.5 * dT * alpha_t
-            if orig_dtype.is_floating_point:
-                return SchedulerOutput(
-                    alpha_t=alpha_t.to(dtype=orig_dtype),
-                    sigma_t=sigma_t.to(dtype=orig_dtype),
-                    d_alpha_t=d_alpha_t.to(dtype=orig_dtype),
-                    d_sigma_t=d_sigma_t.to(dtype=orig_dtype),
-                )
+            safe_dT = torch.where(is_inf, torch.zeros_like(dT), dT)
+            d_alpha_t = -0.5 * safe_dT * alpha_t
             return SchedulerOutput(
-                alpha_t=alpha_t,
-                sigma_t=sigma_t,
-                d_alpha_t=d_alpha_t,
-                d_sigma_t=d_sigma_t,
+                alpha_t=alpha_t.to(dtype=out_dtype),
+                sigma_t=sigma_t.to(dtype=out_dtype),
+                d_alpha_t=d_alpha_t.to(dtype=out_dtype),
+                d_sigma_t=d_sigma_t.to(dtype=out_dtype),
             )
 
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b

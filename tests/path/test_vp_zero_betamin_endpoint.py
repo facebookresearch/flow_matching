@@ -186,6 +186,41 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                     atol=2e-3,
                 )
 
+    def test_integer_time_follows_default_dtype_and_zero_snr_inf_time_is_finite(
+        self,
+    ) -> None:
+        sched = VPScheduler(beta_min=0.0, beta_max=20.0)
+        # Integer t must follow torch.get_default_dtype() just like beta_min > 0.
+        prev_default = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            out_i = sched(torch.tensor([0, 1]))
+            self.assertEqual(out_i.alpha_t.dtype, torch.float64)
+            self.assertEqual(out_i.sigma_t.dtype, torch.float64)
+            self.assertEqual(out_i.d_alpha_t.dtype, torch.float64)
+            self.assertEqual(out_i.d_sigma_t.dtype, torch.float64)
+            torch.testing.assert_close(
+                out_i.d_sigma_t[1],
+                torch.tensor(-math.sqrt(10.0), dtype=torch.float64),
+                rtol=0.0,
+                atol=1e-12,
+            )
+        finally:
+            torch.set_default_dtype(prev_default)
+
+        # Round-trip from snr=0 gives t=-inf; all four outputs must stay finite.
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                t_inf = sched.snr_inverse(
+                    torch.tensor([0.0], device=dev, dtype=torch.float64)
+                )
+                out_inf = sched(t_inf)
+                self.assertEqual(out_inf.alpha_t.item(), 0.0)
+                self.assertEqual(out_inf.sigma_t.item(), 1.0)
+                self.assertEqual(out_inf.d_alpha_t.item(), 0.0)
+                self.assertEqual(out_inf.d_sigma_t.item(), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
