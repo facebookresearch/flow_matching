@@ -246,8 +246,12 @@ class TestImageExampleComponents(unittest.TestCase):
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(404)
                 model = torch.nn.Linear(4, 2)
-                optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+                optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
                 sched = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
+                # A fresh optimizer has no momentum buffers to save.
+                model(torch.ones(2, 4)).sum().backward()
+                optimizer.step()
+                sched.step()
                 with tempfile.TemporaryDirectory() as tmpdir:
                     args = argparse.Namespace(output_dir=tmpdir)
                     ls_mod.save_model(
@@ -259,18 +263,31 @@ class TestImageExampleComponents(unittest.TestCase):
                         lr_schedule=sched,
                         loss_scaler=_DummyScaler(),
                     )
-                    ckpt_epoch = os.path.join(tmpdir, "checkpoint-7.pth")
-                    ckpt_latest = os.path.join(tmpdir, "checkpoint.pth")
-                    self.assertTrue(os.path.isfile(ckpt_epoch))
-                    self.assertTrue(os.path.isfile(ckpt_latest))
-                    loaded = torch.load(
-                        ckpt_epoch, map_location="cpu", weights_only=False
-                    )
-                    self.assertEqual(loaded["epoch"], 7)
-                    self.assertEqual(loaded["scaler"], {"scale": 1024.0})
-                    torch.testing.assert_close(
-                        loaded["model"]["weight"], model.weight.detach()
-                    )
+                    for filename in ("checkpoint-7.pth", "checkpoint.pth"):
+                        with self.subTest(filename=filename):
+                            path = os.path.join(tmpdir, filename)
+                            self.assertTrue(os.path.isfile(path))
+                            # Only inspect the file this test wrote. This checks
+                            # the saved payload, not compatibility with load_model.
+                            loaded = torch.load(
+                                path, map_location="cpu", weights_only=False
+                            )
+                            self.assertIn("epoch", loaded)
+                            self.assertEqual(loaded["epoch"], 7)
+                            self.assertEqual(loaded["scaler"], {"scale": 1024.0})
+                            self.assertIn("model", loaded)
+                            self.assertIn("optimizer", loaded)
+                            self.assertIn("lr_schedule", loaded)
+                            torch.testing.assert_close(
+                                loaded["model"], model.state_dict(), rtol=0.0, atol=0.0
+                            )
+                            torch.testing.assert_close(
+                                loaded["optimizer"],
+                                optimizer.state_dict(),
+                                rtol=0.0,
+                                atol=0.0,
+                            )
+                            self.assertEqual(loaded["lr_schedule"], sched.state_dict())
 
 
 class TestTextExampleComponents(unittest.TestCase):

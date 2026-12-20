@@ -6,7 +6,7 @@
 
 import math
 import unittest
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
 
 import flow_matching.solver.discrete_solver as discrete_mod
@@ -184,8 +184,13 @@ class TestDiscreteSolverStrict(unittest.TestCase):
             eligible = start == 2
             # At t=0.5, h=0.25, CondOT: k_t=0.5, d_k_t=1.0 -> outflow rate from token 2 is
             # c * (1 / 0.5) * (p_0[0] + p_0[1]) = c * 2.0 * 0.6 = 1.2 * c.
-            for coeff in (0.0, 1.0):
-                with self.subTest(div_free=coeff), _MultinomialDtypeObserver() as obs:
+            cases: List[Tuple[Union[float, Callable[[float], float]], float]] = [
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (lambda t: 2.0 * t**2, 0.5),
+            ]
+            for coeff, at_half in cases:
+                with self.subTest(rate=at_half), _MultinomialDtypeObserver() as obs:
                     states = solver.sample(
                         x_init=start,
                         step_size=None,
@@ -195,7 +200,7 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                         dtype_categorical=torch.float64,
                     )
                     outflow = (states[1][eligible] != 2).float().mean().item()
-                    expected = -math.expm1(-0.25 * 1.2 * coeff)
+                    expected = -math.expm1(-0.25 * 1.2 * at_half)
                     self.assertAlmostEqual(outflow, expected, delta=0.025)
                     self.assertTrue(obs.dtypes)
                     self.assertEqual(set(obs.dtypes), {torch.float64})
