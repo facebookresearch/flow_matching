@@ -10,9 +10,10 @@ Every subdirectory under `tests/` **must** contain an `__init__.py` file so `pyt
 tests/
 ├── __init__.py
 ├── test_compile_and_device.py  # CPU/CUDA parity, CUDA solvers, torch.compile
+├── test_*.py                   # Regression suites (affine batch, discrete checkpoints, generalized KL, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
 ├── examples/       # test_examples_smoke.py
 ├── loss/           # test_generalized_loss.py
-├── path/           # test_path.py, test_scheduler.py, test_schedule_transform.py
+├── path/           # test_path.py, test_scheduler.py, test_schedule_transform.py, test_geodesic_tensor_events.py
 ├── solver/         # ODE, discrete, and Riemannian solvers
 │   ├── test_ode_solver.py, test_ode_solver_strict.py
 │   ├── test_discrete_solver.py, test_discrete_solver_strict.py
@@ -29,7 +30,7 @@ Write tests as `unittest.TestCase` subclasses (with `self.subTest(...)` for para
 ```bash
 # Exact CI test + whole-package branch coverage run
 coverage run --source=flow_matching --branch -m unittest discover tests -v
-coverage report -m --fail-under=95 --show-missing
+coverage report -m --fail-under=95
 
 # Exact CI pytest run
 pytest -q tests
@@ -41,10 +42,10 @@ CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest test
 python -m unittest tests/path/test_scheduler.py
 CUDA_VISIBLE_DEVICES="" python -m unittest tests/path/test_scheduler.py
 
-# Lint & type checks on tests
+# Lint, formatting & type checks on tests (exact CI commands; pinned ufmt==2.3.0 / black==26.10.1 / usort==1.0.4)
+git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
 mypy --follow-imports=silent tests/
-ufmt check tests/                    # local check (ci.yaml checks flow_matching/ and examples/ with pinned ufmt==2.3.0 / black==22.6.0 / usort==1.0.4)
 ```
 
 ## Mandatory Test Engineering Rules

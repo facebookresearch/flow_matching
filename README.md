@@ -19,7 +19,7 @@ Browse the full [API documentation and rendered notebooks](https://facebookresea
 
 ## Installation
 
-This repository requires Python 3.9 and PyTorch 2.1 or greater. To install the latest release from PyPI:
+This repository requires Python 3.10 and PyTorch 2.1 or greater. To install the latest release from PyPI:
 
 ```bash
 pip install flow-matching
@@ -114,7 +114,7 @@ Run tests and linters locally:
 ```bash
 python -m unittest discover tests -v
 pytest -q tests  # optional, if pytest is installed
-ufmt check flow_matching/ examples/
+git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
 pydoclint --style=google flow_matching
 ```

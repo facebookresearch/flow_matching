@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """An example's scalar schedule acts on all its features, not other examples' columns."""
+
 import math
 
 import unittest

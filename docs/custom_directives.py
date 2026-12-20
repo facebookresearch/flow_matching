@@ -20,7 +20,6 @@ from docutils.parsers.rst.directives.images import Image
 from docutils.statemachine import StringList
 from sphinx.util.docutils import SphinxDirective
 
-
 _THIS_DIR = Path(__file__).parent
 
 # Color palette from PyTorch Developer Day 2021 Presentation Template

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """A zero jump contribution does not evaluate an impossible target's log probability."""
+
 import math
 
 import unittest

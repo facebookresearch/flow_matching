@@ -28,14 +28,14 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install \
-            black==22.6.0 \
+            black==26.10.1 \
             usort==1.0.4 \
             ufmt==2.3.0 \
             flake8==7.0.0 \
             pydoclint==0.5.9
 
       - name: Check formatting (ufmt)
-        run: ufmt check flow_matching/ examples/
+        run: git ls-files -z -- '*.py' | xargs -0 ufmt check
 
       - name: Lint code and tests (flake8)
         run: flake8 flow_matching tests
@@ -43,7 +43,7 @@ jobs:
       - name: Lint docstrings (pydoclint)
         run: pydoclint --style=google flow_matching
 
-      - name: Check Python 3.9 syntax compatibility
+      - name: Check Python 3.10 syntax compatibility
         run: |
           python - <<'EOF'
           import ast
@@ -51,8 +51,8 @@ jobs:
 
           for root in ("flow_matching", "tests"):
               for path in sorted(pathlib.Path(root).rglob("*.py")):
-                  ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 9))
-          print("Python 3.9 AST check passed for flow_matching/ and tests/.")
+                  ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 10))
+          print("Python 3.10 AST check passed for flow_matching/ and tests/.")
           EOF
 
   test-cpu:
@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v6
 
@@ -75,6 +75,9 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           python -m pip install numpy "torchdiffeq>=0.2.4" tqdm coverage pytest
           python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Verify dev extra resolution
+        run: python -m pip install --dry-run --no-build-isolation ".[dev]"
 
       - name: Run unittest suite with whole-package branch coverage
         run: |
@@ -111,11 +114,45 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build sdist and wheel
+      - name: Build and verify sdist and wheel
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
+          python - <<'EOF'
+          import glob
+          import zipfile
+          from email.parser import BytesParser
+          from email.policy import default
+
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.startswith(("tests/", "examples/"))]
+              assert not bad, f"Unexpected non-library files in wheel: {bad}"
+              assert any(n.startswith("flow_matching/") for n in names)
+              meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1
+              meta = BytesParser(policy=default).parsebytes(zf.read(meta_names[0]), headersonly=True)
+              assert meta["Requires-Python"] == ">=3.10.0", meta["Requires-Python"]
+              assert "License :: OSI Approved :: MIT License" not in meta.get_all("Classifier", [])
+
+              # pip warns but exits successfully when a requested extra is absent.
+              assert "dev" in meta.get_all("Provides-Extra", []), "Missing dev extra"
+              requirements = map(Requirement, meta.get_all("Requires-Dist", []))
+              dev_only = {
+                  canonicalize_name(req.name) for req in requirements
+                  if req.marker and req.marker.evaluate({"extra": "dev"})
+                  and not req.marker.evaluate({"extra": ""})
+              }
+              expected = {"pre-commit", "black", "usort", "ufmt", "flake8", "pydoclint", "tqdm"}
+              assert expected <= dev_only, f"Missing dev-only dependencies: {expected - dev_only}"
+          print(f"Verified wheel contents and metadata: {wheels[0]} ({len(names)} entries)")
+          EOF
 
       - name: Smoke-test installed wheel outside repository checkout
         run: |
