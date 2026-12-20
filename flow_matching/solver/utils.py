@@ -66,8 +66,8 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         Tensor: 1-D tensor of nearest times from ``t_discretization``, matching ``time_grid.shape``.
     """
     if (
-        time_grid.is_complex()
-        or t_discretization.is_complex()
+        time_grid.dtype.is_complex
+        or t_discretization.dtype.is_complex
         or time_grid.dtype == torch.bool
         or t_discretization.dtype == torch.bool
     ):
@@ -85,8 +85,8 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         time_grid.dtype == _UINT64_DTYPE or t_discretization.dtype == _UINT64_DTYPE
     ):
         raise ValueError("uint64 tensors are not supported by get_nearest_times.")
-    q_float = time_grid.is_floating_point()
-    d_float = t_discretization.is_floating_point()
+    q_float = time_grid.dtype.is_floating_point
+    d_float = t_discretization.dtype.is_floating_point
     if q_float or d_float:
         if q_float and not _is_in_transform(time_grid):
             if not bool(torch.isfinite(time_grid).all()):
