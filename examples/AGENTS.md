@@ -57,13 +57,9 @@ examples/
 ## Text Example (`examples/text/`)
 
 - **Import style:** Scripts assume `examples/text/` is on `sys.path` (`from data...`, `from logic...`, `from model...`, `from utils...`). Note `data/__init__.py` imports `.data`, which pulls in `datasets` at package import time.
-- **Precision & ELBO traps:**
-  - `model/transformer.py:251` uses CUDA autocast with `bfloat16`. Near-one probabilities can round to `1.0` and hide terms in `MixturePathGeneralizedKL`. `logic/evaluate.py:29` casts logits to `float32` before computing the loss. Compare the same logits and times in both dtypes.
-  - `scripts/eval.py:149` labels `torch.exp(elbo / num_elements)` as ELBO. This is an exponentiated per-token generalized KL estimate, not raw ELBO in nats. A finite, truncated estimate need not bound the true perplexity on each run.
+- **Precision & ELBO notes:**
+  - `model/transformer.py:251` uses CUDA autocast with `bfloat16` (disabled on CPU). Both `logic/training.py` and `logic/evaluate.py:29` cast logits to `float32` before `MixturePathGeneralizedKL` so near-one probabilities do not round to `1.0`.
+  - `scripts/eval.py:149` prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
 - **Known traps to be aware of before editing:**
-  - `logic/state.py:62`: calls `self._data_state.test.load_state_dict(...)` (missing `.sampler` -> `AttributeError` on resume).
-  - `logic/evaluate.py:105-109`: each batch shifts and scales the previous grid instead of starting from the original grid. This can make the gaps uneven.
-  - `run_train.py:27`: calls non-existent `checkpointing.load_hydra_config_from_run` (actual function: `load_cfg_from_path`).
-  - `train.py:194`: `if state.step == num_train_steps` after `while state.step <= num_train_steps` is always `False` (final checkpoint skipped).
-  - `utils/checkpointing.py:51`: unconditionally overwrites `ckpt_dir` with `checkpoints/checkpoint.pth`.
+  - `scripts/run_eval.py:75`: `--elbo_data` defaults to `wikitext103` regardless of `cfg.data.valid`.
   - `model/transformer.py:66`: `TimestepEmbedder` passes unscaled $t \in [0, 1]$ with `max_period=10000` (Issue #17).

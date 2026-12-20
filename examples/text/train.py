@@ -64,7 +64,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         fused=cfg.optim.fused,
     )
     logger.info(f"Optimizer: {optimizer}")
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     logger.info(f"Scaler: {scaler}")
 
     data_state = data.get_data_state(config=cfg)
@@ -91,6 +91,8 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     logger.info(f"Starting training loop at step {state.step}.")
 
     train_loss_values = []
+
+    last_saved_step = state.step - 1
 
     while state.step <= num_train_steps:
         loss = training.step(
@@ -126,6 +128,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             logger.info("Saving checkpoint...", step=state.step)
 
             state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+            last_saved_step = state.step
 
         # Evaluation loss
         if state.step % cfg.training.eval_freq == 0:
@@ -191,8 +194,9 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
         state.step = state.step + 1
 
-    if (state.step == num_train_steps) and (rank == 0):
-        logger.info("Saving checkpoint...", step=state.step)
+    if (last_saved_step < num_train_steps) and (rank == 0):
+        state.step = num_train_steps
+        logger.info("Saving final checkpoint...", step=state.step)
 
         state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
 

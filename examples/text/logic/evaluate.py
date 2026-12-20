@@ -8,7 +8,7 @@
 
 import math
 from collections import Counter
-from typing import List
+from typing import List, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -19,7 +19,6 @@ from flow_matching.utils import ModelWrapper
 from torch import nn, Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import GPT2LMHeadModel
 
 from logic.flow import SourceDistribution
 
@@ -31,6 +30,8 @@ class WrappedModel(ModelWrapper):
 
 @torch.no_grad()
 def compute_perplexity(samples: Tensor, perplexity_batch_size: int) -> Tensor:
+    from transformers import GPT2LMHeadModel
+
     eval_model = GPT2LMHeadModel.from_pretrained("gpt2-large").to(samples.device).eval()
     batches = samples.shape[0] // perplexity_batch_size
     total_perplexity = 0
@@ -79,7 +80,7 @@ def estimate_likelihood(
     device: torch.device,
     batch_size: int = 32,
     epsilon: float = 1e-3,
-) -> Tensor:
+) -> Tuple[Tensor, Tensor]:
     model = WrappedModel(model)
 
     # Generalized KL function (will use it to compute the elbo)
@@ -88,8 +89,8 @@ def estimate_likelihood(
 
     generalized_kl_fn = MixturePathGeneralizedKL(path=linear_path, reduction="none")
 
-    # Time discretization
-    discretization = (
+    # Base uniform time grid in [0, 1); shift freshly per batch without mutating it.
+    base_discretization = (
         torch.linspace(0, 1, n_discretization + 1, device=device)[:-1]
         .view(-1, 1)
         .repeat(1, batch_size)
@@ -100,15 +101,15 @@ def estimate_likelihood(
 
     for x_1 in tqdm(dataloader, total=len(dataloader)):
         x_1 = x_1["input_ids"].to(device)
+        cur_batch = x_1.shape[0]
 
-        # Lower variance estimator for time discretization
-        discretization = discretization + torch.rand(
-            size=(1, batch_size), device=device
+        # Lower-variance stratified time discretization per batch.
+        offset = torch.rand(size=(1, cur_batch), device=device)
+        batch_discretization = ((base_discretization[:, :cur_batch] + offset) % 1.0) * (
+            1.0 - epsilon
         )
-        discretization = discretization % 1
-        discretization = discretization * (1 - epsilon)
 
-        for k in discretization[:, : x_1.shape[0]]:
+        for k in batch_discretization:
             x_0 = source_distribution.sample_like(x_1)
             x_t = linear_path.sample(t=k, x_0=x_0, x_1=x_1).x_t
 

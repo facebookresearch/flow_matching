@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import math
 import os
 
 import torch
@@ -31,7 +32,7 @@ def run_eval(
     eval_elbo: bool,
     elbo_data: str,
     world_size: int,
-    n_discretization: float = 1024,
+    n_discretization: int = 1024,
 ) -> None:
     torch.manual_seed(seed + rank)
 
@@ -146,7 +147,11 @@ def run_eval(
         dist.all_reduce(num_elements, dist.ReduceOp.SUM)
 
         if rank == 0:
-            print(f"ELBO: {torch.exp(elbo / num_elements).item():.2f}")
+            mean_kl = (elbo / num_elements).item()
+            print(
+                f"Generalized KL (nats/token): {mean_kl:.4f}, "
+                f"exp(KL) (perplexity estimate): {math.exp(mean_kl):.2f}"
+            )
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
