@@ -4,9 +4,15 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import torch
 from torch import Tensor
 
-from flow_matching.path.scheduler.scheduler import Scheduler
+from flow_matching.path.scheduler.scheduler import (
+    ConvexScheduler,
+    CosineScheduler,
+    LinearVPScheduler,
+    Scheduler,
+)
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
 
@@ -46,10 +52,10 @@ class ScheduleTransformedModel(ModelWrapper):
         x_0 = torch.randn([10, 2])  # Example initial condition
 
         x_1 = solver.sample(
-            time_steps=torch.tensor([0.0, 1.0]),
+            time_grid=torch.tensor([0.0, 1.0]),
             x_init=x_0,
-            step_size=1/1000
-            )[1]
+            step_size=1 / 1000,
+        )
 
     Args:
         velocity_model (ModelWrapper): The original velocity model to be transformed.
@@ -122,7 +128,14 @@ class ScheduleTransformedModel(ModelWrapper):
         d_alpha_r = r_scheduler_output.d_alpha_t
         d_sigma_r = r_scheduler_output.d_sigma_t
 
-        t = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
+        if isinstance(self.original_scheduler, ConvexScheduler):
+            t = self.original_scheduler.kappa_inverse(alpha_r / (alpha_r + sigma_r))
+        elif isinstance(self.original_scheduler, CosineScheduler):
+            t = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
+        elif isinstance(self.original_scheduler, LinearVPScheduler):
+            t = alpha_r / torch.hypot(alpha_r, sigma_r)
+        else:
+            t = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
 
         t_scheduler_output = self.original_scheduler(t=t)
 
@@ -131,21 +144,30 @@ class ScheduleTransformedModel(ModelWrapper):
         d_alpha_t = t_scheduler_output.d_alpha_t
         d_sigma_t = t_scheduler_output.d_sigma_t
 
-        s_r = sigma_r / sigma_t
+        # Use the equivalent alpha-ratio form when alpha_r > sigma_r so r -> 1
+        # (where sigma_r = sigma_t = 0) stays finite without 0 / 0 cancellation.
+        use_alpha = alpha_r > sigma_r
+        safe_sigma_r = torch.where(use_alpha, torch.ones_like(sigma_r), sigma_r)
+        safe_sigma_t = torch.where(use_alpha, torch.ones_like(sigma_t), sigma_t)
+        safe_alpha_r = torch.where(use_alpha, alpha_r, torch.ones_like(alpha_r))
+        safe_alpha_t = torch.where(use_alpha, alpha_t, torch.ones_like(alpha_t))
 
-        dt_r = (
-            sigma_t
-            * sigma_t
-            * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-            / (sigma_r * sigma_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t))
+        s_r = torch.where(use_alpha, alpha_r / safe_alpha_t, sigma_r / safe_sigma_t)
+
+        dt_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
+            s_r * s_r * (sigma_t * d_alpha_t - alpha_t * d_sigma_t)
         )
 
-        ds_r = (sigma_t * d_sigma_r - sigma_r * d_sigma_t * dt_r) / (sigma_t * sigma_t)
+        d_log_s_r = torch.where(
+            use_alpha,
+            d_alpha_r / safe_alpha_r - (d_alpha_t / safe_alpha_t) * dt_r,
+            d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
+        )
 
         s_r = unsqueeze_to_match(s_r, x)
-        ds_r = unsqueeze_to_match(ds_r, x)
+        d_log_s_r = unsqueeze_to_match(d_log_s_r, x)
         dt_r = unsqueeze_to_match(dt_r, x)
         u_t = self.model(x=x / s_r, t=t, **extras)
-        u_r = ds_r * x / s_r + dt_r * s_r * u_t
+        u_r = d_log_s_r * x + dt_r * s_r * u_t
 
         return u_r
