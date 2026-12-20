@@ -74,6 +74,34 @@ class TestTextRotaryCache(unittest.TestCase):
                 sin2[:, :, 2], torch.zeros_like(sin2[:, :, 2]), rtol=0.0, atol=0.0
             )
 
+    def test_rotary_cache_invalidates_on_load_state_dict_including_parent_module(
+        self,
+    ) -> None:
+        with _load_rotary_module() as rotary_mod:
+            devices = [torch.device("cpu")]
+            if torch.cuda.is_available():
+                devices.append(torch.device("cuda"))
+            for device in devices:
+                with self.subTest(device=device.type):
+                    parent = torch.nn.Sequential(
+                        rotary_mod.Rotary(dim=16, base=10_000)
+                    ).to(device)
+                    alt_parent = torch.nn.Sequential(
+                        rotary_mod.Rotary(dim=16, base=500)
+                    ).to(device)
+                    x = torch.zeros(2, 128, 3, 4, 16, device=device)
+
+                    # Warm cache with base=10_000.
+                    cos_old, sin_old = parent[0](x)
+                    # Loading parent state_dict with new inv_freq must clear cached cos/sin.
+                    parent.load_state_dict(alt_parent.state_dict())
+                    cos_loaded, sin_loaded = parent[0](x)
+                    cos_ref, sin_ref = alt_parent[0](x)
+
+                    self.assertFalse(torch.equal(cos_loaded, cos_old))
+                    self.assertTrue(torch.equal(cos_loaded, cos_ref))
+                    self.assertTrue(torch.equal(sin_loaded, sin_ref))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_rotary_cache_rebuilds_after_cpu_to_cuda_move_same_seq_len(self) -> None:
         with _load_rotary_module() as rotary_mod:

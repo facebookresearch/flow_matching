@@ -28,6 +28,12 @@ class Rotary(torch.nn.Module):
         self.cos_cached = None
         self.sin_cached = None
 
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        self.seq_len_cached = None
+        self.cos_cached = None
+        self.sin_cached = None
+
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
         inv_freq = self.inv_freq
