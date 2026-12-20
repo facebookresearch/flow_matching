@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
+from flow_matching.utils.manifolds.manifold import _promoted_float_dtype
 
 
 class Sphere(Manifold):
@@ -66,9 +67,7 @@ class Sphere(Manifold):
         return u - (x * u).sum(dim=-1, keepdim=True) * x
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
-        orig_dtype = torch.promote_types(x.dtype, y.dtype)
-        if not orig_dtype.is_floating_point:
-            orig_dtype = torch.get_default_dtype()
+        orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
         x_acc = x.to(dtype=acc_dtype)
         y_acc = y.to(dtype=acc_dtype)

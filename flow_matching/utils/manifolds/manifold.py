@@ -6,8 +6,38 @@
 
 import abc
 
+import torch
 import torch.nn as nn
 from torch import Tensor
+
+
+def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
+    if x.is_complex() or y.is_complex():
+        raise TypeError("Manifold.dist does not support complex tensors.")
+    out_dtype = torch.promote_types(x.dtype, y.dtype)
+    if not out_dtype.is_floating_point:
+        return torch.get_default_dtype()
+    return out_dtype
+
+
+def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
+    """Overflow-, underflow-, and zero-gradient-safe L2 norm along the last axis."""
+    max_abs = v.abs().amax(dim=-1, keepdim=True)
+    is_finite_nz = (max_abs > 0) & torch.isfinite(max_abs)
+    safe_scale = torch.where(is_finite_nz, max_abs.detach(), torch.ones_like(max_abs))
+    scaled = v / safe_scale
+    sq = scaled.square().sum(dim=-1, keepdim=keepdim)
+    scale_out = max_abs.detach() if keepdim else max_abs.detach().squeeze(-1)
+    max_out = max_abs if keepdim else max_abs.squeeze(-1)
+    has_nan = torch.isnan(v).any(dim=-1, keepdim=keepdim)
+    is_inf = torch.isinf(max_out) & ~has_nan
+    has_sq = (sq > 0) & ~is_inf & ~has_nan
+    safe_sq = torch.where(has_sq, sq, torch.ones_like(sq))
+    finite_norm = torch.where(
+        has_sq, scale_out * torch.sqrt(safe_sq), torch.zeros_like(sq)
+    )
+    out = torch.where(is_inf, max_out, finite_norm)
+    return torch.where(has_nan, torch.full_like(out, float("nan")), out)
 
 
 class Manifold(nn.Module, metaclass=abc.ABCMeta):
@@ -76,6 +106,30 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        r"""Compute geodesic distance :math:`d(x, y)` on the manifold.
+
+        The default implementation computes :math:`\|\log_x(y)\|_2` in at least
+        ``float32`` precision with finite gradients at ``x == y``. Subclasses
+        whose logarithmic map is non-unique on a cut locus (such as
+        :class:`Sphere` or :class:`ProductManifold`) override this method.
+
+        Args:
+            x (Tensor): Point on the manifold with shape ``(..., D)``.
+            y (Tensor): Point on the manifold with shape ``(..., D)``.
+            keepdim (bool): Whether to keep the reduced last dimension of size 1.
+                Defaults to False.
+
+        Returns:
+            Tensor: Geodesic distances with promoted floating-point dtype.
+        """
+        out_dtype = _promoted_float_dtype(x, y)
+        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        x_acc = x.to(dtype=acc_dtype)
+        y_acc = y.to(dtype=acc_dtype)
+        tangent = self.logmap(x_acc, y_acc)
+        return _safe_l2_norm(tangent, keepdim=keepdim).to(dtype=out_dtype)
+
 
 class Euclidean(Manifold):
     """The Euclidean manifold."""
@@ -91,3 +145,24 @@ class Euclidean(Manifold):
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u
+
+    def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        out_dtype = _promoted_float_dtype(x, y)
+        if (
+            type(self).logmap is Euclidean.logmap
+            and not x.is_floating_point()
+            and not y.is_floating_point()
+        ):
+            # Use exact int64 differences for same-sign pairs (cannot overflow and
+            # preserves deltas above float32 precision) and float64 differences for
+            # opposite-sign pairs (cannot cancel and avoids int64 wraparound).
+            xi = x.to(dtype=torch.int64)
+            yi = y.to(dtype=torch.int64)
+            same_sign = (xi >= 0) == (yi >= 0)
+            diff = torch.where(
+                same_sign,
+                (yi - xi).to(dtype=torch.float64),
+                yi.to(dtype=torch.float64) - xi.to(dtype=torch.float64),
+            )
+            return _safe_l2_norm(diff, keepdim=keepdim).to(dtype=out_dtype)
+        return super().dist(x, y, keepdim=keepdim)
