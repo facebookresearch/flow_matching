@@ -19,3 +19,4 @@
 | [2d_discrete_flow_matching.ipynb](2d_discrete_flow_matching.ipynb) | 2D discrete flow matching example on the checkerboard dataset using `flow_matching`. |
 | [2d_riemannian_flow_matching_flat_torus.ipynb](2d_riemannian_flow_matching_flat_torus.ipynb) | 2D Riemannian flow matching on a flat torus using `flow_matching`. |
 | [2d_riemannian_flow_matching_sphere.ipynb](2d_riemannian_flow_matching_sphere.ipynb) | 2D Riemannian flow matching on a sphere using `flow_matching`. |
+| [2d_mean_flows.ipynb](2d_mean_flows.ipynb) | 2D MeanFlows example for one-step and few-step checkerboard generation using `flow_matching`. |
