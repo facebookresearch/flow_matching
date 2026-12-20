@@ -602,7 +602,9 @@ class TestTextExampleFixes(unittest.TestCase):
         ast.parse(eval_src, filename="eval.py", feature_version=(3, 10))
 
         if importlib.util.find_spec("omegaconf") is not None:
-            from omegaconf import OmegaConf
+            omegaconf_mod = importlib.import_module("omegaconf")
+            OmegaConf = omegaconf_mod.OmegaConf
+            open_dict = omegaconf_mod.open_dict
 
             hydra_stub = types.ModuleType("hydra")
             hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
@@ -671,8 +673,6 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertTrue(OmegaConf.is_struct(merged_cfg))
                 self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
                 self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
-                from omegaconf import open_dict
-
                 with open_dict(merged_cfg):
                     merged_cfg.training.extra = 99
                 self.assertEqual(merged_cfg.training.extra, 99)
