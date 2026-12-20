@@ -30,19 +30,32 @@ class Rotary(torch.nn.Module):
 
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
-        if seq_len != self.seq_len_cached:
-            self.seq_len_cached = seq_len
-            t = torch.arange(x.shape[seq_dim], device=x.device).type_as(self.inv_freq)
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq.clone())
-            emb = torch.cat((freqs, freqs), dim=-1).to(x.device)
+        inv_freq = self.inv_freq
+        if (
+            self.cos_cached is None
+            or self.sin_cached is None
+            or seq_len != self.seq_len_cached
+            or self.cos_cached.device != x.device
+            or self.cos_cached.dtype != inv_freq.dtype
+        ):
+            with torch.inference_mode(False), torch.no_grad():
+                self.seq_len_cached = seq_len
+                inv_freq_dev = inv_freq.to(device=x.device)
+                t = torch.arange(seq_len, device=x.device, dtype=inv_freq_dev.dtype)
+                freqs = torch.einsum("i,j->ij", t, inv_freq_dev.clone())
+                emb = torch.cat((freqs, freqs), dim=-1)
 
-            # dims are: batch, seq_len, qkv, head, dim
-            self.cos_cached = emb.cos()[None, :, None, None, :].repeat(1, 1, 3, 1, 1)
-            self.sin_cached = emb.sin()[None, :, None, None, :].repeat(1, 1, 3, 1, 1)
+                # dims are: batch, seq_len, qkv, head, dim
+                self.cos_cached = emb.cos()[None, :, None, None, :].repeat(
+                    1, 1, 3, 1, 1
+                )
+                self.sin_cached = emb.sin()[None, :, None, None, :].repeat(
+                    1, 1, 3, 1, 1
+                )
 
-            # This makes the transformation on v an identity.
-            self.cos_cached[:, :, 2, :, :].fill_(1.0)
-            self.sin_cached[:, :, 2, :, :].fill_(0.0)
+                # This makes the transformation on v an identity.
+                self.cos_cached[:, :, 2, :, :].fill_(1.0)
+                self.sin_cached[:, :, 2, :, :].fill_(0.0)
 
         return self.cos_cached, self.sin_cached
 

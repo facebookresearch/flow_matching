@@ -1,0 +1,98 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import importlib.util
+import os
+import sys
+import types
+import unittest
+from contextlib import contextmanager
+from typing import Iterator
+
+import torch
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_TEXT_DIR = os.path.join(_REPO_ROOT, "examples", "text")
+_ROTARY_PATH = os.path.join(_TEXT_DIR, "model", "rotary.py")
+
+
+@contextmanager
+def _load_rotary_module() -> Iterator[types.ModuleType]:
+    had_einops = "einops" in sys.modules
+    prev_einops = sys.modules.get("einops")
+    stubbed = False
+    if not had_einops and importlib.util.find_spec("einops") is None:
+        einops_stub = types.ModuleType("einops")
+        einops_stub.repeat = lambda tensor, *a, **kw: tensor  # type: ignore[attr-defined]
+        sys.modules["einops"] = einops_stub
+        stubbed = True
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_test_examples_text_rotary", _ROTARY_PATH
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        yield mod
+    finally:
+        if stubbed:
+            if prev_einops is None:
+                sys.modules.pop("einops", None)
+            else:
+                sys.modules["einops"] = prev_einops
+
+
+class TestTextRotaryCache(unittest.TestCase):
+    def test_rotary_cache_rebuilds_on_dtype_and_inference_mode_transitions(
+        self,
+    ) -> None:
+        with _load_rotary_module() as rotary_mod:
+            rotary = rotary_mod.Rotary(dim=16)
+            self.assertEqual(list(rotary.state_dict().keys()), ["inv_freq"])
+
+            x_f32 = torch.zeros(2, 16, 3, 4, 16, dtype=torch.float32)
+            with torch.inference_mode():
+                cos1, sin1 = rotary(x_f32)
+            self.assertEqual(cos1.dtype, torch.float32)
+            self.assertFalse(cos1.is_inference())
+            self.assertFalse(sin1.is_inference())
+            self.assertEqual(list(rotary.state_dict().keys()), ["inv_freq"])
+
+            # Moving to float64 with identical seq_len must invalidate cache.
+            rotary.to(dtype=torch.float64)
+            cos2, sin2 = rotary(x_f32.double())
+            self.assertEqual(cos2.dtype, torch.float64)
+            self.assertEqual(sin2.dtype, torch.float64)
+            # Value channel (qkv index 2) must remain identity (cos=1, sin=0).
+            torch.testing.assert_close(
+                cos2[:, :, 2], torch.ones_like(cos2[:, :, 2]), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                sin2[:, :, 2], torch.zeros_like(sin2[:, :, 2]), rtol=0.0, atol=0.0
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_rotary_cache_rebuilds_after_cpu_to_cuda_move_same_seq_len(self) -> None:
+        with _load_rotary_module() as rotary_mod:
+            rotary = rotary_mod.Rotary(dim=16)
+            x_cpu = torch.zeros(3, 128, 3, 4, 16, device="cpu")
+            cos_cpu, sin_cpu = rotary(x_cpu)
+            self.assertEqual(cos_cpu.device.type, "cpu")
+            self.assertEqual(sin_cpu.device.type, "cpu")
+
+            rotary = rotary.to("cuda")
+            x_cuda = x_cpu.to("cuda")
+            cos_cuda, sin_cuda = rotary(x_cuda)
+            self.assertEqual(cos_cuda.device.type, "cuda")
+            self.assertEqual(sin_cuda.device.type, "cuda")
+            torch.testing.assert_close(cos_cuda.cpu(), cos_cpu, rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(sin_cuda.cpu(), sin_cpu, rtol=1e-5, atol=1e-6)
+            # Cache must remain rank-local (never registered as a DDP buffer).
+            self.assertEqual(list(rotary.state_dict().keys()), ["inv_freq"])
+
+
+if __name__ == "__main__":
+    unittest.main()
