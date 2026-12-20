@@ -57,6 +57,12 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
             categorical(torch.tensor(1.0))
         with self.assertRaises(ValueError):
             categorical(torch.empty(2, 0))
+        for bad_dtype in (torch.int32, torch.int64, torch.bool, torch.complex64):
+            with self.subTest(bad_dtype=bad_dtype):
+                with self.assertRaises(RuntimeError):
+                    categorical(torch.empty(0, 3, dtype=bad_dtype))
+                with self.assertRaises(RuntimeError):
+                    categorical(torch.ones(2, 3, dtype=bad_dtype))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_1d_and_empty_on_cuda(self) -> None:
@@ -74,6 +80,29 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
         self.assertEqual(out_empty.device.type, "cuda")
         self.assertEqual(out_empty.shape, (0,))
         self.assertEqual(out_empty.dtype, torch.long)
+
+    def test_dynamic_compile_masked_empty_and_nonempty_rows_in_one_graph(self) -> None:
+        try:
+            torch._dynamo.reset()
+            with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+                compiled = torch.compile(
+                    lambda p, m: categorical(p[m]),
+                    dynamic=True,
+                    fullgraph=True,
+                    backend="aot_eager",
+                )
+                probs = torch.tensor([[0.0, 1.0]], dtype=torch.float32).expand(10, 2)
+                idx = torch.arange(10)
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(205)
+                    for count in (6, 0, 1, 9):
+                        out = compiled(probs, idx < count)
+                        self.assertEqual(out.shape, (count,))
+                        self.assertEqual(out.dtype, torch.long)
+                        if count > 0:
+                            self.assertTrue((out == 1).all())
+        finally:
+            torch._dynamo.reset()
 
 
 if __name__ == "__main__":

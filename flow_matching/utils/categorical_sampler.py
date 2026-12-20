@@ -12,11 +12,12 @@ def categorical(probs: Tensor) -> Tensor:
     r"""Categorical sampler according to weights in the last dimension of ``probs`` using :func:`torch.multinomial`.
 
     Args:
-        probs (Tensor): Probabilities of shape ``(..., num_categories)`` with at
-            least one dimension.
+        probs (Tensor): Floating-point probabilities of shape
+            ``(..., num_categories)`` with at least one dimension.
 
     Raises:
         ValueError: If ``probs`` is 0-D or its last dimension has size 0.
+        RuntimeError: If ``probs`` does not have a floating-point dtype.
 
     Returns:
         Tensor: Sampled category indices of shape ``probs.shape[:-1]``.
@@ -29,8 +30,10 @@ def categorical(probs: Tensor) -> Tensor:
         raise ValueError(
             f"probs last dimension must be positive, got shape {tuple(probs.shape)}."
         )
-    if probs.numel() == 0:
-        return torch.empty(probs.shape[:-1], dtype=torch.long, device=probs.device)
+    if not probs.is_floating_point():
+        raise RuntimeError(
+            f"probs must have a floating-point dtype, got {probs.dtype}."
+        )
 
     return torch.multinomial(
         probs.reshape(-1, probs.shape[-1]), 1, replacement=True
