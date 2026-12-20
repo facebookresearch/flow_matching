@@ -445,6 +445,8 @@
     <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
     <span class="n">grad_outputs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="n">create_graph</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+    <span class="n">retain_graph</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="n">allow_unused</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    Compute the gradient of the inner product of output and grad_outputs w.r.t :math:`x`.</span>
@@ -456,15 +458,42 @@
 <span class="sd">            then will use a tensor of ones</span>
 <span class="sd">        create_graph (bool): If True, graph of the derivative will be constructed, allowing</span>
 <span class="sd">            to compute higher order derivative products. Defaults to False.</span>
+<span class="sd">        retain_graph (Optional[bool]): If False, the graph used to compute the grad will be</span>
+<span class="sd">            freed. Defaults to the value of ``create_graph``.</span>
+<span class="sd">        allow_unused (bool): If True, returns zeros with the shape of ``x`` when ``x`` was</span>
+<span class="sd">            not used to compute ``output`` instead of raising ``RuntimeError``. Defaults to False.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        TypeError: If ``allow_unused`` is not a ``bool``.</span>
+<span class="sd">        RuntimeError: If ``grad_outputs`` shape does not match ``output`` or if ``x`` is</span>
+<span class="sd">            unused when ``allow_unused=False``.</span>
+
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: [N, d_1, d_2, ... ]. the gradient w.r.t x.</span>
 <span class="sd">    """</span>
-
+    <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">allow_unused</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"allow_unused must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">allow_unused</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
     <span class="k">if</span> <span class="n">grad_outputs</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">grad_outputs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">output</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+    <span class="k">elif</span> <span class="n">grad_outputs</span><span class="o">.</span><span class="n">shape</span> <span class="o">!=</span> <span class="n">output</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"Mismatch in shape: grad_outputs has shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">grad_outputs</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> "</span>
+            <span class="sa">f</span><span class="s2">"but output has shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">allow_unused</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">output</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
     <span class="n">grad</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span>
-        <span class="n">output</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">grad_outputs</span><span class="o">=</span><span class="n">grad_outputs</span><span class="p">,</span> <span class="n">create_graph</span><span class="o">=</span><span class="n">create_graph</span>
+        <span class="n">output</span><span class="p">,</span>
+        <span class="n">x</span><span class="p">,</span>
+        <span class="n">grad_outputs</span><span class="o">=</span><span class="n">grad_outputs</span><span class="p">,</span>
+        <span class="n">create_graph</span><span class="o">=</span><span class="n">create_graph</span><span class="p">,</span>
+        <span class="n">retain_graph</span><span class="o">=</span><span class="n">retain_graph</span><span class="p">,</span>
+        <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused</span><span class="p">,</span>
     <span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">grad</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">grad</span></div>
 
 </pre></div>
