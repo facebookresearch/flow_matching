@@ -11,7 +11,7 @@ from flow_matching.utils.manifolds import Manifold
 
 
 class Sphere(Manifold):
-    """Represents a hyperpshere in :math:`R^D`. Isometric to the product of 1-D spheres."""
+    r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`."""
 
     EPS = {torch.float32: 1e-4, torch.float64: 1e-7}
 

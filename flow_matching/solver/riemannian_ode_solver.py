@@ -149,7 +149,27 @@ class RiemannianODESolver(Solver):
             return xt
 
 
-def interp(manifold, xt, xt_next, t, t_next, t_ret):
+def interp(
+    manifold: Manifold,
+    xt: Tensor,
+    xt_next: Tensor,
+    t: Tensor,
+    t_next: Tensor,
+    t_ret: Tensor,
+) -> Tensor:
+    """Interpolate geodesically along ``manifold`` between ``xt`` at ``t`` and ``xt_next`` at ``t_next``.
+
+    Args:
+        manifold (Manifold): Manifold defining the geodesic interpolation.
+        xt (Tensor): State tensor at time ``t``.
+        xt_next (Tensor): State tensor at time ``t_next``.
+        t (Tensor): Start time of the step.
+        t_next (Tensor): End time of the step.
+        t_ret (Tensor): Target time in ``[t, t_next]`` at which to evaluate the geodesic.
+
+    Returns:
+        Tensor: Interpolated state on ``manifold`` with the same shape as ``xt``.
+    """
     return geodesic(manifold, xt, xt_next)(
         (t_ret - t) / (t_next - t).reshape(1)
     ).reshape_as(xt)

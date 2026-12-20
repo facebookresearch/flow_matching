@@ -8,6 +8,7 @@ Guide for building and updating the Sphinx documentation site (`https://facebook
 - `docs/deps.yml` — Sphinx dependencies (`pandoc`, `sphinx`, `sphinxcontrib-katex`, `nbsphinx`, `sphinxcontrib.bibtex`, `pydata-sphinx-theme`).
 - `docs/source/conf.py` — Sphinx config (`pydata_sphinx_theme`, `autodoc`, `autosummary`, `napoleon`, `katex`, `nbsphinx`, `bibtex`, and `custom_directives`).
 - `docs/source/_templates/` — `classtemplate.rst` (`.. autoclass::`) and `functiontemplate.rst` (`.. autofunction::`).
+- `docs/source/user_guide.rst` — Conceptual guide and minimal examples for continuous, discrete, and Riemannian Flow Matching plus solver/loss contracts.
 - `docs/source/modules.rst` — Top-level API reference toctree listing:
   - `flow_matching.loss.rst`
   - `flow_matching.path.rst`

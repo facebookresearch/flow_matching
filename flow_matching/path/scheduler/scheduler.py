@@ -16,13 +16,13 @@ from torch import Tensor
 
 @dataclass
 class SchedulerOutput:
-    r"""Represents a sample of a conditional-flow generated probability path.
+    r"""Schedule coefficients and time derivatives evaluated at time :math:`t`.
 
     Attributes:
-        alpha_t (Tensor): :math:`\alpha_t`, shape (...).
-        sigma_t (Tensor): :math:`\sigma_t`, shape (...).
-        d_alpha_t (Tensor): :math:`\frac{\partial}{\partial t}\alpha_t`, shape (...).
-        d_sigma_t (Tensor): :math:`\frac{\partial}{\partial t}\sigma_t`, shape (...).
+        alpha_t (Tensor): Signal coefficient :math:`\alpha_t`, shape (...).
+        sigma_t (Tensor): Noise coefficient :math:`\sigma_t`, shape (...).
+        d_alpha_t (Tensor): Time derivative :math:`\frac{\partial}{\partial t}\alpha_t`, shape (...).
+        d_sigma_t (Tensor): Time derivative :math:`\frac{\partial}{\partial t}\sigma_t`, shape (...).
 
     """
 
@@ -61,6 +61,13 @@ class Scheduler(ABC):
 
 
 class ConvexScheduler(Scheduler):
+    r"""Base class for convex schedulers where :math:`\alpha_t = \kappa_t` and :math:`\sigma_t = 1 - \kappa_t`.
+
+    Convex schedulers satisfy :math:`\kappa_0 = 0` and :math:`\kappa_1 = 1` and are
+    required by :class:`~flow_matching.path.MixtureDiscreteProbPath` and
+    :class:`~flow_matching.path.GeodesicProbPath`.
+    """
+
     @abstractmethod
     def __call__(self, t: Tensor) -> SchedulerOutput:
         r"""Scheduler for convex paths.

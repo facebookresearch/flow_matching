@@ -15,6 +15,7 @@ Table of contents
 .. toctree::
    :maxdepth: 1
 
+   user_guide
    modules
    installation
    notebooks
