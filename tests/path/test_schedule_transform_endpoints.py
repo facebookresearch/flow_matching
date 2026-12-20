@@ -344,11 +344,19 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         cases = (
             (
-                "condot_identity",
+                "condot_identity_0125",
                 CondOTScheduler(),
                 (1, 4, 64, 64),
                 0.125,
                 1.125,
+                16384.0,
+            ),
+            (
+                "condot_identity_05",
+                CondOTScheduler(),
+                (1, 4, 64, 64),
+                0.5,
+                1.5,
                 16384.0,
             ),
             (
@@ -386,7 +394,7 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                         grad_r,
                         torch.tensor([exp_grad], device=dev, dtype=torch.float16),
                         rtol=0.0,
-                        atol=64.0,
+                        atol=0.0,
                     )
 
     def test_higher_precision_model_output_is_not_narrowed(self) -> None:
@@ -407,14 +415,14 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
-                x = torch.ones((1, 1), device=dev, dtype=torch.float32)
-                t = torch.tensor([0.5], device=dev, dtype=torch.float32)
+                x = torch.ones((2, 1), device=dev, dtype=torch.float32)
+                t = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float32)
                 out = st(x=x, t=t)
                 self.assertEqual(out.dtype, torch.float64)
                 self.assertTrue(torch.isfinite(out).all())
                 torch.testing.assert_close(
                     out,
-                    torch.tensor([[1e50]], device=dev, dtype=torch.float64),
+                    torch.tensor([[1e50], [1e50]], device=dev, dtype=torch.float64),
                     rtol=1e-12,
                     atol=0.0,
                 )
@@ -453,7 +461,7 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                     new_scheduler=CosineScheduler(),
                 )
                 x_h = torch.ones((2, 1), device=dev, dtype=torch.float16)
-                r_h = torch.tensor([0.25, 0.75], device=dev, dtype=torch.float16)
+                r_h = torch.tensor([0.25, 1.0], device=dev, dtype=torch.float16)
                 out_h = st_half(x=x_h, t=r_h)
                 self.assertEqual(out_h.dtype, torch.float16)
                 self.assertTrue(torch.isfinite(out_h).all())
@@ -497,13 +505,14 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
         )
         # Integer (x, t) must promote to float32 without truncating values.
         out_int = st(
-            x=torch.tensor([[1, 2]], dtype=torch.int64),
-            t=torch.tensor([0], dtype=torch.int64),
+            x=torch.tensor([[1, 2], [1, 2]], dtype=torch.int64),
+            t=torch.tensor([0, 1], dtype=torch.int64),
         )
         self.assertEqual(out_int.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(out_int).all())
         torch.testing.assert_close(
-            out_int,
-            torch.tensor([[1.5 * math.pi, 3.0 * math.pi]], dtype=torch.float32),
+            out_int[0],
+            torch.tensor([1.5 * math.pi, 3.0 * math.pi], dtype=torch.float32),
             rtol=0.0,
             atol=1e-5,
         )
@@ -551,10 +560,13 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                 with self.subTest(device=dev, scheduler=type(sched).__name__):
                     st = ScheduleTransformedModel(TimeIndepModel(), sched, sched)
                     x = torch.tensor(
-                        [[0.3]], device=dev, dtype=torch.float64, requires_grad=True
+                        [[0.3], [0.3]],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
                     )
                     r = torch.tensor(
-                        [0.35], device=dev, dtype=torch.float64, requires_grad=True
+                        [0.35, 1.0], device=dev, dtype=torch.float64, requires_grad=True
                     )
                     u = st(x=x, t=r)
                     (gr,) = torch.autograd.grad(u.sum(), (r,))
