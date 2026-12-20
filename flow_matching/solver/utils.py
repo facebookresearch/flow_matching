@@ -28,10 +28,14 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
 
     Pure integer pairs (excluding ``uint64``) compare exact 64-bit signed
     distances without overflow. Pure floating-point pairs compare distances in
-    ``float64``. Mixed floating-point and integer pairs compare distances in
-    ``float64`` (subject to standard ``float64`` subtraction rounding) and
-    require ``int64`` entries within ``[-2**53, 2**53]`` in eager mode so
-    conversion to ``float64`` is exact.
+    ``float64``. Mixed floating-point and integer pairs require all integer
+    values to lie within ``[-2**53, 2**53]`` across all execution modes
+    (eager, ``torch.vmap``, and ``torch.compile``) so conversion to ``float64``
+    is exact; distances are then compared in ``float64`` (subject to standard
+    ``float64`` subtraction rounding). Eager mode enforces this bound for
+    ``int64`` inputs at runtime, while ``torch.vmap`` and ``torch.compile``
+    cannot perform data-dependent raises and assume callers satisfy the
+    ``[-2**53, 2**53]`` precondition beforehand.
 
     Args:
         time_grid (Tensor): 1-D tensor of requested evaluation times.
@@ -40,8 +44,10 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     Raises:
         ValueError: If ``time_grid`` or ``t_discretization`` is not 1-D, if
             ``t_discretization`` is empty, if either input has dtype
-            ``uint64``, or if a mixed float/``int64`` call contains integer
-            values outside ``[-2**53, 2**53]``.
+            ``uint64``, or (in eager mode) if a mixed float/``int64`` call
+            contains integer values outside ``[-2**53, 2**53]`` (under
+            ``torch.vmap`` or ``torch.compile``, out-of-range ``int64`` values
+            violate the precondition without raising).
 
     Returns:
         Tensor: 1-D tensor of nearest times from ``t_discretization``, matching ``time_grid.shape``.
