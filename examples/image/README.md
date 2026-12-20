@@ -33,10 +33,16 @@ pip install -r requirements.txt
 python train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/ --test_run
 ```
 
-5. Launch training on a SLURM cluster
+5. Launch multi-GPU training with `torchrun` (single or multi-node, no SLURM required):
 
 ```
-python submitit_train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/ 
+torchrun --standalone --nproc_per_node=8 train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/
+```
+
+   Or launch on a SLURM cluster with `submitit`:
+
+```
+python submitit_train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/
 ```
 
 6. Evaluate the model using the `--eval_only` flag. The evaluation script will generate snapshots under the `/snapshots` folder. Specify the `--compute_fid` flag to also compute the FID with respect to the training set. Make sure to specify your most recent checkpoint to resume from. The results are printed to `log.txt`.

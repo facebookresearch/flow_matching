@@ -90,6 +90,13 @@ def main(args: argparse.Namespace) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     distributed_mode.init_distributed_mode(args)
+    try:
+        _run(args)
+    finally:
+        distributed_mode.cleanup_distributed_mode()
+
+
+def _run(args: argparse.Namespace) -> None:
 
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info("%s", str(args).replace(", ", ",\n"))

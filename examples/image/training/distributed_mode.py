@@ -29,6 +29,11 @@ def is_main_process() -> bool:
     return get_rank() == 0
 
 
+def cleanup_distributed_mode() -> None:
+    if is_dist_avail_and_initialized():
+        dist.destroy_process_group()
+
+
 def init_distributed_mode(args) -> None:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
