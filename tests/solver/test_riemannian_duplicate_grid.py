@@ -132,6 +132,26 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                             self.assertAlmostEqual(g[idx_right].item(), fd_r, places=4)
                             self.assertAlmostEqual(g[idx_left].item(), fd_l, places=4)
 
+                            # return_intermediates=True[-1] must match final-only grad identically.
+                            t_inter = torch.tensor(
+                                grid_vals,
+                                device=dev,
+                                dtype=torch.float64,
+                                requires_grad=True,
+                            )
+                            y_inter = solver.sample(
+                                x_init=x0,
+                                step_size=None,
+                                method=method,
+                                time_grid=t_inter,
+                                return_intermediates=True,
+                                enable_grad=True,
+                            )
+                            (g_inter,) = torch.autograd.grad(
+                                y_inter[-1].sum(), (t_inter,)
+                            )
+                            torch.testing.assert_close(g_inter, g, rtol=0.0, atol=1e-12)
+
     def test_singleton_time_grid_respects_projx_and_detaches_when_enable_grad_false(
         self,
     ) -> None:
@@ -237,6 +257,22 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
         with self.assertRaises(ValueError):
             solver.sample(x0, None, time_grid=torch.tensor([[0.0, 0.25], [0.5, 1.0]]))
 
+        # torch.vmap over time_grid works in both return_intermediates modes.
+        grids_vmap = torch.tensor(
+            [[0.0, 0.5, 1.0], [0.25, 0.5, 1.0]], dtype=torch.float32
+        )
+        x0_vmap = torch.zeros((1, 2), dtype=torch.float32)
+        out_v = torch.vmap(
+            lambda g: solver.sample(x0_vmap, None, method="midpoint", time_grid=g)
+        )(grids_vmap)
+        out_vi = torch.vmap(
+            lambda g: solver.sample(
+                x0_vmap, None, method="midpoint", time_grid=g, return_intermediates=True
+            )
+        )(grids_vmap)
+        self.assertEqual(out_vi.shape, (2, 3, 1, 2))
+        torch.testing.assert_close(out_vi[:, -1], out_v, rtol=0.0, atol=1e-6)
+
         # Full-graph compile without .keys() set check (PyTorch 2.1 compatibility).
         try:
             torch._dynamo.reset()
@@ -272,6 +308,74 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                 )
             graph.replay()
             torch.testing.assert_close(out_g, ref, rtol=0.0, atol=0.0)
+
+    def test_explicit_grid_intermediates_preserve_manifold_and_dtype_semantics(
+        self,
+    ) -> None:
+        class ZeroField(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.zeros_like(x)
+
+        class ConstThree(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.full_like(x, 3.0)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(case="sphere_initial_proj", device=dev):
+                s_sp = RiemannianODESolver(Sphere(), ZeroField())
+                out = s_sp.sample(
+                    torch.tensor([[3.0, 4.0, 0.0]], device=dev),
+                    step_size=None,
+                    projx=True,
+                    time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                    return_intermediates=True,
+                )
+                torch.testing.assert_close(
+                    out[0],
+                    torch.tensor([[0.6, 0.8, 0.0]], device=dev),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
+            with self.subTest(case="flat_torus_wrap_projx_false", device=dev):
+                s_ft = RiemannianODESolver(FlatTorus(), ConstThree())
+                out = s_ft.sample(
+                    torch.tensor([[5.0, 5.5]], device=dev),
+                    step_size=None,
+                    projx=False,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                    return_intermediates=True,
+                )
+                expected_end = torch.remainder(
+                    torch.tensor([[8.0, 8.5]], device=dev), 2.0 * torch.pi
+                )
+                torch.testing.assert_close(out[-1], expected_end, rtol=0.0, atol=1e-5)
+
+            with self.subTest(case="mixed_and_int_dtype_promotion", device=dev):
+                s_euc = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
+                for x_dt, g_dt, exp_dt in (
+                    (torch.float32, torch.float64, torch.float64),
+                    (torch.float16, torch.float32, torch.float32),
+                    (torch.int64, torch.int64, torch.get_default_dtype()),
+                ):
+                    out = s_euc.sample(
+                        torch.tensor([[1, 2]], device=dev, dtype=x_dt),
+                        step_size=None,
+                        time_grid=torch.tensor([0, 1], device=dev, dtype=g_dt),
+                        return_intermediates=True,
+                    )
+                    self.assertEqual(out.dtype, exp_dt)
 
 
 if __name__ == "__main__":

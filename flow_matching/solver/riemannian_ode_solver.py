@@ -151,15 +151,28 @@ class RiemannianODESolver(Solver):
                     proju=proju,
                 )
                 if return_intermediates:
-                    while (
-                        i_ret < len(time_grid)
-                        and t0 <= time_grid[i_ret]
-                        and time_grid[i_ret] <= t1
-                    ):
-                        xts.append(
-                            interp(self.manifold, xt, xt_next, t0, t1, time_grid[i_ret])
-                        )
+                    if step_size is None:
+                        # Emit one snapshot per explicit grid entry via interp so
+                        # manifold projection/wrapping and true-division dtype
+                        # promotion match main while duplicate-time gradients
+                        # agree identically with return_intermediates=False.
+                        if i_ret == 0:
+                            xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
+                            i_ret = 1
+                        xts.append(interp(self.manifold, xt, xt_next, t0, t1, t1))
                         i_ret += 1
+                    else:
+                        while (
+                            i_ret < len(time_grid)
+                            and t0 <= time_grid[i_ret]
+                            and time_grid[i_ret] <= t1
+                        ):
+                            xts.append(
+                                interp(
+                                    self.manifold, xt, xt_next, t0, t1, time_grid[i_ret]
+                                )
+                            )
+                            i_ret += 1
                 xt = xt_next
 
         if return_intermediates:
@@ -192,7 +205,8 @@ def interp(
     dt = (t_next - t).reshape(1)
     zero = dt == 0
     safe_dt = torch.where(zero, torch.ones_like(dt), dt)
-    frac = torch.where(zero, torch.ones_like(dt), (t_ret - t).reshape(1) / safe_dt)
+    ratio = (t_ret - t).reshape(1) / safe_dt
+    frac = torch.where(zero, torch.ones_like(ratio), ratio)
     return geodesic(manifold, xt, xt_next)(frac).reshape_as(xt)
 
 
