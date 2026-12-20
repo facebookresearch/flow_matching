@@ -15,6 +15,21 @@ from einops import repeat
 from torch import Tensor
 
 
+def _rotary_state_dict_hook(
+    module: "Rotary", destination, prefix: str, local_metadata
+) -> None:
+    key = f"{prefix}inv_freq"
+    if (
+        key in destination
+        and module._inv_freq_fp32_valid
+        and module.inv_freq.dtype not in (torch.float32, torch.float64)
+    ):
+        # Serialize the authoritative unquantized float32 frequencies under the
+        # existing `inv_freq` key so reloading a bf16/fp16 checkpoint has zero drift.
+        with torch.inference_mode(False), torch.no_grad():
+            destination[key] = module._inv_freq_fp32.detach().clone()
+
+
 class Rotary(torch.nn.Module):
     """
     From: https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
@@ -31,6 +46,7 @@ class Rotary(torch.nn.Module):
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
+        self._register_state_dict_hook(_rotary_state_dict_hook)
 
     def _clear_cache(self) -> None:
         self.seq_len_cached = None
@@ -65,6 +81,7 @@ class Rotary(torch.nn.Module):
         error_msgs,
     ) -> None:
         raw_inv_freq = state_dict.get(prefix + "inv_freq")
+        prev_dtype = self.inv_freq.dtype
         prev_errors = len(error_msgs)
         super()._load_from_state_dict(
             state_dict,
@@ -87,6 +104,13 @@ class Rotary(torch.nn.Module):
                     .clone()
                 )
                 self._inv_freq_fp32_valid = not self._inv_freq_fp32.is_meta
+                # If assign=True loaded our serialized fp32 frequencies into a
+                # bf16/fp16 module, preserve the module's low-precision output dtype.
+                if (
+                    prev_dtype not in (torch.float32, torch.float64)
+                    and self.inv_freq.dtype != prev_dtype
+                ):
+                    self.inv_freq = self.inv_freq.to(dtype=prev_dtype)
         self._clear_cache()
 
     def _build_cos_sin(

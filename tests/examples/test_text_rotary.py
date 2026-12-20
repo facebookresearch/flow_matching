@@ -136,59 +136,111 @@ class TestTextRotaryCache(unittest.TestCase):
                         dtype=str(low_dtype),
                         device=device.type,
                     ):
+                        # Independent closed-form float64 oracle (not a second Rotary).
+                        def _oracle_cos_sin(dim_v: int, base_v: int, seq_len_v: int):
+                            inv_f64 = float(base_v) ** (
+                                -torch.arange(
+                                    0, dim_v, 2, dtype=torch.float64, device=device
+                                )
+                                / float(dim_v)
+                            )
+                            pos64 = torch.arange(
+                                seq_len_v, dtype=torch.float64, device=device
+                            )
+                            ph = torch.einsum("i,j->ij", pos64, inv_f64)
+                            return torch.cos(ph), torch.sin(ph)
+
+                        ref_cos_qk, ref_sin_qk = _oracle_cos_sin(32, 10_000, 1024)
                         rotary = rotary_mod.Rotary(dim=32).to(device)
                         x_f32 = torch.zeros(1, 1024, 3, 2, 32, device=device)
-                        # Compare against an independent float64 unquantized reference.
-                        ref_rotary = rotary_mod.Rotary(dim=32).to(
-                            device=device, dtype=torch.float64
-                        )
-                        ref_cos, ref_sin = ref_rotary(x_f32.double())
-
                         _ = rotary(x_f32)
                         rotary = rotary.to(low_dtype)
-                        cos_low, sin_low = rotary(x_f32.to(low_dtype))
+                        x_low = x_f32.to(low_dtype)
+                        cos_low, sin_low = rotary(x_low)
                         self.assertEqual(cos_low.dtype, low_dtype)
                         self.assertEqual(sin_low.dtype, low_dtype)
                         cos_rows = cos_low[0, :, 0, 0, :16]
+                        sin_rows = sin_low[0, :, 0, 0, :16]
                         self.assertEqual(torch.unique(cos_rows, dim=0).shape[0], 1024)
                         self.assertLess(
-                            (cos_low.double() - ref_cos).abs().max().item(), max_tol
+                            (cos_rows.double() - ref_cos_qk).abs().max().item(), max_tol
                         )
                         self.assertLess(
-                            (sin_low.double() - ref_sin).abs().max().item(), max_tol
+                            (sin_rows.double() - ref_sin_qk).abs().max().item(), max_tol
                         )
                         self.assertNotEqual(
                             cos_rows[256, 0].item(), cos_rows[257, 0].item()
                         )
+
+                        # Low-precision checkpoint round-trip (direct & parent module,
+                        # self & fresh instance, assign=False & assign=True) must have
+                        # ZERO reload drift!
+                        for assign_flag in (False, True):
+                            sd_direct = {
+                                k: v.clone() for k, v in rotary.state_dict().items()
+                            }
+                            rotary.load_state_dict(sd_direct, assign=assign_flag)
+                            c_self, s_self = rotary(x_low)
+                            self.assertEqual(c_self.dtype, low_dtype)
+                            self.assertTrue(torch.equal(c_self, cos_low))
+                            self.assertTrue(torch.equal(s_self, sin_low))
+
+                            fresh_parent = torch.nn.Sequential(
+                                rotary_mod.Rotary(dim=32).to(
+                                    device=device, dtype=low_dtype
+                                )
+                            )
+                            src_parent = torch.nn.Sequential(rotary)
+                            sd_parent = {
+                                k: v.clone() for k, v in src_parent.state_dict().items()
+                            }
+                            fresh_parent.load_state_dict(sd_parent, assign=assign_flag)
+                            c_fp, s_fp = fresh_parent[0](x_low)
+                            self.assertEqual(c_fp.dtype, low_dtype)
+                            self.assertTrue(torch.equal(c_fp, cos_low))
+                            self.assertTrue(torch.equal(s_fp, sin_low))
+
                         # Partial strict=False load omitting inv_freq must preserve
                         # unquantized _inv_freq_fp32 accuracy.
                         rotary.load_state_dict({}, strict=False)
-                        cos_partial, _ = rotary(x_f32.to(low_dtype))
-                        self.assertLess(
-                            (cos_partial.double() - ref_cos).abs().max().item(), max_tol
-                        )
+                        cos_partial, _ = rotary(x_low)
+                        self.assertTrue(torch.equal(cos_partial, cos_low))
+
                         # Loading an FP32 base=500 state_dict AFTER casting to low_dtype
-                        # (and BEFORE casting) must preserve unquantized base=500 accuracy.
-                        ref_500 = rotary_mod.Rotary(dim=32, base=500).to(
-                            device=device, dtype=torch.float64
-                        )
-                        ref_500_cos, _ = ref_500(x_f32.double())
+                        # (and BEFORE casting) must match the closed-form base=500 oracle.
+                        ref_500_cos, _ = _oracle_cos_sin(32, 500, 1024)
                         ckpt_500 = rotary_mod.Rotary(dim=32, base=500).state_dict()
                         r_after = rotary_mod.Rotary(dim=32).to(
                             device=device, dtype=low_dtype
                         )
                         r_after.load_state_dict(ckpt_500)
-                        cos_after_500, _ = r_after(x_f32.to(low_dtype))
+                        cos_after_500, _ = r_after(x_low)
                         self.assertLess(
-                            (cos_after_500.double() - ref_500_cos).abs().max().item(),
+                            (cos_after_500[0, :, 0, 0, :16].double() - ref_500_cos)
+                            .abs()
+                            .max()
+                            .item(),
                             max_tol,
                         )
+                        # Reloading r_after from its own state_dict must stay bitwise equal.
+                        r_after_reload = rotary_mod.Rotary(dim=32).to(
+                            device=device, dtype=low_dtype
+                        )
+                        r_after_reload.load_state_dict(
+                            {k: v.clone() for k, v in r_after.state_dict().items()}
+                        )
+                        c_500_re, _ = r_after_reload(x_low)
+                        self.assertTrue(torch.equal(c_500_re, cos_after_500))
+
                         r_before = rotary_mod.Rotary(dim=32).to(device=device)
                         r_before.load_state_dict(ckpt_500)
                         r_before = r_before.to(low_dtype)
-                        cos_before_500, _ = r_before(x_f32.to(low_dtype))
+                        cos_before_500, _ = r_before(x_low)
                         self.assertLess(
-                            (cos_before_500.double() - ref_500_cos).abs().max().item(),
+                            (cos_before_500[0, :, 0, 0, :16].double() - ref_500_cos)
+                            .abs()
+                            .max()
+                            .item(),
                             max_tol,
                         )
                         # Compiled fullgraph=True path must also pass for bf16/fp16.
@@ -196,7 +248,7 @@ class TestTextRotaryCache(unittest.TestCase):
                             r_after, backend="aot_eager", fullgraph=True
                         )
                         try:
-                            cos_cl, _ = compiled_low(x_f32[:, :32].to(low_dtype))
+                            cos_cl, _ = compiled_low(x_low[:, :32])
                             self.assertEqual(cos_cl.dtype, low_dtype)
                         finally:
                             torch._dynamo.reset()
