@@ -28,13 +28,9 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                     (torch.float64, 1e-12),
                 ):
                     with self.subTest(device=dev, beta_max=beta_max, dtype=dtype):
-                        one = torch.tensor(1.0, device=dev, dtype=dtype)
-                        prev_one = torch.nextafter(
-                            one, torch.tensor(0.0, device=dev, dtype=dtype)
-                        ).item()
-                        next_one = torch.nextafter(
-                            one, torch.tensor(2.0, device=dev, dtype=dtype)
-                        ).item()
+                        eps = torch.finfo(dtype).eps
+                        prev_one = 1.0 - eps / 2.0
+                        next_one = 1.0 + eps
                         t = torch.tensor(
                             [
                                 0.0,
@@ -134,6 +130,61 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
             torch.testing.assert_close(ds_c, out_e.d_sigma_t, rtol=0.0, atol=0.0)
         finally:
             torch._dynamo.reset()
+
+    def test_scaled_fp16_backward_and_default_beta_min_graph_preserved(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # Default beta_min > 0 graph must preserve exact finite fp16 grad for combined loss.
+                t0 = torch.tensor(
+                    0.0, device=dev, dtype=torch.float16, requires_grad=True
+                )
+                o0 = VPScheduler()(t0)
+                (g0,) = torch.autograd.grad(6000.0 * (o0.alpha_t + o0.d_alpha_t), (t0,))
+                self.assertTrue(torch.isfinite(g0).all())
+                torch.testing.assert_close(
+                    g0,
+                    torch.tensor(3934.0, device=dev, dtype=torch.float16),
+                    rtol=0.0,
+                    atol=8.0,
+                )
+
+                # Zero-beta_min scaled backward and large beta_max in fp16 at t=1 must stay exact 0.
+                t1 = torch.tensor(
+                    1.0, device=dev, dtype=torch.float16, requires_grad=True
+                )
+                (g1,) = torch.autograd.grad(
+                    2048.0 * VPScheduler(0.0, 20.0)(t1).d_sigma_t, (t1,)
+                )
+                self.assertTrue(torch.isfinite(g1).all())
+                self.assertEqual(g1.item(), 0.0)
+
+                t2 = torch.tensor(
+                    1.0, device=dev, dtype=torch.float16, requires_grad=True
+                )
+                (g2,) = torch.autograd.grad(
+                    VPScheduler(0.0, 4096.0)(t2).d_sigma_t, (t2,)
+                )
+                self.assertTrue(torch.isfinite(g2).all())
+                self.assertEqual(g2.item(), 0.0)
+
+    def test_bf16_interior_d_sigma_second_derivative_accuracy(self) -> None:
+        sched = VPScheduler(beta_min=0.0, beta_max=1.0)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                t = torch.tensor(
+                    [0.7890625], device=dev, dtype=torch.bfloat16, requires_grad=True
+                )
+                out = sched(t)
+                (g,) = torch.autograd.grad(out.d_sigma_t.sum(), (t,))
+                self.assertTrue(torch.isfinite(g).all())
+                torch.testing.assert_close(
+                    g,
+                    torch.tensor([-0.11015028], device=dev, dtype=torch.bfloat16),
+                    rtol=0.0,
+                    atol=2e-3,
+                )
 
 
 if __name__ == "__main__":

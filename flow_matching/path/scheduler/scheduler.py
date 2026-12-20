@@ -157,18 +157,25 @@ class VPScheduler(Scheduler):
     def __call__(self, t: Tensor) -> SchedulerOutput:
         b = self.beta_min
         B = self.beta_max
-        T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
-        dT = -(1 - t) * (B - b) - b
-        variance = -torch.expm1(-T)
-
-        alpha_t = torch.exp(-0.5 * T)
         if b == 0 and B > 0:
+            # Promote low-precision intermediates to >= float32 so scaled backward
+            # passes and large beta_max do not overflow at t = 1.
+            orig_dtype = t.dtype
+            acc_dtype = (
+                torch.promote_types(orig_dtype, torch.float32)
+                if orig_dtype.is_floating_point
+                else torch.float32
+            )
+            t_acc = t.to(dtype=acc_dtype)
+            T = 0.5 * (1 - t_acc) ** 2 * B
+            dT = -(1 - t_acc) * B
+            variance = -torch.expm1(-T)
             # When beta_min == 0, T = 0.5 * B * (1 - t)^2, so the (1 - t) factor
             # cancels analytically and d_sigma_t -> -sqrt(B / 2) as t -> 1-.
             # For T < 1e-2, evaluate T / (1 - exp(-T)) via its 4th-order Taylor
-            # polynomial (error < 3.3e-17) so first and second derivatives avoid
-            # catastrophic cancellation and float16 underflow; mask T == inf so
-            # exp(-inf) * sqrt(ratio) stays 0 instead of 0 * inf = NaN.
+            # polynomial (error < 3.4e-17) so first and second derivatives avoid
+            # catastrophic cancellation; mask T == inf so exp(-inf) * sqrt(ratio)
+            # stays 0 instead of 0 * inf = NaN.
             is_small = T < 1e-2
             is_inf = torch.isinf(T)
             safe_mask = is_small | is_inf
@@ -183,8 +190,8 @@ class VPScheduler(Scheduler):
                 poly,
                 torch.where(is_inf, torch.ones_like(T), safe_T / safe_variance),
             )
-            abs_1mt = torch.where(t > 1, t - 1, 1 - t)
-            sign = torch.where(t > 1, torch.ones_like(T), -torch.ones_like(T))
+            abs_1mt = torch.where(t_acc > 1, t_acc - 1, 1 - t_acc)
+            sign = torch.where(t_acc > 1, torch.ones_like(T), -torch.ones_like(T))
             sqrt_half_B = (0.5 * B) ** 0.5
             sigma_t = torch.where(
                 is_small,
@@ -192,15 +199,31 @@ class VPScheduler(Scheduler):
                 torch.sqrt(safe_variance),
             )
             d_sigma_t = sign * sqrt_half_B * torch.exp(-T) * torch.sqrt(ratio)
-        else:
-            sigma_t = torch.sqrt(variance)
-            d_sigma_t = 0.5 * dT * torch.exp(-T) / sigma_t
+            alpha_t = torch.exp(-0.5 * T)
+            d_alpha_t = -0.5 * dT * alpha_t
+            if orig_dtype.is_floating_point:
+                return SchedulerOutput(
+                    alpha_t=alpha_t.to(dtype=orig_dtype),
+                    sigma_t=sigma_t.to(dtype=orig_dtype),
+                    d_alpha_t=d_alpha_t.to(dtype=orig_dtype),
+                    d_sigma_t=d_sigma_t.to(dtype=orig_dtype),
+                )
+            return SchedulerOutput(
+                alpha_t=alpha_t,
+                sigma_t=sigma_t,
+                d_alpha_t=d_alpha_t,
+                d_sigma_t=d_sigma_t,
+            )
+
+        T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
+        dT = -(1 - t) * (B - b) - b
+        variance = -torch.expm1(-T)
 
         return SchedulerOutput(
-            alpha_t=alpha_t,
-            sigma_t=sigma_t,
-            d_alpha_t=-0.5 * dT * alpha_t,
-            d_sigma_t=d_sigma_t,
+            alpha_t=torch.exp(-0.5 * T),
+            sigma_t=torch.sqrt(variance),
+            d_alpha_t=-0.5 * dT * torch.exp(-0.5 * T),
+            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(variance),
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
