@@ -198,7 +198,10 @@ class LinearVPScheduler(Scheduler):
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
-        return torch.sqrt(snr**2 / (1 + snr**2))
+        is_inf = torch.isinf(snr)
+        safe_snr = torch.where(is_inf, torch.zeros_like(snr), snr)
+        finite = safe_snr / torch.hypot(safe_snr, torch.ones_like(safe_snr))
+        return torch.where(is_inf, torch.ones_like(snr), finite)
 
 
 class CosineScheduler(Scheduler):
@@ -208,8 +211,8 @@ class CosineScheduler(Scheduler):
         pi = torch.pi
         return SchedulerOutput(
             alpha_t=torch.sin(pi / 2 * t),
-            sigma_t=torch.cos(pi / 2 * t),
-            d_alpha_t=pi / 2 * torch.cos(pi / 2 * t),
+            sigma_t=torch.sin(pi / 2 * (1 - t)),
+            d_alpha_t=pi / 2 * torch.sin(pi / 2 * (1 - t)),
             d_sigma_t=-pi / 2 * torch.sin(pi / 2 * t),
         )
 

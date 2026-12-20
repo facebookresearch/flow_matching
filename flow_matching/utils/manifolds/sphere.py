@@ -13,7 +13,12 @@ from flow_matching.utils.manifolds import Manifold
 class Sphere(Manifold):
     r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`."""
 
-    EPS = {torch.float32: 1e-4, torch.float64: 1e-7}
+    EPS = {
+        torch.float16: 1e-2,
+        torch.bfloat16: 1e-2,
+        torch.float32: 1e-4,
+        torch.float64: 1e-7,
+    }
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         norm_u = u.norm(dim=-1, keepdim=True)
@@ -24,15 +29,35 @@ class Sphere(Manifold):
         return torch.where(cond, exp, retr)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
-        u = self.proju(x, y - x)
-        dist = self.dist(x, y, keepdim=True)
-        cond = dist.gt(self.EPS[x.dtype])
-        result = torch.where(
-            cond,
-            u * dist / u.norm(dim=-1, keepdim=True).clamp_min(self.EPS[x.dtype]),
-            u,
+        orig_dtype = torch.promote_types(x.dtype, y.dtype)
+        if not orig_dtype.is_floating_point:
+            orig_dtype = torch.get_default_dtype()
+        acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        x_acc = x.to(dtype=acc_dtype)
+        y_acc = y.to(dtype=acc_dtype)
+
+        # Use y + x near the opposite pole to avoid cancellation in y - x while
+        # preserving proju(x, y - x) == proju(x, y + x) mathematically.
+        inner = (x_acc * y_acc).sum(dim=-1, keepdim=True)
+        raw = torch.where(inner >= 0, y_acc - x_acc, y_acc + x_acc)
+        u = self.proju(x_acc, raw)
+        u_norm_sq = (u * u).sum(dim=-1, keepdim=True)
+        dist = self.dist(x_acc, y_acc, keepdim=True)
+
+        eps = self.EPS[orig_dtype]
+        is_coincident = dist <= eps
+        has_dir = u_norm_sq > 0
+        scale_mask = (~is_coincident) & has_dir
+        safe_u_norm = torch.sqrt(
+            torch.where(scale_mask, u_norm_sq, torch.ones_like(u_norm_sq))
         )
-        return result
+        scaled = u * dist / safe_u_norm
+        # Coincident points use u (~ y - x tangent, exact Jacobian proju(x, I));
+        # exact antipodes (has_dir == False) have non-unique log and return 0.
+        result = torch.where(
+            scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
+        )
+        return result.to(dtype=orig_dtype)
 
     def projx(self, x: Tensor) -> Tensor:
         return x / x.norm(dim=-1, keepdim=True)
@@ -40,6 +65,26 @@ class Sphere(Manifold):
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u - (x * u).sum(dim=-1, keepdim=True) * x
 
-    def dist(self, x: Tensor, y: Tensor, *, keepdim=False) -> Tensor:
-        inner = (x * y).sum(-1, keepdim=keepdim)
-        return torch.acos(inner)
+    def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        orig_dtype = torch.promote_types(x.dtype, y.dtype)
+        if not orig_dtype.is_floating_point:
+            orig_dtype = torch.get_default_dtype()
+        acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        x_acc = x.to(dtype=acc_dtype)
+        y_acc = y.to(dtype=acc_dtype)
+
+        diff_sq = (x_acc - y_acc).square().sum(dim=-1, keepdim=keepdim)
+        sum_sq = (x_acc + y_acc).square().sum(dim=-1, keepdim=keepdim)
+        has_diff = diff_sq > 0
+        has_sum = sum_sq > 0
+        norm_diff = torch.where(
+            has_diff,
+            torch.sqrt(torch.where(has_diff, diff_sq, torch.ones_like(diff_sq))),
+            torch.zeros_like(diff_sq),
+        )
+        norm_sum = torch.where(
+            has_sum,
+            torch.sqrt(torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))),
+            torch.zeros_like(sum_sq),
+        )
+        return (2.0 * torch.atan2(norm_diff, norm_sum)).to(dtype=orig_dtype)
