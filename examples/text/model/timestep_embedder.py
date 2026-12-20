@@ -34,6 +34,10 @@ def _validate_positive_number(value: float, name: str) -> float:
 def _validate_embedding_params(
     dim: int, max_period: float, time_factor: float
 ) -> tuple[float, float]:
+    if type(dim) is not int:
+        raise TypeError(f"dim must be a positive int, got {type(dim).__name__}.")
+    if dim < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}.")
     max_period_f = _validate_positive_number(max_period, "max_period")
     time_factor_f = _validate_positive_number(time_factor, "time_factor")
 
@@ -68,7 +72,15 @@ def _timestep_embedding_unchecked(
     args = (time[:, None].float() * time_factor) * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
     if dim % 2:
-        embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+        embedding = torch.cat(
+            [
+                embedding,
+                torch.zeros(
+                    (time.shape[0], 1), device=embedding.device, dtype=embedding.dtype
+                ),
+            ],
+            dim=-1,
+        )
     return embedding
 
 

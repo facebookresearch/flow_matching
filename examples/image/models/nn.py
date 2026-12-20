@@ -111,6 +111,10 @@ _LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
 
 
 def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
+    if type(dim) is not int:
+        raise TypeError(f"dim must be a positive int, got {type(dim).__name__}.")
+    if dim < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}.")
     if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
         raise TypeError(
             f"max_period must be a positive number, got {type(max_period).__name__}."
@@ -153,7 +157,17 @@ def timestep_embedding_unchecked(timesteps, dim, max_period=10000.0, time_factor
     args = (timesteps[:, None].float() * time_factor) * freqs[None]
     embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
     if dim % 2:
-        embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
+        embedding = th.cat(
+            [
+                embedding,
+                th.zeros(
+                    (timesteps.shape[0], 1),
+                    device=embedding.device,
+                    dtype=embedding.dtype,
+                ),
+            ],
+            dim=-1,
+        )
     return embedding
 
 

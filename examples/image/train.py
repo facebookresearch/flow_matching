@@ -135,6 +135,7 @@ def _run(args: argparse.Namespace) -> None:
         architecture=args.dataset,
         is_discrete=args.discrete_flow_matching,
         use_ema=args.use_ema,
+        time_factor=args.time_factor,
     ).to(device)
     model_without_ddp = model
     if args.distributed:

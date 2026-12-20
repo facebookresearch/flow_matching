@@ -95,6 +95,7 @@ def instantiate_model(
     use_ema: bool = False,
     *,
     architechture: Optional[str] = None,
+    time_factor: float = 1.0,
 ) -> Union[UNetModel, DiscreteUNetModel, EMA]:
     if architecture is not None and architechture is not None:
         raise ValueError(
@@ -107,12 +108,20 @@ def instantiate_model(
         )
 
     if is_discrete:
+        if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
+            raise TypeError(
+                f"time_factor must be a positive number, got {type(time_factor).__name__}."
+            )
+        if float(time_factor) != 1.0:
+            raise ValueError(
+                "DiscreteUNetModel sets ignore_time=True and does not support custom time_factor."
+            )
         config_key = f"{name}_discrete" if f"{name}_discrete" in MODEL_CONFIGS else name
         model: Union[UNetModel, DiscreteUNetModel] = DiscreteUNetModel(
             vocab_size=257,
             **MODEL_CONFIGS[config_key],
         )
     else:
-        model = UNetModel(**MODEL_CONFIGS[name])
+        model = UNetModel(**MODEL_CONFIGS[name], time_factor=time_factor)
 
     return EMA(model=model) if use_ema else model

@@ -497,6 +497,49 @@ class TestTimestepScaling(unittest.TestCase):
                         t, dim=32, max_period=bad_period, time_factor=bad_tf
                     )
 
+        # dim == 1 must return shape (N, 1) of zeros (not (N, 0)); dim <= 0 / non-int must fail loud.
+        t_two = torch.tensor([0.2, 0.8])
+        for helper in (
+            mod.TimestepEmbedder.timestep_embedding,
+            nn_mod.timestep_embedding,
+        ):
+            emb_1 = helper(t_two, dim=1)
+            self.assertEqual(emb_1.shape, (2, 1))
+            torch.testing.assert_close(emb_1, torch.zeros(2, 1), rtol=0.0, atol=0.0)
+            for bad_dim in (0, -2):
+                with self.assertRaises(ValueError):
+                    helper(t_two, dim=bad_dim)
+            for bad_dim_type in (True, 1.5):
+                with self.assertRaises(TypeError):
+                    helper(t_two, dim=bad_dim_type)  # type: ignore[arg-type]
+
+        # Image CLI parser and model factory expose and forward time_factor cleanly.
+        with _import_image_unet() as _, torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(172)
+            parser_mod = _load_module(
+                "examples/image/train_arg_parser.py", "_test_image_parser"
+            )
+            default_args = parser_mod.get_args_parser().parse_args([])
+            self.assertEqual(default_args.time_factor, 1.0)
+            scaled_args = parser_mod.get_args_parser().parse_args(
+                ["--time_factor", "1000.0"]
+            )
+            self.assertEqual(scaled_args.time_factor, 1000.0)
+
+            cfg_mod = importlib.import_module("models.model_configs")
+            m_default = cfg_mod.instantiate_model(
+                architecture="cifar10", is_discrete=False
+            )
+            m_scaled = cfg_mod.instantiate_model(
+                architecture="cifar10", is_discrete=False, time_factor=1000.0
+            )
+            self.assertEqual(m_default.time_factor, 1.0)
+            self.assertEqual(m_scaled.time_factor, 1000.0)
+            with self.assertRaises(ValueError):
+                cfg_mod.instantiate_model(
+                    architecture="cifar10", is_discrete=True, time_factor=1000.0
+                )
+
         # Safe max_period < 1 combinations remain supported with finite embeddings.
         t_pair = torch.tensor([0.0, 1.0])
         emb_sub_text = mod.TimestepEmbedder.timestep_embedding(
