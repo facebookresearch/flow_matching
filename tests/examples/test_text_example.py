@@ -64,6 +64,11 @@ def _scoped_text_env(stub_modules: Optional[dict] = None) -> Iterator[None]:
     sys.path.insert(0, _TEXT_DIR)
     if stub_modules:
         for name, mod in stub_modules.items():
+            if (
+                isinstance(mod, types.ModuleType)
+                and getattr(mod, "__spec__", None) is None
+            ):
+                mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)
             sys.modules[name] = mod
     try:
         yield

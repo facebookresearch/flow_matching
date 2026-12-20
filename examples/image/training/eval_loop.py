@@ -256,4 +256,6 @@ def eval_model(
         if args.test_run:
             break
 
+    if fid_metric is None:
+        return {}
     return {"fid": float(fid_metric.compute().detach().cpu())}

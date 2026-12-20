@@ -1066,52 +1066,148 @@ class TestImageExampleComponents(unittest.TestCase):
                     dist_mod.cleanup_distributed_mode()
                 mock_destroy.assert_not_called()
 
-            # Explicit --device cuda:0 with stale LOCAL_RANK=3 on a caller-owned group
-            # must respect explicit device index 0 rather than failing with invalid ordinal.
-            if torch.cuda.is_available():
-                cuda_args = argparse.Namespace(
-                    device="cuda:0", world_size=1, dist_url="env://", distributed=False
-                )
-                with patch.dict(
-                    os.environ, {"LOCAL_RANK": "3"}, clear=False
-                ), patch.object(
-                    dist_mod.dist, "is_initialized", return_value=True
-                ), patch.object(
-                    dist_mod.dist, "get_rank", return_value=0
-                ), patch.object(
-                    dist_mod.dist, "get_world_size", return_value=2
-                ):
-                    os.environ.pop("RANK", None)
-                    os.environ.pop("WORLD_SIZE", None)
-                    os.environ.pop("SLURM_PROCID", None)
-                    created_cuda = dist_mod.init_distributed_mode(cuda_args)
-                    self.assertFalse(created_cuda)
-                    self.assertTrue(cuda_args.distributed)
-                    self.assertEqual(cuda_args.gpu, 0)
+            # Explicit --device cuda:0 with LOCAL_RANK=3 on a caller-owned group must
+            # respect explicit device index 0 (runs on both CPU-only and CUDA CI hosts).
+            cuda_args = argparse.Namespace(
+                device="cuda:0", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(os.environ, {"LOCAL_RANK": "3"}, clear=False), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(dist_mod.dist, "get_rank", return_value=0), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                torch.cuda, "is_available", return_value=True
+            ), patch.object(
+                torch.cuda, "current_device", return_value=0
+            ), patch.object(
+                torch.cuda, "device_count", return_value=4
+            ), patch.object(
+                torch.cuda, "set_device"
+            ) as mock_set_dev0:
+                os.environ.pop("RANK", None)
+                os.environ.pop("WORLD_SIZE", None)
+                os.environ.pop("SLURM_PROCID", None)
+                created_cuda = dist_mod.init_distributed_mode(cuda_args)
+                self.assertFalse(created_cuda)
+                self.assertTrue(cuda_args.distributed)
+                self.assertEqual(cuda_args.gpu, 0)
+                mock_set_dev0.assert_called_once_with(0)
 
-                # Without explicit device index on a 2-GPU host, valid LOCAL_RANK=1
-                # must be respected so ranks do not all collide on cuda:0.
-                cuda_args2 = argparse.Namespace(
-                    device="cuda", world_size=1, dist_url="env://", distributed=False
-                )
-                with patch.dict(
-                    os.environ, {"RANK": "1", "LOCAL_RANK": "1"}, clear=False
-                ), patch.object(
-                    dist_mod.dist, "is_initialized", return_value=True
-                ), patch.object(
-                    dist_mod.dist, "get_rank", return_value=1
-                ), patch.object(
-                    dist_mod.dist, "get_world_size", return_value=2
-                ), patch.object(
-                    torch.cuda, "device_count", return_value=2
-                ), patch.object(
-                    torch.cuda, "set_device"
-                ) as mock_set_dev:
-                    created_cuda2 = dist_mod.init_distributed_mode(cuda_args2)
-                    self.assertFalse(created_cuda2)
-                    self.assertTrue(cuda_args2.distributed)
-                    self.assertEqual(cuda_args2.gpu, 1)
-                    mock_set_dev.assert_called_once_with(1)
+            # Without explicit device index on a 2-GPU host, valid LOCAL_RANK=1
+            # must be respected so ranks do not all collide on cuda:0.
+            cuda_args2 = argparse.Namespace(
+                device="cuda", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(
+                os.environ, {"RANK": "1", "LOCAL_RANK": "1"}, clear=False
+            ), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(
+                dist_mod.dist, "get_rank", return_value=1
+            ), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                torch.cuda, "is_available", return_value=True
+            ), patch.object(
+                torch.cuda, "current_device", return_value=0
+            ), patch.object(
+                torch.cuda, "device_count", return_value=2
+            ), patch.object(
+                torch.cuda, "set_device"
+            ) as mock_set_dev1:
+                created_cuda2 = dist_mod.init_distributed_mode(cuda_args2)
+                self.assertFalse(created_cuda2)
+                self.assertTrue(cuda_args2.distributed)
+                self.assertEqual(cuda_args2.gpu, 1)
+                mock_set_dev1.assert_called_once_with(1)
+
+            # eval_model must unwrap DistributedDataParallel before CFGScaledModel
+            # so uneven per-rank sample counts do not hang DDP (stub optional image
+            # extras cleanly so this runs on minimal CPU CI without PIL/torchvision/torchmetrics).
+            import types
+
+            def _mk_stub(mod_name: str) -> types.ModuleType:
+                m = types.ModuleType(mod_name)
+                m.__spec__ = importlib.util.spec_from_loader(mod_name, None)
+                return m
+
+            pil_stub = _mk_stub("PIL")
+            pil_img_stub = _mk_stub("PIL.Image")
+            pil_stub.Image = pil_img_stub  # type: ignore[attr-defined]
+            tv_stub = _mk_stub("torchvision")
+            tv_utils = _mk_stub("torchvision.utils")
+            tv_utils.save_image = lambda *a, **kw: None  # type: ignore[attr-defined]
+            tv_stub.utils = tv_utils  # type: ignore[attr-defined]
+            tl_stub = _mk_stub("training.train_loop")
+            tl_stub.MASK_TOKEN = 256  # type: ignore[attr-defined]
+            tl_stub.VOCAB_SIZE = 257  # type: ignore[attr-defined]
+
+            _missing = object()
+            stubs = {
+                "PIL": pil_stub,
+                "PIL.Image": pil_img_stub,
+                "torchvision": tv_stub,
+                "torchvision.utils": tv_utils,
+                "training.train_loop": tl_stub,
+            }
+            saved_mods = {k: sys.modules.get(k, _missing) for k in stubs}
+            saved_eval = sys.modules.get("training.eval_loop", _missing)
+            sys.modules.update(stubs)
+            sys.modules.pop("training.eval_loop", None)
+            try:
+                eval_mod = importlib.import_module("training.eval_loop")
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(421)
+                    inner = torch.nn.Linear(2, 2)
+
+                class _FakeDDP(torch.nn.parallel.DistributedDataParallel):
+                    def __init__(self, mod: torch.nn.Module) -> None:
+                        torch.nn.Module.__init__(self)
+                        self.module = mod
+
+                wrapped = _FakeDDP(inner)
+                seen_models: List[Any] = []
+
+                class _ProbeCFG(torch.nn.Module):
+                    def __init__(self, model: torch.nn.Module) -> None:
+                        super().__init__()
+                        seen_models.append(model)
+
+                with patch.object(eval_mod, "CFGScaledModel", _ProbeCFG):
+                    res = eval_mod.eval_model(
+                        model=wrapped,
+                        data_loader=[],
+                        device=torch.device("cpu"),
+                        epoch=0,
+                        fid_samples=0,
+                        args=argparse.Namespace(
+                            compute_fid=False,
+                            save_fid_samples=False,
+                            output_dir="",
+                            discrete_flow_matching=False,
+                            sampling_dtype="float32",
+                            ode_method="euler",
+                            ode_options={"step_size": 1.0},
+                            edm_schedule=False,
+                            cfg_scale=0.0,
+                            sym=0.0,
+                            sym_func=False,
+                            test_run=True,
+                        ),
+                    )
+                self.assertEqual(res, {})
+                self.assertEqual(len(seen_models), 1)
+                self.assertIs(seen_models[0], inner)
+            finally:
+                if saved_eval is _missing:
+                    sys.modules.pop("training.eval_loop", None)
+                else:
+                    sys.modules["training.eval_loop"] = saved_eval  # type: ignore[assignment]
+                for k, prev_v in saved_mods.items():
+                    if prev_v is _missing:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = prev_v  # type: ignore[assignment]
 
     @unittest.skipUnless(
         _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"
