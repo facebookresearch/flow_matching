@@ -6,7 +6,7 @@
 
 from contextlib import nullcontext
 from math import ceil
-from typing import Callable, Optional, Union
+from typing import Callable, List, Optional, Union
 
 import torch
 from torch import Tensor
@@ -134,52 +134,64 @@ class MixtureDiscreteEulerSolver(Solver):
             verbose (bool): Whether to print progress bars. Defaults to False.
             **model_extras: Additional input for the model.
 
+        Notes:
+            For a positive, continuous ``div_free`` at the source, the refresh
+            rate is singular. With an i.i.d. source and independent coupling,
+            sample the per-coordinate entrance marginal
+            ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate
+            draws need not reproduce the joint law for a correlated target.
+            Repeated checkpoints do not cause additional model evaluations.
+
         Returns:
             Tensor: The sampled sequence of discrete values.
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
+            ValueError: Explicit integration times are not nondecreasing.
         """
         if not div_free == 0.0:
             assert (
                 self.source_distribution_p is not None
             ), "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
 
-        # Initialize the current state `x_t` with the initial state `X_0`.
-        time_grid = time_grid.to(device=x_init.device)
-
+        # Plan integration times and snapshots once, outside the sampling loop.
+        t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
+        time_grid = time_grid.to(device="cpu", dtype=t_dtype)
+        source_p = (
+            self.source_distribution_p.to(device=x_init.device)
+            if self.source_distribution_p is not None
+            else None
+        )
+        t_final = time_grid[-1].item()
         if step_size is None:
-            # If step_size is None then set the t discretization to time_grid.
+            if (time_grid[1:] < time_grid[:-1]).any():
+                raise ValueError("Explicit integration times must be nondecreasing.")
             t_discretization = time_grid
-            n_steps = len(time_grid) - 1
         else:
-            # If step_size is float then t discretization is uniform with step size set by step_size.
             t_init = time_grid[0].item()
-            t_final = time_grid[-1].item()
             assert (
                 t_final - t_init
             ) > step_size, f"Time interval [time_grid[0], time_grid[-1]] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
-
             n_steps = ceil((t_final - t_init) / step_size)
             t_discretization = torch.tensor(
                 [t_init + step_size * i for i in range(n_steps)] + [t_final],
-                device=x_init.device,
+                device="cpu",
+                dtype=t_dtype,
             )
 
-            if return_intermediates:
-                # get order of intermediate steps:
-                order = torch.argsort(time_grid)
-                # Compute intermediate steps to return via nearest points in t_discretization to time_grid.
-                time_grid = get_nearest_times(
-                    time_grid=time_grid, t_discretization=t_discretization
-                )
-
+        # Rounding can also produce a repeated final time on a fixed-step grid.
+        t_discretization = torch.unique_consecutive(t_discretization)
+        n_steps = len(t_discretization) - 1
         x_t = x_init.clone()
         steps_counter = 0
-        res = []
-
+        requested_steps: List[int] = []
         if return_intermediates:
-            res = [x_init.clone()]
+            if step_size is not None:
+                time_grid = get_nearest_times(time_grid, t_discretization)
+            requested_steps = torch.searchsorted(t_discretization, time_grid).tolist()
+        checkpoints = set(requested_steps)
+        snapshots = {0: x_init}
+        t_discretization = t_discretization.to(device=x_init.device)
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -193,58 +205,75 @@ class MixtureDiscreteEulerSolver(Solver):
         with ctx:
             for i in range(n_steps):
                 t = t_discretization[i : i + 1]
-                h = t_discretization[i + 1 : i + 2] - t_discretization[i : i + 1]
+                t_next = t_discretization[i + 1 : i + 2]
+                h = t_next - t
 
                 # Sample x_1 ~ p_1|t( \cdot |x_t)
                 p_1t = self.model(x=x_t, t=t.repeat(x_t.shape[0]), **model_extras)
-                x_1 = categorical(p_1t.to(dtype=dtype_categorical))
+                if x_t.numel() > 0:
+                    x_1 = categorical(p_1t.to(dtype=dtype_categorical))
+                else:
+                    x_1 = x_t.clone()
 
                 # Checks if final step
                 if i == n_steps - 1:
                     x_t = x_1
                 else:
-                    # Compute u_t(x|x_t,x_1)
                     scheduler_output = self.path.scheduler(t=t)
 
                     k_t = scheduler_output.alpha_t
                     d_k_t = scheduler_output.d_alpha_t
-
-                    delta_1 = F.one_hot(x_1, num_classes=self.vocabulary_size).to(
-                        k_t.dtype
-                    )
-                    u = d_k_t / (1 - k_t) * delta_1
-
-                    # Add divergence-free part
                     div_free_t = div_free(t) if callable(div_free) else div_free
 
-                    if div_free_t > 0:
-                        p_0 = self.source_distribution_p[(None,) * x_t.dim()]
-                        u = u + div_free_t * d_k_t / (k_t * (1 - k_t)) * (
-                            (1 - k_t) * p_0 + k_t * delta_1
+                    # At k_t == 0 the integrated refresh rate diverges. Draw the
+                    # entrance marginal before evaluating the regular rates.
+                    if div_free_t > 0 and bool(torch.all(k_t == 0)):
+                        k_next = self.path.scheduler(t_next).alpha_t
+                        if x_t.numel() > 0 and bool(torch.any(k_next > 0)):
+                            assert source_p is not None
+                            source_probs = source_p.to(dtype=dtype_categorical)
+                            source_token = torch.multinomial(
+                                source_probs, x_t.numel(), replacement=True
+                            ).reshape_as(x_t)
+                            gate = (
+                                torch.rand(size=x_t.shape, device=x_t.device) < k_next
+                            )
+                            x_t = torch.where(gate, x_1, source_token)
+                    else:
+                        delta_1 = F.one_hot(x_1, num_classes=self.vocabulary_size).to(
+                            k_t.dtype
+                        )
+                        u = d_k_t / (1 - k_t) * delta_1
+
+                        if div_free_t > 0:
+                            assert source_p is not None
+                            p_0 = source_p[(None,) * x_t.dim()]
+                            u = u + div_free_t * d_k_t / (k_t * (1 - k_t)) * (
+                                (1 - k_t) * p_0 + k_t * delta_1
+                            )
+
+                        # Set u_t(x_t|x_t,x_1) = 0
+                        delta_t = F.one_hot(x_t, num_classes=self.vocabulary_size)
+                        u = torch.where(
+                            delta_t.to(dtype=torch.bool), torch.zeros_like(u), u
                         )
 
-                    # Set u_t(x_t|x_t,x_1) = 0
-                    delta_t = F.one_hot(x_t, num_classes=self.vocabulary_size)
-                    u = torch.where(
-                        delta_t.to(dtype=torch.bool), torch.zeros_like(u), u
-                    )
+                        # Sample x_t ~ u_t( \cdot |x_t,x_1)
+                        intensity = u.sum(dim=-1)  # Assuming u_t(xt|xt,x1) := 0
+                        mask_jump = torch.rand(
+                            size=x_t.shape, device=x_t.device
+                        ) < 1 - torch.exp(-h * intensity)
 
-                    # Sample x_t ~ u_t( \cdot |x_t,x_1)
-                    intensity = u.sum(dim=-1)  # Assuming u_t(xt|xt,x1) := 0
-                    mask_jump = torch.rand(
-                        size=x_t.shape, device=x_t.device
-                    ) < 1 - torch.exp(-h * intensity)
-
-                    if mask_jump.sum() > 0:
-                        x_t[mask_jump] = categorical(
-                            u[mask_jump].to(dtype=dtype_categorical)
-                        )
+                        if mask_jump.sum() > 0:
+                            x_t[mask_jump] = categorical(
+                                u[mask_jump].to(dtype=dtype_categorical)
+                            )
 
                 steps_counter += 1
-                t = t + h
+                t = t_next
 
-                if return_intermediates and (t in time_grid):
-                    res.append(x_t.clone())
+                if steps_counter in checkpoints:
+                    snapshots[steps_counter] = x_t.clone()
 
                 if verbose:
                     ctx.n = t.item()
@@ -252,9 +281,6 @@ class MixtureDiscreteEulerSolver(Solver):
                     ctx.set_description(f"NFE: {steps_counter}")
 
         if return_intermediates:
-            if step_size is None:
-                return torch.stack(res, dim=0)
-            else:
-                return torch.stack(res, dim=0)[order]
+            return torch.stack([snapshots[step] for step in requested_steps], dim=0)
         else:
             return x_t
