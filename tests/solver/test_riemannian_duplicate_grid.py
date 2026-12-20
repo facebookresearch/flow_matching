@@ -212,6 +212,15 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
         torch.testing.assert_close(
             out32[1], torch.full_like(x0, 0.3), rtol=0.0, atol=1e-6
         )
+        m32_f = _CountingConstVelocity()
+        RiemannianODESolver(Euclidean(), m32_f).sample(
+            x_init=x0,
+            step_size=0.1,
+            method="euler",
+            time_grid=torch.tensor([0.7, 1.0], dtype=torch.float32),
+            return_intermediates=False,
+        )
+        self.assertEqual(m32_f.calls, 3)
 
         # float64: (0.9 - 0.3) / 0.1 = 6.000000000000001 creates a negative dt step on main.
         m64 = _CountingConstVelocity()
@@ -404,16 +413,19 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
         class CondOTTargetField(ModelWrapper):
             def __init__(self) -> None:
                 super().__init__(torch.nn.Identity())
+                self.calls = 0
 
             def forward(
                 self, x: torch.Tensor, t: torch.Tensor, **extras
             ) -> torch.Tensor:
+                self.calls += 1
                 return (1.0 - x) / (1.0 - t)
 
-        solver = RiemannianODESolver(Euclidean(), CondOTTargetField())
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
+                field = CondOTTargetField()
+                solver = RiemannianODESolver(Euclidean(), field)
                 x0 = torch.zeros((1, 1), device=dev, requires_grad=True)
                 y = solver.sample(
                     x0,
@@ -423,6 +435,7 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     return_intermediates=True,
                     enable_grad=True,
                 )
+                self.assertEqual(field.calls, 1)
                 torch.testing.assert_close(
                     y.flatten(),
                     torch.tensor([0.0, 1.0, 1.0], device=dev),
