@@ -222,7 +222,7 @@ class TestTimestepScaling(unittest.TestCase):
             legacy_sd = {
                 k: v.clone()
                 for k, v in legacy_model.state_dict().items()
-                if not k.endswith("_time_factor_buffer")
+                if not k.endswith("_time_factor")
             }
             explicit_legacy = transformer_mod.Transformer(
                 vocab_size=32,
@@ -275,14 +275,52 @@ class TestTimestepScaling(unittest.TestCase):
                     torch.equal(resumed_new.time_embedding(t), emb_fresh_new)
                 )
 
-            # Partial strict=False load without time_embedding keys leaves time_factor intact.
+            # Partial strict=False load (including bias-only MLP load) leaves time_factor intact.
             partial_model = transformer_mod.Transformer(
                 vocab_size=32, masked=True, config=new_cfg
             )
             partial_model.load_state_dict(
-                {"vocab_embed.weight": legacy_sd["vocab_embed.weight"]}, strict=False
+                {
+                    "vocab_embed.weight": legacy_sd["vocab_embed.weight"],
+                    "time_embedding.mlp.0.bias": legacy_sd["time_embedding.mlp.0.bias"],
+                },
+                strict=False,
             )
             self.assertEqual(partial_model.time_embedding.time_factor, 1000.0)
+
+            # Module dtype casts (.bfloat16().float(), .half()) must never corrupt saved time_factor.
+            for factor, cast_fn in (
+                (1001.0, lambda m: m.bfloat16().float()),
+                (65536.0, lambda m: m.half()),
+                (1e-9, lambda m: m.half()),
+            ):
+                with self.subTest(cast_preserved_factor=factor):
+                    m_cast = transformer_mod.TimestepEmbedder(
+                        hidden_size=16, frequency_embedding_size=32, time_factor=factor
+                    )
+                    cast_fn(m_cast)
+                    sd_cast = m_cast.state_dict()
+                    m_reloaded = transformer_mod.TimestepEmbedder(
+                        hidden_size=16, frequency_embedding_size=32, time_factor=1.0
+                    )
+                    m_reloaded.load_state_dict(sd_cast, strict=True)
+                    self.assertEqual(m_reloaded.time_factor, factor)
+
+            # Meta-initialized embedder + strict legacy load with assign=True moves cleanly to device.
+            with torch.device("meta"):
+                meta_emb = transformer_mod.TimestepEmbedder(
+                    hidden_size=16, frequency_embedding_size=256, time_factor=1000.0
+                )
+            emb_legacy_sd = {
+                k.removeprefix("time_embedding."): v.clone()
+                for k, v in legacy_sd.items()
+                if k.startswith("time_embedding.")
+            }
+            meta_emb.load_state_dict(emb_legacy_sd, strict=True, assign=True)
+            meta_emb = meta_emb.to("cpu")
+            self.assertEqual(meta_emb.time_factor, 1.0)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(meta_emb(t), emb_legacy))
 
             # Compiled TimestepEmbedder forward stays fullgraph-clean (no struct calls).
             compiled_emb = torch.compile(

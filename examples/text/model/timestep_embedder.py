@@ -77,7 +77,13 @@ class TimestepEmbedder(nn.Module):
     Embeds scalar timesteps into vector representations.
     """
 
-    _time_factor_buffer: Tensor
+    _TIME_FACTOR_STATE_KEY = "_time_factor"
+    _LEGACY_MLP_KEYS = (
+        "mlp.0.weight",
+        "mlp.0.bias",
+        "mlp.2.weight",
+        "mlp.2.bias",
+    )
 
     def __init__(
         self,
@@ -98,9 +104,14 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
-        self.register_buffer(
-            "_time_factor_buffer",
-            torch.tensor(self.time_factor, dtype=torch.float64),
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        # Emit float64 scalar directly from authoritative Python float so module
+        # dtype casts (.half(), .bfloat16()) never corrupt saved time_factor and
+        # meta-device initialization leaves no uninitialized buffer behind.
+        destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
+            self.time_factor, dtype=torch.float64
         )
 
     def _load_from_state_dict(
@@ -113,30 +124,10 @@ class TimestepEmbedder(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
-        key = prefix + "_time_factor_buffer"
-        has_mlp_keys = any(k.startswith(prefix + "mlp.") for k in state_dict)
-        if key in state_dict:
-            loaded_tf = float(state_dict[key].item())
-            _, validated_tf = _validate_embedding_params(
-                dim=self.frequency_embedding_size,
-                max_period=self.max_period,
-                time_factor=loaded_tf,
-            )
-            super()._load_from_state_dict(
-                state_dict,
-                prefix,
-                local_metadata,
-                strict,
-                missing_keys,
-                unexpected_keys,
-                error_msgs,
-            )
-            self.time_factor = validated_tf
-            self._time_factor_buffer.fill_(validated_tf)
-            return
-
-        # Legacy checkpoint without _time_factor_buffer: preserve unscaled 1.0
-        # timestep convention on automatic resume and strict state_dict loads.
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        has_full_legacy_mlp = all(
+            (prefix + k) in state_dict for k in self._LEGACY_MLP_KEYS
+        )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -146,11 +137,29 @@ class TimestepEmbedder(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        if key in missing_keys:
-            missing_keys.remove(key)
-        if has_mlp_keys:
+        if key in state_dict:
+            if key in unexpected_keys:
+                unexpected_keys.remove(key)
+            loaded_val = state_dict[key]
+            if not isinstance(loaded_val, Tensor) or loaded_val.numel() != 1:
+                error_msgs.append(
+                    f"Invalid {key} in state_dict: expected scalar tensor."
+                )
+                return
+            loaded_tf = float(loaded_val.item())
+            _, validated_tf = _validate_embedding_params(
+                dim=self.frequency_embedding_size,
+                max_period=self.max_period,
+                time_factor=loaded_tf,
+            )
+            self.time_factor = validated_tf
+            return
+
+        # Legacy checkpoint with complete MLP weights and no _time_factor entry:
+        # preserve unscaled 1.0 timestep convention on automatic resume and strict
+        # loads while leaving partial (e.g. bias-only) strict=False loads untouched.
+        if has_full_legacy_mlp:
             self.time_factor = 1.0
-            self._time_factor_buffer.fill_(1.0)
 
     @staticmethod
     def timestep_embedding(
