@@ -7,6 +7,7 @@
 # which is released under BSD-3 license
 
 import itertools
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -15,12 +16,39 @@ from torch import Tensor
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 
-def cycle_loader(dataloader: DataLoader, sampler: Sampler = None) -> Tensor:
-    while 1:
-        if sampler is not None:
-            sampler.set_epoch(np.random.randint(0, 100000))
-        for data in dataloader:
-            yield data
+def _batch_sample_count(batch: Any) -> int:
+    if isinstance(batch, Mapping):
+        if "input_ids" in batch:
+            return len(batch["input_ids"])
+        if batch:
+            return len(next(iter(batch.values())))
+        return 0
+    if isinstance(batch, (list, tuple)) and batch and isinstance(batch[0], Tensor):
+        return int(batch[0].shape[0])
+    return len(batch)
+
+
+def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
+    tracked_sampler = (
+        sampler if sampler is not None else getattr(dataloader, "sampler", None)
+    )
+    # Enable consumed-cursor tracking eagerly before the first next() call so
+    # snapshots taken before stepping an iterator preserve restored cursors.
+    if isinstance(tracked_sampler, StatefulDistributedSampler):
+        tracked_sampler._tracking_consumed = True
+
+    def _iter_batches():
+        while True:
+            if sampler is not None:
+                sampler.set_epoch(np.random.randint(0, 100000))
+            for data in dataloader:
+                if isinstance(tracked_sampler, StatefulDistributedSampler):
+                    tracked_sampler.mark_consumed(_batch_sample_count(data))
+                yield data
+            if isinstance(tracked_sampler, StatefulDistributedSampler):
+                tracked_sampler.consumed = 0
+
+    return _iter_batches()
 
 
 class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler):
@@ -41,7 +69,18 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
     ) -> None:
         super().__init__(dataset, num_replicas, rank, shuffle, seed, drop_last)
         self.yielded = 0
-        self.next_yielded = None
+        self.consumed = 0
+        self._tracking_consumed = False
+        self.next_yielded: Optional[int] = None
+
+    def mark_consumed(self, num_samples: int) -> None:
+        """Advance the consumed-sample cursor used by multi-worker DataLoaders."""
+        self._tracking_consumed = True
+        total = len(self)
+        if total > 0:
+            self.consumed = (self.consumed + num_samples) % total
+        else:
+            self.consumed = 0
 
     def __iter__(self):
         self.yielded = 0
@@ -54,11 +93,15 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
             yield idx
 
     def state_dict(self) -> Dict[str, Any]:
-        return {self._YIELDED: self.yielded}
+        cursor = self.consumed if self._tracking_consumed else self.yielded
+        return {self._YIELDED: cursor}
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         if self._YIELDED not in state_dict:
             raise ValueError("Invalid state_dict")
         if state_dict[self._YIELDED] < 0:
             raise ValueError("Cannot load state_dict with negative yielded value")
-        self.next_yielded = state_dict[self._YIELDED]
+        cursor = int(state_dict[self._YIELDED])
+        self.yielded = cursor
+        self.next_yielded = cursor
+        self.consumed = cursor

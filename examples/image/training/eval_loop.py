@@ -175,7 +175,9 @@ def eval_model(
     args: Namespace,
 ) -> Dict[str, float]:
     gc.collect()
-    cfg_scaled_model = CFGScaledModel(model=model)
+    # Unwrap DDP during eval so uneven per-rank sample counts do not deadlock DDP.
+    eval_module = model.module if isinstance(model, DistributedDataParallel) else model
+    cfg_scaled_model = CFGScaledModel(model=eval_module)
     cfg_scaled_model.train(False)
 
     solver = _build_solver(cfg_scaled_model, device, args)

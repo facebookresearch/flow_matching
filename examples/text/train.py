@@ -70,7 +70,13 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     data_state = data.get_data_state(config=cfg)
 
     # Train state
-    state = TrainState(model=model, optimizer=optimizer, step=1, data_state=data_state)
+    state = TrainState(
+        model=model,
+        optimizer=optimizer,
+        step=1,
+        data_state=data_state,
+        scaler=scaler,
+    )
     state.restore_checkpoint(ckpt_dir=work_dirs.checkpoint, device=device, rank=rank)
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
@@ -122,13 +128,6 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             )
 
             train_loss_values = []
-
-        # Checkpoint
-        if state.step % cfg.training.snapshot == 0:
-            logger.info("Saving checkpoint...", step=state.step)
-
-            state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
-            last_saved_step = state.step
 
         # Evaluation loss
         if state.step % cfg.training.eval_freq == 0:
@@ -192,11 +191,19 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
             dist.barrier()
 
-        state.step = state.step + 1
+        completed_step = state.step
+        state.step = completed_step + 1
+
+        # Save after evaluation with state.step pointing to the next step to execute.
+        if completed_step % cfg.training.snapshot == 0:
+            logger.info("Saving checkpoint...", step=completed_step)
+
+            state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+            last_saved_step = completed_step
 
     if (last_saved_step < num_train_steps) and (rank == 0):
-        state.step = num_train_steps
-        logger.info("Saving final checkpoint...", step=state.step)
+        state.step = num_train_steps + 1
+        logger.info("Saving final checkpoint...", step=num_train_steps)
 
         state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
 

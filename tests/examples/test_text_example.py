@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, List, Optional
+from unittest.mock import patch
 
 import torch
 from flow_matching.loss import MixturePathGeneralizedKL
@@ -278,6 +279,14 @@ class TestTextExampleFixes(unittest.TestCase):
                     loaded_default.weight, torch.tensor([1.0]), rtol=0.0, atol=0.0
                 )
 
+                # Passing a checkpoint file path to get_work_dirs must resolve root &
+                # samples to directories rather than treating the .pth file as a dir.
+                work_dirs = ckpt_mod.get_work_dirs(str(custom_ckpt), rank=0)
+                self.assertEqual(work_dirs.root, Path(tmpdir))
+                self.assertEqual(work_dirs.checkpoint, custom_ckpt)
+                self.assertEqual(work_dirs.samples, Path(tmpdir) / "samples")
+                self.assertTrue(work_dirs.samples.is_dir())
+
     def test_training_step_upcasts_bfloat16_logits_for_generalized_kl_and_lr_schedule(
         self,
     ) -> None:
@@ -371,16 +380,302 @@ class TestTextExampleFixes(unittest.TestCase):
                 )
             self.assertGreater(loss_val.item(), 0.0)
 
+            # reduction="none" loss functions must reduce to a scalar and support backward.
+            @dataclass
+            class _OptimParams:
+                lr: float = 1e-3
+                warmup: int = 0
+                n_iters: int = 10
+                eta_min_ratio: float = 0.1
+                log_lr_every: int = 1
+                grad_clip: float = 1.0
+
+            class _NoOpLogger:
+                def log_lr(self, *args: Any, **kwargs: Any) -> None:
+                    pass
+
+            optim_params = _OptimParams()
+            for non_scalar_fn in (
+                torch.nn.CrossEntropyLoss(reduction="none"),
+                MixturePathGeneralizedKL(path=path, reduction="none"),
+            ):
+                batch_iter_ns = iter(
+                    [{"input_ids": torch.zeros((2, 4), dtype=torch.long)}]
+                )
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(504)
+                    scalar_loss = train_mod.step(
+                        state=state,
+                        loss_fn=non_scalar_fn,
+                        path=path,
+                        scaler=scaler,
+                        iterator=batch_iter_ns,
+                        device=torch.device("cpu"),
+                        source_distribution=_ZeroSource(),
+                        logger=_NoOpLogger(),
+                        training=True,
+                        optim_params=optim_params,
+                        time_epsilon=1e-3,
+                    )
+                self.assertEqual(scalar_loss.ndim, 0)
+
+    def test_stateful_sampler_multiworker_consumed_cursor_and_compiled_unwrap(
+        self,
+    ) -> None:
+        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        with torch.random.fork_rng(devices=rng_devices):
+            torch.default_generator.manual_seed(505)
+            data_utils = _load_module_from_file(
+                "_text_data_utils_mw", os.path.join(_TEXT_DIR, "data", "utils.py")
+            )
+            dataset = torch.utils.data.TensorDataset(torch.arange(20))
+            sampler = data_utils.StatefulDistributedSampler(
+                dataset=dataset, num_replicas=1, rank=0, shuffle=False
+            )
+            loader = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(
+                    dataset,
+                    batch_size=2,
+                    sampler=sampler,
+                    num_workers=2,
+                )
+            )
+            first_batch = next(loader)
+            self.assertEqual(first_batch[0].tolist(), [0, 1])
+            # Multi-worker prefetch advances sampler.yielded past 2, but state_dict
+            # must record the consumed cursor (2), not prefetched yields.
+            ckpt = sampler.state_dict()
+            self.assertEqual(ckpt["yielded"], 2)
+            loader.close()
+
+            resumed_sampler = data_utils.StatefulDistributedSampler(
+                dataset=dataset, num_replicas=1, rank=0, shuffle=False
+            )
+            resumed_sampler.load_state_dict(ckpt)
+            # Checkpointing BEFORE stepping the restored iterator must preserve cursor.
+            self.assertEqual(resumed_sampler.state_dict()["yielded"], 2)
+            resumed_loader = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(
+                    dataset,
+                    batch_size=2,
+                    sampler=resumed_sampler,
+                    num_workers=2,
+                )
+            )
+            self.assertEqual(resumed_sampler.state_dict()["yielded"], 2)
+            second_batch = next(resumed_loader)
+            self.assertEqual(second_batch[0].tolist(), [2, 3])
+            resumed_loader.close()
+
+            # drop_last=True epoch wrap-around must reset consumed cursor to 0 at
+            # epoch boundary so epoch 2 resumes cleanly without off-by-one drift.
+            short_ds = torch.utils.data.TensorDataset(torch.arange(5))
+            dl_sampler = data_utils.StatefulDistributedSampler(
+                dataset=short_ds, num_replicas=1, rank=0, shuffle=False
+            )
+            dl_loader = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(
+                    short_ds,
+                    batch_size=2,
+                    sampler=dl_sampler,
+                    num_workers=2,
+                    drop_last=True,
+                )
+            )
+            cursors = []
+            for _ in range(4):
+                next(dl_loader)
+                cursors.append(dl_sampler.state_dict()["yielded"])
+            dl_loader.close()
+            self.assertEqual(cursors, [2, 4, 2, 4])
+
+            # Verify TrainState unwraps _orig_mod (compiled non-DDP), preserves scaler + RNG.
+            @dataclass
+            class _SplitState:
+                dataset: Any
+                sampler: Any
+
+            @dataclass
+            class _DataState:
+                train: _SplitState
+                test: _SplitState
+
+            class _CompiledWrapper(torch.nn.Module):
+                def __init__(self, inner: torch.nn.Module) -> None:
+                    super().__init__()
+                    self._orig_mod = inner
+
+            class _DummyScaler:
+                def __init__(self, scale: float) -> None:
+                    self.scale = scale
+
+                def state_dict(self):
+                    return {"scale": self.scale}
+
+                def load_state_dict(self, state):
+                    self.scale = state["scale"]
+
+            data_stub = types.ModuleType("data")
+            data_stub.DataState = _DataState  # type: ignore[attr-defined]
+            with _scoped_text_env({"data": data_stub}):
+                state_mod = importlib.import_module("logic.state")
+                inner = torch.nn.Linear(3, 2)
+                wrapped = _CompiledWrapper(inner)
+                opt = torch.optim.SGD(inner.parameters(), lr=0.01)
+                scaler = _DummyScaler(512.0)
+                s_tr = data_utils.StatefulDistributedSampler(
+                    dataset=dataset, num_replicas=1, rank=0, shuffle=False
+                )
+                s_te = data_utils.StatefulDistributedSampler(
+                    dataset=dataset, num_replicas=1, rank=0, shuffle=False
+                )
+                ts = state_mod.TrainState(
+                    model=wrapped,
+                    optimizer=opt,
+                    step=4,
+                    data_state=_DataState(
+                        _SplitState(None, s_tr), _SplitState(None, s_te)
+                    ),
+                    scaler=scaler,
+                )
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ckpt_path = Path(tmpdir) / "checkpoints" / "checkpoint.pth"
+                    ts.save_checkpoint(ckpt_path, rank=0)
+                    expected_draw = torch.randn(4)
+                    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                    self.assertTrue(
+                        all(not k.startswith("_orig_mod.") for k in saved["model"])
+                    )
+                    # Eager reload into unwrapped inner model restores weights, scaler, and RNG.
+                    eager = torch.nn.Linear(3, 2)
+                    eager_opt = torch.optim.SGD(eager.parameters(), lr=0.01)
+                    eager_scaler = _DummyScaler(1.0)
+                    ts2 = state_mod.TrainState(
+                        model=eager,
+                        optimizer=eager_opt,
+                        step=1,
+                        data_state=_DataState(
+                            _SplitState(None, s_tr), _SplitState(None, s_te)
+                        ),
+                        scaler=eager_scaler,
+                    )
+                    torch.default_generator.manual_seed(999)
+                    ts2.restore_checkpoint(
+                        ckpt_path, device=torch.device("cpu"), rank=0
+                    )
+                    self.assertEqual(ts2.step, 4)
+                    self.assertEqual(eager_scaler.scale, 512.0)
+                    torch.testing.assert_close(
+                        eager.weight, inner.weight, rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        torch.randn(4), expected_draw, rtol=0, atol=0
+                    )
+                    # Non-zero ranks must receive distinct RNG streams on resume.
+                    ts2.restore_checkpoint(
+                        ckpt_path, device=torch.device("cpu"), rank=1
+                    )
+                    rank1_draw = torch.randn(4)
+                    ts2.restore_checkpoint(
+                        ckpt_path, device=torch.device("cpu"), rank=2
+                    )
+                    rank2_draw = torch.randn(4)
+                    self.assertFalse(torch.equal(rank1_draw, expected_draw))
+                    self.assertFalse(torch.equal(rank1_draw, rank2_draw))
+
     def test_run_train_and_train_entrypoints_fix_known_bugs(self) -> None:
         run_train_src = Path(_TEXT_DIR, "run_train.py").read_text(encoding="utf-8")
         self.assertIn("load_cfg_from_path", run_train_src)
+        self.assertIn("resolve_resume_config", run_train_src)
         self.assertNotIn("load_hydra_config_from_run", run_train_src)
-        ast.parse(run_train_src, filename="run_train.py", feature_version=(3, 9))
+        ast.parse(run_train_src, filename="run_train.py", feature_version=(3, 10))
 
         train_src = Path(_TEXT_DIR, "train.py").read_text(encoding="utf-8")
         self.assertNotIn("state.step == num_train_steps", train_src)
-        self.assertIn("last_saved_step < num_train_steps", train_src)
-        ast.parse(train_src, filename="train.py", feature_version=(3, 9))
+        self.assertIn("state.step = completed_step + 1", train_src)
+        self.assertIn("state.step = num_train_steps + 1", train_src)
+        ast.parse(train_src, filename="train.py", feature_version=(3, 10))
+
+        eval_src = Path(_TEXT_DIR, "scripts", "eval.py").read_text(encoding="utf-8")
+        self.assertIn("torch.exp(mean_kl_tensor.double())", eval_src)
+        self.assertNotIn("math.exp(", eval_src)
+        ast.parse(eval_src, filename="eval.py", feature_version=(3, 10))
+
+        if importlib.util.find_spec("omegaconf") is not None:
+            from omegaconf import OmegaConf
+
+            hydra_stub = types.ModuleType("hydra")
+            hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+            hc_stub = types.ModuleType("hydra.core.hydra_config")
+            hc_stub.HydraConfig = object  # type: ignore[attr-defined]
+            ht_stub = types.ModuleType("hydra.types")
+            ht_stub.RunMode = object  # type: ignore[attr-defined]
+            train_stub = types.ModuleType("train")
+            train_stub.run_mp_training = lambda *a, **kw: None  # type: ignore[attr-defined]
+            model_stub = types.ModuleType("model")
+            model_stub.Transformer = object  # type: ignore[attr-defined]
+            with _scoped_text_env(
+                {
+                    "hydra": hydra_stub,
+                    "hydra.core": types.ModuleType("hydra.core"),
+                    "hydra.core.hydra_config": hc_stub,
+                    "hydra.types": ht_stub,
+                    "train": train_stub,
+                    "model": model_stub,
+                }
+            ), tempfile.TemporaryDirectory() as tmpdir:
+                hydra_dir = Path(tmpdir) / ".hydra"
+                hydra_dir.mkdir(parents=True)
+                OmegaConf.save(
+                    OmegaConf.create(
+                        {
+                            "optim": {"n_iters": 100, "lr": 1e-4},
+                            "training": {"snapshot": 50},
+                            "logging": {"group": "g1", "tag": "t1"},
+                        }
+                    ),
+                    hydra_dir / "config.yaml",
+                )
+                run_mod = importlib.import_module("run_train")
+                # Also verify nested struct mode preservation and ~key deletes.
+                orig_load = run_mod.checkpointing.load_cfg_from_path
+
+                def _load_strict(path: str):
+                    loaded = orig_load(path)
+                    OmegaConf.set_struct(loaded, True)
+                    OmegaConf.set_struct(loaded.optim, True)
+                    return loaded
+
+                with patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ):
+                    merged_cfg, work_dir = run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=[
+                            "+load_dir=" + tmpdir,
+                            "optim.n_iters=500",
+                            "+optim.new_field=42",
+                            "~logging.group=g1",
+                            "~logging.tag",
+                            "+logging.tag=t2",
+                        ],
+                    )
+                self.assertEqual(work_dir, tmpdir)
+                self.assertEqual(merged_cfg.optim.n_iters, 500)
+                self.assertEqual(merged_cfg.optim.lr, 1e-4)
+                self.assertEqual(merged_cfg.optim.new_field, 42)
+                self.assertNotIn("group", merged_cfg.logging)
+                self.assertEqual(merged_cfg.logging.tag, "t2")
+                self.assertTrue(OmegaConf.is_struct(merged_cfg))
+                self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
+                self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
+                from omegaconf import open_dict
+
+                with open_dict(merged_cfg):
+                    merged_cfg.training.extra = 99
+                self.assertEqual(merged_cfg.training.extra, 99)
 
 
 if __name__ == "__main__":

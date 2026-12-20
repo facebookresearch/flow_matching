@@ -91,11 +91,19 @@ def load_model(
     if eval_only or "epoch" not in checkpoint:
         return
 
+    resumed_training_state = False
     if optimizer is not None and "optimizer" in checkpoint:
         optimizer.load_state_dict(checkpoint["optimizer"])
+        resumed_training_state = True
     if lr_schedule is not None and "lr_schedule" in checkpoint:
         lr_schedule.load_state_dict(checkpoint["lr_schedule"])
-    if loss_scaler is not None and "scaler" in checkpoint:
+        resumed_training_state = True
+    if loss_scaler is not None and checkpoint.get("scaler"):
         loss_scaler.load_state_dict(checkpoint["scaler"])
-    args.start_epoch = checkpoint["epoch"] + 1
-    logger.info("Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch)
+        resumed_training_state = True
+
+    if resumed_training_state:
+        args.start_epoch = checkpoint["epoch"] + 1
+        logger.info(
+            "Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch
+        )

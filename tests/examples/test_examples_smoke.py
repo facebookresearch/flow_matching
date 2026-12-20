@@ -198,6 +198,47 @@ class TestImageExampleComponents(unittest.TestCase):
                 trainable_layer.weight, torch.full_like(trainable_layer.weight, 5.0)
             )
 
+            # Freezing an equal-shaped layer between eval() and train() must not
+            # misalign restored parameters, and eval() inside inference_mode()
+            # must not cache inference-mode backups that fail outside inference_mode().
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(408)
+                layer_a = torch.nn.Linear(4, 4, bias=False)
+                layer_b = torch.nn.Linear(4, 4, bias=False)
+                pair = torch.nn.Sequential(layer_a, layer_b)
+            with torch.no_grad():
+                layer_a.weight.fill_(1.0)
+                layer_b.weight.fill_(2.0)
+            pair_ema = ema_mod.EMA(pair, decay=0.9)
+            with torch.no_grad():
+                layer_a.weight.fill_(10.0)
+                layer_b.weight.fill_(20.0)
+            with torch.inference_mode():
+                pair_ema.eval()
+                torch.testing.assert_close(
+                    layer_a.weight, torch.full_like(layer_a.weight, 1.0)
+                )
+                torch.testing.assert_close(
+                    layer_b.weight, torch.full_like(layer_b.weight, 2.0)
+                )
+            layer_a.weight.requires_grad_(False)
+            pair_ema.train()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 10.0)
+            )
+            torch.testing.assert_close(
+                layer_b.weight, torch.full_like(layer_b.weight, 20.0)
+            )
+            # Re-entering eval() outside inference_mode() must reuse/update backups cleanly.
+            pair_ema.eval()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 1.0)
+            )
+            pair_ema.train()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 10.0)
+            )
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
@@ -411,6 +452,78 @@ class TestImageExampleComponents(unittest.TestCase):
                     self.assertEqual(no_scaler_ckpt["epoch"], 3)
                     self.assertNotIn("scaler", no_scaler_ckpt)
 
+                    # Weights-only checkpoint (no optimizer/scheduler/scaler) must NOT
+                    # advance start_epoch, keeping fresh training enabled.
+                    weights_only_dir = os.path.join(tmpdir, "weights_only")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=weights_only_dir),
+                        epoch=7,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=None,
+                        lr_schedule=None,
+                        loss_scaler=None,
+                    )
+                    wo_target = torch.nn.Linear(4, 2)
+                    wo_opt = torch.optim.SGD(wo_target.parameters(), lr=0.01)
+                    wo_sched = torch.optim.lr_scheduler.StepLR(wo_opt, step_size=1)
+                    wo_args = argparse.Namespace(
+                        resume=os.path.join(weights_only_dir, "checkpoint-7.pth"),
+                        start_epoch=0,
+                        eval_only=False,
+                    )
+                    ls_mod.load_model(
+                        args=wo_args,
+                        model_without_ddp=wo_target,
+                        optimizer=wo_opt,
+                        loss_scaler=_DummyScaler(1.0),
+                        lr_schedule=wo_sched,
+                    )
+                    self.assertEqual(wo_args.start_epoch, 0)
+                    torch.testing.assert_close(
+                        wo_target.weight, model.weight, rtol=0.0, atol=0.0
+                    )
+
+                    # Disabled CPU scaler's empty {} state_dict must not crash when
+                    # loaded into an enabled GradScaler.
+                    class _StrictScaler:
+                        def __init__(self) -> None:
+                            self.loaded = False
+
+                        def state_dict(self):
+                            return {}
+
+                        def load_state_dict(self, state):
+                            if not state:
+                                raise AssertionError(
+                                    "Empty scaler state must be skipped"
+                                )
+                            self.loaded = True
+
+                    empty_scaler_dir = os.path.join(tmpdir, "empty_scaler")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=empty_scaler_dir),
+                        epoch=1,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=optimizer,
+                        lr_schedule=sched,
+                        loss_scaler=_StrictScaler(),
+                    )
+                    strict_scaler = _StrictScaler()
+                    ls_mod.load_model(
+                        args=argparse.Namespace(
+                            resume=os.path.join(empty_scaler_dir, "checkpoint-1.pth"),
+                            start_epoch=0,
+                            eval_only=False,
+                        ),
+                        model_without_ddp=torch.nn.Linear(4, 2),
+                        optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+                        loss_scaler=strict_scaler,
+                        lr_schedule=torch.optim.lr_scheduler.StepLR(optimizer, 1),
+                    )
+                    self.assertFalse(strict_scaler.loaded)
+
                     # Legacy checkpoint containing argparse.Namespace still loads safely.
                     legacy_path = os.path.join(tmpdir, "legacy.pth")
                     torch.save(
@@ -516,6 +629,25 @@ class TestImageExampleComponents(unittest.TestCase):
                     sys.modules.pop(key, None)
                 else:
                     sys.modules[key] = prev
+
+    def test_distributed_cleanup_preserves_caller_owned_process_group(self) -> None:
+        with _scoped_sys_path(_IMAGE_DIR):
+            dist_mod = importlib.import_module("training.distributed_mode")
+            args = argparse.Namespace(
+                device="cpu", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(os.environ, {}, clear=False), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(dist_mod.dist, "destroy_process_group") as mock_destroy:
+                os.environ.pop("RANK", None)
+                os.environ.pop("WORLD_SIZE", None)
+                os.environ.pop("SLURM_PROCID", None)
+                created = dist_mod.init_distributed_mode(args)
+                self.assertFalse(created)
+                self.assertFalse(args.distributed)
+                if created:
+                    dist_mod.cleanup_distributed_mode()
+                mock_destroy.assert_not_called()
 
     @unittest.skipUnless(
         _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"

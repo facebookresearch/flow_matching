@@ -6,10 +6,10 @@
 
 import logging
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 import torch
 from data import DataState
-
 from torch import nn
 from torch.optim import Optimizer
 
@@ -21,11 +21,13 @@ class TrainState:
         optimizer: Optimizer,
         step: int,
         data_state: DataState,
+        scaler: Optional[Any] = None,
     ):
         self._model = model
         self._optimizer = optimizer
         self._step = step
         self._data_state = data_state
+        self._scaler = scaler
 
     @property
     def step(self) -> int:
@@ -47,11 +49,21 @@ class TrainState:
     def data_state(self) -> DataState:
         return self._data_state
 
+    @property
+    def scaler(self) -> Optional[Any]:
+        return self._scaler
+
     def compile_model(self) -> None:
         self._model = torch.compile(self._model)
 
     def _unwrap_model(self) -> nn.Module:
-        return self._model.module if hasattr(self._model, "module") else self._model
+        model: nn.Module = self._model
+        while hasattr(model, "module") or hasattr(model, "_orig_mod"):
+            if hasattr(model, "module"):
+                model = model.module
+            elif hasattr(model, "_orig_mod"):
+                model = model._orig_mod
+        return model
 
     def restore_checkpoint(
         self, ckpt_dir: Path, device: torch.device, rank: int
@@ -67,6 +79,38 @@ class TrainState:
             self._data_state.train.sampler.load_state_dict(
                 loaded_state["train_sampler"]
             )
+            if self._scaler is not None and loaded_state.get("scaler"):
+                self._scaler.load_state_dict(loaded_state["scaler"])
+            rng_state = loaded_state.get("rng_state")
+            if isinstance(rng_state, dict):
+                cpu_rng = rng_state.get("cpu")
+                if rank == 0:
+                    if isinstance(cpu_rng, torch.Tensor):
+                        torch.set_rng_state(cpu_rng.cpu())
+                    cuda_rng = rng_state.get("cuda")
+                    if torch.cuda.is_available():
+                        if isinstance(cuda_rng, torch.Tensor):
+                            if device.type == "cuda":
+                                torch.cuda.set_rng_state(cuda_rng.cpu(), device=device)
+                            else:
+                                torch.cuda.set_rng_state(cuda_rng.cpu())
+                        elif (
+                            isinstance(cuda_rng, list)
+                            and len(cuda_rng) == torch.cuda.device_count()
+                        ):
+                            torch.cuda.set_rng_state_all([s.cpu() for s in cuda_rng])
+                else:
+                    # Derive a distinct deterministic per-(step, rank) seed so non-zero
+                    # ranks stay independent and advance across repeated resumes.
+                    base = (
+                        int(cpu_rng.to(torch.int64).sum().item())
+                        if isinstance(cpu_rng, torch.Tensor)
+                        else 0
+                    )
+                    derived_seed = (
+                        base + 1_000_003 * int(self.step) + 9_973 * int(rank)
+                    ) & 0x7FFFFFFF
+                    torch.manual_seed(derived_seed)
         else:
             ckpt_path.parent.mkdir(exist_ok=True, parents=True)
 
@@ -76,18 +120,29 @@ class TrainState:
                 )
 
     def save_checkpoint(self, ckpt_dir: Path, rank: int) -> None:
+        if rank != 0:
+            return
         ckpt_path = Path(ckpt_dir)
-        saved_state = {
+        saved_state: Dict[str, Any] = {
             "optimizer": self.optimizer.state_dict(),
             "model": self._unwrap_model().state_dict(),
             "step": self.step,
             "train_sampler": self._data_state.train.sampler.state_dict(),
             "test_sampler": self._data_state.test.sampler.state_dict(),
+            "rng_state": {
+                "cpu": torch.get_rng_state(),
+                "cuda": (
+                    torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+                ),
+            },
         }
+        if self._scaler is not None:
+            scaler_state = self._scaler.state_dict()
+            if scaler_state:
+                saved_state["scaler"] = scaler_state
 
-        if rank == 0:
-            ckpt_path.parent.mkdir(exist_ok=True, parents=True)
-            torch.save(saved_state, ckpt_path)
+        ckpt_path.parent.mkdir(exist_ok=True, parents=True)
+        torch.save(saved_state, ckpt_path)
 
     def eval(self) -> None:
         self.train(training=False)

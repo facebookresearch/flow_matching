@@ -115,6 +115,9 @@ def step(
         else:
             raise ValueError("Invalid loss function")
 
+        if loss.ndim > 0:
+            loss = loss.mean()
+
     # Optimization step (only if training=true)
     if training:
         optimization_step(

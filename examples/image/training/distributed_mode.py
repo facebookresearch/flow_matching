@@ -34,7 +34,7 @@ def cleanup_distributed_mode() -> None:
         dist.destroy_process_group()
 
 
-def init_distributed_mode(args) -> None:
+def init_distributed_mode(args) -> bool:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
@@ -48,7 +48,7 @@ def init_distributed_mode(args) -> None:
     else:
         logger.info("Not using distributed mode")
         args.distributed = False
-        return
+        return False
 
     args.distributed = True
     use_cuda = torch.cuda.is_available() and torch.device(args.device).type == "cuda"
@@ -66,6 +66,9 @@ def init_distributed_mode(args) -> None:
         args.gpu,
         args.dist_url,
     )
+    if is_dist_avail_and_initialized():
+        return False
+
     dist.init_process_group(
         backend=args.dist_backend,
         init_method=args.dist_url,
@@ -74,3 +77,4 @@ def init_distributed_mode(args) -> None:
         timeout=timedelta(hours=1),
     )
     dist.barrier()
+    return True
