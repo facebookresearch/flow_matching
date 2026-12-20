@@ -102,6 +102,68 @@ class TestTextRotaryCache(unittest.TestCase):
                     self.assertTrue(torch.equal(cos_loaded, cos_ref))
                     self.assertTrue(torch.equal(sin_loaded, sin_ref))
 
+    def test_rotary_cache_invalidates_on_roundtrip_dtype_cast_and_compile_inference(
+        self,
+    ) -> None:
+        with _load_rotary_module() as rotary_mod:
+            devices = [torch.device("cpu")]
+            if torch.cuda.is_available():
+                devices.append(torch.device("cuda"))
+            for device in devices:
+                with self.subTest(case="bf16_roundtrip", device=device.type):
+                    rotary = rotary_mod.Rotary(dim=64).to(device)
+                    x = torch.zeros(1, 1024, 3, 1, 64, device=device)
+                    # Warm FP32 cache, then quantize inv_freq via .bfloat16().float()
+                    # without an intervening forward call.
+                    _ = rotary(x)
+                    rotary = rotary.bfloat16().float()
+                    cos_after, _ = rotary(x)
+                    t = torch.arange(1024, device=device, dtype=rotary.inv_freq.dtype)
+                    expected_cos = torch.cos(t[:, None] * rotary.inv_freq[None, :])
+                    torch.testing.assert_close(
+                        cos_after[0, :, 0, 0, :32],
+                        expected_cos,
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+
+                with self.subTest(case="bf16_long_seq_precision", device=device.type):
+                    rotary = rotary_mod.Rotary(dim=64).to(device)
+                    x_f32 = torch.zeros(1, 1024, 3, 1, 64, device=device)
+                    _ = rotary(x_f32)
+                    rotary = rotary.bfloat16()
+                    cos_bf16, sin_bf16 = rotary(x_f32.bfloat16())
+                    self.assertEqual(cos_bf16.dtype, torch.bfloat16)
+                    self.assertEqual(sin_bf16.dtype, torch.bfloat16)
+                    cos_rows = cos_bf16[0, :, 0, 0, :32]
+                    # All 1024 positions must remain distinct (no >=256 bf16 position collapse).
+                    self.assertEqual(torch.unique(cos_rows, dim=0).shape[0], 1024)
+                    t64 = torch.arange(1024, device=device, dtype=torch.float64)
+                    ref_cos = torch.cos(
+                        t64[:, None] * rotary.inv_freq.double()[None, :]
+                    ).to(torch.bfloat16)
+                    torch.testing.assert_close(cos_rows, ref_cos, rtol=1e-2, atol=1e-2)
+                    self.assertNotEqual(
+                        cos_rows[256, 0].item(), cos_rows[257, 0].item()
+                    )
+
+                with self.subTest(case="compile_inference_to_grad", device=device.type):
+                    rotary = rotary_mod.Rotary(dim=16).to(device)
+                    compiled = torch.compile(
+                        rotary, backend="aot_eager", fullgraph=True
+                    )
+                    x = torch.zeros(2, 32, 3, 2, 16, device=device)
+                    try:
+                        with torch.inference_mode():
+                            _ = compiled(x)
+                        cos_grad, _ = compiled(x)
+                        self.assertFalse(cos_grad.is_inference())
+                        w = torch.nn.Parameter(torch.ones_like(cos_grad))
+                        (cos_grad * w).sum().backward()
+                        self.assertIsNotNone(w.grad)
+                    finally:
+                        torch._dynamo.reset()
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_rotary_cache_rebuilds_after_cpu_to_cuda_move_same_seq_len(self) -> None:
         with _load_rotary_module() as rotary_mod:

@@ -28,40 +28,66 @@ class Rotary(torch.nn.Module):
         self.cos_cached = None
         self.sin_cached = None
 
-    def _load_from_state_dict(self, *args, **kwargs) -> None:
-        super()._load_from_state_dict(*args, **kwargs)
+    def _clear_cache(self) -> None:
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
 
+    def _apply(self, fn):
+        self._clear_cache()
+        return super()._apply(fn)
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        self._clear_cache()
+
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
         inv_freq = self.inv_freq
-        if (
+        need_rebuild = (
             self.cos_cached is None
             or self.sin_cached is None
             or seq_len != self.seq_len_cached
             or self.cos_cached.device != x.device
             or self.cos_cached.dtype != inv_freq.dtype
-        ):
+            or self.cos_cached.is_inference()
+            or self.sin_cached.is_inference()
+        )
+        if need_rebuild:
             with torch.inference_mode(False), torch.no_grad():
-                self.seq_len_cached = seq_len
-                inv_freq_dev = inv_freq.to(device=x.device)
-                t = torch.arange(seq_len, device=x.device, dtype=inv_freq_dev.dtype)
-                freqs = torch.einsum("i,j->ij", t, inv_freq_dev.clone())
+                # Compute positions, phases, and trig in at least float32 so
+                # bfloat16/float16 do not collapse integer positions >= 256.
+                compute_dtype = (
+                    inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
+                )
+                inv_freq_dev = inv_freq.to(device=x.device, dtype=compute_dtype)
+                t = torch.arange(seq_len, device=x.device, dtype=compute_dtype)
+                freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
                 emb = torch.cat((freqs, freqs), dim=-1)
 
                 # dims are: batch, seq_len, qkv, head, dim
-                self.cos_cached = emb.cos()[None, :, None, None, :].repeat(
-                    1, 1, 3, 1, 1
+                cos = (
+                    emb.cos()
+                    .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+                    .repeat(1, 1, 3, 1, 1)
                 )
-                self.sin_cached = emb.sin()[None, :, None, None, :].repeat(
-                    1, 1, 3, 1, 1
+                sin = (
+                    emb.sin()
+                    .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+                    .repeat(1, 1, 3, 1, 1)
                 )
 
                 # This makes the transformation on v an identity.
-                self.cos_cached[:, :, 2, :, :].fill_(1.0)
-                self.sin_cached[:, :, 2, :, :].fill_(0.0)
+                cos[:, :, 2, :, :].fill_(1.0)
+                sin[:, :, 2, :, :].fill_(0.0)
+
+            # Avoid caching inference-mode tensors (e.g. under torch.compile) so
+            # subsequent grad-enabled calls never receive an inference tensor.
+            if not cos.is_inference() and not sin.is_inference():
+                self.seq_len_cached = seq_len
+                self.cos_cached = cos
+                self.sin_cached = sin
+            return cos, sin
 
         return self.cos_cached, self.sin_cached
 
