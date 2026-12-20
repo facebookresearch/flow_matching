@@ -274,6 +274,10 @@ class ScheduleTransformedModel(ModelWrapper):
                     )
             else:
                 if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
+                    assert isinstance(
+                        self.original_scheduler,
+                        (CondOTScheduler, PolynomialConvexScheduler),
+                    )
                     t_acc = self.original_scheduler.kappa_inverse(
                         alpha_r / (alpha_r + sigma_r)
                     )
