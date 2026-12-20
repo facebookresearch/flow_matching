@@ -183,6 +183,230 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         atol=1e-12,
                     )
 
+    def test_vmap_and_compile_preserve_fixed_shape_on_strict_grids(self) -> None:
+        class ConstOne(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x * 0.0 + 1.0
+
+        solver = RiemannianODESolver(Euclidean(), ConstOne())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                grids = torch.tensor(
+                    [[0.0, 1.0], [0.25, 1.0]], device=dev, dtype=torch.float32
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+                batched = torch.vmap(lambda g: solver.sample(x0, None, time_grid=g))(
+                    grids
+                )
+                torch.testing.assert_close(
+                    batched.squeeze(),
+                    torch.tensor([1.0, 0.75], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
+        try:
+            torch._dynamo.reset()
+            x0_cpu = torch.zeros((1, 1), dtype=torch.float32)
+            compiled = torch.compile(
+                lambda g: solver.sample(x0_cpu, None, time_grid=g),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            out = compiled(torch.tensor([0.25, 1.0], dtype=torch.float32))
+            torch.testing.assert_close(
+                out, torch.tensor([[0.75]], dtype=torch.float32), rtol=0.0, atol=1e-6
+            )
+        finally:
+            torch._dynamo.reset()
+
+    def test_duplicate_terminal_time_grad_agrees_across_return_modes(self) -> None:
+        class ConstOne(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x * 0.0 + 1.0
+
+        solver = RiemannianODESolver(Euclidean(), ConstOne())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float64)
+                t_a = torch.tensor(
+                    [0.0, 1.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_final = solver.sample(
+                    x0,
+                    None,
+                    time_grid=t_a,
+                    return_intermediates=False,
+                    enable_grad=True,
+                )
+                (g_final,) = torch.autograd.grad(y_final.sum(), (t_a,))
+
+                t_b = torch.tensor(
+                    [0.0, 1.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_all = solver.sample(
+                    x0,
+                    None,
+                    time_grid=t_b,
+                    return_intermediates=True,
+                    enable_grad=True,
+                )
+                (g_inter,) = torch.autograd.grad(y_all[-1].sum(), (t_b,))
+
+                expected = torch.tensor(
+                    [-1.0, 0.0, 1.0], device=dev, dtype=torch.float64
+                )
+                torch.testing.assert_close(g_final, expected, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(g_inter, expected, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(g_final, g_inter, rtol=0.0, atol=0.0)
+
+    def test_column_time_grid_and_multivalued_rejection(self) -> None:
+        class LinearTimeVelocity(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return 2.0 * t * torch.ones_like(x)
+
+        solver = RiemannianODESolver(Euclidean(), LinearTimeVelocity())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for ret_inter in (False, True):
+                with self.subTest(device=dev, return_intermediates=ret_inter):
+                    t_col = torch.tensor(
+                        [[0.0], [0.5], [1.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    x0 = torch.zeros((2, 3, 4), device=dev, dtype=torch.float64)
+                    y = solver.sample(
+                        x_init=x0,
+                        step_size=None,
+                        method="midpoint",
+                        time_grid=t_col,
+                        return_intermediates=ret_inter,
+                        enable_grad=True,
+                    )
+                    y_final = y[-1] if ret_inter else y
+                    torch.testing.assert_close(
+                        y_final, torch.ones_like(x0), rtol=0.0, atol=1e-12
+                    )
+                    (g_col,) = torch.autograd.grad(y_final.mean(), (t_col,))
+                    torch.testing.assert_close(
+                        g_col,
+                        torch.tensor(
+                            [[0.0], [0.0], [2.0]], device=dev, dtype=torch.float64
+                        ),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+
+        with self.assertRaises(ValueError):
+            solver.sample(
+                torch.zeros((1, 2)),
+                step_size=None,
+                time_grid=torch.tensor([[0.0, 0.25], [0.5, 1.0]]),
+            )
+        with self.assertRaises(ValueError):
+            solver.sample(
+                torch.zeros((1, 2)),
+                step_size=None,
+                time_grid=torch.tensor(0.5),
+            )
+
+    def test_vmap_and_compile_mask_singular_duplicate_endpoint(self) -> None:
+        class SingularAtOne(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.ones_like(x) / (1.0 - t)
+
+        solver = RiemannianODESolver(Euclidean(), SingularAtOne())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                grids = torch.tensor(
+                    [[0.0, 1.0, 1.0], [0.5, 1.0, 1.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+                out = torch.vmap(lambda g: solver.sample(x0, None, time_grid=g))(grids)
+                self.assertTrue(torch.isfinite(out).all())
+                torch.testing.assert_close(
+                    out.squeeze(),
+                    torch.tensor([1.0, 1.0], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
+    def test_vmap_of_grad_preserves_fixed_shape_path(self) -> None:
+        class ConstOne(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x * 0.0 + 1.0
+
+        solver = RiemannianODESolver(Euclidean(), ConstOne())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                grids = torch.tensor(
+                    [[0.0, 1.0], [0.25, 1.0]], device=dev, dtype=torch.float32
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+
+                def loss_fn(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+                    return solver.sample(x, None, time_grid=g, enable_grad=True).sum()
+
+                g_grid = torch.vmap(
+                    torch.func.grad(loss_fn, argnums=1), in_dims=(None, 0)
+                )(x0, grids)
+                g_x = torch.vmap(
+                    torch.func.grad(loss_fn, argnums=0), in_dims=(None, 0)
+                )(x0, grids)
+                torch.testing.assert_close(
+                    g_grid,
+                    torch.tensor(
+                        [[-1.0, 1.0], [-1.0, 1.0]], device=dev, dtype=torch.float32
+                    ),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    g_x,
+                    torch.ones((2, 1, 1), device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

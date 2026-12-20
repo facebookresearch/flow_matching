@@ -69,6 +69,7 @@ class RiemannianODESolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
+            ValueError: If ``time_grid`` is 0-D or has non-singleton trailing dimensions.
         """
         step_fns = {
             "euler": _euler_step,
@@ -82,12 +83,46 @@ class RiemannianODESolver(Solver):
             return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
-        time_grid = torch.sort(time_grid.to(device=x_init.device)).values
+        if time_grid.ndim == 0:
+            raise ValueError(
+                f"time_grid must have at least 1 dimension, got shape {tuple(time_grid.shape)}."
+            )
+        if time_grid.ndim > 1:
+            if any(size != 1 for size in time_grid.shape[1:]):
+                raise ValueError(
+                    f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
+                )
+            time_grid = time_grid.reshape(-1)
+        time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
 
         if step_size is None:
             # If step_size is None then set the t discretization to time_grid.
             t_discretization = time_grid
-            n_steps = len(time_grid) - 1
+            is_compiling_fn = getattr(
+                getattr(torch, "compiler", None),
+                "is_compiling",
+                torch._dynamo.is_compiling,
+            )
+            in_transform = (
+                is_compiling_fn()
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+            )
+            if (
+                not in_transform
+                and len(t_discretization) > 1
+                and bool((t_discretization[1:] == t_discretization[:-1]).any())
+            ):
+                # Keep the last element of each duplicate run so final-state and
+                # last-intermediate gradients w.r.t. time_grid agree identically.
+                keep_last = torch.cat(
+                    (
+                        t_discretization[:-1] != t_discretization[1:],
+                        torch.ones(1, dtype=torch.bool, device=t_discretization.device),
+                    )
+                )
+                t_discretization = t_discretization[keep_last]
+            n_steps = len(t_discretization) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
             t_init = time_grid[0].item()
@@ -104,15 +139,12 @@ class RiemannianODESolver(Solver):
                 device=x_init.device,
                 dtype=t_dtype,
             )
+            if (
+                len(t_discretization) > 1
+                and t_discretization[-1] == t_discretization[-2]
+            ):
+                t_discretization = t_discretization[:-1]
         # ---
-        if len(t_discretization) > 1:
-            keep = torch.cat(
-                (
-                    torch.ones(1, dtype=torch.bool, device=t_discretization.device),
-                    t_discretization[1:] != t_discretization[:-1],
-                )
-            )
-            t_discretization = t_discretization[keep]
         t0s = t_discretization[:-1]
 
         if verbose:
@@ -145,6 +177,7 @@ class RiemannianODESolver(Solver):
                     projx=projx,
                     proju=proju,
                 )
+                xt_next = torch.where(dt == 0, xt, xt_next)
                 if return_intermediates:
                     while (
                         i_ret < len(time_grid)
@@ -184,9 +217,13 @@ def interp(
     Returns:
         Tensor: Interpolated state on ``manifold`` with the same shape as ``xt``.
     """
-    return geodesic(manifold, xt, xt_next)(
-        (t_ret - t) / (t_next - t).reshape(1)
-    ).reshape_as(xt)
+    denom = (t_next - t).reshape(1)
+    is_zero = denom == 0
+    safe_denom = torch.where(is_zero, torch.ones_like(denom), denom)
+    s = torch.where(
+        is_zero, torch.zeros_like(denom), (t_ret - t).reshape(1) / safe_denom
+    )
+    return geodesic(manifold, xt, xt_next)(s).reshape_as(xt)
 
 
 def _euler_step(
