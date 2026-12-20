@@ -46,4 +46,10 @@ Notebooks
    :image: _static/riemannian_torus.png
    :link: notebooks/2d_riemannian_flow_matching_flat_torus.html
 
+.. customcarditem::
+   :header: 2D MeanFlows (Few-Step Generation)
+   :card_description: Train a 2D MeanFlow model via the MeanFlow JVP identity for 1-step and few-step sampling.
+   :image: _static/mean_flows.png
+   :link: notebooks/2d_mean_flows.html
+
 .. customcardend::
