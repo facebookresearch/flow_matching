@@ -12,6 +12,12 @@ from torch.nn import Module, Parameter, ParameterList
 logger = logging.getLogger(__name__)
 
 
+def _set_submodule_param(root: Module, dotted_name: str, param: Parameter) -> None:
+    parent_path, _, attr_name = dotted_name.rpartition(".")
+    parent = root.get_submodule(parent_path) if parent_path else root
+    setattr(parent, attr_name, param)
+
+
 def _ema_state_dict_hook(
     module: "EMA", destination, prefix: str, local_metadata
 ) -> None:
@@ -19,27 +25,22 @@ def _ema_state_dict_hook(
         module._tracked_param_names
     ):
         # In eval mode, live parameters hold active shadows while true live
-        # training weights sit in backup_params; serialize live weights under
-        # every alias (including tied/shared parameters) in current device/dtype
-        # as ordinary non-inference tensors.
-        param_id_to_backup = {
-            id(param): (param, backup)
-            for param, backup in zip(module._tracked_params(), module.backup_params)
-        }
+        # training weights sit in backup_params; serialize one shared ordinary
+        # live backup tensor under every alias (including tied/shared parameters).
+        param_id_to_clone: Dict[int, torch.Tensor] = {}
         with torch.inference_mode(False), torch.no_grad():
+            for param, backup in zip(module._tracked_params(), module.backup_params):
+                param_id_to_clone[id(param)] = (
+                    backup.detach().to(device=param.device, dtype=param.dtype).clone()
+                )
             for alias_name, param in module.model.named_parameters(
                 remove_duplicate=False
             ):
-                entry = param_id_to_backup.get(id(param))
-                if entry is not None:
-                    live_param, backup = entry
+                cloned = param_id_to_clone.get(id(param))
+                if cloned is not None:
                     key = f"{prefix}model.{alias_name}"
                     if key in destination:
-                        destination[key] = (
-                            backup.detach()
-                            .to(device=live_param.device, dtype=live_param.dtype)
-                            .clone()
-                        )
+                        destination[key] = cloned
 
 
 def _ema_pre_load_state_dict(
@@ -54,7 +55,9 @@ def _ema_pre_load_state_dict(
 ) -> None:
     tracked = module._tracked_params()
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
+    alias_groups: Dict[int, List[str]] = {idx: [] for idx in range(len(tracked))}
     loaded_live: Set[int] = set()
+    loaded_live_aliases: Dict[int, List[str]] = {}
     loaded_shadow: Set[int] = set()
     orig_entries: Dict[str, Any] = {}
 
@@ -62,15 +65,18 @@ def _ema_pre_load_state_dict(
         idx = param_id_to_idx.get(id(param))
         if idx is None:
             continue
+        alias_groups[idx].append(alias_name)
         live_key = f"{prefix}model.{alias_name}"
         if live_key in state_dict:
             src_val = state_dict[live_key]
             if isinstance(src_val, torch.Tensor) and src_val.shape == param.shape:
                 loaded_live.add(idx)
+                loaded_live_aliases.setdefault(idx, []).append(alias_name)
                 if not module.training and live_key not in orig_entries:
-                    # Isolate incoming storage before PyTorch assigns/copies so
-                    # activating eval shadows never mutates caller/source storage
-                    # and stays compatible with swap_tensors / attached optimizers.
+                    # Isolate incoming storage per key before PyTorch assigns/copies so
+                    # activating eval shadows never mutates caller/source storage,
+                    # stays compatible with swap_tensors, and never conflates views
+                    # sharing a data_ptr (e.g. transpose or empty tensors).
                     orig_entries[live_key] = src_val
                     with torch.inference_mode(src_val.is_inference()), torch.no_grad():
                         cloned = src_val.detach().clone()
@@ -90,7 +96,14 @@ def _ema_pre_load_state_dict(
             ):
                 loaded_shadow.add(idx)
 
-    module._pending_load_info = (loaded_live, loaded_shadow, state_dict, orig_entries)
+    module._pending_load_info = (
+        loaded_live,
+        loaded_live_aliases,
+        alias_groups,
+        loaded_shadow,
+        state_dict,
+        orig_entries,
+    )
 
 
 def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
@@ -99,9 +112,32 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
         delattr(module, "_pending_load_info")
 
     if load_info is not None:
-        loaded_live, loaded_shadow, state_dict, orig_entries = load_info
+        (
+            loaded_live,
+            loaded_live_aliases,
+            alias_groups,
+            loaded_shadow,
+            state_dict,
+            orig_entries,
+        ) = load_info
         for key, orig_val in orig_entries.items():
             state_dict[key] = orig_val
+        # Re-tie any parameters that were shared across distinct submodules
+        # before load_state_dict(..., assign=True) replaced them separately.
+        for idx in loaded_live:
+            aliases = alias_groups.get(idx, [])
+            if len(aliases) > 1:
+                canonical_name = module._tracked_param_names[idx]
+                loaded_names = loaded_live_aliases.get(idx, [])
+                winner_name = (
+                    canonical_name
+                    if canonical_name in loaded_names
+                    else loaded_names[0]
+                )
+                winner_param = module.model.get_parameter(winner_name)
+                for alias_name in aliases:
+                    if module.model.get_parameter(alias_name) is not winner_param:
+                        _set_submodule_param(module.model, alias_name, winner_param)
     else:
         tracked_len = len(module._tracked_param_names)
         loaded_live = set(range(tracked_len))
@@ -133,6 +169,13 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
 
 
 class EMA(Module):
+    """Exponential moving average wrapper for model parameters.
+
+    Note: While in ``eval()`` mode, ``state_dict()`` serializes detached clones
+    of the backed-up live training weights under ``model.*`` (even when
+    ``keep_vars=True``) so eval-mode checkpoints match train-mode checkpoints.
+    """
+
     def __init__(self, model: Module, decay: float = 0.999):
         super().__init__()
         self.model = model

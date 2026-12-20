@@ -498,6 +498,74 @@ class TestImageExampleComponents(unittest.TestCase):
                 shared_layer.weight, torch.full((2, 2), 30.0), rtol=0.0, atol=0.0
             )
 
+            # Distinct layers sharing one Parameter (b.weight = a.weight): eval
+            # load_state_dict(..., assign=True) must preserve parameter identity,
+            # apply shadow to both layers (output 2*2=4), and keep one shared weight for SGD.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(419)
+
+                def _make_distinct_tied():
+                    la = torch.nn.Linear(1, 1, bias=False)
+                    lb = torch.nn.Linear(1, 1, bias=False)
+                    lb.weight = la.weight
+                    em = ema_mod.EMA(torch.nn.Sequential(la, lb), decay=0.9)
+                    with torch.no_grad():
+                        la.weight.fill_(10.0)
+                        em.shadow_params[0].fill_(2.0)
+                    return em.eval(), la, lb
+
+                src_dt, _, _ = _make_distinct_tied()
+                dst_dt, dst_a, dst_b = _make_distinct_tied()
+            # Also test with independent (deserialized) tensors for both alias keys.
+            dt_sd = {k: v.clone() for k, v in src_dt.state_dict().items()}
+            dst_dt.load_state_dict(dt_sd, assign=True)
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_dt(torch.ones(1, 1)), torch.tensor([[4.0]]), rtol=0.0, atol=1e-6
+            )
+            dst_dt.train()
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_a.weight, torch.tensor([[10.0]]), rtol=0.0, atol=0.0
+            )
+            dt_opt = torch.optim.SGD(dst_dt.model.parameters(), lr=0.1)
+            dst_dt(torch.ones(1, 1)).sum().backward()
+            dt_opt.step()
+            # y = w^2 at w=10 -> dy/dw = 20 -> w_new = 10 - 0.1 * 20 = 8.0 on shared weight
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_a.weight, torch.tensor([[8.0]]), rtol=0.0, atol=1e-5
+            )
+
+            # Views sharing a data_ptr (base vs base.t()) and shared source tensors
+            # loaded into untied layers with assign=True must stay independent.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(420)
+                va = torch.nn.Linear(2, 2, bias=False)
+                vb = torch.nn.Linear(2, 2, bias=False)
+                view_ema = ema_mod.EMA(torch.nn.Sequential(va, vb), decay=0.9)
+            base_mat = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+            view_ema.eval()
+            view_ema.load_state_dict(
+                {
+                    "num_updates": torch.tensor(0),
+                    "model.0.weight": base_mat,
+                    "model.1.weight": base_mat.t(),
+                    "shadow_params.0": torch.full((2, 2), 2.0),
+                    "shadow_params.1": torch.full((2, 2), 5.0),
+                },
+                assign=True,
+            )
+            torch.testing.assert_close(
+                va.weight, torch.full((2, 2), 2.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                vb.weight, torch.full((2, 2), 5.0), rtol=0.0, atol=0.0
+            )
+            view_ema.train()
+            torch.testing.assert_close(va.weight, base_mat, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(vb.weight, base_mat.t(), rtol=0.0, atol=0.0)
+
             # half().eval().float() must convert backup_params dtype so eval state_dict
             # emits float32 live weights matching float32 shadows.
             with torch.random.fork_rng(devices=[]):
