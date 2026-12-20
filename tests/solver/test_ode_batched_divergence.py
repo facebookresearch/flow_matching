@@ -61,6 +61,18 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                     exact_divergence=True,
                 )
                 torch.testing.assert_close(ll, expected, rtol=0.0, atol=1e-6)
+                if name != "dense":
+                    # Opt-in batched_divergence=True fails loudly on sparse COO/CSR
+                    # (and fails behaviorally on main where the flag is ignored).
+                    with self.assertRaises(RuntimeError):
+                        solver.compute_likelihood(
+                            x_1=x_1,
+                            log_p0=log_p0,
+                            step_size=1.0,
+                            method="euler",
+                            exact_divergence=True,
+                            batched_divergence=True,
+                        )
 
         hook_seen: List[bool] = []
 
