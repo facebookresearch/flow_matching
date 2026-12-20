@@ -1229,7 +1229,9 @@ class TestImageExampleComponents(unittest.TestCase):
                                 dist_url="env://",
                                 distributed=False,
                             )
-                            with patch.object(train_img_mod, "_run", lambda a: None):
+                            with patch.object(
+                                train_img_mod, "_run", lambda a: None
+                            ), patch.object(train_img_mod.logging, "basicConfig"):
                                 train_img_mod.main(caller_args)
                             self.assertTrue(torch.distributed.is_initialized())
                         finally:
