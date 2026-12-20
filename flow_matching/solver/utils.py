@@ -8,6 +8,7 @@ import torch
 from torch import Tensor
 
 _EXACT_FLOAT64_INT_LIMIT = 1 << 53
+_UINT64_DTYPE = getattr(torch, "uint64", None)
 
 
 def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
@@ -25,10 +26,12 @@ def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
 def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     """Snap each requested time in ``time_grid`` to its nearest point in ``t_discretization``.
 
-    Pure integer pairs compare exact 64-bit signed distances without overflow.
-    Pure floating-point pairs compare distances in ``float64``. Mixed
-    floating-point and integer pairs require integer values within
-    ``[-2**53, 2**53]`` so conversion to ``float64`` is exact.
+    Pure integer pairs (excluding ``uint64``) compare exact 64-bit signed
+    distances without overflow. Pure floating-point pairs compare distances in
+    ``float64``. Mixed floating-point and integer pairs compare distances in
+    ``float64`` (subject to standard ``float64`` subtraction rounding) and
+    require ``int64`` entries within ``[-2**53, 2**53]`` in eager mode so
+    conversion to ``float64`` is exact.
 
     Args:
         time_grid (Tensor): 1-D tensor of requested evaluation times.
@@ -36,8 +39,9 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
 
     Raises:
         ValueError: If ``time_grid`` or ``t_discretization`` is not 1-D, if
-            ``t_discretization`` is empty, or if a mixed float/integer call
-            contains integer values outside ``[-2**53, 2**53]``.
+            ``t_discretization`` is empty, if either input has dtype
+            ``uint64``, or if a mixed float/``int64`` call contains integer
+            values outside ``[-2**53, 2**53]``.
 
     Returns:
         Tensor: 1-D tensor of nearest times from ``t_discretization``, matching ``time_grid.shape``.
@@ -48,6 +52,10 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         raise ValueError(
             f"t_discretization must be a non-empty 1-D tensor, got shape {tuple(t_discretization.shape)}."
         )
+    if _UINT64_DTYPE is not None and (
+        time_grid.dtype == _UINT64_DTYPE or t_discretization.dtype == _UINT64_DTYPE
+    ):
+        raise ValueError("uint64 tensors are not supported by get_nearest_times.")
     if time_grid.numel() == 0:
         return t_discretization[:0]
 
@@ -60,17 +68,29 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     else:
         if q_float != d_float:
             int_tensor = t_discretization if q_float else time_grid
-            int_i64 = int_tensor.to(dtype=torch.int64)
-            if bool(
-                (
-                    (int_i64 < -_EXACT_FLOAT64_INT_LIMIT)
-                    | (int_i64 > _EXACT_FLOAT64_INT_LIMIT)
-                ).any()
-            ):
-                raise ValueError(
-                    "Mixed float/integer get_nearest_times requires integer values "
-                    "within [-2**53, 2**53] for exact float64 representation."
+            # Narrower integer dtypes (uint8/int8/int16/int32/uint16/uint32)
+            # are always within [-2**53, 2**53] and need no runtime guard.
+            if int_tensor.dtype == torch.int64:
+                is_compiling_fn = getattr(
+                    getattr(torch, "compiler", None),
+                    "is_compiling",
+                    torch._dynamo.is_compiling,
                 )
+                in_transform = (
+                    is_compiling_fn()
+                    or torch.jit.is_tracing()
+                    or torch._C._functorch.is_functorch_wrapped_tensor(int_tensor)
+                )
+                if not in_transform and bool(
+                    (
+                        (int_tensor < -_EXACT_FLOAT64_INT_LIMIT)
+                        | (int_tensor > _EXACT_FLOAT64_INT_LIMIT)
+                    ).any()
+                ):
+                    raise ValueError(
+                        "Mixed float/integer get_nearest_times requires int64 values "
+                        "within [-2**53, 2**53] for exact float64 representation."
+                    )
         distances = (
             time_grid.to(device=t_discretization.device, dtype=torch.float64).unsqueeze(
                 1

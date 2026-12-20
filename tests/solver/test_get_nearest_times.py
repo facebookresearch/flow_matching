@@ -166,6 +166,52 @@ class TestGetNearestTimes(unittest.TestCase):
                     g_disc, torch.zeros_like(disc_grad), rtol=0.0, atol=0.0
                 )
 
+    def test_uint64_rejected_and_mixed_vmap_and_compile_work(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        uint64_dtype = getattr(torch, "uint64", None)
+        for dev in devices:
+            if uint64_dtype is not None:
+                with self.subTest(case="uint64_rejected", device=dev):
+                    q_u64 = torch.tensor(
+                        [(1 << 64) - 1], device=dev, dtype=uint64_dtype
+                    )
+                    with self.assertRaises(ValueError):
+                        get_nearest_times(q_u64, torch.tensor([0.0, 2.0], device=dev))
+                    with self.assertRaises(ValueError):
+                        get_nearest_times(
+                            q_u64, torch.tensor([0, 2], device=dev, dtype=torch.int64)
+                        )
+
+            with self.subTest(case="mixed_vmap_int64", device=dev):
+                q_batch = torch.tensor([[0, 1], [1, 0]], device=dev, dtype=torch.int64)
+                disc = torch.tensor([0.25, 0.75], device=dev, dtype=torch.float32)
+                out = torch.vmap(get_nearest_times, in_dims=(0, None))(q_batch, disc)
+                torch.testing.assert_close(
+                    out,
+                    torch.tensor([[0.25, 0.75], [0.75, 0.25]], device=dev),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+            with self.subTest(case="mixed_fullgraph_compile_int32", device=dev):
+                try:
+                    torch._dynamo.reset()
+                    compiled = torch.compile(
+                        get_nearest_times, backend="aot_eager", fullgraph=True
+                    )
+                    out_c = compiled(
+                        torch.tensor([0, 1], device=dev, dtype=torch.int32),
+                        torch.tensor([0.25, 0.75], device=dev, dtype=torch.float32),
+                    )
+                    torch.testing.assert_close(
+                        out_c,
+                        torch.tensor([0.25, 0.75], device=dev),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
