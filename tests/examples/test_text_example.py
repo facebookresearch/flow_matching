@@ -640,6 +640,713 @@ class TestTextExampleFixes(unittest.TestCase):
                         )
                     self.assertFalse(missing_ckpt.exists())
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("omegaconf") is not None,
+        "Requires optional omegaconf",
+    )
+    def test_resolve_resume_config_overrides_and_guards(self) -> None:
+        omegaconf_mod = importlib.import_module("omegaconf")
+        OmegaConf = omegaconf_mod.OmegaConf
+        open_dict = omegaconf_mod.open_dict
+
+        hydra_stub = types.ModuleType("hydra")
+        hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+        hc_stub = types.ModuleType("hydra.core.hydra_config")
+        hc_stub.HydraConfig = object  # type: ignore[attr-defined]
+        ht_stub = types.ModuleType("hydra.types")
+        ht_stub.RunMode = object  # type: ignore[attr-defined]
+        train_stub = types.ModuleType("train")
+        train_stub.run_mp_training = lambda *a, **kw: None  # type: ignore[attr-defined]
+        model_stub = types.ModuleType("model")
+        model_stub.Transformer = object  # type: ignore[attr-defined]
+        with _scoped_text_env(
+            {
+                "hydra": hydra_stub,
+                "hydra.core": types.ModuleType("hydra.core"),
+                "hydra.core.hydra_config": hc_stub,
+                "hydra.types": ht_stub,
+                "train": train_stub,
+                "model": model_stub,
+            }
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            hydra_dir = Path(tmpdir) / ".hydra"
+            hydra_dir.mkdir(parents=True)
+            ckpt_dir = Path(tmpdir) / "checkpoints"
+            ckpt_dir.mkdir(parents=True)
+            (ckpt_dir / "checkpoint.pth").write_bytes(b"stub")
+            OmegaConf.save(
+                OmegaConf.create(
+                    {
+                        "optim": {"n_iters": 100, "lr": 1e-4},
+                        "training": {"snapshot": 50},
+                        "logging": {"group": "g1", "tag": "t1"},
+                    }
+                ),
+                hydra_dir / "config.yaml",
+            )
+            run_mod = importlib.import_module("run_train")
+            # Missing explicit checkpoint path must fail before spawning workers.
+            typo_ckpt = str(ckpt_dir / "typo.pth")
+            with self.assertRaises(FileNotFoundError):
+                run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": typo_ckpt}),
+                    task_overrides=["+load_dir=" + typo_ckpt],
+                )
+            self.assertFalse(Path(typo_ckpt).exists())
+            # Also verify nested struct mode preservation and ~key deletes.
+            orig_load = run_mod.checkpointing.load_cfg_from_path
+
+            def _load_strict(path: str):
+                loaded = orig_load(path)
+                OmegaConf.set_struct(loaded, True)
+                OmegaConf.set_struct(loaded.optim, True)
+                return loaded
+
+            with patch.object(
+                run_mod.checkpointing,
+                "load_cfg_from_path",
+                side_effect=_load_strict,
+            ):
+                merged_cfg, work_dir = run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim.n_iters=500",
+                        "+optim.new_field=42",
+                        "~logging.group=g1",
+                        "~logging.tag",
+                        "+logging.tag=t2",
+                    ],
+                )
+            self.assertEqual(work_dir, tmpdir)
+            self.assertEqual(merged_cfg.optim.n_iters, 500)
+            self.assertEqual(merged_cfg.optim.lr, 1e-4)
+            self.assertEqual(merged_cfg.optim.new_field, 42)
+            self.assertNotIn("group", merged_cfg.logging)
+            self.assertEqual(merged_cfg.logging.tag, "t2")
+            self.assertTrue(OmegaConf.is_struct(merged_cfg))
+            self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
+            self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
+            self.assertEqual(list(merged_cfg._resume_optim_overrides), ["n_iters"])
+            # Resuming without any optim.* override must not set _resume_optim_overrides.
+            with patch.object(
+                run_mod.checkpointing,
+                "load_cfg_from_path",
+                side_effect=_load_strict,
+            ):
+                plain_cfg, _ = run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": tmpdir}),
+                    task_overrides=["+load_dir=" + tmpdir],
+                )
+            self.assertNotIn("_resume_optim_overrides", plain_cfg)
+            # Explicit optimizer overrides are recorded individually so a later
+            # resume without optimizer overrides does not clobber saved state.
+            with patch.object(
+                run_mod.checkpointing,
+                "load_cfg_from_path",
+                side_effect=_load_strict,
+            ):
+                opt_cfg, _ = run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim.lr=5e-4",
+                        "optim.weight_decay=0.123",
+                    ],
+                )
+            self.assertEqual(
+                list(opt_cfg._resume_optim_overrides), ["lr", "weight_decay"]
+            )
+            # Grouped optim override must also record individual overridden keys.
+            with patch.object(
+                run_mod.checkpointing,
+                "load_cfg_from_path",
+                side_effect=_load_strict,
+            ):
+                grp_cfg, _ = run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim={lr: 0.01, weight_decay: 0.5}",
+                    ],
+                )
+            self.assertEqual(
+                sorted(grp_cfg._resume_optim_overrides), ["lr", "weight_decay"]
+            )
+            self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
+            self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
+
+            # Incompatible flow/model/data-layout & malformed compact optim overrides must fail.
+            for bad_override in (
+                "flow.exponent=2",
+                "model.length=4",
+                "data.train=other",
+                "data.num_workers=2",
+                "~flow.exponent",
+                "optim={lr:0.01,weight_decay:0.5}",
+            ):
+                with self.subTest(bad_override=bad_override), patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ), self.assertRaises(ValueError):
+                    run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=["+load_dir=" + tmpdir, bad_override],
+                    )
+
+            with open_dict(merged_cfg):
+                merged_cfg.training.extra = 99
+            self.assertEqual(merged_cfg.training.extra, 99)
+
+    def test_resolve_resume_config_core_override_logic_without_omegaconf(self) -> None:
+        """Exercise real run_train.resolve_resume_config even in minimal CI without omegaconf."""
+
+        class _ShimDictConfig(dict):
+            def __init__(self, data: dict, struct: Optional[bool] = None) -> None:
+                super().__init__()
+                self._struct = struct
+                for k, v in data.items():
+                    self[k] = _ShimDictConfig(v) if isinstance(v, dict) else v
+
+            def __getattr__(self, name: str) -> Any:
+                try:
+                    return self[name]
+                except KeyError as exc:
+                    raise AttributeError(name) from exc
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                if name.startswith("_") and name != "_resume_optim_overrides":
+                    super().__setattr__(name, value)
+                else:
+                    self[name] = value
+
+            def _get_node(self, key: str) -> Any:
+                return self[key]
+
+            def _get_node_flag(self, flag: str) -> Optional[bool]:
+                return self._struct if flag == "struct" else None
+
+        def _parse_scalar(raw: str) -> Any:
+            s = raw.strip()
+            if s in ("true", "True"):
+                return True
+            if s in ("false", "False"):
+                return False
+            if s in ("null", "None"):
+                return None
+            try:
+                return int(s)
+            except ValueError:
+                pass
+            try:
+                return float(s)
+            except ValueError:
+                return s
+
+        def _from_dotlist(items: List[str]) -> _ShimDictConfig:
+            root = _ShimDictConfig({})
+            for item in items:
+                k, _, raw_v = item.partition("=")
+                raw_v = raw_v.strip()
+                val: Any
+                if raw_v.startswith("{") and raw_v.endswith("}"):
+                    inner = raw_v[1:-1].strip()
+                    mapping: dict = {}
+                    for part in inner.split(",") if inner else []:
+                        part = part.strip()
+                        if ": " in part:
+                            mk, mv = part.split(": ", 1)
+                            mapping[mk.strip()] = _parse_scalar(mv)
+                        else:
+                            # Mimic OmegaConf YAML parsing of unspaced `k:v`: literal key with None.
+                            mapping[part] = None
+                    val = _ShimDictConfig(mapping)
+                else:
+                    val = _parse_scalar(raw_v)
+                node = root
+                parts = k.split(".")
+                for p in parts[:-1]:
+                    if p not in node or not isinstance(node[p], _ShimDictConfig):
+                        node[p] = _ShimDictConfig({})
+                    node = node[p]
+                node[parts[-1]] = val
+            return root
+
+        def _merge(base: _ShimDictConfig, over: _ShimDictConfig) -> _ShimDictConfig:
+            out = _ShimDictConfig(
+                {
+                    k: (
+                        _merge(v, _ShimDictConfig({}))
+                        if isinstance(v, _ShimDictConfig)
+                        else v
+                    )
+                    for k, v in base.items()
+                },
+                struct=base._struct,
+            )
+            for k, v in over.items():
+                if (
+                    k in out
+                    and isinstance(out[k], _ShimDictConfig)
+                    and isinstance(v, _ShimDictConfig)
+                ):
+                    out[k] = _merge(out[k], v)
+                else:
+                    out[k] = v
+            return out
+
+        class _ShimOmegaConf:
+            @staticmethod
+            def set_struct(node: _ShimDictConfig, val: Optional[bool]) -> None:
+                node._struct = val
+
+            @staticmethod
+            def is_struct(node: _ShimDictConfig) -> Optional[bool]:
+                return node._struct
+
+            @staticmethod
+            def from_dotlist(items: List[str]) -> _ShimDictConfig:
+                return _from_dotlist(items)
+
+            @staticmethod
+            def merge(a: _ShimDictConfig, b: _ShimDictConfig) -> _ShimDictConfig:
+                return _merge(a, b)
+
+        @contextmanager
+        def _shim_open_dict(node: _ShimDictConfig) -> Iterator[None]:
+            prev = node._struct
+            node._struct = False
+            try:
+                yield
+            finally:
+                node._struct = prev
+
+        oc_stub = types.ModuleType("omegaconf")
+        oc_stub.OmegaConf = _ShimOmegaConf  # type: ignore[attr-defined]
+        oc_stub.open_dict = _shim_open_dict  # type: ignore[attr-defined]
+        oc_dc_stub = types.ModuleType("omegaconf.dictconfig")
+        oc_dc_stub.DictConfig = _ShimDictConfig  # type: ignore[attr-defined]
+        hydra_stub = types.ModuleType("hydra")
+        hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+        hc_stub = types.ModuleType("hydra.core.hydra_config")
+        hc_stub.HydraConfig = object  # type: ignore[attr-defined]
+        ht_stub = types.ModuleType("hydra.types")
+        ht_stub.RunMode = object  # type: ignore[attr-defined]
+        train_stub = types.ModuleType("train")
+        train_stub.run_mp_training = lambda *a, **kw: None  # type: ignore[attr-defined]
+        model_stub = types.ModuleType("model")
+        model_stub.Transformer = object  # type: ignore[attr-defined]
+
+        with _scoped_text_env(
+            {
+                "omegaconf": oc_stub,
+                "omegaconf.dictconfig": oc_dc_stub,
+                "hydra": hydra_stub,
+                "hydra.core": types.ModuleType("hydra.core"),
+                "hydra.core.hydra_config": hc_stub,
+                "hydra.types": ht_stub,
+                "train": train_stub,
+                "model": model_stub,
+            }
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_dir = Path(tmpdir) / "checkpoints"
+            ckpt_dir.mkdir(parents=True)
+            (ckpt_dir / "checkpoint.pth").write_bytes(b"stub")
+            run_mod = importlib.import_module("run_train")
+
+            def _fake_load(_path: str) -> _ShimDictConfig:
+                loaded = _ShimDictConfig(
+                    {
+                        "optim": {"n_iters": 100, "lr": 1e-4},
+                        "training": {"snapshot": 50},
+                        "logging": {"group": "g1", "tag": "t1"},
+                    },
+                    struct=True,
+                )
+                loaded["optim"]._struct = True
+                return loaded
+
+            # Missing explicit checkpoint fails fast before spawn.
+            with self.assertRaises(FileNotFoundError):
+                run_mod.resolve_resume_config(
+                    _ShimDictConfig({"load_dir": str(ckpt_dir / "typo.pth")}),
+                    task_overrides=["+load_dir=" + str(ckpt_dir / "typo.pth")],
+                )
+
+            with patch.object(
+                run_mod.checkpointing, "load_cfg_from_path", side_effect=_fake_load
+            ):
+                merged, wd = run_mod.resolve_resume_config(
+                    _ShimDictConfig({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim.n_iters=500",
+                        "~logging.group=g1",
+                        "~logging.tag",
+                        "+logging.tag=t2",
+                    ],
+                )
+                self.assertEqual(wd, tmpdir)
+                self.assertEqual(merged.optim.n_iters, 500)
+                self.assertNotIn("group", merged.logging)
+                self.assertEqual(merged.logging.tag, "t2")
+                self.assertTrue(merged._get_node_flag("struct"))
+                self.assertTrue(merged.optim._get_node_flag("struct"))
+                self.assertIsNone(merged.training._get_node_flag("struct"))
+                self.assertEqual(list(merged._resume_optim_overrides), ["n_iters"])
+
+                grp, _ = run_mod.resolve_resume_config(
+                    _ShimDictConfig({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim={lr: 0.01, weight_decay: 0.5}",
+                    ],
+                )
+                self.assertEqual(
+                    sorted(grp._resume_optim_overrides), ["lr", "weight_decay"]
+                )
+                self.assertAlmostEqual(grp.optim.lr, 0.01, places=8)
+                self.assertAlmostEqual(grp.optim.weight_decay, 0.5, places=8)
+
+                for bad_ov in (
+                    "flow.exponent=2",
+                    "model.length=4",
+                    "data.num_workers=2",
+                    "~data.train",
+                    "optim={lr:0.01,weight_decay:0.5}",
+                ):
+                    with self.subTest(bad_override=bad_ov), self.assertRaises(
+                        ValueError
+                    ):
+                        run_mod.resolve_resume_config(
+                            _ShimDictConfig({"load_dir": tmpdir}),
+                            task_overrides=["+load_dir=" + tmpdir, bad_ov],
+                        )
+
+    def test_run_train_interrupted_periodic_resume_runs_each_step_once(self) -> None:
+        """Behavioral loop test: real train.run_train executes [1..5] once across snapshot resume."""
+
+        class _AttrDict(dict):
+            def __getattr__(self, name: str) -> Any:
+                try:
+                    return self[name]
+                except KeyError as exc:
+                    raise AttributeError(name) from exc
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                self[name] = value
+
+        class _Preempt(Exception):
+            pass
+
+        @dataclass
+        class _Split:
+            dataset: Any
+            sampler: Any
+
+        @dataclass
+        class _DS:
+            train: _Split
+            test: _Split
+
+        @dataclass
+        class _WorkDirs:
+            root: Path
+            checkpoint: Path
+            samples: Path
+
+        class _TinyModel(torch.nn.Module):
+            def __init__(self, config: Any, vocab_size: int, masked: bool) -> None:
+                super().__init__()
+                self.emb = torch.nn.Embedding(vocab_size + (1 if masked else 0), 4)
+                self.head = torch.nn.Linear(4, vocab_size + (1 if masked else 0))
+
+            def forward(self, x_t: torch.Tensor, time: torch.Tensor) -> torch.Tensor:
+                return self.head(self.emb(x_t))
+
+        class _FakeDDP(torch.nn.Module):
+            def __init__(self, module: torch.nn.Module, **kwargs: Any) -> None:
+                super().__init__()
+                self.module = module
+
+            def forward(self, *args: Any, **kwargs: Any) -> Any:
+                return self.module(*args, **kwargs)
+
+        class _FakeTokenizer:
+            vocab_size = 8
+
+            @classmethod
+            def from_pretrained(cls, _name: str) -> "_FakeTokenizer":
+                return cls()
+
+        class _RecordingLogger:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def info(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def log_devices(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def log_lr(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def log_metric(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            def finish(self) -> None:
+                pass
+
+        data_utils = _load_module_from_file(
+            "_text_data_utils_loop", os.path.join(_TEXT_DIR, "data", "utils.py")
+        )
+        ds_items = [
+            {"input_ids": torch.full((4,), i % 8, dtype=torch.long)} for i in range(24)
+        ]
+
+        def _get_data_state(config: Any) -> _DS:
+            return _DS(
+                train=_Split(
+                    dataset=ds_items,
+                    sampler=data_utils.StatefulDistributedSampler(
+                        ds_items, num_replicas=1, rank=0, shuffle=False
+                    ),
+                ),
+                test=_Split(
+                    dataset=ds_items,
+                    sampler=data_utils.StatefulDistributedSampler(
+                        ds_items, num_replicas=1, rank=0, shuffle=False
+                    ),
+                ),
+            )
+
+        def _get_data_loaders(config: Any, data_state: _DS):
+            tr_it = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(
+                    data_state.train.dataset,
+                    batch_size=2,
+                    sampler=data_state.train.sampler,
+                    num_workers=0,
+                )
+            )
+            te_it = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(
+                    data_state.test.dataset,
+                    batch_size=2,
+                    sampler=data_state.test.sampler,
+                    num_workers=0,
+                )
+            )
+            return iter(tr_it), iter(te_it)
+
+        data_mod_stub = types.ModuleType("data.data")
+        data_mod_stub.get_data_state = _get_data_state  # type: ignore[attr-defined]
+        data_mod_stub.get_data_loaders = _get_data_loaders  # type: ignore[attr-defined]
+        data_pkg_stub = types.ModuleType("data")
+        data_pkg_stub.DataState = _DS  # type: ignore[attr-defined]
+        data_pkg_stub.data = data_mod_stub  # type: ignore[attr-defined]
+        model_stub = types.ModuleType("model")
+        model_stub.Transformer = _TinyModel  # type: ignore[attr-defined]
+        tf_stub = types.ModuleType("transformers")
+        tf_stub.GPT2TokenizerFast = _FakeTokenizer  # type: ignore[attr-defined]
+        tf_tok_stub = types.ModuleType("transformers.tokenization_utils")
+        tf_tok_stub.PreTrainedTokenizer = object  # type: ignore[attr-defined]
+        oc_stub = types.ModuleType("omegaconf")
+        oc_stub.OmegaConf = object  # type: ignore[attr-defined]
+        oc_dc_stub = types.ModuleType("omegaconf.dictconfig")
+        oc_dc_stub.DictConfig = object  # type: ignore[attr-defined]
+        log_stub = types.ModuleType("utils.logging")
+        log_stub.TrainLogger = _RecordingLogger  # type: ignore[attr-defined]
+
+        ckpt_stub = types.ModuleType("utils.checkpointing")
+
+        def _get_work_dirs(work_dir: str, rank: int) -> _WorkDirs:
+            root = Path(work_dir)
+            ckpt = root / "checkpoints" / "checkpoint.pth"
+            samples = root / "samples"
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            samples.mkdir(parents=True, exist_ok=True)
+            return _WorkDirs(root=root, checkpoint=ckpt, samples=samples)
+
+        ckpt_stub.get_work_dirs = _get_work_dirs  # type: ignore[attr-defined]
+        utils_stub = types.ModuleType("utils")
+        utils_stub.logging = log_stub  # type: ignore[attr-defined]
+        utils_stub.checkpointing = ckpt_stub  # type: ignore[attr-defined]
+
+        rng_devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        with _scoped_text_env(
+            {
+                "data": data_pkg_stub,
+                "data.data": data_mod_stub,
+                "model": model_stub,
+                "transformers": tf_stub,
+                "transformers.tokenization_utils": tf_tok_stub,
+                "omegaconf": oc_stub,
+                "omegaconf.dictconfig": oc_dc_stub,
+                "utils": utils_stub,
+                "utils.logging": log_stub,
+                "utils.checkpointing": ckpt_stub,
+            }
+        ), torch.random.fork_rng(
+            devices=rng_devices
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            torch.default_generator.manual_seed(701)
+            train_entry = importlib.import_module("train")
+            step_mod = importlib.import_module("logic.training")
+            state_mod = importlib.import_module("logic.state")
+
+            def _make_cfg() -> _AttrDict:
+                return _AttrDict(
+                    work_dir=tmpdir,
+                    logging=_AttrDict(log_freq=999),
+                    training=_AttrDict(
+                        seed=7,
+                        log_freq=999,
+                        eval_freq=999,
+                        perplexity_freq=999,
+                        snapshot=2,
+                        batch_size=2,
+                    ),
+                    eval=_AttrDict(
+                        batch_size=2, sample_batch_size=2, perplexity_batch_size=2
+                    ),
+                    compute=_AttrDict(ngpus=1),
+                    data=_AttrDict(num_workers=0),
+                    flow=_AttrDict(
+                        source_distribution="uniform",
+                        scheduler_type="polynomial",
+                        exponent=1.0,
+                        loss_function="cross_entropy",
+                        sampling_steps=2,
+                    ),
+                    model=_AttrDict(length=4, compile=False),
+                    optim=_AttrDict(
+                        lr=1e-3,
+                        beta1=0.9,
+                        beta2=0.999,
+                        eps=1e-8,
+                        weight_decay=0.0,
+                        fused=False,
+                        warmup=1,
+                        n_iters=5,
+                        eta_min_ratio=0.1,
+                        log_lr_every=999,
+                        grad_clip=1.0,
+                    ),
+                )
+
+            executed_steps: List[int] = []
+            orig_step = step_mod.step
+            orig_save = state_mod.TrainState.save_checkpoint
+            preempt_after_first_save = [True]
+
+            def _tracked_step(*args: Any, **kwargs: Any) -> torch.Tensor:
+                if kwargs.get("training", False):
+                    executed_steps.append(int(kwargs["state"].step))
+                return orig_step(*args, **kwargs)
+
+            def _preempting_save(self_state: Any, ckpt_dir: Path, rank: int) -> None:
+                orig_save(self_state, ckpt_dir, rank)
+                if preempt_after_first_save[0]:
+                    preempt_after_first_save[0] = False
+                    raise _Preempt()
+
+            with patch.object(train_entry, "DDP", _FakeDDP), patch.object(
+                train_entry.dist, "all_reduce", lambda *a, **kw: None
+            ), patch.object(
+                train_entry.dist, "barrier", lambda *a, **kw: None
+            ), patch.object(
+                step_mod, "step", side_effect=_tracked_step
+            ), patch.object(
+                state_mod.TrainState, "save_checkpoint", _preempting_save
+            ):
+                # Run 1: interrupts immediately after step 2's periodic snapshot.
+                with self.assertRaises(_Preempt):
+                    train_entry.run_train(rank=0, cfg=_make_cfg())
+                self.assertEqual(executed_steps, [1, 2])
+                ckpt_path = Path(tmpdir) / "checkpoints" / "checkpoint.pth"
+                mid_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                self.assertEqual(mid_ckpt["step"], 3)
+
+                # Run 2: resumes and finishes steps 3..5 without repeating step 2.
+                train_entry.run_train(rank=0, cfg=_make_cfg())
+                self.assertEqual(executed_steps, [1, 2, 3, 4, 5])
+                final_ckpt = torch.load(
+                    ckpt_path, map_location="cpu", weights_only=True
+                )
+                self.assertEqual(final_ckpt["step"], 6)
+                adam_steps = [
+                    int(v["step"].item())
+                    for v in final_ckpt["optimizer"]["state"].values()
+                    if "step" in v
+                ]
+                self.assertTrue(adam_steps)
+                self.assertTrue(all(s == 5 for s in adam_steps))
+
+                # Run 3: resuming a completed run executes zero additional steps.
+                train_entry.run_train(rank=0, cfg=_make_cfg())
+                self.assertEqual(executed_steps, [1, 2, 3, 4, 5])
+
+    def test_get_data_loaders_preserves_global_cpu_rng(self) -> None:
+        """Calling the real data.get_data_loaders(num_workers=2) must not advance global CPU RNG."""
+
+        class _AttrDict(dict):
+            def __getattr__(self, name: str) -> Any:
+                return self[name]
+
+        ds_stub = types.ModuleType("datasets")
+        ds_stub.DatasetDict = dict  # type: ignore[attr-defined]
+        ds_stub.load_dataset = None  # type: ignore[attr-defined]
+        tf_stub = types.ModuleType("transformers")
+        tf_stub.GPT2TokenizerFast = object  # type: ignore[attr-defined]
+        oc_stub = types.ModuleType("omegaconf")
+        oc_stub.OmegaConf = object  # type: ignore[attr-defined]
+
+        with _scoped_text_env(
+            {"datasets": ds_stub, "transformers": tf_stub, "omegaconf": oc_stub}
+        ), torch.random.fork_rng(devices=[]):
+            data_mod = importlib.import_module("data.data")
+            data_utils = importlib.import_module("data.utils")
+            dataset = torch.utils.data.TensorDataset(torch.arange(16))
+            data_state = data_mod.DataState(
+                train=data_mod.Dataset(
+                    dataset=dataset,
+                    sampler=data_utils.StatefulDistributedSampler(
+                        dataset, num_replicas=1, rank=0, shuffle=False
+                    ),
+                ),
+                test=data_mod.Dataset(
+                    dataset=dataset,
+                    sampler=data_utils.StatefulDistributedSampler(
+                        dataset, num_replicas=1, rank=0, shuffle=False
+                    ),
+                ),
+            )
+            cfg = _AttrDict(
+                training=_AttrDict(seed=42, batch_size=2),
+                eval=_AttrDict(batch_size=2),
+                compute=_AttrDict(ngpus=1),
+                data=_AttrDict(num_workers=2),
+            )
+            torch.default_generator.manual_seed(777)
+            expected_draw = torch.randn(4)
+
+            torch.default_generator.manual_seed(777)
+            train_iter, valid_iter = data_mod.get_data_loaders(
+                config=cfg, data_state=data_state
+            )
+            try:
+                _ = next(train_iter)
+                _ = next(valid_iter)
+                torch.testing.assert_close(
+                    torch.randn(4), expected_draw, rtol=0.0, atol=0.0
+                )
+            finally:
+                train_iter.close()
+                valid_iter.close()
+
     def test_run_train_and_train_entrypoints_fix_known_bugs(self) -> None:
         run_train_src = Path(_TEXT_DIR, "run_train.py").read_text(encoding="utf-8")
         self.assertIn("load_cfg_from_path", run_train_src)
@@ -649,169 +1356,22 @@ class TestTextExampleFixes(unittest.TestCase):
 
         train_src = Path(_TEXT_DIR, "train.py").read_text(encoding="utf-8")
         self.assertNotIn("state.step == num_train_steps", train_src)
-        self.assertIn("state.step = completed_step + 1", train_src)
-        self.assertIn("state.step = num_train_steps + 1", train_src)
         ast.parse(train_src, filename="train.py", feature_version=(3, 10))
 
         eval_src = Path(_TEXT_DIR, "scripts", "eval.py").read_text(encoding="utf-8")
         self.assertIn("torch.exp(mean_kl_tensor.double())", eval_src)
         self.assertNotIn("math.exp(", eval_src)
         ast.parse(eval_src, filename="eval.py", feature_version=(3, 10))
-
-        if importlib.util.find_spec("omegaconf") is not None:
-            omegaconf_mod = importlib.import_module("omegaconf")
-            OmegaConf = omegaconf_mod.OmegaConf
-            open_dict = omegaconf_mod.open_dict
-
-            hydra_stub = types.ModuleType("hydra")
-            hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
-            hc_stub = types.ModuleType("hydra.core.hydra_config")
-            hc_stub.HydraConfig = object  # type: ignore[attr-defined]
-            ht_stub = types.ModuleType("hydra.types")
-            ht_stub.RunMode = object  # type: ignore[attr-defined]
-            train_stub = types.ModuleType("train")
-            train_stub.run_mp_training = lambda *a, **kw: None  # type: ignore[attr-defined]
-            model_stub = types.ModuleType("model")
-            model_stub.Transformer = object  # type: ignore[attr-defined]
-            with _scoped_text_env(
-                {
-                    "hydra": hydra_stub,
-                    "hydra.core": types.ModuleType("hydra.core"),
-                    "hydra.core.hydra_config": hc_stub,
-                    "hydra.types": ht_stub,
-                    "train": train_stub,
-                    "model": model_stub,
-                }
-            ), tempfile.TemporaryDirectory() as tmpdir:
-                hydra_dir = Path(tmpdir) / ".hydra"
-                hydra_dir.mkdir(parents=True)
-                ckpt_dir = Path(tmpdir) / "checkpoints"
-                ckpt_dir.mkdir(parents=True)
-                (ckpt_dir / "checkpoint.pth").write_bytes(b"stub")
-                OmegaConf.save(
-                    OmegaConf.create(
-                        {
-                            "optim": {"n_iters": 100, "lr": 1e-4},
-                            "training": {"snapshot": 50},
-                            "logging": {"group": "g1", "tag": "t1"},
-                        }
-                    ),
-                    hydra_dir / "config.yaml",
-                )
-                run_mod = importlib.import_module("run_train")
-                # Missing explicit checkpoint path must fail before spawning workers.
-                typo_ckpt = str(ckpt_dir / "typo.pth")
-                with self.assertRaises(FileNotFoundError):
-                    run_mod.resolve_resume_config(
-                        OmegaConf.create({"load_dir": typo_ckpt}),
-                        task_overrides=["+load_dir=" + typo_ckpt],
-                    )
-                self.assertFalse(Path(typo_ckpt).exists())
-                # Also verify nested struct mode preservation and ~key deletes.
-                orig_load = run_mod.checkpointing.load_cfg_from_path
-
-                def _load_strict(path: str):
-                    loaded = orig_load(path)
-                    OmegaConf.set_struct(loaded, True)
-                    OmegaConf.set_struct(loaded.optim, True)
-                    return loaded
-
-                with patch.object(
-                    run_mod.checkpointing,
-                    "load_cfg_from_path",
-                    side_effect=_load_strict,
-                ):
-                    merged_cfg, work_dir = run_mod.resolve_resume_config(
-                        OmegaConf.create({"load_dir": tmpdir}),
-                        task_overrides=[
-                            "+load_dir=" + tmpdir,
-                            "optim.n_iters=500",
-                            "+optim.new_field=42",
-                            "~logging.group=g1",
-                            "~logging.tag",
-                            "+logging.tag=t2",
-                        ],
-                    )
-                self.assertEqual(work_dir, tmpdir)
-                self.assertEqual(merged_cfg.optim.n_iters, 500)
-                self.assertEqual(merged_cfg.optim.lr, 1e-4)
-                self.assertEqual(merged_cfg.optim.new_field, 42)
-                self.assertNotIn("group", merged_cfg.logging)
-                self.assertEqual(merged_cfg.logging.tag, "t2")
-                self.assertTrue(OmegaConf.is_struct(merged_cfg))
-                self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
-                self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
-                self.assertEqual(list(merged_cfg._resume_optim_overrides), ["n_iters"])
-                # Resuming without any optim.* override must not set _resume_optim_overrides.
-                with patch.object(
-                    run_mod.checkpointing,
-                    "load_cfg_from_path",
-                    side_effect=_load_strict,
-                ):
-                    plain_cfg, _ = run_mod.resolve_resume_config(
-                        OmegaConf.create({"load_dir": tmpdir}),
-                        task_overrides=["+load_dir=" + tmpdir],
-                    )
-                self.assertNotIn("_resume_optim_overrides", plain_cfg)
-                # Explicit optimizer overrides are recorded individually so a later
-                # resume without optimizer overrides does not clobber saved state.
-                with patch.object(
-                    run_mod.checkpointing,
-                    "load_cfg_from_path",
-                    side_effect=_load_strict,
-                ):
-                    opt_cfg, _ = run_mod.resolve_resume_config(
-                        OmegaConf.create({"load_dir": tmpdir}),
-                        task_overrides=[
-                            "+load_dir=" + tmpdir,
-                            "optim.lr=5e-4",
-                            "optim.weight_decay=0.123",
-                        ],
-                    )
-                self.assertEqual(
-                    list(opt_cfg._resume_optim_overrides), ["lr", "weight_decay"]
-                )
-                # Grouped optim override must also record individual overridden keys.
-                with patch.object(
-                    run_mod.checkpointing,
-                    "load_cfg_from_path",
-                    side_effect=_load_strict,
-                ):
-                    grp_cfg, _ = run_mod.resolve_resume_config(
-                        OmegaConf.create({"load_dir": tmpdir}),
-                        task_overrides=[
-                            "+load_dir=" + tmpdir,
-                            "optim={lr: 0.01, weight_decay: 0.5}",
-                        ],
-                    )
-                self.assertEqual(
-                    sorted(grp_cfg._resume_optim_overrides), ["lr", "weight_decay"]
-                )
-                self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
-                self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
-
-                # Incompatible flow/model/data-layout & malformed compact optim overrides must fail.
-                for bad_override in (
-                    "flow.exponent=2",
-                    "model.length=4",
-                    "data.train=other",
-                    "data.num_workers=2",
-                    "~flow.exponent",
-                    "optim={lr:0.01,weight_decay:0.5}",
-                ):
-                    with self.subTest(bad_override=bad_override), patch.object(
-                        run_mod.checkpointing,
-                        "load_cfg_from_path",
-                        side_effect=_load_strict,
-                    ), self.assertRaises(ValueError):
-                        run_mod.resolve_resume_config(
-                            OmegaConf.create({"load_dir": tmpdir}),
-                            task_overrides=["+load_dir=" + tmpdir, bad_override],
-                        )
-
-                with open_dict(merged_cfg):
-                    merged_cfg.training.extra = 99
-                self.assertEqual(merged_cfg.training.extra, 99)
+        self.assertTrue(
+            torch.isinf(
+                torch.exp(torch.tensor(807.109802, dtype=torch.float32).double())
+            ).item()
+        )
+        self.assertTrue(
+            torch.isfinite(
+                torch.exp(torch.tensor(100.0, dtype=torch.float32).double())
+            ).item()
+        )
 
     def test_train_resume_preserves_overridden_lr_schedule_across_two_resumes(
         self,

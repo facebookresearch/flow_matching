@@ -41,11 +41,20 @@ def init_distributed_mode(args) -> bool:
         args.world_size = dist.get_world_size()
         req_dev = torch.device(args.device)
         if torch.cuda.is_available() and req_dev.type == "cuda":
-            args.gpu = (
-                req_dev.index
-                if req_dev.index is not None
-                else torch.cuda.current_device()
-            )
+            if req_dev.index is not None:
+                args.gpu = req_dev.index
+            else:
+                local_rank_env = os.environ.get("LOCAL_RANK")
+                num_gpus = torch.cuda.device_count()
+                if local_rank_env is not None and local_rank_env.isdigit():
+                    candidate = int(local_rank_env)
+                    args.gpu = (
+                        candidate
+                        if 0 <= candidate < num_gpus
+                        else torch.cuda.current_device()
+                    )
+                else:
+                    args.gpu = torch.cuda.current_device()
             torch.cuda.set_device(args.gpu)
         else:
             args.gpu = 0

@@ -239,58 +239,77 @@ class TestImageExampleComponents(unittest.TestCase):
                 layer_a.weight, torch.full_like(layer_a.weight, 10.0)
             )
 
-            # load_state_dict(..., assign=True) replaces Parameter objects; EMA must
-            # resolve by parameter name rather than holding stale Parameter references.
+            # load_state_dict(..., assign=True) combined with freezing an equal-shaped
+            # layer between eval() and train() must resolve replaced Parameters by name
+            # and keep shadow/backup alignment intact (fails on main where requires_grad
+            # is re-enumerated dynamically).
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(409)
-                assigned_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                asgn_a = torch.nn.Linear(2, 2, bias=False)
+                asgn_b = torch.nn.Linear(2, 2, bias=False)
+                assigned_ema = ema_mod.EMA(
+                    torch.nn.Sequential(asgn_a, asgn_b), decay=0.9
+                )
             new_state = {
+                "num_updates": torch.tensor(0),
+                "model.0.weight": torch.full((2, 2), 10.0),
+                "model.1.weight": torch.full((2, 2), 20.0),
+                "shadow_params.0": torch.full((2, 2), 1.0),
+                "shadow_params.1": torch.full((2, 2), 2.0),
+            }
+            assigned_ema.load_state_dict(new_state, assign=True)
+            assigned_ema.eval()
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("0.weight"),
+                torch.full((2, 2), 1.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            assigned_ema.model.get_parameter("0.weight").requires_grad_(False)
+            assigned_ema.train()
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("0.weight"),
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("1.weight"),
+                torch.full((2, 2), 20.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            assigned_ema.update_ema()
+            # num_updates=1 -> decay = 2/11 -> shadow[1] = 2/11 * 2 + 9/11 * 20 = 184/11
+            torch.testing.assert_close(
+                assigned_ema.shadow_params[1],
+                torch.full((2, 2), 184.0 / 11.0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # Eval inside torch.inference_mode() after assign=True followed by
+            # train() and eval() outside inference_mode() must allocate ordinary backups
+            # (fails on main where backups become inference tensors).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(410)
+                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            inf_state = {
                 "num_updates": torch.tensor(0),
                 "model.weight": torch.zeros(1, 2),
                 "model.bias": torch.tensor([10.0]),
                 "shadow_params.0": torch.zeros(1, 2),
                 "shadow_params.1": torch.tensor([2.0]),
             }
-            assigned_ema.load_state_dict(new_state, assign=True)
-            assigned_ema.eval()
-            torch.testing.assert_close(
-                assigned_ema(torch.zeros(1, 2)),
-                torch.tensor([[2.0]]),
-                rtol=0.0,
-                atol=1e-6,
-            )
-            assigned_ema.train()
-            assigned_ema.update_ema()
-            # num_updates=1 -> decay = 2/11 -> shadow = 2/11 * 2 + 9/11 * 10 = 94/11
-            torch.testing.assert_close(
-                assigned_ema.shadow_params[1],
-                torch.tensor([94.0 / 11.0]),
-                rtol=1e-5,
-                atol=1e-5,
-            )
-
-            # Constructing and evaluating EMA wholly inside torch.inference_mode(),
-            # and loading with assign=True + update_ema() inside inference_mode(), must succeed.
-            with torch.random.fork_rng(devices=[]), torch.inference_mode():
-                torch.default_generator.manual_seed(410)
-                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            inf_ema.load_state_dict(inf_state, assign=True)
+            with torch.inference_mode():
                 inf_ema.eval()
-                inf_ema.train()
-                inf_state = {
-                    "num_updates": torch.tensor(0),
-                    "model.weight": torch.zeros(1, 2),
-                    "model.bias": torch.tensor([10.0]),
-                    "shadow_params.0": torch.zeros(1, 2),
-                    "shadow_params.1": torch.tensor([2.0]),
-                }
-                inf_ema.load_state_dict(inf_state, assign=True)
-                inf_ema.update_ema()
-                torch.testing.assert_close(
-                    inf_ema.shadow_params[1],
-                    torch.tensor([94.0 / 11.0]),
-                    rtol=1e-5,
-                    atol=1e-5,
-                )
+            inf_ema.train()
+            inf_ema.eval()
+            inf_ema.train()
+            torch.testing.assert_close(
+                inf_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
 
             # Backup reuse must reallocate on dtype change (fp16 -> fp32 must not truncate).
             with torch.random.fork_rng(devices=[]):
@@ -1069,6 +1088,30 @@ class TestImageExampleComponents(unittest.TestCase):
                     self.assertFalse(created_cuda)
                     self.assertTrue(cuda_args.distributed)
                     self.assertEqual(cuda_args.gpu, 0)
+
+                # Without explicit device index on a 2-GPU host, valid LOCAL_RANK=1
+                # must be respected so ranks do not all collide on cuda:0.
+                cuda_args2 = argparse.Namespace(
+                    device="cuda", world_size=1, dist_url="env://", distributed=False
+                )
+                with patch.dict(
+                    os.environ, {"RANK": "1", "LOCAL_RANK": "1"}, clear=False
+                ), patch.object(
+                    dist_mod.dist, "is_initialized", return_value=True
+                ), patch.object(
+                    dist_mod.dist, "get_rank", return_value=1
+                ), patch.object(
+                    dist_mod.dist, "get_world_size", return_value=2
+                ), patch.object(
+                    torch.cuda, "device_count", return_value=2
+                ), patch.object(
+                    torch.cuda, "set_device"
+                ) as mock_set_dev:
+                    created_cuda2 = dist_mod.init_distributed_mode(cuda_args2)
+                    self.assertFalse(created_cuda2)
+                    self.assertTrue(cuda_args2.distributed)
+                    self.assertEqual(cuda_args2.gpu, 1)
+                    mock_set_dev.assert_called_once_with(1)
 
     @unittest.skipUnless(
         _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"
