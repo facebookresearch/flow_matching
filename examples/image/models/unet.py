@@ -662,14 +662,17 @@ class UNetModel(nn.Module):
             zero_module(conv_nd(self.dims, input_ch, self.out_channels, 3, padding=1)),
         )
 
-    def forward(self, x, timesteps, extra):
+    def forward(self, x, timesteps, extra=None):
         """
         Apply the model to an input batch.
         :param x: an [N x C x ...] Tensor of inputs.
         :param timesteps: a 1-D batch of timesteps.
-        :param y: an [N] Tensor of labels, if class-conditional.
+        :param extra: optional mapping of conditioning tensors (e.g. "label", "concat_conditioning").
         :return: an [N x C x ...] Tensor of outputs.
         """
+        if extra is None:
+            extra = {}
+
         if self.with_fourier_features:
             z_f = base2_fourier_features(x, start=6, stop=8, step=1)
             x = torch.cat([x, z_f], dim=1)
@@ -680,15 +683,13 @@ class UNetModel(nn.Module):
         if self.ignore_time:
             emb = emb * 0.0
 
-        if self.num_classes and "label" not in extra:
-            # Hack to deal with ddp find_unused_parameters not working with activation checkpointing...
-            # self.num_classes corresponds to the pad index of the embedding table
-            extra["label"] = torch.full(
-                (x.size(0),), self.num_classes, dtype=torch.long, device=x.device
-            )
-
-        if self.num_classes is not None and "label" in extra:
-            y = extra["label"]
+        if self.num_classes is not None:
+            y = extra.get("label")
+            if y is None:
+                # Pad index self.num_classes represents dropped class conditioning.
+                y = torch.full(
+                    (x.size(0),), self.num_classes, dtype=torch.long, device=x.device
+                )
             assert (
                 y.shape == x.shape[:1]
             ), f"Labels have shape {y.shape}, which does not match the batch dimension of the input {x.shape}"

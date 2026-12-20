@@ -18,22 +18,23 @@ class EMA(Module):
         self.model = model
         self.decay = decay
 
-        # Put this in a buffer so that it gets included in the state dict
+        # Put this in a buffer so that it gets included in the state dict.
         self.register_buffer("num_updates", torch.tensor(0))
 
         self.shadow_params: ParameterList = ParameterList(
             [
                 Parameter(p.clone().detach(), requires_grad=False)
-                for p in model.parameters()
-                if p.requires_grad
+                for p in self._tracked_params()
             ]
         )
         self.backup_params: List[torch.Tensor] = []
 
-    def train(self, mode: bool) -> None:
+    def _tracked_params(self) -> List[Parameter]:
+        return [p for p in self.model.parameters() if p.requires_grad]
+
+    def train(self, mode: bool = True) -> "EMA":
         if self.training == mode:
-            super().train(mode)
-            return
+            return super().train(mode)
 
         if not mode:
             logger.info(
@@ -45,35 +46,39 @@ class EMA(Module):
             logger.info("EMA: Switching from eval to train, restoring saved parameters")
             self.restore_to_model()
 
-        super().train(mode)
+        return super().train(mode)
 
     def update_ema(self) -> None:
         self.num_updates += 1
         num_updates = self.num_updates.item()
         decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
         with torch.no_grad():
-            params = [p for p in self.model.parameters() if p.requires_grad]
-            for shadow, param in zip(self.shadow_params, params):
+            for shadow, param in zip(self.shadow_params, self._tracked_params()):
                 shadow.sub_((1 - decay) * (shadow - param))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)
 
     def copy_to_model(self) -> None:
-        params = [p for p in self.model.parameters() if p.requires_grad]
-        for shadow, param in zip(self.shadow_params, params):
-            param.data.copy_(shadow.data)
+        with torch.no_grad():
+            for shadow, param in zip(self.shadow_params, self._tracked_params()):
+                param.copy_(shadow)
 
     def backup(self) -> None:
         assert (
             self.training
         ), "Backup can only be created in train mode to avoid backing-up ema weights."
-        if len(self.backup_params) > 0:
-            for p, b in zip(self.model.parameters(), self.backup_params):
-                b.data.copy_(p.data)
+        tracked = self._tracked_params()
+        if len(self.backup_params) == len(tracked):
+            with torch.no_grad():
+                for param, backup in zip(tracked, self.backup_params):
+                    backup.copy_(param)
         else:
-            self.backup_params = [param.clone() for param in self.model.parameters()]
+            self.backup_params = [param.detach().clone() for param in tracked]
 
     def restore_to_model(self) -> None:
-        for param, backup in zip(self.model.parameters(), self.backup_params):
-            param.data.copy_(backup.data)
+        if not self.backup_params:
+            return
+        with torch.no_grad():
+            for param, backup in zip(self._tracked_params(), self.backup_params):
+                param.copy_(backup)
