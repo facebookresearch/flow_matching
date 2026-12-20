@@ -7,6 +7,7 @@
 import unittest
 
 import torch
+import torch.nn.functional as F
 
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import CondOTScheduler
@@ -15,7 +16,9 @@ from flow_matching.path.scheduler import CondOTScheduler
 class TestMixturePosteriorToVelocityDtypes(unittest.TestCase):
     """Regression tests for integer token dtype handling in posterior_to_velocity."""
 
-    def test_integer_token_dtypes_match_int64_oracle_on_cpu_and_cuda(self) -> None:
+    def test_integer_token_dtypes_match_independent_oracle_on_cpu_and_cuda(
+        self,
+    ) -> None:
         path = MixtureDiscreteProbPath(CondOTScheduler())
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
@@ -26,14 +29,22 @@ class TestMixturePosteriorToVelocityDtypes(unittest.TestCase):
             )
             t = torch.tensor([0.4], device=dev, dtype=torch.float32)
             x_ref = torch.tensor([[0, 3]], device=dev, dtype=torch.int64)
-            expected = path.posterior_to_velocity(logits, x_ref, t)
+            expected = (
+                logits.softmax(dim=-1) - F.one_hot(x_ref, num_classes=logits.shape[-1])
+            ) * (1.0 / (1.0 - t[:, None, None]))
 
-            for tok_dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
+            for tok_dtype in (
+                torch.uint8,
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+            ):
                 with self.subTest(device=dev, tok_dtype=tok_dtype):
                     x_t = x_ref.to(dtype=tok_dtype)
                     actual = path.posterior_to_velocity(logits, x_t, t)
                     self.assertEqual(actual.dtype, expected.dtype)
-                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-6)
 
     def test_non_integer_token_dtypes_raise_type_error(self) -> None:
         path = MixtureDiscreteProbPath(CondOTScheduler())
