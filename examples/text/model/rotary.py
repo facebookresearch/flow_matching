@@ -24,6 +24,10 @@ class Rotary(torch.nn.Module):
         super().__init__()
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
+        # Keep an unquantized float32 copy so .bfloat16()/.half() casts build
+        # rotary tables from accurate float32 frequencies before casting output.
+        self._inv_freq_fp32 = inv_freq.detach().clone()
+        self._inv_freq_fp32_valid = not self._inv_freq_fp32.is_meta
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
@@ -35,10 +39,54 @@ class Rotary(torch.nn.Module):
 
     def _apply(self, fn, recurse: bool = True):
         self._clear_cache()
-        return super()._apply(fn, recurse=recurse)
+        out = super()._apply(fn, recurse=recurse)
+        target_dev = self.inv_freq.device
+        if self._inv_freq_fp32.device != target_dev:
+            with torch.inference_mode(False), torch.no_grad():
+                if self._inv_freq_fp32.is_meta or target_dev.type == "meta":
+                    self._inv_freq_fp32 = torch.empty(
+                        self.inv_freq.shape, device=target_dev, dtype=torch.float32
+                    )
+                    self._inv_freq_fp32_valid = False
+                else:
+                    self._inv_freq_fp32 = self._inv_freq_fp32.to(
+                        device=target_dev, dtype=torch.float32
+                    )
+        return out
 
-    def _load_from_state_dict(self, *args, **kwargs) -> None:
-        super()._load_from_state_dict(*args, **kwargs)
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        raw_inv_freq = state_dict.get(prefix + "inv_freq")
+        prev_errors = len(error_msgs)
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if (
+            isinstance(raw_inv_freq, torch.Tensor)
+            and len(error_msgs) == prev_errors
+            and raw_inv_freq.shape == self.inv_freq.shape
+        ):
+            with torch.inference_mode(False), torch.no_grad():
+                self._inv_freq_fp32 = (
+                    raw_inv_freq.detach()
+                    .to(device=self.inv_freq.device, dtype=torch.float32)
+                    .clone()
+                )
+                self._inv_freq_fp32_valid = not self._inv_freq_fp32.is_meta
         self._clear_cache()
 
     def _build_cos_sin(
@@ -46,11 +94,18 @@ class Rotary(torch.nn.Module):
     ) -> Tuple[Tensor, Tensor]:
         inv_freq = self.inv_freq
         # Compute positions, phases, and trig in at least float32 so
-        # bfloat16/float16 do not collapse integer positions >= 256.
-        compute_dtype = (
-            inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
-        )
-        inv_freq_dev = inv_freq.to(device=device, dtype=compute_dtype)
+        # bfloat16/float16 do not collapse positions >= 256 or accumulate
+        # quantized inv_freq phase drift.
+        if inv_freq.dtype in (torch.float32, torch.float64):
+            compute_dtype = inv_freq.dtype
+            inv_freq_src = inv_freq
+        elif self._inv_freq_fp32_valid:
+            compute_dtype = torch.float32
+            inv_freq_src = self._inv_freq_fp32
+        else:
+            compute_dtype = torch.float32
+            inv_freq_src = inv_freq
+        inv_freq_dev = inv_freq_src.to(device=device, dtype=compute_dtype)
         t = torch.arange(seq_len, device=device, dtype=compute_dtype)
         freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
         emb = torch.cat((freqs, freqs), dim=-1)

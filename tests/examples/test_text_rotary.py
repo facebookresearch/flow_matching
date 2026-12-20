@@ -127,25 +127,85 @@ class TestTextRotaryCache(unittest.TestCase):
                         atol=1e-6,
                     )
 
-                with self.subTest(case="bf16_long_seq_precision", device=device.type):
-                    rotary = rotary_mod.Rotary(dim=64).to(device)
-                    x_f32 = torch.zeros(1, 1024, 3, 1, 64, device=device)
-                    _ = rotary(x_f32)
-                    rotary = rotary.bfloat16()
-                    cos_bf16, sin_bf16 = rotary(x_f32.bfloat16())
-                    self.assertEqual(cos_bf16.dtype, torch.bfloat16)
-                    self.assertEqual(sin_bf16.dtype, torch.bfloat16)
-                    cos_rows = cos_bf16[0, :, 0, 0, :32]
-                    # All 1024 positions must remain distinct (no >=256 bf16 position collapse).
-                    self.assertEqual(torch.unique(cos_rows, dim=0).shape[0], 1024)
-                    t64 = torch.arange(1024, device=device, dtype=torch.float64)
-                    ref_cos = torch.cos(
-                        t64[:, None] * rotary.inv_freq.double()[None, :]
-                    ).to(torch.bfloat16)
-                    torch.testing.assert_close(cos_rows, ref_cos, rtol=1e-2, atol=1e-2)
-                    self.assertNotEqual(
-                        cos_rows[256, 0].item(), cos_rows[257, 0].item()
-                    )
+                for low_dtype, max_tol in (
+                    (torch.bfloat16, 5e-3),
+                    (torch.float16, 1e-3),
+                ):
+                    with self.subTest(
+                        case="low_prec_long_seq",
+                        dtype=str(low_dtype),
+                        device=device.type,
+                    ):
+                        rotary = rotary_mod.Rotary(dim=32).to(device)
+                        x_f32 = torch.zeros(1, 1024, 3, 2, 32, device=device)
+                        # Compare against an independent float64 unquantized reference.
+                        ref_rotary = rotary_mod.Rotary(dim=32).to(
+                            device=device, dtype=torch.float64
+                        )
+                        ref_cos, ref_sin = ref_rotary(x_f32.double())
+
+                        _ = rotary(x_f32)
+                        rotary = rotary.to(low_dtype)
+                        cos_low, sin_low = rotary(x_f32.to(low_dtype))
+                        self.assertEqual(cos_low.dtype, low_dtype)
+                        self.assertEqual(sin_low.dtype, low_dtype)
+                        cos_rows = cos_low[0, :, 0, 0, :16]
+                        self.assertEqual(torch.unique(cos_rows, dim=0).shape[0], 1024)
+                        self.assertLess(
+                            (cos_low.double() - ref_cos).abs().max().item(), max_tol
+                        )
+                        self.assertLess(
+                            (sin_low.double() - ref_sin).abs().max().item(), max_tol
+                        )
+                        self.assertNotEqual(
+                            cos_rows[256, 0].item(), cos_rows[257, 0].item()
+                        )
+                        # Partial strict=False load omitting inv_freq must preserve
+                        # unquantized _inv_freq_fp32 accuracy.
+                        rotary.load_state_dict({}, strict=False)
+                        cos_partial, _ = rotary(x_f32.to(low_dtype))
+                        self.assertLess(
+                            (cos_partial.double() - ref_cos).abs().max().item(), max_tol
+                        )
+                        # Loading an FP32 base=500 state_dict AFTER casting to low_dtype
+                        # (and BEFORE casting) must preserve unquantized base=500 accuracy.
+                        ref_500 = rotary_mod.Rotary(dim=32, base=500).to(
+                            device=device, dtype=torch.float64
+                        )
+                        ref_500_cos, _ = ref_500(x_f32.double())
+                        ckpt_500 = rotary_mod.Rotary(dim=32, base=500).state_dict()
+                        r_after = rotary_mod.Rotary(dim=32).to(
+                            device=device, dtype=low_dtype
+                        )
+                        r_after.load_state_dict(ckpt_500)
+                        cos_after_500, _ = r_after(x_f32.to(low_dtype))
+                        self.assertLess(
+                            (cos_after_500.double() - ref_500_cos).abs().max().item(),
+                            max_tol,
+                        )
+                        r_before = rotary_mod.Rotary(dim=32).to(device=device)
+                        r_before.load_state_dict(ckpt_500)
+                        r_before = r_before.to(low_dtype)
+                        cos_before_500, _ = r_before(x_f32.to(low_dtype))
+                        self.assertLess(
+                            (cos_before_500.double() - ref_500_cos).abs().max().item(),
+                            max_tol,
+                        )
+                        # Compiled fullgraph=True path must also pass for bf16/fp16.
+                        compiled_low = torch.compile(
+                            r_after, backend="aot_eager", fullgraph=True
+                        )
+                        try:
+                            cos_cl, _ = compiled_low(x_f32[:, :32].to(low_dtype))
+                            self.assertEqual(cos_cl.dtype, low_dtype)
+                        finally:
+                            torch._dynamo.reset()
+
+                if device.type == "cuda":
+                    r_dev = rotary_mod.Rotary(dim=32).to("cuda")
+                    self.assertEqual(r_dev._inv_freq_fp32.device, r_dev.inv_freq.device)
+                    r_dev = r_dev.to("cpu")
+                    self.assertEqual(r_dev._inv_freq_fp32.device, r_dev.inv_freq.device)
 
                 with self.subTest(case="to_empty_recurse", device=device.type):
                     rotary = rotary_mod.Rotary(dim=64).to(device)
