@@ -239,6 +239,43 @@ class TestImageExampleComponents(unittest.TestCase):
                 layer_a.weight, torch.full_like(layer_a.weight, 10.0)
             )
 
+            # load_state_dict(..., assign=True) replaces Parameter objects; EMA must
+            # resolve by parameter name rather than holding stale Parameter references.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(409)
+                assigned_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            new_state = {
+                "num_updates": torch.tensor(0),
+                "model.weight": torch.zeros(1, 2),
+                "model.bias": torch.tensor([10.0]),
+                "shadow_params.0": torch.zeros(1, 2),
+                "shadow_params.1": torch.tensor([2.0]),
+            }
+            assigned_ema.load_state_dict(new_state, assign=True)
+            assigned_ema.eval()
+            torch.testing.assert_close(
+                assigned_ema(torch.zeros(1, 2)),
+                torch.tensor([[2.0]]),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            assigned_ema.train()
+            assigned_ema.update_ema()
+            # num_updates=1 -> decay = 2/11 -> shadow = 2/11 * 2 + 9/11 * 10 = 94/11
+            torch.testing.assert_close(
+                assigned_ema.shadow_params[1],
+                torch.tensor([94.0 / 11.0]),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # Constructing and evaluating EMA wholly inside torch.inference_mode() must succeed.
+            with torch.random.fork_rng(devices=[]), torch.inference_mode():
+                torch.default_generator.manual_seed(410)
+                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 2), decay=0.9)
+                inf_ema.eval()
+                inf_ema.train()
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
@@ -484,6 +521,32 @@ class TestImageExampleComponents(unittest.TestCase):
                         wo_target.weight, model.weight, rtol=0.0, atol=0.0
                     )
 
+                    # Scheduler-only / scaler-only checkpoint without optimizer must NOT
+                    # advance start_epoch either.
+                    sched_only_dir = os.path.join(tmpdir, "sched_only")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=sched_only_dir),
+                        epoch=5,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=None,
+                        lr_schedule=sched,
+                        loss_scaler=_DummyScaler(2.0),
+                    )
+                    so_args = argparse.Namespace(
+                        resume=os.path.join(sched_only_dir, "checkpoint-5.pth"),
+                        start_epoch=0,
+                        eval_only=False,
+                    )
+                    ls_mod.load_model(
+                        args=so_args,
+                        model_without_ddp=wo_target,
+                        optimizer=wo_opt,
+                        loss_scaler=_DummyScaler(1.0),
+                        lr_schedule=wo_sched,
+                    )
+                    self.assertEqual(so_args.start_epoch, 0)
+
                     # Disabled CPU scaler's empty {} state_dict must not crash when
                     # loaded into an enabled GradScaler.
                     class _StrictScaler:
@@ -638,13 +701,19 @@ class TestImageExampleComponents(unittest.TestCase):
             )
             with patch.dict(os.environ, {}, clear=False), patch.object(
                 dist_mod.dist, "is_initialized", return_value=True
-            ), patch.object(dist_mod.dist, "destroy_process_group") as mock_destroy:
+            ), patch.object(dist_mod.dist, "get_rank", return_value=1), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                dist_mod.dist, "destroy_process_group"
+            ) as mock_destroy:
                 os.environ.pop("RANK", None)
                 os.environ.pop("WORLD_SIZE", None)
                 os.environ.pop("SLURM_PROCID", None)
                 created = dist_mod.init_distributed_mode(args)
                 self.assertFalse(created)
-                self.assertFalse(args.distributed)
+                self.assertTrue(args.distributed)
+                self.assertEqual(args.rank, 1)
+                self.assertEqual(args.world_size, 2)
                 if created:
                     dist_mod.cleanup_distributed_mode()
                 mock_destroy.assert_not_called()

@@ -35,6 +35,24 @@ def cleanup_distributed_mode() -> None:
 
 
 def init_distributed_mode(args) -> bool:
+    if is_dist_avail_and_initialized():
+        args.distributed = True
+        args.rank = dist.get_rank()
+        args.world_size = dist.get_world_size()
+        default_gpu = (
+            args.rank % torch.cuda.device_count() if torch.cuda.is_available() else 0
+        )
+        args.gpu = int(os.environ.get("LOCAL_RANK", default_gpu))
+        if torch.cuda.is_available() and torch.device(args.device).type == "cuda":
+            torch.cuda.set_device(args.gpu)
+        logger.info(
+            "Using caller-initialized process group (rank %d/%d, gpu=%d)",
+            args.rank,
+            args.world_size,
+            args.gpu,
+        )
+        return False
+
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
@@ -66,9 +84,6 @@ def init_distributed_mode(args) -> bool:
         args.gpu,
         args.dist_url,
     )
-    if is_dist_avail_and_initialized():
-        return False
-
     dist.init_process_group(
         backend=args.dist_backend,
         init_method=args.dist_url,

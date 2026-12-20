@@ -18,10 +18,11 @@ class EMA(Module):
         self.model = model
         self.decay = decay
 
-        # Bind shadows and backups to fixed parameter references captured at init
-        # so toggling requires_grad later cannot misalign restore/update order.
-        self._tracked_params: List[Parameter] = [
-            p for p in model.parameters() if p.requires_grad
+        # Bind shadows and backups to stable parameter names captured at init so
+        # toggling requires_grad cannot misalign restore order and
+        # load_state_dict(..., assign=True) resolves replaced Parameter objects.
+        self._tracked_param_names: List[str] = [
+            name for name, p in model.named_parameters() if p.requires_grad
         ]
         with torch.inference_mode(False), torch.no_grad():
             # Put this in a buffer so that it gets included in the state dict.
@@ -29,10 +30,13 @@ class EMA(Module):
             self.shadow_params: ParameterList = ParameterList(
                 [
                     Parameter(p.detach().clone(), requires_grad=False)
-                    for p in self._tracked_params
+                    for p in self._tracked_params()
                 ]
             )
         self.backup_params: List[torch.Tensor] = []
+
+    def _tracked_params(self) -> List[Parameter]:
+        return [self.model.get_parameter(name) for name in self._tracked_param_names]
 
     def train(self, mode: bool = True) -> "EMA":
         if self.training == mode:
@@ -55,33 +59,36 @@ class EMA(Module):
             self.num_updates += 1
             num_updates = self.num_updates.item()
             decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
-            for shadow, param in zip(self.shadow_params, self._tracked_params):
-                shadow.sub_((1 - decay) * (shadow - param))
+            for shadow, param in zip(self.shadow_params, self._tracked_params()):
+                param_val = param.detach().clone() if param.is_inference() else param
+                shadow.sub_((1 - decay) * (shadow - param_val))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)
 
     def copy_to_model(self) -> None:
-        with torch.inference_mode(False), torch.no_grad():
-            for shadow, param in zip(self.shadow_params, self._tracked_params):
+        for shadow, param in zip(self.shadow_params, self._tracked_params()):
+            with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(shadow)
 
     def backup(self) -> None:
         assert (
             self.training
         ), "Backup can only be created in train mode to avoid backing-up ema weights."
+        tracked = self._tracked_params()
         with torch.inference_mode(False), torch.no_grad():
-            if len(self.backup_params) == len(self._tracked_params):
-                for param, backup in zip(self._tracked_params, self.backup_params):
+            if len(self.backup_params) == len(tracked) and all(
+                not b.is_inference() and b.shape == p.shape and b.device == p.device
+                for p, b in zip(tracked, self.backup_params)
+            ):
+                for param, backup in zip(tracked, self.backup_params):
                     backup.copy_(param)
             else:
-                self.backup_params = [
-                    param.detach().clone() for param in self._tracked_params
-                ]
+                self.backup_params = [param.detach().clone() for param in tracked]
 
     def restore_to_model(self) -> None:
         if not self.backup_params:
             return
-        with torch.inference_mode(False), torch.no_grad():
-            for param, backup in zip(self._tracked_params, self.backup_params):
+        for param, backup in zip(self._tracked_params(), self.backup_params):
+            with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(backup)

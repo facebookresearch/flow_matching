@@ -583,6 +583,37 @@ class TestTextExampleFixes(unittest.TestCase):
                     self.assertFalse(torch.equal(rank1_draw, expected_draw))
                     self.assertFalse(torch.equal(rank1_draw, rank2_draw))
 
+                    # Legacy unversioned v1 checkpoint must fail clearly on resume.
+                    legacy_v1 = Path(tmpdir) / "checkpoints" / "legacy_v1.pth"
+                    v1_payload = dict(saved)
+                    v1_payload.pop("checkpoint_version", None)
+                    torch.save(v1_payload, legacy_v1)
+                    with self.assertRaises(ValueError):
+                        ts2.restore_checkpoint(
+                            legacy_v1, device=torch.device("cpu"), rank=0
+                        )
+
+                    # Changing world_size (e.g. 2 -> 1 rank) must fail clearly on resume.
+                    ws2_ckpt = Path(tmpdir) / "checkpoints" / "ws2.pth"
+                    ws2_payload = dict(saved)
+                    ws2_payload["world_size"] = 2
+                    torch.save(ws2_payload, ws2_ckpt)
+                    with self.assertRaises(ValueError):
+                        ts2.restore_checkpoint(
+                            ws2_ckpt, device=torch.device("cpu"), rank=0
+                        )
+
+                    # Missing explicit checkpoint with require_exists=True must fail fast.
+                    missing_ckpt = Path(tmpdir) / "checkpoints" / "typo.pth"
+                    with self.assertRaises(FileNotFoundError):
+                        ts2.restore_checkpoint(
+                            missing_ckpt,
+                            device=torch.device("cpu"),
+                            rank=0,
+                            require_exists=True,
+                        )
+                    self.assertFalse(missing_ckpt.exists())
+
     def test_run_train_and_train_entrypoints_fix_known_bugs(self) -> None:
         run_train_src = Path(_TEXT_DIR, "run_train.py").read_text(encoding="utf-8")
         self.assertIn("load_cfg_from_path", run_train_src)
@@ -628,6 +659,9 @@ class TestTextExampleFixes(unittest.TestCase):
             ), tempfile.TemporaryDirectory() as tmpdir:
                 hydra_dir = Path(tmpdir) / ".hydra"
                 hydra_dir.mkdir(parents=True)
+                ckpt_dir = Path(tmpdir) / "checkpoints"
+                ckpt_dir.mkdir(parents=True)
+                (ckpt_dir / "checkpoint.pth").write_bytes(b"stub")
                 OmegaConf.save(
                     OmegaConf.create(
                         {
@@ -639,6 +673,14 @@ class TestTextExampleFixes(unittest.TestCase):
                     hydra_dir / "config.yaml",
                 )
                 run_mod = importlib.import_module("run_train")
+                # Missing explicit checkpoint path must fail before spawning workers.
+                typo_ckpt = str(ckpt_dir / "typo.pth")
+                with self.assertRaises(FileNotFoundError):
+                    run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": typo_ckpt}),
+                        task_overrides=["+load_dir=" + typo_ckpt],
+                    )
+                self.assertFalse(Path(typo_ckpt).exists())
                 # Also verify nested struct mode preservation and ~key deletes.
                 orig_load = run_mod.checkpointing.load_cfg_from_path
 

@@ -70,6 +70,10 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     data_state = data.get_data_state(config=cfg)
 
     # Train state
+    orig_opt_hparams = [
+        {k: g[k] for k in ("lr", "betas", "eps", "weight_decay", "fused") if k in g}
+        for g in optimizer.param_groups
+    ]
     state = TrainState(
         model=model,
         optimizer=optimizer,
@@ -77,7 +81,16 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         data_state=data_state,
         scaler=scaler,
     )
-    state.restore_checkpoint(ckpt_dir=work_dirs.checkpoint, device=device, rank=rank)
+    state.restore_checkpoint(
+        ckpt_dir=work_dirs.checkpoint,
+        device=device,
+        rank=rank,
+        require_exists=bool(
+            cfg.get("require_resume_checkpoint", False) or cfg.get("load_dir", False)
+        ),
+    )
+    for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
+        g.update(hparams)
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 

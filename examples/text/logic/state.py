@@ -13,6 +13,8 @@ from data import DataState
 from torch import nn
 from torch.optim import Optimizer
 
+CHECKPOINT_FORMAT_VERSION = 2
+
 
 class TrainState:
     def __init__(
@@ -65,12 +67,46 @@ class TrainState:
                 model = model._orig_mod
         return model
 
+    def _current_world_size(self) -> int:
+        train_sampler = getattr(self._data_state.train, "sampler", None)
+        num_replicas = getattr(train_sampler, "num_replicas", None)
+        if isinstance(num_replicas, int) and num_replicas > 0:
+            return num_replicas
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return int(torch.distributed.get_world_size())
+        return 1
+
     def restore_checkpoint(
-        self, ckpt_dir: Path, device: torch.device, rank: int
+        self,
+        ckpt_dir: Path,
+        device: torch.device,
+        rank: int,
+        require_exists: bool = False,
     ) -> None:
         ckpt_path = Path(ckpt_dir)
         if ckpt_path.exists():
             loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+
+            version = loaded_state.get("checkpoint_version", 1)
+            if version < CHECKPOINT_FORMAT_VERSION:
+                raise ValueError(
+                    f"Checkpoint at {ckpt_path} uses legacy format v{version} "
+                    "(which stored completed step and prefetched sampler cursors) "
+                    "and cannot be resumed without repeating steps or skipping data."
+                )
+
+            saved_world_size = loaded_state.get("world_size")
+            current_world_size = self._current_world_size()
+            if (
+                saved_world_size is not None
+                and int(saved_world_size) != current_world_size
+            ):
+                raise ValueError(
+                    f"Checkpoint at {ckpt_path} was saved with "
+                    f"world_size={saved_world_size}, but current run has "
+                    f"world_size={current_world_size}; changing rank count on resume "
+                    "would replay or skip partitioned data."
+                )
 
             self.optimizer.load_state_dict(loaded_state["optimizer"])
             self._unwrap_model().load_state_dict(loaded_state["model"])
@@ -112,6 +148,10 @@ class TrainState:
                     ) & 0x7FFFFFFF
                     torch.manual_seed(derived_seed)
         else:
+            if require_exists:
+                raise FileNotFoundError(
+                    f"Explicit resume checkpoint does not exist: {ckpt_path}"
+                )
             ckpt_path.parent.mkdir(exist_ok=True, parents=True)
 
             if rank == 0:
@@ -124,6 +164,8 @@ class TrainState:
             return
         ckpt_path = Path(ckpt_dir)
         saved_state: Dict[str, Any] = {
+            "checkpoint_version": CHECKPOINT_FORMAT_VERSION,
+            "world_size": self._current_world_size(),
             "optimizer": self.optimizer.state_dict(),
             "model": self._unwrap_model().state_dict(),
             "step": self.step,

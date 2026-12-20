@@ -78,6 +78,11 @@ def resolve_resume_config(
 ) -> Tuple[DictConfig, str]:
     """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
     work_dir = cfg.load_dir
+    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Explicit resume checkpoint does not exist: {ckpt_path}"
+        )
     loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
     if task_overrides:
         struct_flags = _snapshot_struct_flags(loaded_cfg)
@@ -114,6 +119,11 @@ def main(cfg: DictConfig):
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
+        if "load_dir" in hydra_cfg.overrides.task or any(
+            item.lstrip("+~").startswith("load_dir=")
+            for item in hydra_cfg.overrides.task
+        ):
+            cfg.require_resume_checkpoint = True
 
     port = 12346
 
