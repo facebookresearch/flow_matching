@@ -361,7 +361,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">Scheduler</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
 
 
 <div class="viewcode-block" id="ScheduleTransformedModel">
@@ -500,6 +500,9 @@
 
         <span class="n">ds_r</span> <span class="o">=</span> <span class="p">(</span><span class="n">sigma_t</span> <span class="o">*</span> <span class="n">d_sigma_r</span> <span class="o">-</span> <span class="n">sigma_r</span> <span class="o">*</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">dt_r</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">sigma_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span>
 
+        <span class="n">s_r</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">s_r</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+        <span class="n">ds_r</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">ds_r</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+        <span class="n">dt_r</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">dt_r</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
         <span class="n">u_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span> <span class="o">/</span> <span class="n">s_r</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">)</span>
         <span class="n">u_r</span> <span class="o">=</span> <span class="n">ds_r</span> <span class="o">*</span> <span class="n">x</span> <span class="o">/</span> <span class="n">s_r</span> <span class="o">+</span> <span class="n">dt_r</span> <span class="o">*</span> <span class="n">s_r</span> <span class="o">*</span> <span class="n">u_t</span>
 

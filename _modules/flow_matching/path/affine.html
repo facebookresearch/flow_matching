@@ -363,7 +363,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProbPath</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">PathSample</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span><span class="p">,</span> <span class="n">Scheduler</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">expand_tensor_like</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">expand_tensor_like</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
 
 
 <div class="viewcode-block" id="AffineProbPath">
@@ -476,7 +476,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="n">d_sigma_t</span> <span class="o">/</span> <span class="n">sigma_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span> <span class="o">/</span> <span class="n">sigma_t</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">x_1</span></div>
+        <span class="k">return</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_1</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.epsilon_to_velocity">
@@ -505,7 +505,9 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">/</span> <span class="n">alpha_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span> <span class="o">/</span> <span class="n">alpha_t</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">epsilon</span></div>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">epsilon</span>
+        <span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.velocity_to_target">
@@ -534,7 +536,9 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">d_sigma_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="n">sigma_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">velocity</span></div>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity</span>
+        <span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.epsilon_to_target">
@@ -561,7 +565,9 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">/</span> <span class="n">alpha_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">sigma_t</span> <span class="o">/</span> <span class="n">alpha_t</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">epsilon</span></div>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">epsilon</span>
+        <span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.velocity_to_epsilon">
@@ -590,7 +596,9 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">d_alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="n">alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">velocity</span></div>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity</span>
+        <span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.target_to_epsilon">
@@ -617,7 +625,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">/</span> <span class="n">sigma_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">alpha_t</span> <span class="o">/</span> <span class="n">sigma_t</span>
 
-        <span class="k">return</span> <span class="n">a_t</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">b_t</span> <span class="o">*</span> <span class="n">x_1</span></div>
+        <span class="k">return</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_1</span></div>
 </div>
 
 
