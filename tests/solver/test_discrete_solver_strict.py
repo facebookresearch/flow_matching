@@ -278,6 +278,19 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                 div_free=0.0,
             )
 
+        # Model outputs with last dimension != vocabulary_size must fail loudly.
+        bad_vocab_solver = MixtureDiscreteEulerSolver(
+            model=DeterministicTargetModel(target_token=3, vocab_size=4),
+            path=path,
+            vocabulary_size=3,
+        )
+        with self.assertRaises(ValueError):
+            bad_vocab_solver.sample(
+                x_init=torch.zeros(2, 2, dtype=torch.long),
+                step_size=0.25,
+                div_free=0.0,
+            )
+
     def test_zero_div_free_fast_path_avoids_one_hot_and_supports_piecewise_callable(
         self,
     ) -> None:
