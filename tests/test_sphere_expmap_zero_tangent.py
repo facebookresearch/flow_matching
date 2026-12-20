@@ -1,3 +1,9 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
 """The zero-tangent exponential map has a finite differential."""
 import unittest
 from itertools import product
@@ -10,12 +16,13 @@ from flow_matching.utils.manifolds import Sphere
 def _case_test_zero_and_small_tangents_match_retraction_values_and_gradients(
     dtype, shape, magnitude
 ):
-    torch.manual_seed(297)
     sphere = Sphere()
-    unit = torch.randn(shape, dtype=dtype)
-    unit /= unit.norm(dim=-1, keepdim=True)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(297)
+        unit = torch.randn(shape, dtype=dtype)
+        unit /= unit.norm(dim=-1, keepdim=True)
+        tangent = sphere.proju(unit, torch.randn(shape, dtype=dtype)) * magnitude
     x = unit.clone().requires_grad_()
-    tangent = sphere.proju(unit, torch.randn(shape, dtype=dtype)) * magnitude
     u = tangent.clone().requires_grad_()
     actual = sphere.expmap(x, u)
     # The documented small-norm branch is normalized x+u.

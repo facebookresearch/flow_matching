@@ -141,10 +141,20 @@ class ODESolver(Solver):
         assert (
             time_grid[0] == 1.0 and time_grid[-1] == 0.0
         ), f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
+        time_grid = time_grid.to(x_1.device)
+
+        state_dtype = x_1.dtype
+        compute_dtype = (
+            torch.float32
+            if state_dtype in (torch.float16, torch.bfloat16)
+            else state_dtype
+        )
 
         # Fix the random projection for the Hutchinson divergence estimator
         if not exact_divergence:
-            z = (torch.randn_like(x_1).to(x_1.device) < 0) * 2.0 - 1.0
+            z = (torch.randn(x_1.shape, device=x_1.device, dtype=compute_dtype) < 0).to(
+                dtype=compute_dtype
+            ) * 2.0 - 1.0
 
         def ode_func(x, t):
             return self.velocity_model(x=x, t=t, **model_extras)
@@ -153,13 +163,22 @@ class ODESolver(Solver):
             xt = states[0]
             with torch.set_grad_enabled(True):
                 xt.requires_grad_()
-                ut = ode_func(xt, t)
+                xt_model = (
+                    xt.to(dtype=state_dtype) if state_dtype != compute_dtype else xt
+                )
+                ut = ode_func(xt_model, t)
+                if ut.dtype != compute_dtype:
+                    ut = ut.to(dtype=compute_dtype)
 
                 if exact_divergence:
-                    # Compute exact divergence
-                    div = 0
-                    for i in range(ut.flatten(1).shape[1]):
-                        g = gradient(ut[:, i], xt, create_graph=True)[:, i]
+                    # Compute exact divergence over the flattened non-batch dimensions
+                    div = torch.zeros(
+                        xt.shape[0], device=xt.device, dtype=compute_dtype
+                    )
+                    ut_flat = ut.flatten(start_dim=1)
+                    for i in range(ut_flat.shape[1]):
+                        g = gradient(ut_flat[:, i], xt, create_graph=True)
+                        g = g.flatten(start_dim=1)[:, i]
                         if not enable_grad:
                             g = g.detach()
                         div += g
@@ -180,7 +199,11 @@ class ODESolver(Solver):
                 div = div.detach()
             return ut, div
 
-        y_init = (x_1, torch.zeros(x_1.shape[0], device=x_1.device))
+        x_init = x_1.to(dtype=compute_dtype) if state_dtype != compute_dtype else x_1
+        y_init = (
+            x_init,
+            torch.zeros(x_1.shape[0], device=x_1.device, dtype=compute_dtype),
+        )
         ode_opts = {"step_size": step_size} if step_size is not None else {}
 
         with torch.set_grad_enabled(enable_grad):
@@ -196,8 +219,8 @@ class ODESolver(Solver):
 
         x_source = sol[-1]
         source_log_p = log_p0(x_source)
-
-        if return_intermediates:
-            return sol, source_log_p + log_det[-1]
-        else:
-            return sol[-1], source_log_p + log_det[-1]
+        log_likelihood = source_log_p + log_det[-1]
+        returned = sol if return_intermediates else x_source
+        if state_dtype != compute_dtype:
+            returned = returned.to(dtype=state_dtype)
+        return returned, log_likelihood

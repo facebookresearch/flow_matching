@@ -1,3 +1,9 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
 """An example's scalar schedule acts on all its features, not other examples' columns."""
 import math
 
@@ -65,9 +71,10 @@ def analytic_representations(kind, x0, x1, time):
 def _case_test_per_example_time_conversions_preserve_values_and_gradients(
     kind, shape, method
 ):
-    torch.manual_seed(479)
-    x0 = torch.randn(shape, dtype=torch.float64, requires_grad=True)
-    x1 = torch.randn(shape, dtype=torch.float64, requires_grad=True)
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(479)
+        x0 = torch.randn(shape, dtype=torch.float64, requires_grad=True)
+        x1 = torch.randn(shape, dtype=torch.float64, requires_grad=True)
     time = torch.linspace(0.2, 0.7, shape[0], dtype=torch.float64).requires_grad_()
     representations = analytic_representations(kind, x0, x1, time)
     source, destination = CONVERSIONS[method]
