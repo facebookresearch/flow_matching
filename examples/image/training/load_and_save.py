@@ -3,65 +3,99 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
+import argparse
+import logging
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any, Dict, Optional
 
 import torch
 from training.distributed_mode import is_main_process
 
+logger = logging.getLogger(__name__)
 
-def save_on_master(*args, **kwargs):
+
+def _serialized_args(args: Any) -> Dict[str, Any]:
+    return dict(vars(args)) if isinstance(args, argparse.Namespace) else dict(args)
+
+
+def _load_checkpoint(resume: str) -> Dict[str, Any]:
+    # Allow argparse.Namespace so checkpoints saved by earlier versions still load
+    # safely under weights_only=True on PyTorch 2.6+.
+    safe_ctx = (
+        torch.serialization.safe_globals([argparse.Namespace])
+        if hasattr(torch.serialization, "safe_globals")
+        else nullcontext()
+    )
+    with safe_ctx:
+        if resume.startswith(("http://", "https://")):
+            return torch.hub.load_state_dict_from_url(
+                resume, map_location="cpu", check_hash=True, weights_only=True
+            )
+        return torch.load(resume, map_location="cpu", weights_only=True)
+
+
+def save_on_master(*args, **kwargs) -> None:
     if is_main_process():
         torch.save(*args, **kwargs)
 
 
 def save_model(
-    args, epoch, model, model_without_ddp, optimizer, lr_schedule, loss_scaler
-):
+    args: Any,
+    epoch: int,
+    model: Optional[torch.nn.Module],
+    model_without_ddp: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    lr_schedule: Optional[Any],
+    loss_scaler: Optional[Any] = None,
+) -> None:
+    if not args.output_dir:
+        return
     output_dir = Path(args.output_dir)
-    epoch_name = str(epoch)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    to_save: Dict[str, Any] = {
+        "model": model_without_ddp.state_dict(),
+        "epoch": epoch,
+        "args": _serialized_args(args),
+    }
+    if optimizer is not None:
+        to_save["optimizer"] = optimizer.state_dict()
+    if lr_schedule is not None:
+        to_save["lr_schedule"] = lr_schedule.state_dict()
     if loss_scaler is not None:
-        checkpoint_paths = [
-            output_dir / ("checkpoint-%s.pth" % epoch_name),
-            output_dir / "checkpoint.pth",
-        ]
-        for checkpoint_path in checkpoint_paths:
-            to_save = {
-                "model": model_without_ddp.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "lr_schedule": lr_schedule.state_dict(),
-                "epoch": epoch,
-                "scaler": loss_scaler.state_dict(),
-                "args": args,
-            }
+        to_save["scaler"] = loss_scaler.state_dict()
 
-            save_on_master(to_save, checkpoint_path)
-    else:
-        client_state = {"epoch": epoch}
-        model.save_checkpoint(
-            save_dir=args.output_dir,
-            tag="checkpoint-%s" % epoch_name,
-            client_state=client_state,
-        )
+    for checkpoint_path in (
+        output_dir / f"checkpoint-{epoch}.pth",
+        output_dir / "checkpoint.pth",
+    ):
+        save_on_master(to_save, checkpoint_path)
 
 
-def load_model(args, model_without_ddp, optimizer, loss_scaler, lr_schedule):
-    if args.resume:
-        if args.resume.startswith("https"):
-            checkpoint = torch.hub.load_state_dict_from_url(
-                args.resume, map_location="cpu", check_hash=True
-            )
-        else:
-            checkpoint = torch.load(args.resume, map_location="cpu")
-        model_without_ddp.load_state_dict(checkpoint["model"])
-        print("Resume checkpoint %s" % args.resume)
-        if (
-            "optimizer" in checkpoint
-            and "epoch" in checkpoint
-            and not (hasattr(args, "eval") and args.eval)
-        ):
-            optimizer.load_state_dict(checkpoint["optimizer"])
-            lr_schedule.load_state_dict(checkpoint["lr_schedule"])
-            args.start_epoch = checkpoint["epoch"] + 1
-            if "scaler" in checkpoint:
-                loss_scaler.load_state_dict(checkpoint["scaler"])
-            print("With optim & sched!")
+def load_model(
+    args: Any,
+    model_without_ddp: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    loss_scaler: Optional[Any] = None,
+    lr_schedule: Optional[Any] = None,
+) -> None:
+    if not args.resume:
+        return
+
+    checkpoint = _load_checkpoint(args.resume)
+    model_without_ddp.load_state_dict(checkpoint["model"])
+    logger.info("Resumed checkpoint %s", args.resume)
+
+    eval_only = bool(getattr(args, "eval_only", False))
+    if eval_only or "epoch" not in checkpoint:
+        return
+
+    if optimizer is not None and "optimizer" in checkpoint:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+    if lr_schedule is not None and "lr_schedule" in checkpoint:
+        lr_schedule.load_state_dict(checkpoint["lr_schedule"])
+    if loss_scaler is not None and "scaler" in checkpoint:
+        loss_scaler.load_state_dict(checkpoint["scaler"])
+    args.start_epoch = checkpoint["epoch"] + 1
+    logger.info("Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch)

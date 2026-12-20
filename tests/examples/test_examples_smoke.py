@@ -7,16 +7,24 @@
 import argparse
 import importlib
 import importlib.util
+import io
 import os
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
-from typing import Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from typing import Any, Dict, Iterator, List
+from unittest.mock import patch
 
 import torch
 from flow_matching.loss import MixturePathGeneralizedKL
 from flow_matching.path import MixtureDiscreteProbPath
+
+_HAS_IMAGE_EXTRAS = (
+    importlib.util.find_spec("torchvision") is not None
+    and importlib.util.find_spec("torchmetrics") is not None
+    and importlib.util.find_spec("PIL") is not None
+)
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _IMAGE_DIR = os.path.join(_REPO_ROOT, "examples", "image")
@@ -102,6 +110,12 @@ class TestImageExampleComponents(unittest.TestCase):
                     assert param.grad is not None
                     self.assertTrue(torch.isfinite(param.grad).all())
                     self.assertGreater(param.grad.abs().sum().item(), 0.0)
+
+                # Calling UNetModel without "label" must not mutate caller's extra dict.
+                caller_extra: Dict[str, torch.Tensor] = {}
+                out_uncond = unet(x_cont, t, extra=caller_extra)
+                self.assertEqual(out_uncond.shape, (2, 3, 16, 16))
+                self.assertEqual(caller_extra, {})
                 del unet, opt_cont
 
                 # Discrete UNet: model_channels * channel_mult[0] must divide 32 (GroupNorm) and 3 (RGB).
@@ -154,12 +168,35 @@ class TestImageExampleComponents(unittest.TestCase):
                 atol=1e-6,
             )
 
-            ema.train(False)
+            self.assertIs(ema.eval(), ema)
             torch.testing.assert_close(
                 base.weight, torch.full_like(base.weight, expected_shadow)
             )
-            ema.train(True)
+            self.assertIs(ema.train(), ema)
             torch.testing.assert_close(base.weight, torch.full_like(base.weight, 3.0))
+
+            # Frozen parameters must not misalign backup/restore against tracked params.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(406)
+                frozen_layer = torch.nn.Linear(4, 4, bias=False)
+                trainable_layer = torch.nn.Linear(4, 2, bias=False)
+                mixed = torch.nn.Sequential(frozen_layer, trainable_layer)
+            frozen_layer.weight.requires_grad_(False)
+            with torch.no_grad():
+                frozen_layer.weight.fill_(7.0)
+                trainable_layer.weight.fill_(1.0)
+            mixed_ema = ema_mod.EMA(mixed, decay=0.9)
+            with torch.no_grad():
+                trainable_layer.weight.fill_(5.0)
+            mixed_ema.update_ema()
+            mixed_ema.eval()
+            torch.testing.assert_close(
+                frozen_layer.weight, torch.full_like(frozen_layer.weight, 7.0)
+            )
+            mixed_ema.train()
+            torch.testing.assert_close(
+                trainable_layer.weight, torch.full_like(trainable_layer.weight, 5.0)
+            )
 
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
@@ -201,6 +238,11 @@ class TestImageExampleComponents(unittest.TestCase):
                 gs_mod.get_grad_norm_([p1, p2], norm_type=float("inf")),
                 torch.tensor(4.0),
             )
+            empty_norm = gs_mod.get_grad_norm_([])
+            self.assertEqual(empty_norm.shape, ())
+            torch.testing.assert_close(
+                empty_norm, torch.tensor(0.0), rtol=0.0, atol=0.0
+            )
 
     def test_model_configs_instantiate_cifar10_variants(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
@@ -212,7 +254,7 @@ class TestImageExampleComponents(unittest.TestCase):
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(403)
                 cont = cfg_mod.instantiate_model(
-                    architechture="cifar10", is_discrete=False, use_ema=False
+                    architecture="cifar10", is_discrete=False, use_ema=False
                 )
                 self.assertIsInstance(cont, unet_mod.UNetModel)
                 del cont
@@ -225,35 +267,46 @@ class TestImageExampleComponents(unittest.TestCase):
                 del cont_ema
 
                 disc = cfg_mod.instantiate_model(
-                    architechture="cifar10", is_discrete=True, use_ema=False
+                    architecture="cifar10", is_discrete=True, use_ema=False
                 )
                 self.assertIsInstance(disc, disc_mod.DiscreteUNetModel)
                 del disc
 
-            with self.assertRaises(AssertionError):
+            with self.assertRaises(ValueError):
                 cfg_mod.instantiate_model(
-                    architechture="unknown", is_discrete=False, use_ema=False
+                    architecture="unknown", is_discrete=False, use_ema=False
+                )
+            with self.assertRaises(ValueError):
+                cfg_mod.instantiate_model(
+                    architecture="cifar10", architechture="cifar10"
                 )
 
-    def test_image_save_model_writes_expected_checkpoint_files(self) -> None:
+    def test_image_save_and_load_model_round_trip_and_no_scaler(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             ls_mod = importlib.import_module("training.load_and_save")
 
             class _DummyScaler:
+                def __init__(self, scale: float = 1024.0) -> None:
+                    self.scale = scale
+
                 def state_dict(self):
-                    return {"scale": 1024.0}
+                    return {"scale": self.scale}
+
+                def load_state_dict(self, state):
+                    self.scale = state["scale"]
 
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(404)
                 model = torch.nn.Linear(4, 2)
                 optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
                 sched = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1)
-                # A fresh optimizer has no momentum buffers to save.
                 model(torch.ones(2, 4)).sum().backward()
                 optimizer.step()
                 sched.step()
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    args = argparse.Namespace(output_dir=tmpdir)
+                    args = argparse.Namespace(
+                        output_dir=tmpdir, resume="", start_epoch=0, eval_only=False
+                    )
                     ls_mod.save_model(
                         args=args,
                         epoch=7,
@@ -261,23 +314,18 @@ class TestImageExampleComponents(unittest.TestCase):
                         model_without_ddp=model,
                         optimizer=optimizer,
                         lr_schedule=sched,
-                        loss_scaler=_DummyScaler(),
+                        loss_scaler=_DummyScaler(1024.0),
                     )
                     for filename in ("checkpoint-7.pth", "checkpoint.pth"):
                         with self.subTest(filename=filename):
                             path = os.path.join(tmpdir, filename)
                             self.assertTrue(os.path.isfile(path))
-                            # Only inspect the file this test wrote. This checks
-                            # the saved payload, not compatibility with load_model.
                             loaded = torch.load(
-                                path, map_location="cpu", weights_only=False
+                                path, map_location="cpu", weights_only=True
                             )
-                            self.assertIn("epoch", loaded)
                             self.assertEqual(loaded["epoch"], 7)
                             self.assertEqual(loaded["scaler"], {"scale": 1024.0})
-                            self.assertIn("model", loaded)
-                            self.assertIn("optimizer", loaded)
-                            self.assertIn("lr_schedule", loaded)
+                            self.assertIsInstance(loaded["args"], dict)
                             torch.testing.assert_close(
                                 loaded["model"], model.state_dict(), rtol=0.0, atol=0.0
                             )
@@ -288,6 +336,364 @@ class TestImageExampleComponents(unittest.TestCase):
                                 atol=0.0,
                             )
                             self.assertEqual(loaded["lr_schedule"], sched.state_dict())
+
+                    # Full resume via real load_model under weights_only=True.
+                    restored = torch.nn.Linear(4, 2)
+                    restored_opt = torch.optim.SGD(
+                        restored.parameters(), lr=0.01, momentum=0.9
+                    )
+                    restored_sched = torch.optim.lr_scheduler.StepLR(
+                        restored_opt, step_size=1
+                    )
+                    restored_scaler = _DummyScaler(1.0)
+                    resume_args = argparse.Namespace(
+                        resume=os.path.join(tmpdir, "checkpoint-7.pth"),
+                        start_epoch=0,
+                        eval_only=False,
+                    )
+                    ls_mod.load_model(
+                        args=resume_args,
+                        model_without_ddp=restored,
+                        optimizer=restored_opt,
+                        loss_scaler=restored_scaler,
+                        lr_schedule=restored_sched,
+                    )
+                    self.assertEqual(resume_args.start_epoch, 8)
+                    self.assertEqual(restored_scaler.scale, 1024.0)
+                    torch.testing.assert_close(
+                        restored.weight, model.weight, rtol=0.0, atol=0.0
+                    )
+                    torch.testing.assert_close(
+                        restored_opt.state_dict(),
+                        optimizer.state_dict(),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+                    # eval_only=True must load model weights without touching start_epoch or optimizer.
+                    eval_model = torch.nn.Linear(4, 2)
+                    eval_opt = torch.optim.SGD(eval_model.parameters(), lr=0.01)
+                    eval_args = argparse.Namespace(
+                        resume=os.path.join(tmpdir, "checkpoint-7.pth"),
+                        start_epoch=0,
+                        eval_only=True,
+                    )
+                    ls_mod.load_model(
+                        args=eval_args,
+                        model_without_ddp=eval_model,
+                        optimizer=eval_opt,
+                        loss_scaler=_DummyScaler(1.0),
+                        lr_schedule=torch.optim.lr_scheduler.StepLR(eval_opt, 1),
+                    )
+                    self.assertEqual(eval_args.start_epoch, 0)
+                    self.assertEqual(eval_opt.state_dict()["state"], {})
+                    torch.testing.assert_close(
+                        eval_model.weight, model.weight, rtol=0.0, atol=0.0
+                    )
+
+                    # Issue #92: save_model with loss_scaler=None must not call model.save_checkpoint.
+                    no_scaler_dir = os.path.join(tmpdir, "no_scaler")
+                    no_scaler_args = argparse.Namespace(output_dir=no_scaler_dir)
+                    ls_mod.save_model(
+                        args=no_scaler_args,
+                        epoch=3,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=optimizer,
+                        lr_schedule=sched,
+                        loss_scaler=None,
+                    )
+                    no_scaler_ckpt = torch.load(
+                        os.path.join(no_scaler_dir, "checkpoint-3.pth"),
+                        map_location="cpu",
+                        weights_only=True,
+                    )
+                    self.assertEqual(no_scaler_ckpt["epoch"], 3)
+                    self.assertNotIn("scaler", no_scaler_ckpt)
+
+                    # Legacy checkpoint containing argparse.Namespace still loads safely.
+                    legacy_path = os.path.join(tmpdir, "legacy.pth")
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "epoch": 2,
+                            "args": argparse.Namespace(dataset="cifar10"),
+                        },
+                        legacy_path,
+                    )
+                    legacy_target = torch.nn.Linear(4, 2)
+                    ls_mod.load_model(
+                        args=argparse.Namespace(
+                            resume=legacy_path, start_epoch=0, eval_only=True
+                        ),
+                        model_without_ddp=legacy_target,
+                    )
+                    torch.testing.assert_close(
+                        legacy_target.weight, model.weight, rtol=0.0, atol=0.0
+                    )
+
+    def test_image_arg_parser_validation(self) -> None:
+        with _scoped_sys_path(_IMAGE_DIR):
+            parser_mod = importlib.import_module("train_arg_parser")
+            parser = parser_mod.get_args_parser()
+            parsed = parser.parse_args(
+                ["--dataset", "cifar10", "--ode_method", "euler"]
+            )
+            self.assertEqual(parsed.dataset, "cifar10")
+            self.assertEqual(parsed.ode_method, "euler")
+            self.assertEqual(parsed.optimizer_betas, [0.9, 0.95])
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(["--help"])
+            self.assertEqual(ctx.exception.code, 0)
+            for bad_args in (
+                ["--dataset", "cifar10_discrete"],
+                ["--ode_method", "edm_heun"],
+                ["--optimizer_betas", "0.9"],
+            ):
+                with self.subTest(bad_args=bad_args), redirect_stderr(
+                    io.StringIO()
+                ), self.assertRaises(SystemExit):
+                    parser.parse_args(bad_args)
+
+    def test_submitit_relative_shared_dir_and_checkpoint_requeue(self) -> None:
+        import types
+
+        submitit_stub = types.ModuleType("submitit")
+        helpers_stub = types.ModuleType("submitit.helpers")
+
+        class _DelayedSubmission:
+            def __init__(self, trainer: Any) -> None:
+                self.trainer = trainer
+
+        helpers_stub.DelayedSubmission = _DelayedSubmission  # type: ignore[attr-defined]
+        submitit_stub.helpers = helpers_stub  # type: ignore[attr-defined]
+        train_stub = types.ModuleType("train")
+
+        prev_submitit = sys.modules.get("submitit")
+        prev_helpers = sys.modules.get("submitit.helpers")
+        prev_train = sys.modules.get("train")
+        sys.modules["submitit"] = submitit_stub
+        sys.modules["submitit.helpers"] = helpers_stub
+        sys.modules["train"] = train_stub
+        old_cwd = os.getcwd()
+        try:
+            with _scoped_sys_path(_IMAGE_DIR), tempfile.TemporaryDirectory() as tmpdir:
+                os.chdir(tmpdir)
+                rel_dir = os.path.join(".", "checkpoints")
+                os.makedirs(rel_dir, exist_ok=True)
+                sub_mod = importlib.import_module("submitit_train")
+
+                with patch.dict(os.environ, {"USER": ""}):
+                    init_path = sub_mod.get_init_file(rel_dir)
+                    self.assertTrue(init_path.is_absolute())
+                    self.assertTrue(init_path.as_uri().startswith("file://"))
+
+                    out_dir = os.path.join(tmpdir, "run_out")
+                    os.makedirs(out_dir, exist_ok=True)
+                    ckpt_file = os.path.join(out_dir, "checkpoint.pth")
+                    with open(ckpt_file, "wb") as f:
+                        f.write(b"stub")
+
+                    args = argparse.Namespace(
+                        shared_dir=rel_dir,
+                        output_dir=out_dir,
+                        eval_only=False,
+                        resume="",
+                        dist_url="",
+                    )
+                    trainer = sub_mod.Trainer(args)
+                    delayed = trainer.checkpoint()
+                    self.assertTrue(delayed.trainer.args.dist_url.startswith("file://"))
+                    self.assertEqual(delayed.trainer.args.resume, ckpt_file)
+        finally:
+            os.chdir(old_cwd)
+            for key, prev in (
+                ("submitit", prev_submitit),
+                ("submitit.helpers", prev_helpers),
+                ("train", prev_train),
+            ):
+                if prev is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = prev
+
+    @unittest.skipUnless(
+        _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"
+    )
+    def test_image_train_and_eval_loops_end_to_end(self) -> None:
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+
+        with _scoped_sys_path(_IMAGE_DIR):
+            unet_mod = importlib.import_module("models.unet")
+            disc_mod = importlib.import_module("models.discrete_unet")
+            ema_mod = importlib.import_module("models.ema")
+            gs_mod = importlib.import_module("training.grad_scaler")
+            train_loop = importlib.import_module("training.train_loop")
+            eval_loop = importlib.import_module("training.eval_loop")
+            parser_mod = importlib.import_module("train_arg_parser")
+
+            for device in devices:
+                with self.subTest(device=device.type):
+                    fork_devices = (
+                        [torch.cuda.current_device()] if device.type == "cuda" else []
+                    )
+                    with torch.random.fork_rng(devices=fork_devices):
+                        torch.default_generator.manual_seed(407)
+                        if device.type == "cuda":
+                            torch.cuda.manual_seed(407)
+
+                        images = torch.rand(4, 3, 16, 16)
+                        labels = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+                        loader = torch.utils.data.DataLoader(
+                            torch.utils.data.TensorDataset(images, labels),
+                            batch_size=2,
+                        )
+
+                        # Continuous train + EDM eval + rtol-only ode_options check.
+                        base_unet = unet_mod.UNetModel(
+                            in_channels=3,
+                            model_channels=32,
+                            out_channels=3,
+                            num_res_blocks=1,
+                            attention_resolutions=(2,),
+                            channel_mult=(1, 2),
+                            num_classes=4,
+                            num_heads=2,
+                        ).to(device)
+                        model = ema_mod.EMA(base_unet, decay=0.9).to(device)
+                        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+                        sched = torch.optim.lr_scheduler.ConstantLR(opt, factor=1.0)
+                        scaler = gs_mod.NativeScalerWithGradNormCount(
+                            device=device.type
+                        )
+
+                        with tempfile.TemporaryDirectory() as tmpdir:
+                            args = parser_mod.get_args_parser().parse_args(
+                                [
+                                    "--dataset",
+                                    "cifar10",
+                                    "--output_dir",
+                                    tmpdir,
+                                    "--device",
+                                    device.type,
+                                    "--use_ema",
+                                    "--edm_schedule",
+                                    "--ode_method",
+                                    "euler",
+                                    "--ode_options",
+                                    '{"nfe": 3, "rtol": 1e-3}',
+                                    "--cfg_scale",
+                                    "0.5",
+                                    "--test_run",
+                                ]
+                            )
+                            train_stats = train_loop.train_one_epoch(
+                                model=model,
+                                data_loader=loader,
+                                optimizer=opt,
+                                lr_schedule=sched,
+                                device=device,
+                                epoch=0,
+                                loss_scaler=scaler,
+                                args=args,
+                            )
+                            self.assertTrue(
+                                torch.isfinite(torch.tensor(train_stats["loss"]))
+                            )
+                            self.assertEqual(model.num_updates.item(), 1)
+
+                            # Verify compute_fid=False skips FID and passes rtol=1e-3 cleanly.
+                            seen_rtols: List[Any] = []
+                            orig_sample = eval_loop.ODESolver.sample
+
+                            def _spy_sample(self_solver, *s_args, **s_kwargs):
+                                seen_rtols.append(s_kwargs.get("rtol"))
+                                return orig_sample(self_solver, *s_args, **s_kwargs)
+
+                            with patch.object(
+                                eval_loop.ODESolver, "sample", _spy_sample
+                            ):
+                                eval_stats = eval_loop.eval_model(
+                                    model=model,
+                                    data_loader=loader,
+                                    device=device,
+                                    epoch=0,
+                                    fid_samples=2,
+                                    args=args,
+                                )
+                            self.assertEqual(eval_stats, {})
+                            self.assertEqual(seen_rtols, [1e-3])
+                            self.assertTrue(
+                                os.path.isfile(
+                                    os.path.join(tmpdir, "snapshots", "0_0.png")
+                                )
+                            )
+                        del model, base_unet, opt
+
+                        # Discrete flow matching train + eval smoke test.
+                        dunet = disc_mod.DiscreteUNetModel(
+                            vocab_size=257,
+                            in_channels=3,
+                            model_channels=96,
+                            out_channels=3,
+                            num_res_blocks=1,
+                            attention_resolutions=(2,),
+                            channel_mult=(1, 2),
+                            num_heads=2,
+                        ).to(device)
+                        dopt = torch.optim.AdamW(dunet.parameters(), lr=1e-3)
+                        dsched = torch.optim.lr_scheduler.ConstantLR(dopt, factor=1.0)
+                        dscaler = gs_mod.NativeScalerWithGradNormCount(
+                            device=device.type
+                        )
+                        with tempfile.TemporaryDirectory() as tmpdir:
+                            dargs = parser_mod.get_args_parser().parse_args(
+                                [
+                                    "--dataset",
+                                    "cifar10",
+                                    "--output_dir",
+                                    tmpdir,
+                                    "--device",
+                                    device.type,
+                                    "--discrete_flow_matching",
+                                    "--discrete_fm_steps",
+                                    "2",
+                                    "--cfg_scale",
+                                    "0.0",
+                                    "--sym_func",
+                                    "--test_run",
+                                ]
+                            )
+                            dstats = train_loop.train_one_epoch(
+                                model=dunet,
+                                data_loader=loader,
+                                optimizer=dopt,
+                                lr_schedule=dsched,
+                                device=device,
+                                epoch=0,
+                                loss_scaler=dscaler,
+                                args=dargs,
+                            )
+                            self.assertTrue(
+                                torch.isfinite(torch.tensor(dstats["loss"]))
+                            )
+                            deval = eval_loop.eval_model(
+                                model=dunet,
+                                data_loader=loader,
+                                device=device,
+                                epoch=0,
+                                fid_samples=2,
+                                args=dargs,
+                            )
+                            self.assertEqual(deval, {})
+                            self.assertTrue(
+                                os.path.isfile(
+                                    os.path.join(tmpdir, "snapshots", "0_0.png")
+                                )
+                            )
+                        del dunet, dopt
 
 
 class TestTextExampleComponents(unittest.TestCase):

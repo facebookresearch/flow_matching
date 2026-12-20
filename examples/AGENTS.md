@@ -45,14 +45,9 @@ examples/
   - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:104`), so `model_channels * mult` must be divisible by `32`.
   - `DiscreteUNetModel` additionally asserts `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:55`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
   - `zero_module` (`models/nn.py:73`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
-  - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; note existing parameter spelling `architechture` in `instantiate_model`.
+  - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
 - **Known traps to be aware of before editing:**
-  - `training/eval_loop.py:162`: checks `"atol" in ode_opts` instead of `"rtol" in ode_opts`.
-  - `training/load_and_save.py:38-44,60`: `else:` branch calls non-existent `model.save_checkpoint` (Issue #92), line 60 checks `args.eval` instead of `args.eval_only`, and line 54 calls `torch.load` without `weights_only=`.
-  - `models/ema.py:33`: `EMA.train(mode)` lacks default `mode=True` and returns `None` instead of `self`.
-  - `models/unet.py:686`: mutates caller's `extra` dict in place when `"label"` is absent.
-  - `models/nn.py:107`: `timestep_embedding` feeds raw $t \in [0, 1]$ into `max_period=10000` (same timestep-scale issue as Issue #17).
-  - `load_model_checkpoint.ipynb`: passes removed kwarg `p=p` to `MixtureDiscreteEulerSolver` and `atol=None` to `ODESolver`.
+  - `models/nn.py:107`: `timestep_embedding` feeds raw $t \in [0, 1]$ into `max_period=10000` (same timestep-scale question as Issue #17).
 
 ## Text Example (`examples/text/`)
 
