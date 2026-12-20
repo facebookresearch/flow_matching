@@ -24,12 +24,16 @@ class TrainState:
         step: int,
         data_state: DataState,
         scaler: Optional[Any] = None,
+        optim_schedule: Optional[Dict[str, Any]] = None,
     ):
         self._model = model
         self._optimizer = optimizer
         self._step = step
         self._data_state = data_state
         self._scaler = scaler
+        self._optim_schedule: Optional[Dict[str, Any]] = (
+            dict(optim_schedule) if optim_schedule is not None else None
+        )
 
     @property
     def step(self) -> int:
@@ -54,6 +58,14 @@ class TrainState:
     @property
     def scaler(self) -> Optional[Any]:
         return self._scaler
+
+    @property
+    def optim_schedule(self) -> Optional[Dict[str, Any]]:
+        return self._optim_schedule
+
+    @optim_schedule.setter
+    def optim_schedule(self, value: Optional[Dict[str, Any]]) -> None:
+        self._optim_schedule = dict(value) if value is not None else None
 
     def compile_model(self) -> None:
         self._model = torch.compile(self._model)
@@ -125,6 +137,9 @@ class TrainState:
             )
             if self._scaler is not None and loaded_state.get("scaler"):
                 self._scaler.load_state_dict(loaded_state["scaler"])
+            saved_schedule = loaded_state.get("optim_schedule")
+            if isinstance(saved_schedule, dict):
+                self._optim_schedule = dict(saved_schedule)
             rng_state = loaded_state.get("rng_state")
             if isinstance(rng_state, dict):
                 cpu_rng = rng_state.get("cpu")
@@ -190,6 +205,8 @@ class TrainState:
             scaler_state = self._scaler.state_dict()
             if scaler_state:
                 saved_state["scaler"] = scaler_state
+        if self._optim_schedule is not None:
+            saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
         torch.save(saved_state, ckpt_path)

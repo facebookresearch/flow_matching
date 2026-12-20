@@ -80,6 +80,11 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         step=1,
         data_state=data_state,
         scaler=scaler,
+        optim_schedule={
+            "lr": float(cfg.optim.lr),
+            "warmup": int(cfg.optim.warmup),
+            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
+        },
     )
     state.restore_checkpoint(
         ckpt_dir=work_dirs.checkpoint,
@@ -90,6 +95,20 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         ),
     )
     explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    if state.optim_schedule is not None:
+        # Preserve persisted base LR schedule across repeated resumes unless the
+        # caller explicitly overrode that schedule field on this resume.
+        for sched_key in ("lr", "warmup", "eta_min_ratio"):
+            if (
+                sched_key not in explicit_optim_overrides
+                and sched_key in state.optim_schedule
+            ):
+                cfg.optim[sched_key] = state.optim_schedule[sched_key]
+        state.optim_schedule = {
+            "lr": float(cfg.optim.lr),
+            "warmup": int(cfg.optim.warmup),
+            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
+        }
     if explicit_optim_overrides:
         for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
             for field in ("lr", "eps", "weight_decay", "fused"):

@@ -537,6 +537,7 @@ class TestTextExampleFixes(unittest.TestCase):
                         _SplitState(None, s_tr), _SplitState(None, s_te)
                     ),
                     scaler=scaler,
+                    optim_schedule={"lr": 0.002, "warmup": 1, "eta_min_ratio": 0.1},
                 )
                 with tempfile.TemporaryDirectory() as tmpdir:
                     ckpt_path = Path(tmpdir) / "checkpoints" / "checkpoint.pth"
@@ -565,6 +566,10 @@ class TestTextExampleFixes(unittest.TestCase):
                     )
                     self.assertEqual(ts2.step, 4)
                     self.assertEqual(eager_scaler.scale, 512.0)
+                    self.assertEqual(
+                        ts2.optim_schedule,
+                        {"lr": 0.002, "warmup": 1, "eta_min_ratio": 0.1},
+                    )
                     torch.testing.assert_close(
                         eager.weight, inner.weight, rtol=0, atol=0
                     )

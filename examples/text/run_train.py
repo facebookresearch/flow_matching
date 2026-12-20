@@ -73,7 +73,16 @@ def _delete_dotted_key(cfg: DictConfig, spec: str) -> None:
     del node[leaf]
 
 
-_OPTIM_OVERRIDE_FIELDS = ("lr", "beta1", "beta2", "eps", "weight_decay", "fused")
+_OPTIM_OVERRIDE_FIELDS = (
+    "lr",
+    "beta1",
+    "beta2",
+    "eps",
+    "weight_decay",
+    "fused",
+    "warmup",
+    "eta_min_ratio",
+)
 
 
 def resolve_resume_config(
