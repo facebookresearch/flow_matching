@@ -6,7 +6,7 @@
 
 from contextlib import nullcontext
 from math import ceil
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 import torch
 from torch import Tensor
@@ -147,12 +147,30 @@ class MixtureDiscreteEulerSolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
-            ValueError: Explicit integration times are not nondecreasing.
+            ValueError: Explicit integration times are not nondecreasing, or
+                ``x_init`` has invalid dtype or out-of-range token IDs.
         """
+        if x_init.dtype != torch.long:
+            raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
+        if x_init.numel() > 0 and bool(
+            ((x_init < 0) | (x_init >= self.vocabulary_size)).any()
+        ):
+            raise ValueError(
+                f"x_init token IDs must lie in [0, {self.vocabulary_size - 1}]."
+            )
+
         if not div_free == 0.0:
             assert (
                 self.source_distribution_p is not None
             ), "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+
+        div_free_fn: Optional[Callable[[Any], Any]] = (
+            div_free if callable(div_free) else None
+        )
+        div_free_const = None if callable(div_free) else div_free
+        div_free_const_positive = (
+            False if div_free_const is None else bool(div_free_const > 0)
+        )
 
         # Plan integration times and snapshots once, outside the sampling loop.
         t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
@@ -223,11 +241,25 @@ class MixtureDiscreteEulerSolver(Solver):
 
                     k_t = scheduler_output.alpha_t
                     d_k_t = scheduler_output.d_alpha_t
-                    div_free_t = div_free(t) if callable(div_free) else div_free
+                    if div_free_fn is not None:
+                        div_free_t = div_free_fn(t)
+                        div_free_positive = bool(div_free_t > 0)
+                    else:
+                        div_free_t = div_free_const
+                        div_free_positive = div_free_const_positive
 
-                    # At k_t == 0 the integrated refresh rate diverges. Draw the
-                    # entrance marginal before evaluating the regular rates.
-                    if div_free_t > 0 and bool(torch.all(k_t == 0)):
+                    if not div_free_positive:
+                        # O(1) fast path when div_free <= 0: the only non-zero
+                        # off-diagonal transition rate is d_k_t / (1 - k_t) toward
+                        # x_1 (tokens already equal to x_1 remain unchanged).
+                        jump_prob = -torch.expm1(-h * d_k_t / (1 - k_t))
+                        mask_jump = (
+                            torch.rand(size=x_t.shape, device=x_t.device) < jump_prob
+                        )
+                        x_t = torch.where(mask_jump, x_1, x_t)
+                    elif bool(torch.all(k_t == 0)):
+                        # At k_t == 0 the integrated refresh rate diverges. Draw the
+                        # entrance marginal before evaluating the regular rates.
                         k_next = self.path.scheduler(t_next).alpha_t
                         if x_t.numel() > 0 and bool(torch.any(k_next > 0)):
                             assert source_p is not None
@@ -240,17 +272,15 @@ class MixtureDiscreteEulerSolver(Solver):
                             )
                             x_t = torch.where(gate, x_1, source_token)
                     else:
+                        assert div_free_t is not None
                         delta_1 = F.one_hot(x_1, num_classes=self.vocabulary_size).to(
                             k_t.dtype
                         )
-                        u = d_k_t / (1 - k_t) * delta_1
-
-                        if div_free_t > 0:
-                            assert source_p is not None
-                            p_0 = source_p[(None,) * x_t.dim()]
-                            u = u + div_free_t * d_k_t / (k_t * (1 - k_t)) * (
-                                (1 - k_t) * p_0 + k_t * delta_1
-                            )
+                        assert source_p is not None
+                        p_0 = source_p[(None,) * x_t.dim()]
+                        u = d_k_t / (1 - k_t) * delta_1 + div_free_t * d_k_t / (
+                            k_t * (1 - k_t)
+                        ) * ((1 - k_t) * p_0 + k_t * delta_1)
 
                         # Set u_t(x_t|x_t,x_1) = 0
                         delta_t = F.one_hot(x_t, num_classes=self.vocabulary_size)

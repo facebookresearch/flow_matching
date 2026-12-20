@@ -263,6 +263,180 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                     verbose=True,
                 )
 
+        # Out-of-range token IDs and non-int64 x_init must fail loudly before sampling.
+        with self.assertRaises(ValueError):
+            solver.sample(
+                x_init=torch.tensor([[-1, 0], [3, 5]], dtype=torch.long),
+                step_size=None,
+                time_grid=torch.tensor([0.0, 0.01, 1.0]),
+                div_free=0.0,
+            )
+        with self.assertRaises(ValueError):
+            solver.sample(
+                x_init=torch.zeros(2, 2, dtype=torch.int32),
+                step_size=0.25,
+                div_free=0.0,
+            )
+
+    def test_zero_div_free_fast_path_avoids_one_hot_and_supports_piecewise_callable(
+        self,
+    ) -> None:
+        class _OneHotCounter(TorchFunctionMode):
+            def __init__(self) -> None:
+                self.one_hot_calls = 0
+
+            def __torch_function__(
+                self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+            ) -> Any:
+                if func is torch.nn.functional.one_hot:
+                    self.one_hot_calls += 1
+                return func(*args, **(kwargs or {}))
+
+        class _ConstantTargetModel(ModelWrapper):
+            def __init__(self, target_token: int, vocab_size: int) -> None:
+                super().__init__(torch.nn.Identity())
+                self.probs = torch.zeros(vocab_size, dtype=torch.float32)
+                self.probs[target_token] = 1.0
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: Any
+            ) -> torch.Tensor:
+                return self.probs.to(device=x.device).expand(*x.shape, -1)
+
+        source_p = torch.tensor([0.2, 0.4, 0.4])
+        model = _ConstantTargetModel(target_token=2, vocab_size=3)
+        solver = MixtureDiscreteEulerSolver(
+            model=model,
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=source_p,
+        )
+        # 1. Non-positive constant div_free (float 0.0, int 0, negative) must
+        # never invoke F.one_hot and must match exact -expm1 rates at both
+        # k_t = 0 and k_t = 0.25 (catching a missing 1 / (1 - k_t) factor).
+        for const_div_free in (0.0, 0, -1.0):
+            with self.subTest(div_free=const_div_free), torch.random.fork_rng(
+                devices=[]
+            ):
+                torch.default_generator.manual_seed(511)
+                x_init = torch.zeros((4096, 2), dtype=torch.long)
+                with _OneHotCounter() as obs:
+                    traj = solver.sample(
+                        x_init=x_init,
+                        step_size=None,
+                        div_free=const_div_free,
+                        time_grid=torch.tensor([0.0, 0.25, 0.5, 1.0]),
+                        return_intermediates=True,
+                    )
+                self.assertEqual(obs.one_hot_calls, 0)
+                # Step 0 (t=0 -> 0.25, k_t=0): p_jump = 1 - exp(-0.25).
+                p1 = -math.expm1(-0.25)
+                rate_step1 = (traj[1] == 2).float().mean().item()
+                self.assertAlmostEqual(rate_step1, p1, delta=0.025)
+                # Step 1 (t=0.25 -> 0.5, k_t=0.25): conditional jump rate is 1 - exp(-0.25 / 0.75).
+                p2 = -math.expm1(-0.25 / 0.75)
+                expected_cum2 = 1.0 - (1.0 - p1) * (1.0 - p2)
+                rate_step2 = (traj[2] == 2).float().mean().item()
+                self.assertAlmostEqual(rate_step2, expected_cum2, delta=0.025)
+                self.assertTrue((traj[-1] == 2).all())
+
+        # 2. Callable div_free returning a 1-D (1,) tensor that is 0 on step 0
+        # and 1.0 at t=0.5 takes the O(1) path on step 0 (no one_hot) and the
+        # general path at t=0.5.
+        def _piecewise_tensor_div_free(t: Any) -> Any:
+            return torch.where(t < 0.5, torch.zeros_like(t), torch.ones_like(t))
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(512)
+            start = torch.full((16384, 1), 2, dtype=torch.long)
+            with _OneHotCounter() as obs_pw:
+                states = solver.sample(
+                    x_init=start,
+                    step_size=None,
+                    div_free=_piecewise_tensor_div_free,
+                    time_grid=torch.tensor([0.0, 0.5, 0.75, 1.0]),
+                    return_intermediates=True,
+                )
+        # Only the t=0.5 -> 0.75 step uses F.one_hot (2 calls: delta_1 and delta_t).
+        self.assertEqual(obs_pw.one_hot_calls, 2)
+        # Step 0 (t=0 -> 0.5, div_free=0) keeps already-correct tokens at 2.
+        self.assertTrue((states[1] == 2).all())
+        # Step 1 (t=0.5 -> 0.75, div_free=1.0) produces exact outflow rate 1.2.
+        outflow = (states[2] != 2).float().mean().item()
+        self.assertAlmostEqual(outflow, -math.expm1(-0.25 * 1.2), delta=0.025)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_zero_div_free_cuda_zero_host_syncs_and_low_peak_memory(self) -> None:
+        device = torch.device("cuda")
+        dev_idx = torch.cuda.current_device()
+        vocab = 16384
+        batch, seq_len = 4, 256
+
+        class _UniformProbModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.probs = torch.full(
+                    (batch, seq_len, vocab),
+                    1.0 / vocab,
+                    device=device,
+                    dtype=torch.float32,
+                )
+                self.arm_sync_error = False
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: Any
+            ) -> torch.Tensor:
+                # Enforce zero CUDA host syncs across the entire solver loop
+                # (including D2H transfers like .cpu(), .item(), and mask.sum()).
+                if self.arm_sync_error:
+                    torch.cuda.set_sync_debug_mode("error")
+                return self.probs
+
+        model = _UniformProbModel()
+        solver = MixtureDiscreteEulerSolver(
+            model=model,
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=vocab,
+            source_distribution_p=torch.full((vocab,), 1.0 / vocab),
+        )
+        x_init = torch.zeros((batch, seq_len), dtype=torch.long, device=device)
+        p_1t_bytes = model.probs.numel() * model.probs.element_size()
+
+        prev_sync_mode = torch.cuda.get_sync_debug_mode()
+        try:
+            for div_free_val in (
+                0.0,
+                -1.0,
+                torch.tensor(0.0, device=device),
+            ):
+                with self.subTest(div_free=div_free_val):
+                    torch.cuda.set_sync_debug_mode(0)
+                    torch.cuda.synchronize()
+                    base_alloc = torch.cuda.memory_allocated(device)
+                    torch.cuda.reset_peak_memory_stats(device)
+                    model.arm_sync_error = True
+                    with torch.random.fork_rng(devices=[dev_idx]):
+                        torch.cuda.manual_seed(513)
+                        out = solver.sample(
+                            x_init=x_init,
+                            step_size=0.25,
+                            div_free=div_free_val,  # type: ignore[arg-type]
+                            time_grid=torch.tensor([0.0, 1.0]),
+                            return_intermediates=False,
+                            verbose=False,
+                        )
+                    torch.cuda.set_sync_debug_mode(0)
+                    torch.cuda.synchronize()
+                    peak_delta = torch.cuda.max_memory_allocated(device) - base_alloc
+
+                    self.assertEqual(out.shape, (batch, seq_len))
+                    self.assertEqual(out.device.type, "cuda")
+                    # Baseline F.one_hot allocates >= 4x p_1t_bytes; O(1) path uses
+                    # only torch.multinomial's internal ~1x CDF buffer (< 1.5x).
+                    self.assertLess(peak_delta, int(1.5 * p_1t_bytes))
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_sync_mode)
+
 
 if __name__ == "__main__":
     unittest.main()
