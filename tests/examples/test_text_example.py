@@ -968,6 +968,7 @@ class TestTextExampleFixes(unittest.TestCase):
                         "optim": {"n_iters": 100, "lr": 1e-4},
                         "training": {"snapshot": 50},
                         "logging": {"group": "g1", "tag": "t1"},
+                        "compute": {"ngpus": 1},
                     },
                     struct=True,
                 )
@@ -1030,6 +1031,33 @@ class TestTextExampleFixes(unittest.TestCase):
                             _ShimDictConfig({"load_dir": tmpdir}),
                             task_overrides=["+load_dir=" + tmpdir, bad_ov],
                         )
+
+                # Calling the real run_train.main(cfg) entrypoint on resume must
+                # forward Hydra task overrides into resolve_resume_config and set
+                # require_resume_checkpoint before spawning training.
+                captured_main: List[Any] = []
+
+                class _FakeHydraCfg:
+                    @staticmethod
+                    def get() -> Any:
+                        return types.SimpleNamespace(
+                            mode="RUN",
+                            overrides=types.SimpleNamespace(
+                                task=["+load_dir=" + tmpdir, "optim.lr=0.002"]
+                            ),
+                        )
+
+                with patch.object(run_mod, "HydraConfig", _FakeHydraCfg), patch.object(
+                    run_mod, "RunMode", types.SimpleNamespace(MULTIRUN="MULTIRUN")
+                ), patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda *a, **kw: captured_main.append(kw["cfg"]),
+                ):
+                    run_mod.main(_ShimDictConfig({"load_dir": tmpdir}))
+                self.assertEqual(len(captured_main), 1)
+                self.assertAlmostEqual(captured_main[0].optim.lr, 0.002, places=8)
+                self.assertTrue(captured_main[0].require_resume_checkpoint)
 
     def test_run_train_interrupted_periodic_resume_runs_each_step_once(self) -> None:
         """Behavioral loop test: real train.run_train executes [1..5] once across snapshot resume."""
@@ -1297,6 +1325,55 @@ class TestTextExampleFixes(unittest.TestCase):
                 # Run 3: resuming a completed run executes zero additional steps.
                 train_entry.run_train(rank=0, cfg=_make_cfg())
                 self.assertEqual(executed_steps, [1, 2, 3, 4, 5])
+
+                # Run 4: resume with explicit optim overrides (n_iters=8, weight_decay=0.5),
+                # interrupting after step 6's periodic snapshot, then Run 5: plain resume
+                # (with original config n_iters=5, weight_decay=0.0) must preserve both
+                # weight_decay=0.5 and the persisted n_iters=8 horizon via _resolve_effective_optim_cfg
+                # and _apply_resume_optim_state inside real train.run_train().
+                seen_wds: List[float] = []
+                orig_tracked = _tracked_step
+
+                def _wd_tracked_step(*args: Any, **kwargs: Any) -> torch.Tensor:
+                    if kwargs.get("training", False):
+                        seen_wds.append(
+                            float(
+                                kwargs["state"].optimizer.param_groups[0][
+                                    "weight_decay"
+                                ]
+                            )
+                        )
+                    return orig_tracked(*args, **kwargs)
+
+                override_cfg = _make_cfg()
+                override_cfg.optim.lr = 2e-3
+                override_cfg.optim.n_iters = 8
+                override_cfg.optim.weight_decay = 0.5
+                override_cfg._resume_optim_overrides = ["lr", "n_iters", "weight_decay"]
+                preempt_after_first_save[0] = True
+                with patch.object(step_mod, "step", side_effect=_wd_tracked_step):
+                    with self.assertRaises(_Preempt):
+                        train_entry.run_train(rank=0, cfg=override_cfg)
+                    self.assertEqual(executed_steps, [1, 2, 3, 4, 5, 6])
+                    self.assertEqual(seen_wds, [0.5])
+
+                    # Run 5: plain resume without overrides must resolve persisted lr=2e-3
+                    # BEFORE constructing AdamW (_resolve_effective_optim_cfg) and finish
+                    # steps 7..8 with wd=0.5.
+                    orig_adamw = train_entry.optim.AdamW
+                    adamw_lrs: List[float] = []
+
+                    def _recording_adamw(*args: Any, **kwargs: Any) -> Any:
+                        adamw_lrs.append(float(kwargs["lr"]))
+                        return orig_adamw(*args, **kwargs)
+
+                    with patch.object(
+                        train_entry.optim, "AdamW", side_effect=_recording_adamw
+                    ):
+                        train_entry.run_train(rank=0, cfg=_make_cfg())
+                    self.assertEqual(adamw_lrs, [2e-3])
+                    self.assertEqual(executed_steps, [1, 2, 3, 4, 5, 6, 7, 8])
+                    self.assertEqual(seen_wds, [0.5, 0.5, 0.5])
 
     def test_get_data_loaders_preserves_global_cpu_rng(self) -> None:
         """Calling the real data.get_data_loaders(num_workers=2) must not advance global CPU RNG."""

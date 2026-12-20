@@ -1137,10 +1137,17 @@ class TestImageExampleComponents(unittest.TestCase):
             tv_stub = _mk_stub("torchvision")
             tv_utils = _mk_stub("torchvision.utils")
             tv_utils.save_image = lambda *a, **kw: None  # type: ignore[attr-defined]
+            tv_datasets = _mk_stub("torchvision.datasets")
+            tv_transforms = _mk_stub("torchvision.transforms")
             tv_stub.utils = tv_utils  # type: ignore[attr-defined]
+            tv_stub.datasets = tv_datasets  # type: ignore[attr-defined]
+            tv_stub.transforms = tv_transforms  # type: ignore[attr-defined]
             tl_stub = _mk_stub("training.train_loop")
             tl_stub.MASK_TOKEN = 256  # type: ignore[attr-defined]
             tl_stub.VOCAB_SIZE = 257  # type: ignore[attr-defined]
+            tl_stub.train_one_epoch = lambda *a, **kw: {}  # type: ignore[attr-defined]
+            dt_stub = _mk_stub("training.data_transform")
+            dt_stub.get_train_transform = lambda *a, **kw: None  # type: ignore[attr-defined]
 
             _missing = object()
             stubs = {
@@ -1148,12 +1155,17 @@ class TestImageExampleComponents(unittest.TestCase):
                 "PIL.Image": pil_img_stub,
                 "torchvision": tv_stub,
                 "torchvision.utils": tv_utils,
+                "torchvision.datasets": tv_datasets,
+                "torchvision.transforms": tv_transforms,
                 "training.train_loop": tl_stub,
+                "training.data_transform": dt_stub,
             }
             saved_mods = {k: sys.modules.get(k, _missing) for k in stubs}
             saved_eval = sys.modules.get("training.eval_loop", _missing)
+            saved_train = sys.modules.get("train", _missing)
             sys.modules.update(stubs)
             sys.modules.pop("training.eval_loop", None)
+            sys.modules.pop("train", None)
             try:
                 eval_mod = importlib.import_module("training.eval_loop")
                 with torch.random.fork_rng(devices=[]):
@@ -1198,11 +1210,40 @@ class TestImageExampleComponents(unittest.TestCase):
                 self.assertEqual(res, {})
                 self.assertEqual(len(seen_models), 1)
                 self.assertIs(seen_models[0], inner)
+
+                # Calling the real examples/image/train.py:main() with a caller-created
+                # process group must leave the process group initialized on return.
+                train_img_mod = importlib.import_module("train")
+                if not torch.distributed.is_initialized():
+                    with tempfile.TemporaryDirectory() as pg_dir:
+                        torch.distributed.init_process_group(
+                            "gloo",
+                            init_method=f"file://{os.path.join(pg_dir, 'store')}",
+                            rank=0,
+                            world_size=1,
+                        )
+                        try:
+                            caller_args = argparse.Namespace(
+                                device="cpu",
+                                world_size=1,
+                                dist_url="env://",
+                                distributed=False,
+                            )
+                            with patch.object(train_img_mod, "_run", lambda a: None):
+                                train_img_mod.main(caller_args)
+                            self.assertTrue(torch.distributed.is_initialized())
+                        finally:
+                            if torch.distributed.is_initialized():
+                                torch.distributed.destroy_process_group()
             finally:
-                if saved_eval is _missing:
-                    sys.modules.pop("training.eval_loop", None)
-                else:
-                    sys.modules["training.eval_loop"] = saved_eval  # type: ignore[assignment]
+                for key, prev_mod in (
+                    ("train", saved_train),
+                    ("training.eval_loop", saved_eval),
+                ):
+                    if prev_mod is _missing:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = prev_mod  # type: ignore[assignment]
                 for k, prev_v in saved_mods.items():
                     if prev_v is _missing:
                         sys.modules.pop(k, None)
