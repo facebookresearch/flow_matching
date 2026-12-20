@@ -121,10 +121,15 @@ class Rotary(torch.nn.Module):
 
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
-        # Under torch.compile, run a pure stateless tensor-only path with no
-        # attribute mutations or is_inference() checks so fullgraph=True works
-        # across PyTorch versions for both cold and warm caches.
-        if torch.compiler.is_compiling():
+        # Under torch.compile or multi-rank DDP, run the pure stateless path:
+        # avoids graph breaks / attribute mutations while compiling, and avoids
+        # stale caches if DDP broadcasts `inv_freq` mid-run with preserved
+        # version counters (`_unsafe_preserve_version_counter`).
+        if torch.compiler.is_compiling() or (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
             return self._build_cos_sin(seq_len, x.device)
 
         inv_freq = self.inv_freq
