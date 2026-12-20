@@ -603,6 +603,140 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                 atol=1e-6,
             )
 
+    def test_composable_vmap_and_ad_preserve_trainable_and_constant_grid_semantics(
+        self,
+    ) -> None:
+        class CondOTTargetField(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return (1.0 - x) / (1.0 - t)
+
+        solver_ones = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
+        solver_sing = RiemannianODESolver(Euclidean(), CondOTTargetField())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            x0 = torch.zeros((1, 1), device=dev, dtype=torch.float64)
+            grids = torch.tensor(
+                [[0.0, 0.5, 0.5], [0.0, 0.25, 1.0]],
+                device=dev,
+                dtype=torch.float64,
+                requires_grad=True,
+            )
+            expected = torch.tensor(
+                [[-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+                device=dev,
+                dtype=torch.float64,
+            )
+            for method in ("euler", "midpoint", "rk4"):
+                with self.subTest(device=dev, method=method):
+
+                    def f(q: torch.Tensor) -> torch.Tensor:
+                        return solver_ones.sample(
+                            x0,
+                            None,
+                            method=method,
+                            time_grid=q,
+                            return_intermediates=True,
+                            enable_grad=True,
+                        )[-1].sum()
+
+                    def loss(qs: torch.Tensor) -> torch.Tensor:
+                        return torch.vmap(f)(qs).sum()
+
+                    # autograd.grad(vmap), func.grad(vmap), and jvp(vmap)
+                    (g_auto,) = torch.autograd.grad(loss(grids), (grids,))
+                    torch.testing.assert_close(g_auto, expected, rtol=0.0, atol=1e-12)
+                    g_func = torch.func.grad(loss)(grids.detach())
+                    torch.testing.assert_close(g_func, expected, rtol=0.0, atol=1e-12)
+                    jvp_out = torch.func.jvp(
+                        loss,
+                        (grids.detach(),),
+                        (
+                            torch.tensor(
+                                [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+                                device=dev,
+                                dtype=torch.float64,
+                            ),
+                        ),
+                    )
+                    torch.testing.assert_close(
+                        jvp_out[1],
+                        torch.tensor(2.0, device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+
+            # Compiled autograd(vmap), func.grad(vmap), and jvp(vmap) preserve exact partials.
+            with self.subTest(device=dev, case="compiled_vmap_ad"):
+
+                def f_e(q: torch.Tensor) -> torch.Tensor:
+                    return solver_ones.sample(
+                        x0,
+                        None,
+                        method="euler",
+                        time_grid=q,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )[-1].sum()
+
+                def loss_e(qs: torch.Tensor) -> torch.Tensor:
+                    return torch.vmap(f_e)(qs).sum()
+
+                try:
+                    torch._dynamo.reset()
+                    c_loss = torch.compile(loss_e, backend="aot_eager", fullgraph=True)
+                    (gc_auto,) = torch.autograd.grad(c_loss(grids), (grids,))
+                    torch.testing.assert_close(gc_auto, expected, rtol=0.0, atol=1e-12)
+
+                    torch._dynamo.reset()
+                    c_grad = torch.compile(
+                        torch.func.grad(loss_e), backend="aot_eager", fullgraph=True
+                    )
+                    torch.testing.assert_close(
+                        c_grad(grids.detach()), expected, rtol=0.0, atol=1e-12
+                    )
+
+                    torch._dynamo.reset()
+                    c_jvp = torch.compile(
+                        lambda q, v: torch.func.jvp(loss_e, (q,), (v,))[1],
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    v_last = torch.tensor(
+                        [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    torch.testing.assert_close(
+                        c_jvp(grids.detach(), v_last),
+                        torch.tensor(1.0, device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+            # func.grad over x alone with a closed-over constant [0, 1, 1] grid stays finite.
+            with self.subTest(device=dev, case="func_grad_x_closed_over_grid"):
+                g_const = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float64)
+                gx = torch.func.grad(
+                    lambda x_in: solver_sing.sample(
+                        x_in,
+                        None,
+                        method="euler",
+                        time_grid=g_const,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    ).sum()
+                )(x0)
+                torch.testing.assert_close(
+                    gx, torch.ones_like(x0), rtol=0.0, atol=1e-12
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

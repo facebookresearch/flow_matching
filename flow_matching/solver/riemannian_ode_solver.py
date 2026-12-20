@@ -88,6 +88,7 @@ class RiemannianODESolver(Solver):
             raise ValueError(
                 f"time_grid must have at least 1 dimension, got shape {tuple(time_grid.shape)}."
             )
+        raw_time_grid = time_grid
         if time_grid.ndim > 1:
             if any(size != 1 for size in time_grid.shape[1:]):
                 raise ValueError(
@@ -155,17 +156,30 @@ class RiemannianODESolver(Solver):
             if is_compiling_fn is None:
                 is_compiling_fn = torch._dynamo.is_compiling
             is_compiling = is_compiling_fn()
-            time_diff_active = (
-                (enable_grad and time_grid.requires_grad)
-                or (
-                    torch.autograd.forward_ad.unpack_dual(t_discretization).tangent
-                    is not None
+            if is_compiling:
+                is_batched = torch._C._functorch.is_batchedtensor(raw_time_grid)
+                time_diff_active = (
+                    is_batched
+                    or (enable_grad and raw_time_grid.requires_grad)
+                    or (
+                        torch.autograd.forward_ad.unpack_dual(raw_time_grid).tangent
+                        is not None
+                    )
                 )
-                or (
-                    not is_compiling
-                    and torch._C._functorch.is_gradtrackingtensor(t_discretization)
+            else:
+                probe = raw_time_grid
+                while torch._C._functorch.is_batchedtensor(probe):
+                    probe = torch._C._functorch.get_unwrapped(probe)
+                is_grad_tracking = torch._C._functorch.is_gradtrackingtensor(probe)
+                has_dual_tangent = (
+                    not is_grad_tracking
+                    and torch.autograd.forward_ad.unpack_dual(probe).tangent is not None
                 )
-            )
+                time_diff_active = (
+                    (enable_grad and probe.requires_grad)
+                    or is_grad_tracking
+                    or has_dual_tangent
+                )
             if not time_diff_active:
                 in_transform = (
                     is_compiling
