@@ -26,8 +26,8 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../../../_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
-<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+  <link href="../../../_static/styles/theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
+<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
     <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=a47e71e3" />
@@ -35,38 +35,45 @@
     <link rel="stylesheet" type="text/css" href="../../../_static/katex-math.css?v=05624691" />
   
   <!-- So that users can add custom icons -->
-  <script src="../../../_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <script defer src="../../../_static/scripts/fontawesome.js?digest=a95f357e85573c9b56d5"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
-<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
+<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
 
     <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../_static/katex.min.js?v=5cc8ed51"></script>
     <script src="../../../_static/auto-render.min.js?v=af98beb9"></script>
     <script src="../../../_static/katex_autorenderer.js?v=bebc588a"></script>
     <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = '_modules/flow_matching/solver/riemannian_ode_solver';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="" />
+  
+    
+    <script src="../../../_static/searchtools.js"></script>
+    <script src="../../../_static/language_data.js"></script>
+    <script src="../../../searchindex.js"></script>
+  
   </head>
-  
-  
-  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
-
+  <body data-default-mode="">
   
   
   <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
   
   <div id="pst-scroll-pixel-helper"></div>
   
   <button type="button" class="btn rounded-pill" id="pst-back-to-top">
     <i class="fa-solid fa-arrow-up"></i>Back to top</button>
-
+  
+  
+  
   
   <dialog id="pst-search-dialog">
     
@@ -92,7 +99,7 @@
 </div>
 
   
-    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
 <div class="bd-header__inner bd-page-width">
   <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
     <span class="fa-solid fa-bars"></span>
@@ -176,11 +183,18 @@
       
         <div class="navbar-item">
 
-<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
-  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
-  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
-  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
-</button></div>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
       
     </div>
     
@@ -265,11 +279,18 @@
         
           <div class="navbar-item">
 
-<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
-  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
-  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
-  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
-</button></div>
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
         
       </div>
     
@@ -358,14 +379,14 @@
 <div class="viewcode-block" id="RiemannianODESolver">
 <a class="viewcode-back" href="../../../generated/flow_matching.solver.RiemannianODESolver.html#flow_matching.solver.RiemannianODESolver">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RiemannianODESolver</span><span class="p">(</span><span class="n">Solver</span><span class="p">):</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">&quot;&quot;&quot;Riemannian ODE solver</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Riemannian ODE solver</span>
 <span class="sd">    Initialize the ``RiemannianODESolver``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        manifold (Manifold): the manifold to solve on.</span>
 <span class="sd">        velocity_model (ModelWrapper): a velocity field model receiving :math:`(x,t)`</span>
 <span class="sd">            and returning :math:`u_t(x)` which is assumed to lie on the tangent plane at `x`.</span>
-<span class="sd">    &quot;&quot;&quot;</span>
+<span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">,</span> <span class="n">velocity_model</span><span class="p">:</span> <span class="n">ModelWrapper</span><span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
@@ -380,21 +401,21 @@
         <span class="n">step_size</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
         <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-        <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;euler&quot;</span><span class="p">,</span>
+        <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">verbose</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sa">r</span><span class="sd">&quot;&quot;&quot;Solve the ODE with the `velocity_field` on the manifold.</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Solve the ODE with the `velocity_field` on the manifold.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).</span>
 <span class="sd">            step_size (float): The step size.</span>
 <span class="sd">            projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.</span>
 <span class="sd">            proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.</span>
-<span class="sd">            method (str): One of [&quot;euler&quot;, &quot;midpoint&quot;, &quot;rk4&quot;]. Defaults to &quot;euler&quot;.</span>
+<span class="sd">            method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".</span>
 <span class="sd">            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            verbose (bool, optional): Whether to print progress bars. Defaults to False.</span>
@@ -406,13 +427,13 @@
 
 <span class="sd">        Raises:</span>
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
-<span class="sd">        &quot;&quot;&quot;</span>
+<span class="sd">        """</span>
         <span class="n">step_fns</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="s2">&quot;euler&quot;</span><span class="p">:</span> <span class="n">_euler_step</span><span class="p">,</span>
-            <span class="s2">&quot;midpoint&quot;</span><span class="p">:</span> <span class="n">_midpoint_step</span><span class="p">,</span>
-            <span class="s2">&quot;rk4&quot;</span><span class="p">:</span> <span class="n">_rk4_step</span><span class="p">,</span>
+            <span class="s2">"euler"</span><span class="p">:</span> <span class="n">_euler_step</span><span class="p">,</span>
+            <span class="s2">"midpoint"</span><span class="p">:</span> <span class="n">_midpoint_step</span><span class="p">,</span>
+            <span class="s2">"rk4"</span><span class="p">:</span> <span class="n">_rk4_step</span><span class="p">,</span>
         <span class="p">}</span>
-        <span class="k">assert</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">step_fns</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="sa">f</span><span class="s2">&quot;Unknown method </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">&quot;</span>
+        <span class="k">assert</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">step_fns</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="sa">f</span><span class="s2">"Unknown method </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">"</span>
         <span class="n">step_fn</span> <span class="o">=</span> <span class="n">step_fns</span><span class="p">[</span><span class="n">method</span><span class="p">]</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">velocity_func</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">):</span>
@@ -431,7 +452,7 @@
             <span class="n">t_final</span> <span class="o">=</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
             <span class="k">assert</span> <span class="p">(</span>
                 <span class="n">t_final</span> <span class="o">-</span> <span class="n">t_init</span>
-            <span class="p">)</span> <span class="o">&gt;</span> <span class="n">step_size</span><span class="p">,</span> <span class="sa">f</span><span class="s2">&quot;Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [</span><span class="si">{</span><span class="n">t_init</span><span class="si">}</span><span class="s2">, </span><span class="si">{</span><span class="n">t_final</span><span class="si">}</span><span class="s2">] and step_size </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">.&quot;</span>
+            <span class="p">)</span> <span class="o">&gt;</span> <span class="n">step_size</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [</span><span class="si">{</span><span class="n">t_init</span><span class="si">}</span><span class="s2">, </span><span class="si">{</span><span class="n">t_final</span><span class="si">}</span><span class="s2">] and step_size </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span>
 
             <span class="n">n_steps</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">((</span><span class="n">t_final</span> <span class="o">-</span> <span class="n">t_init</span><span class="p">)</span> <span class="o">/</span> <span class="n">step_size</span><span class="p">)</span>
             <span class="n">t_discretization</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
@@ -444,7 +465,7 @@
         <span class="k">if</span> <span class="n">verbose</span><span class="p">:</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">TQDM_AVAILABLE</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ImportError</span><span class="p">(</span>
-                    <span class="s2">&quot;tqdm is required for verbose mode. Please install it.&quot;</span>
+                    <span class="s2">"tqdm is required for verbose mode. Please install it."</span>
                 <span class="p">)</span>
             <span class="n">t0s</span> <span class="o">=</span> <span class="n">tqdm</span><span class="p">(</span><span class="n">t0s</span><span class="p">)</span>
 
@@ -500,7 +521,7 @@
     <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">&quot;&quot;&quot;Perform an Euler step on a manifold.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Perform an Euler step on a manifold.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (Callable): the velocity model</span>
@@ -513,7 +534,7 @@
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: tensor containing the state after the step</span>
-<span class="sd">    &quot;&quot;&quot;</span>
+<span class="sd">    """</span>
     <span class="n">velocity_fn</span> <span class="o">=</span> <span class="k">lambda</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="p">(</span>
         <span class="n">manifold</span><span class="o">.</span><span class="n">proju</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">))</span> <span class="k">if</span> <span class="n">proju</span> <span class="k">else</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
     <span class="p">)</span>
@@ -535,7 +556,7 @@
     <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">&quot;&quot;&quot;Perform a midpoint step on a manifold.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Perform a midpoint step on a manifold.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (Callable): the velocity model</span>
@@ -548,7 +569,7 @@
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: tensor containing the state after the step</span>
-<span class="sd">    &quot;&quot;&quot;</span>
+<span class="sd">    """</span>
     <span class="n">velocity_fn</span> <span class="o">=</span> <span class="k">lambda</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="p">(</span>
         <span class="n">manifold</span><span class="o">.</span><span class="n">proju</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">))</span> <span class="k">if</span> <span class="n">proju</span> <span class="k">else</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
     <span class="p">)</span>
@@ -573,7 +594,7 @@
     <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">&quot;&quot;&quot;Perform an RK4 step on a manifold.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Perform an RK4 step on a manifold.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (Callable): the velocity model</span>
@@ -586,7 +607,7 @@
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: tensor containing the state after the step</span>
-<span class="sd">    &quot;&quot;&quot;</span>
+<span class="sd">    """</span>
     <span class="n">velocity_fn</span> <span class="o">=</span> <span class="k">lambda</span> <span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="p">(</span>
         <span class="n">manifold</span><span class="o">.</span><span class="n">proju</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">))</span> <span class="k">if</span> <span class="n">proju</span> <span class="k">else</span> <span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
     <span class="p">)</span>
@@ -627,8 +648,8 @@
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../../../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
-<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+  <script defer src="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5"></script>
+<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5"></script>
 
   <footer class="bd-footer">
 <div class="bd-footer__inner bd-page-width">
@@ -648,7 +669,7 @@
         <div class="footer-item">
 
   <p class="sphinx-version">
-    Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 7.4.7.
+    Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 8.1.3.
     <br/>
   </p>
 </div>
@@ -662,7 +683,7 @@
         <div class="footer-item">
 <p class="theme-version">
   <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
-  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.16.1.
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.19.0.
 </p></div>
       
     </div>
