@@ -188,6 +188,18 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         with self.assertRaises(ValueError):
             loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
 
+        # Non-1D or batch-mismatched t must fail loudly instead of broadcasting.
+        valid_loss_fn = MixturePathGeneralizedKL(path=path, reduction="mean")
+        for bad_t in (
+            torch.tensor([[0.2], [0.7]]),
+            torch.tensor(0.5),
+            torch.tensor([0.2, 0.5, 0.7]),
+        ):
+            with self.subTest(bad_t_shape=tuple(bad_t.shape)), self.assertRaises(
+                ValueError
+            ):
+                valid_loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=bad_t)
+
     def test_avoids_full_vocab_exp_and_supports_1d_through_3d_shapes(self) -> None:
         path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
         vocab = 64
