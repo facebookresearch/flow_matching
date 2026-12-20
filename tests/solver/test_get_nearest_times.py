@@ -241,6 +241,16 @@ class TestGetNearestTimes(unittest.TestCase):
                         torch.tensor([float("inf")], device=dev),
                         torch.tensor([float("-inf"), 0.0, 1.0], device=dev),
                     )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.empty(0, device=dev, dtype=torch.float32),
+                        torch.tensor([float("nan")], device=dev),
+                    )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.empty(0, device=dev, dtype=torch.float64),
+                        torch.tensor([(1 << 53) + 1], device=dev, dtype=torch.int64),
+                    )
                 # float32 subtraction overflow near 3e38 must resolve via float64.
                 out_big = get_nearest_times(
                     torch.tensor([3e38], device=dev, dtype=torch.float32),

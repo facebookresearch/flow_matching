@@ -85,16 +85,9 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         time_grid.dtype == _UINT64_DTYPE or t_discretization.dtype == _UINT64_DTYPE
     ):
         raise ValueError("uint64 tensors are not supported by get_nearest_times.")
-    if time_grid.numel() == 0:
-        return t_discretization[:0]
-
     q_float = time_grid.is_floating_point()
     d_float = t_discretization.is_floating_point()
-    if not q_float and not d_float:
-        q = time_grid.to(device=t_discretization.device, dtype=torch.int64).unsqueeze(1)
-        d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
-        distances = _int64_distance_scores(q, d)
-    else:
+    if q_float or d_float:
         if q_float and not _is_in_transform(time_grid):
             if not bool(torch.isfinite(time_grid).all()):
                 raise ValueError("time_grid must contain only finite values.")
@@ -114,6 +107,14 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
                         "Mixed float/integer get_nearest_times requires int64 values "
                         "within [-2**53, 2**53] for exact float64 representation."
                     )
+    if time_grid.numel() == 0:
+        return t_discretization[:0]
+
+    if not q_float and not d_float:
+        q = time_grid.to(device=t_discretization.device, dtype=torch.int64).unsqueeze(1)
+        d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
+        distances = _int64_distance_scores(q, d)
+    else:
         distances = (
             time_grid.to(device=t_discretization.device, dtype=torch.float64).unsqueeze(
                 1
