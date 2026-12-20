@@ -9,37 +9,42 @@ Every subdirectory under `tests/` **must** contain an `__init__.py` file so `pyt
 ```
 tests/
 ├── __init__.py
-├── path/          # test_path.py, test_scheduler.py, test_schedule_transform.py
-├── solver/        # test_ode_solver.py, test_discrete_solver.py, test_riemannian_ode_solver.py
-└── utils/         # test_utils.py (add new manifold/wrapper/categorical tests here)
+├── test_compile_and_device.py  # CPU/CUDA parity, CUDA solvers, torch.compile
+├── examples/       # test_examples_smoke.py
+├── loss/           # test_generalized_loss.py
+├── path/           # test_path.py, test_scheduler.py, test_schedule_transform.py
+├── solver/         # ODE, discrete, and Riemannian solvers
+│   ├── test_ode_solver.py, test_ode_solver_strict.py
+│   ├── test_discrete_solver.py, test_discrete_solver_strict.py
+│   └── test_riemannian_ode_solver.py
+└── utils/          # test_manifolds.py, test_utils.py
 ```
 
-Place new tests for currently untested areas in matching subdirectories (with `__init__.py`), such as `tests/loss/` for `MixturePathGeneralizedKL` and `tests/examples/` for pure-PyTorch example smoke tests.
+Place new tests in the matching subdirectory. Keep example smoke tests independent of optional training dependencies.
 
 Write tests as `unittest.TestCase` subclasses (with `self.subTest(...)` for parameter matrices) so they run identically under both `python -m unittest discover tests -v` and `pytest -v tests`.
 
 ## Commands
 
 ```bash
-# Exact CI test + coverage run
-coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
-coverage report -m
-
-# Branch coverage (recommended locally)
+# Exact CI test + whole-package branch coverage run
 coverage run --source=flow_matching --branch -m unittest discover tests -v
-coverage report -m --show-missing
+coverage report -m --fail-under=95 --show-missing
 
-# CPU-only + no C++ compiler simulation (matches minimal CPU GitHub Actions runners)
-CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest discover tests -v
+# Exact CI pytest run
+pytest -q tests
+
+# CPU-only + no C++ compiler check (verified in CI on Python 3.12)
+CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest tests/test_compile_and_device.py -v
 
 # Run a single test file in isolation (verify zero test-order or RNG dependencies)
 python -m unittest tests/path/test_scheduler.py
 CUDA_VISIBLE_DEVICES="" python -m unittest tests/path/test_scheduler.py
 
-# Lint & optional local checks on tests
+# Lint & type checks on tests
 flake8 flow_matching tests
+mypy --follow-imports=silent tests/
 ufmt check tests/                    # local check (ci.yaml checks flow_matching/ and examples/ with pinned ufmt==2.3.0 / black==22.6.0 / usort==1.0.4)
-mypy --follow-imports=silent tests/  # optional (if mypy is installed; not run in ci.yaml)
 ```
 
 ## Mandatory Test Engineering Rules
@@ -56,4 +61,4 @@ mypy --follow-imports=silent tests/  # optional (if mypy is installed; not run i
 4. **Statistical headroom:** Give Monte Carlo tests **>= 5 sigma** headroom (accounting for both discretization bias and sampling SE) to reduce flake risk across PyTorch versions and CPU SIMD targets.
 5. **Portable `torch.compile` testing:** Use `backend="aot_eager"` for CPU/portable `fullgraph=True` tests (no `g++` dependency on CPU CI runners), guard `backend="inductor"` with `@unittest.skipUnless(torch.cuda.is_available(), ...)`, and call `torch._dynamo.reset()` in `finally:`.
 6. **Bug-fix PR proof:** Every bug-fix PR must include a regression test that fails a behavioral assertion (not `ImportError`/`TypeError`) on the parent commit and passes after the fix.
-7. **No optional third-party imports required in core tests:** Core CI installs only `environment.yml`. Guard or isolate any test touching `examples/` so missing `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics` never breaks `unittest discover tests`. When adding example paths to `sys.path`, clean up both file-backed modules and PEP 420 namespace packages (`__path__`) afterward.
+7. **No optional third-party imports required in core tests:** The CI test jobs install their dependencies directly with `pip`. Guard or isolate any test touching `examples/` so missing `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics` never breaks `unittest discover tests`. When adding example paths to `sys.path`, clean up both file-backed modules and PEP 420 namespace packages (`__path__`) afterward.

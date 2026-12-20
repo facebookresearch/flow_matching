@@ -9,10 +9,10 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 | Directory | Purpose | Local Guide |
 |---|---|---|
 | `flow_matching/` | Core PyTorch library (`loss`, `path`, `path/scheduler`, `solver`, `utils`, `utils/manifolds`). Keep minimal and dependency-light. | [flow_matching/AGENTS.md](flow_matching/AGENTS.md) |
-| `tests/` | `unittest` / `pytest` test suite (`tests/path/`, `tests/solver/`, `tests/utils/`, and target directories `tests/loss/`, `tests/examples/` for new tests). | [tests/AGENTS.md](tests/AGENTS.md) |
+| `tests/` | `unittest` / `pytest` tests for paths, solvers, loss, utilities, and examples. See `tests/test_compile_and_device.py` for device and compilation checks. | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.github/workflows/` | `ci.yaml` (format, flake8, unittest + coverage, pydoclint, Sphinx docs) and `notebooks.yaml` (GPU runner on push for `examples/*.ipynb`, 600s per cell). | — |
+| `.github/workflows/` | `ci.yaml` (lint, Python 3.9–3.12 CPU tests, ≥95% combined line and branch coverage, test typing on 3.12, packaging, and Sphinx docs), `gpu-tests.yaml` (T4 CUDA tests and compilation), and `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell). | — |
 
 ## Core Mathematical Conventions
 
@@ -25,28 +25,27 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`setup.py` lists `numpy`, `torch`, and `torchdiffeq` without version constraints. Use PyTorch 2.1 or newer per `README.md` and `torchdiffeq>=0.2.4` for `heun3`. `tqdm` is optional for installation but required for `verbose=True`. CI uses Python 3.9 from `environment.yml`.
+`setup.py` lists `numpy`, `torch`, and `torchdiffeq` without version constraints. Use PyTorch 2.1 or newer per `README.md` and `torchdiffeq>=0.2.4` for `heun3`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.9–3.12 on CPU and Python 3.11 on CUDA T4.
 
 ```bash
-# Exact CI command. For whole-package coverage, use --source=flow_matching
-# instead of --include; the latter can omit modules that tests never import.
-coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
-coverage report -m
+# Run full unit test suite with whole-package branch coverage (exact CI command)
+coverage run --source=flow_matching --branch -m unittest discover tests -v
+coverage report -m --fail-under=95
 
-# Run with pytest (if installed)
-pytest -v tests
+# Run with pytest (exact CI command)
+pytest -q tests
 
-# CPU-only check (no CUDA)
-CUDA_VISIBLE_DEVICES="" python -m unittest discover tests -v
+# CPU-only check without C++ compiler (verified in CI on Python 3.12)
+CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest tests/test_compile_and_device.py -v
 
-# Formatting & linting (exact CI commands; pinned in .pre-commit-config.yaml)
+# Formatting, linting & typing (exact CI commands; formatter/linter pins match .pre-commit-config.yaml)
 ufmt check flow_matching/ examples/
-flake8 flow_matching
+flake8 flow_matching tests
 pydoclint --style=google flow_matching
+mypy --follow-imports=silent tests/  # note `flow_matching/` currently has 7 pre-existing mypy errors under `--ignore-missing-imports`
 
-# Extra local checks (not run by ci.yaml; require optional tools if installed)
-flake8 tests
-mypy --follow-imports=silent tests/  # optional; note `flow_matching/` currently has 7 pre-existing mypy errors under `--ignore-missing-imports`
+# Build & validate wheel/sdist (exact CI package job)
+python -m build && twine check dist/*
 
 # Build Sphinx docs after installing the dependencies in docs/deps.yml
 cd docs && PYTHONPATH=../:. make html
@@ -66,4 +65,4 @@ cd docs && PYTHONPATH=../:. make html
 - **Mutable default `time_grid` arguments:** Existing solvers use `time_grid: Tensor = torch.tensor([0.0, 1.0])` (or `[1.0, 0.0]`). Never mutate `time_grid` in place; prefer `Optional[Tensor] = None` in new APIs.
 - **Keep `torch.manual_seed` out of CPU-only `fork_rng(devices=[])`:** `torch.manual_seed` resets CUDA RNG too; use `torch.default_generator.manual_seed(seed)` inside `fork_rng(devices=[])`.
 - **Zero-initialized heads in image UNets:** `examples/image/models/nn.py:zero_module` zeros residual and output projections, so gradients do not reach input convolutions or embeddings on step 1 of training.
-- **Example optional dependencies:** Core CI (`environment.yml`) does not install `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics`. Tests discovered by `unittest discover tests` must run without them.
+- **Example optional dependencies:** The CI test jobs install dependencies directly with `pip`, not from `environment.yml`. Tests discovered by `unittest discover tests` must run without `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics`.
