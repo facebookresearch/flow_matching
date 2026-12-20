@@ -271,6 +271,7 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                         x_1=torch.zeros(2, 2),
                         log_p0=log_p0,
                         step_size=None,
+                        time_grid=torch.tensor([0.0, 1.0]),
                         exact_divergence=True,
                         batched_divergence=bad,  # type: ignore[arg-type]
                     )

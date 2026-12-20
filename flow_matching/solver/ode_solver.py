@@ -47,10 +47,6 @@ class ODESolver(Solver):
             raise TypeError(
                 f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
             )
-        if type(batched_divergence) is not bool:
-            raise TypeError(
-                f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
-            )
         if torch.is_inference_mode_enabled():
             raise RuntimeError(
                 "Likelihood computation requires autograd for divergence; "
@@ -365,11 +361,16 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
+            TypeError: If ``batched_divergence`` is not a ``bool``.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if type(batched_divergence) is not bool:
+            raise TypeError(
+                f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
+            )
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(
                 f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
