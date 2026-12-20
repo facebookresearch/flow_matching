@@ -147,22 +147,39 @@ class TestTextRotaryCache(unittest.TestCase):
                         cos_rows[256, 0].item(), cos_rows[257, 0].item()
                     )
 
-                with self.subTest(case="compile_inference_to_grad", device=device.type):
-                    rotary = rotary_mod.Rotary(dim=16).to(device)
-                    compiled = torch.compile(
-                        rotary, backend="aot_eager", fullgraph=True
-                    )
-                    x = torch.zeros(2, 32, 3, 2, 16, device=device)
-                    try:
-                        with torch.inference_mode():
-                            _ = compiled(x)
-                        cos_grad, _ = compiled(x)
-                        self.assertFalse(cos_grad.is_inference())
-                        w = torch.nn.Parameter(torch.ones_like(cos_grad))
-                        (cos_grad * w).sum().backward()
-                        self.assertIsNotNone(w.grad)
-                    finally:
-                        torch._dynamo.reset()
+                with self.subTest(case="to_empty_recurse", device=device.type):
+                    rotary = rotary_mod.Rotary(dim=64).to(device)
+                    _ = rotary(torch.zeros(1, 16, 3, 1, 64, device=device))
+                    self.assertIsNotNone(rotary.cos_cached)
+                    rotary.to_empty(device=device)
+                    self.assertIsNone(rotary.cos_cached)
+                    self.assertIsNone(rotary.sin_cached)
+
+                for warm_eager in (False, True):
+                    with self.subTest(
+                        case="compile_inference_to_grad",
+                        warm_eager=warm_eager,
+                        device=device.type,
+                    ):
+                        rotary = rotary_mod.Rotary(dim=16).to(device)
+                        x = torch.zeros(2, 32, 3, 2, 16, device=device)
+                        if warm_eager:
+                            with torch.inference_mode():
+                                _ = rotary(x)
+                        compiled = torch.compile(
+                            rotary, backend="aot_eager", fullgraph=True
+                        )
+                        try:
+                            with torch.inference_mode():
+                                _ = compiled(x)
+                            cos_grad, sin_grad = compiled(x)
+                            self.assertFalse(cos_grad.is_inference())
+                            self.assertFalse(sin_grad.is_inference())
+                            w = torch.nn.Parameter(torch.ones_like(cos_grad))
+                            (cos_grad * w).sum().backward()
+                            self.assertIsNotNone(w.grad)
+                        finally:
+                            torch._dynamo.reset()
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_rotary_cache_rebuilds_after_cpu_to_cuda_move_same_seq_len(self) -> None:

@@ -33,18 +33,55 @@ class Rotary(torch.nn.Module):
         self.cos_cached = None
         self.sin_cached = None
 
-    def _apply(self, fn):
+    def _apply(self, fn, recurse: bool = True):
         self._clear_cache()
-        return super()._apply(fn)
+        return super()._apply(fn, recurse=recurse)
 
     def _load_from_state_dict(self, *args, **kwargs) -> None:
         super()._load_from_state_dict(*args, **kwargs)
         self._clear_cache()
 
+    def _build_cos_sin(
+        self, seq_len: int, device: torch.device
+    ) -> Tuple[Tensor, Tensor]:
+        inv_freq = self.inv_freq
+        # Compute positions, phases, and trig in at least float32 so
+        # bfloat16/float16 do not collapse integer positions >= 256.
+        compute_dtype = (
+            inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
+        )
+        inv_freq_dev = inv_freq.to(device=device, dtype=compute_dtype)
+        t = torch.arange(seq_len, device=device, dtype=compute_dtype)
+        freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
+        emb = torch.cat((freqs, freqs), dim=-1)
+
+        # dims are: batch, seq_len, qkv, head, dim; channel 2 (v) is identity (cos=1, sin=0).
+        cos_qk = (
+            emb.cos()
+            .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+            .expand(1, seq_len, 2, 1, -1)
+        )
+        sin_qk = (
+            emb.sin()
+            .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+            .expand(1, seq_len, 2, 1, -1)
+        )
+        cos_v = torch.ones_like(cos_qk[:, :, :1, :, :])
+        sin_v = torch.zeros_like(sin_qk[:, :, :1, :, :])
+        cos = torch.cat((cos_qk, cos_v), dim=2)
+        sin = torch.cat((sin_qk, sin_v), dim=2)
+        return cos, sin
+
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:
         seq_len = x.shape[seq_dim]
+        # Under torch.compile, run a pure stateless tensor-only path with no
+        # attribute mutations or is_inference() checks so fullgraph=True works
+        # across PyTorch versions for both cold and warm caches.
+        if torch.compiler.is_compiling():
+            return self._build_cos_sin(seq_len, x.device)
+
         inv_freq = self.inv_freq
-        need_rebuild = (
+        if (
             self.cos_cached is None
             or self.sin_cached is None
             or seq_len != self.seq_len_cached
@@ -52,37 +89,9 @@ class Rotary(torch.nn.Module):
             or self.cos_cached.dtype != inv_freq.dtype
             or self.cos_cached.is_inference()
             or self.sin_cached.is_inference()
-        )
-        if need_rebuild:
+        ):
             with torch.inference_mode(False), torch.no_grad():
-                # Compute positions, phases, and trig in at least float32 so
-                # bfloat16/float16 do not collapse integer positions >= 256.
-                compute_dtype = (
-                    inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
-                )
-                inv_freq_dev = inv_freq.to(device=x.device, dtype=compute_dtype)
-                t = torch.arange(seq_len, device=x.device, dtype=compute_dtype)
-                freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
-                emb = torch.cat((freqs, freqs), dim=-1)
-
-                # dims are: batch, seq_len, qkv, head, dim
-                cos = (
-                    emb.cos()
-                    .to(dtype=inv_freq.dtype)[None, :, None, None, :]
-                    .repeat(1, 1, 3, 1, 1)
-                )
-                sin = (
-                    emb.sin()
-                    .to(dtype=inv_freq.dtype)[None, :, None, None, :]
-                    .repeat(1, 1, 3, 1, 1)
-                )
-
-                # This makes the transformation on v an identity.
-                cos[:, :, 2, :, :].fill_(1.0)
-                sin[:, :, 2, :, :].fill_(0.0)
-
-            # Avoid caching inference-mode tensors (e.g. under torch.compile) so
-            # subsequent grad-enabled calls never receive an inference tensor.
+                cos, sin = self._build_cos_sin(seq_len, x.device)
             if not cos.is_inference() and not sin.is_inference():
                 self.seq_len_cached = seq_len
                 self.cos_cached = cos
