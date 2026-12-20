@@ -76,7 +76,7 @@ class RiemannianODESolver(Solver):
             "midpoint": _midpoint_step,
             "rk4": _rk4_step,
         }
-        assert method in step_fns.keys(), f"Unknown method {method}"
+        assert method in step_fns, f"Unknown method {method}"
         step_fn = step_fns[method]
 
         def velocity_func(x, t):
