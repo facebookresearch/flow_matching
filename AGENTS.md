@@ -18,10 +18,10 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 
 Always preserve these time and direction conventions across all core modules and examples:
 - **Time horizon:** $t \in [0, 1]$, where $t = 0$ is the **source** distribution ($X_0$, typically Gaussian noise, uniform tokens, or mask tokens) and $t = 1$ is the **target / data** distribution ($X_1$).
-- **Continuous affine path (`AffineProbPath`):** $X_t = \alpha_t X_1 + \sigma_t X_0$, $\dot{X}_t = \dot{\alpha}_t X_1 + \dot{\sigma}_t X_0$, with $\alpha_0 = 0, \sigma_0 = 1$ and $\alpha_1 = 1, \sigma_1 = 0$ (except `VPScheduler`, where $\alpha_0 = e^{-T(0)/2} > 0$ and $\sigma_0 = \sqrt{1 - e^{-T(0)}} < 1$).
-- **Discrete mixture path (`MixtureDiscreteProbPath`):** Given the endpoints and time, each coordinate independently selects the target token with probability $\kappa_t = \alpha_t$ and the source token with probability $1 - \kappa_t$. These are selection probabilities, not probabilities that the whole state equals an endpoint. A coordinate with identical source and target tokens always equals both.
-- **Riemannian geodesic path (`GeodesicProbPath`):** $X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))$ with conditional velocity $\dot{X}_t \in T_{X_t}\mathcal{M}$ computed by `torch.func.jvp`.
-- **Likelihood direction (`ODESolver.compute_likelihood`):** Integrates **backward** from `time_grid[0] == 1.0` to `time_grid[-1] == 0.0`, returning `(x_0_or_traj, log_p0(x_0) + log_det[-1])`.
+- **Continuous affine path (`AffineProbPath`):** $X_t = \alpha_t X_1 + \sigma_t X_0$, $\dot{X}_t = \dot{\alpha}_t X_1 + \dot{\sigma}_t X_0$ (arXiv:2412.06264 Eqs. 4.50–4.51), with $\alpha_0 = 0, \sigma_0 = 1$ and $\alpha_1 = 1, \sigma_1 = 0$ (except `VPScheduler`, where $\alpha_0 = e^{-T(0)/2} > 0$ and $\sigma_0 = \sqrt{1 - e^{-T(0)}} < 1$).
+- **Discrete mixture path (`MixtureDiscreteProbPath`):** Given the endpoints and time, each coordinate independently selects the target token with probability $\kappa_t = \alpha_t$ and the source token with probability $1 - \kappa_t$ (arXiv:2412.06264 §7.5.4 Eqs. 7.21–7.23). These are selection probabilities, not probabilities that the whole state equals an endpoint. A coordinate with identical source and target tokens always equals both.
+- **Riemannian geodesic path (`GeodesicProbPath`):** $X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))$ (arXiv:2412.06264 Eq. 5.17) with conditional velocity $\dot{X}_t \in T_{X_t}\mathcal{M}$ computed by `torch.func.jvp`.
+- **Likelihood direction (`ODESolver.compute_likelihood`):** Integrates **backward** from `time_grid[0] == 1.0` to `time_grid[-1] == 0.0` (arXiv:2412.06264 §3.6 Eqs. 3.30–3.34), returning `(x_0_or_traj, log_p0(x_0) + log_det[-1])`.
 
 ## Commands (Test, Lint, Format, Docs)
 
@@ -46,7 +46,7 @@ pydoclint --style=google flow_matching
 
 # Extra local checks (not run by ci.yaml; require optional tools if installed)
 flake8 tests
-mypy --follow-imports=silent tests/  # optional; note `flow_matching/` currently has 7 pre-existing mypy errors
+mypy --follow-imports=silent tests/  # optional; note `flow_matching/` currently has 7 pre-existing mypy errors under `--ignore-missing-imports`
 
 # Build Sphinx docs after installing the dependencies in docs/deps.yml
 cd docs && PYTHONPATH=../:. make html
