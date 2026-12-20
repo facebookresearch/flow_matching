@@ -383,20 +383,28 @@ class TestTimestepScaling(unittest.TestCase):
         with self.assertRaises(ValueError):
             nn_mod.timestep_embedding(t, dim=32, time_factor=1e-50)
 
-        # Unsafe combined (max_period < 1, large time_factor) phase overflow must fail loud.
-        with self.assertRaises(ValueError):
-            mod.TimestepEmbedder(
-                hidden_size=16,
-                frequency_embedding_size=32,
-                max_period=0.01,
-                time_factor=1e38,
-            )
-        with self.assertRaises(ValueError):
-            mod.TimestepEmbedder.timestep_embedding(
-                t, dim=32, max_period=0.01, time_factor=1e38
-            )
-        with self.assertRaises(ValueError):
-            nn_mod.timestep_embedding(t, dim=32, max_period=0.01, time_factor=1e38)
+        # Unsafe combined (max_period < 1, large time_factor) phase overflow must fail loud,
+        # including float32 exp rounding boundaries.
+        for bad_period, bad_tf in (
+            (0.01, 1e38),
+            (0.001, 5.240097595374605e35),
+        ):
+            with self.subTest(bad_period=bad_period, bad_tf=bad_tf):
+                with self.assertRaises(ValueError):
+                    mod.TimestepEmbedder(
+                        hidden_size=16,
+                        frequency_embedding_size=32,
+                        max_period=bad_period,
+                        time_factor=bad_tf,
+                    )
+                with self.assertRaises(ValueError):
+                    mod.TimestepEmbedder.timestep_embedding(
+                        t, dim=32, max_period=bad_period, time_factor=bad_tf
+                    )
+                with self.assertRaises(ValueError):
+                    nn_mod.timestep_embedding(
+                        t, dim=32, max_period=bad_period, time_factor=bad_tf
+                    )
 
         # Safe max_period < 1 combinations remain supported with finite embeddings.
         t_pair = torch.tensor([0.0, 1.0])

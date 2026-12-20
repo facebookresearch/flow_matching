@@ -134,11 +134,12 @@ def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
 
     half = dim // 2
     if half > 0:
-        log_fp32_max = math.log(float(th.finfo(th.float32).max))
+        safe_fp32_phase_max = float(th.finfo(th.float32).max) * (1.0 - 1e-5)
+        log_safe_fp32_max = math.log(safe_fp32_phase_max)
         max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
         if (
-            max_log_freq > log_fp32_max
-            or (math.log(tf_fp32) + max_log_freq) > log_fp32_max
+            max_log_freq > log_safe_fp32_max
+            or (math.log(tf_fp32) + max_log_freq) > log_safe_fp32_max
         ):
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
@@ -153,7 +154,7 @@ def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."
             ) from exc
-        if not math.isfinite(max_phase_fp32):
+        if not math.isfinite(max_phase_fp32) or max_phase_fp32 > safe_fp32_phase_max:
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."

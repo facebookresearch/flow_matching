@@ -15,7 +15,8 @@ import torch
 from torch import nn, Tensor
 
 _FP32_MAX = float(torch.finfo(torch.float32).max)
-_LOG_FP32_MAX = math.log(_FP32_MAX)
+_SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
+_LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
 
 
 def _validate_positive_number(value: float, name: str) -> float:
@@ -49,8 +50,8 @@ def _validate_embedding_params(
     if half > 0:
         max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
         if (
-            max_log_freq > _LOG_FP32_MAX
-            or (math.log(tf_fp32) + max_log_freq) > _LOG_FP32_MAX
+            max_log_freq > _LOG_SAFE_FP32_PHASE_MAX
+            or (math.log(tf_fp32) + max_log_freq) > _LOG_SAFE_FP32_PHASE_MAX
         ):
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
@@ -65,7 +66,7 @@ def _validate_embedding_params(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."
             ) from exc
-        if not math.isfinite(max_phase_fp32):
+        if not math.isfinite(max_phase_fp32) or max_phase_fp32 > _SAFE_FP32_PHASE_MAX:
             raise ValueError(
                 f"Combination of time_factor={time_factor}, max_period={max_period}, "
                 f"and dim={dim} overflows float32 sinusoidal phase."
