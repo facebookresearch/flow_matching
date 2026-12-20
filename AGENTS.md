@@ -1,0 +1,69 @@
+# AGENTS.md — `facebookresearch/flow_matching`
+
+Guide for coding agents navigating and modifying `flow_matching`, the PyTorch library accompanying *Flow Matching Guide and Code* ([arXiv:2412.06264](https://arxiv.org/pdf/2412.06264)). All theoretical context, notation, and mathematical derivations for this codebase come from that guide.
+
+Read the nearest subdirectory `AGENTS.md` before editing code.
+
+## Repository Map
+
+| Directory | Purpose | Local Guide |
+|---|---|---|
+| `flow_matching/` | Core PyTorch library (`loss`, `path`, `path/scheduler`, `solver`, `utils`, `utils/manifolds`). Keep minimal and dependency-light. | [flow_matching/AGENTS.md](flow_matching/AGENTS.md) |
+| `tests/` | `unittest` / `pytest` test suite (`tests/path/`, `tests/solver/`, `tests/utils/`, and target directories `tests/loss/`, `tests/examples/` for new tests). | [tests/AGENTS.md](tests/AGENTS.md) |
+| `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
+| `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
+| `.github/workflows/` | `ci.yaml` (format, flake8, unittest + coverage, pydoclint, Sphinx docs) and `notebooks.yaml` (GPU runner on push for `examples/*.ipynb`, 600s per cell). | — |
+
+## Core Mathematical Conventions
+
+Always preserve these time and direction conventions across all core modules and examples:
+- **Time horizon:** $t \in [0, 1]$, where $t = 0$ is the **source** distribution ($X_0$, typically Gaussian noise, uniform tokens, or mask tokens) and $t = 1$ is the **target / data** distribution ($X_1$).
+- **Continuous affine path (`AffineProbPath`):** $X_t = \alpha_t X_1 + \sigma_t X_0$, $\dot{X}_t = \dot{\alpha}_t X_1 + \dot{\sigma}_t X_0$ (arXiv:2412.06264 Eqs. 4.50–4.51), with $\alpha_0 = 0, \sigma_0 = 1$ and $\alpha_1 = 1, \sigma_1 = 0$ (except `VPScheduler`, where $\alpha_0 = e^{-T(0)/2} > 0$ and $\sigma_0 = \sqrt{1 - e^{-T(0)}} < 1$).
+- **Discrete mixture path (`MixtureDiscreteProbPath`):** Given the endpoints and time, each coordinate independently selects the target token with probability $\kappa_t = \alpha_t$ and the source token with probability $1 - \kappa_t$ (arXiv:2412.06264 §7.5.4 Eqs. 7.21–7.23). These are selection probabilities, not probabilities that the whole state equals an endpoint. A coordinate with identical source and target tokens always equals both.
+- **Riemannian geodesic path (`GeodesicProbPath`):** $X_t = \exp_{X_0}(\alpha_t \log_{X_0}(X_1))$ (arXiv:2412.06264 Eq. 5.17) with conditional velocity $\dot{X}_t \in T_{X_t}\mathcal{M}$ computed by `torch.func.jvp`.
+- **Likelihood direction (`ODESolver.compute_likelihood`):** Integrates **backward** from `time_grid[0] == 1.0` to `time_grid[-1] == 0.0` (arXiv:2412.06264 §3.6 Eqs. 3.30–3.34), returning `(x_0_or_traj, log_p0(x_0) + log_det[-1])`.
+
+## Commands (Test, Lint, Format, Docs)
+
+`setup.py` lists `numpy`, `torch`, and `torchdiffeq` without version constraints. Use PyTorch 2.1 or newer per `README.md` and `torchdiffeq>=0.2.4` for `heun3`. `tqdm` is optional for installation but required for `verbose=True`. CI uses Python 3.9 from `environment.yml`.
+
+```bash
+# Exact CI command. For whole-package coverage, use --source=flow_matching
+# instead of --include; the latter can omit modules that tests never import.
+coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
+coverage report -m
+
+# Run with pytest (if installed)
+pytest -v tests
+
+# CPU-only check (no CUDA)
+CUDA_VISIBLE_DEVICES="" python -m unittest discover tests -v
+
+# Formatting & linting (exact CI commands; pinned in .pre-commit-config.yaml)
+ufmt check flow_matching/ examples/
+flake8 flow_matching
+pydoclint --style=google flow_matching
+
+# Extra local checks (not run by ci.yaml; require optional tools if installed)
+flake8 tests
+mypy --follow-imports=silent tests/  # optional; note `flow_matching/` currently has 7 pre-existing mypy errors under `--ignore-missing-imports`
+
+# Build Sphinx docs after installing the dependencies in docs/deps.yml
+cd docs && PYTHONPATH=../:. make html
+```
+
+## Non-Negotiable Architecture & PR Rules
+
+1. **Keep `flow_matching/` minimal and composable:** The library intentionally provides small, composable primitives (`ProbPath`, `Scheduler`, `Solver`, `ModelWrapper`, `Manifold`, `Loss`). Do not add heavy training frameworks or third-party dependencies (`einops`, `transformers`, `datasets`, `omegaconf`, `hydra`, `torchvision`, `torchmetrics`, `wandb`, `submitit`) to `flow_matching/`.
+2. **Respect the repository license (`LICENSE`):** Every Python source file in `flow_matching/` and `tests/` carries the repository's `CC-by-NC` license header. When updating packaging (`setup.py` or a future `pyproject.toml`), restrict `packages` to `flow_matching*` (`setup.py:56` currently calls un-excluded `find_packages()`) and align Trove classifiers with `LICENSE` (`setup.py:73` currently carries a stale MIT classifier).
+3. **One logical change per PR:** Keep bug fixes, refactors, and formatting sweeps separate; never push directly to `main`; never commit machine-specific paths or hardcoded non-zero CUDA ordinals (`cuda:6`).
+4. **Never touch `docs/deploy.py` to push directly:** GitHub Pages deployment is handled by `.github/workflows/ci.yaml`.
+5. **Preserve Python 3.9 syntax compatibility** (unless the Python floor is explicitly bumped in `setup.py` and `.github/workflows/ci.yaml`): avoid PEP 604 `X | Y` unions without `from __future__ import annotations`, `match`/`case`, and `zip(..., strict=True)`.
+
+## Known Pitfalls to Watch For
+
+- **`t` tensor shape differs across solvers:** `ODESolver` and `RiemannianODESolver` pass a 0-D scalar tensor `t` to `velocity_model(x=x, t=t, **extras)`, whereas `MixtureDiscreteEulerSolver` passes a 1-D tensor `t` of shape `(batch_size,)`.
+- **Mutable default `time_grid` arguments:** Existing solvers use `time_grid: Tensor = torch.tensor([0.0, 1.0])` (or `[1.0, 0.0]`). Never mutate `time_grid` in place; prefer `Optional[Tensor] = None` in new APIs.
+- **Keep `torch.manual_seed` out of CPU-only `fork_rng(devices=[])`:** `torch.manual_seed` resets CUDA RNG too; use `torch.default_generator.manual_seed(seed)` inside `fork_rng(devices=[])`.
+- **Zero-initialized heads in image UNets:** `examples/image/models/nn.py:zero_module` zeros residual and output projections, so gradients do not reach input convolutions or embeddings on step 1 of training.
+- **Example optional dependencies:** Core CI (`environment.yml`) does not install `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics`. Tests discovered by `unittest discover tests` must run without them.
