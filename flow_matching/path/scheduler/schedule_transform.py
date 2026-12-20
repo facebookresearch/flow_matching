@@ -17,6 +17,27 @@ from flow_matching.path.scheduler.scheduler import (
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
 
+def _promote_float_dtypes(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
+    """Promote dtypes without calling torch.promote_types (PyTorch 2.1 Dynamo-safe)."""
+    if d1 == d2:
+        return d1
+    if d1.is_complex or d2.is_complex:
+        return torch.promote_types(d1, d2)
+    if d1 == torch.float64 or d2 == torch.float64:
+        return torch.float64
+    if d1 == torch.float32 or d2 == torch.float32:
+        return torch.float32
+    if (d1 == torch.float16 and d2 == torch.bfloat16) or (
+        d1 == torch.bfloat16 and d2 == torch.float16
+    ):
+        return torch.float32
+    if d1.is_floating_point and not d2.is_floating_point:
+        return d1
+    if d2.is_floating_point and not d1.is_floating_point:
+        return d2
+    return torch.promote_types(d1, d2)
+
+
 class ScheduleTransformedModel(ModelWrapper):
     """
     Change of scheduler for a velocity model.
@@ -113,6 +134,13 @@ class ScheduleTransformedModel(ModelWrapper):
 
             \bar{u}_r(x) = \left(\frac{\dot{s}_r}{s_r}\right) x + s_r \dot{t}_r u_{t_r}\left(\frac{x}{s_r}\right).
 
+        Scale and time transformation coefficients are computed in at least
+        ``float32`` to avoid reduced-precision cancellation and overflow during
+        backward reductions. ``t`` is passed to the wrapped model in ``t.dtype``
+        for compatibility with half-precision model weights; when a model's own
+        internal gradient w.r.t. ``t`` exceeds ``float16`` range (for example,
+        an unscaled sum over large spatial tensors), pass ``t`` in ``float32``.
+
         Args:
             x (Tensor): :math:`x_t`, the input tensor.
             t (Tensor): The time tensor (denoted as :math:`r` above).
@@ -125,11 +153,7 @@ class ScheduleTransformedModel(ModelWrapper):
         # so large spatial reductions do not overflow intermediate backward terms
         # before cancellation.
         r_dtype = r_orig.dtype
-        acc_dtype = (
-            torch.promote_types(r_dtype, torch.float32)
-            if r_orig.is_floating_point()
-            else torch.float32
-        )
+        acc_dtype = torch.float64 if r_dtype == torch.float64 else torch.float32
         r = r_orig.to(dtype=acc_dtype)
 
         r_scheduler_output = self.new_scheduler(t=r)
@@ -195,16 +219,14 @@ class ScheduleTransformedModel(ModelWrapper):
         d_log_s_r = unsqueeze_to_match(d_log_s_r, x)
         dt_r = unsqueeze_to_match(dt_r, x)
 
+        r_out_dtype = r_dtype if r_orig.is_floating_point() else acc_dtype
         t_model = t_acc.to(dtype=r_dtype) if r_orig.is_floating_point() else t_acc
-        comb_dtype = torch.promote_types(x.dtype, acc_dtype)
-        x_in = (x.to(dtype=comb_dtype) / s_r).to(
-            dtype=torch.promote_types(x.dtype, r_dtype)
-        )
+        comb_dtype = _promote_float_dtypes(x.dtype, acc_dtype)
+        x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
+        x_in = (x.to(dtype=comb_dtype) / s_r).to(dtype=x_in_dtype)
         u_t = self.model(x=x_in, t=t_model, **extras)
-        out_dtype = torch.promote_types(
-            torch.promote_types(x.dtype, r_dtype), u_t.dtype
-        )
-        u_comb_dtype = torch.promote_types(comb_dtype, u_t.dtype)
+        out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+        u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
         u_r = (
             d_log_s_r.to(dtype=u_comb_dtype) * x.to(dtype=u_comb_dtype)
             + dt_r.to(dtype=u_comb_dtype)

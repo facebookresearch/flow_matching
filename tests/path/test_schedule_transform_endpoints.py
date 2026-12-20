@@ -362,6 +362,115 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                     atol=0.0,
                 )
 
+    def test_fp16_model_weights_compat_and_fp32_time_large_image_broadcast(
+        self,
+    ) -> None:
+        class HalfStrictTimeModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen_t_dtype: torch.dtype | None = None
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                self.seen_t_dtype = t.dtype
+                if t.dtype != torch.float16:
+                    raise RuntimeError(f"Expected float16 t, got {t.dtype}")
+                return x + t[:, None]
+
+        class TimeOnlyBroadcast(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return t[:, None, None, None].expand_as(x)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(case="fp16_linear_model_compat", device=dev):
+                st_half = ScheduleTransformedModel(
+                    velocity_model=HalfStrictTimeModel(),
+                    original_scheduler=CondOTScheduler(),
+                    new_scheduler=CosineScheduler(),
+                )
+                x_h = torch.ones((2, 1), device=dev, dtype=torch.float16)
+                r_h = torch.tensor([0.25, 0.75], device=dev, dtype=torch.float16)
+                out_h = st_half(x=x_h, t=r_h)
+                self.assertEqual(out_h.dtype, torch.float16)
+                self.assertTrue(torch.isfinite(out_h).all())
+
+            with self.subTest(case="fp32_time_large_image_grad", device=dev):
+                st_big = ScheduleTransformedModel(
+                    velocity_model=TimeOnlyBroadcast(),
+                    original_scheduler=CondOTScheduler(),
+                    new_scheduler=PolynomialConvexScheduler(n=2.0),
+                )
+                x_big = torch.zeros((1, 4, 256, 256), device=dev, dtype=torch.float16)
+                r_f32 = torch.tensor(
+                    [0.1875], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                out_big = st_big(x=x_big, t=r_f32)
+                (g_big,) = torch.autograd.grad(out_big.sum(), (r_f32,))
+                self.assertTrue(torch.isfinite(g_big).all())
+                torch.testing.assert_close(
+                    g_big,
+                    torch.tensor([55296.0], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-1,
+                )
+
+    def test_integer_inputs_promote_to_float_and_compile_avoids_promote_types(
+        self,
+    ) -> None:
+        class XOnlyModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x * 2
+
+        st = ScheduleTransformedModel(
+            velocity_model=XOnlyModel(),
+            original_scheduler=CondOTScheduler(),
+            new_scheduler=CosineScheduler(),
+        )
+        # Integer (x, t) must promote to float32 without truncating values.
+        out_int = st(
+            x=torch.tensor([[1, 2]], dtype=torch.int64),
+            t=torch.tensor([0], dtype=torch.int64),
+        )
+        self.assertEqual(out_int.dtype, torch.float32)
+        torch.testing.assert_close(
+            out_int,
+            torch.tensor([[1.5 * math.pi, 3.0 * math.pi]], dtype=torch.float32),
+            rtol=0.0,
+            atol=1e-5,
+        )
+
+        # Full-graph compile must not invoke torch.promote_types (PyTorch 2.1 safety).
+        orig_promote = torch.promote_types
+
+        def _forbid(*args, **kwargs):
+            raise AssertionError("torch.promote_types should not be called")
+
+        torch.promote_types = _forbid  # type: ignore[assignment]
+        try:
+            torch._dynamo.reset()
+            compiled = torch.compile(st, backend="aot_eager", fullgraph=True)
+            for dt in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                out_c = compiled(
+                    torch.ones((1, 2), dtype=dt), torch.tensor([0.25], dtype=dt)
+                )
+                self.assertEqual(out_c.dtype, dt)
+                self.assertTrue(torch.isfinite(out_c).all())
+        finally:
+            torch.promote_types = orig_promote
+            torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
