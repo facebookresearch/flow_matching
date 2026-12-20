@@ -72,8 +72,11 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     max_abs = safe_v.abs().amax(dim=-1, keepdim=True)
     is_huge = max_abs > 1e150
     is_tiny = (max_abs > 0) & (max_abs < 1e-150)
-    safe_huge_sqrt = torch.sqrt(
-        torch.where(is_huge, max_abs.detach(), torch.ones_like(max_abs))
+    dim_scale = (v64.shape[-1] ** 0.5) / 1e150
+    max_det = max_abs.detach()
+    safe_huge_sqrt = torch.maximum(
+        torch.sqrt(torch.where(is_huge, max_det, torch.ones_like(max_abs))),
+        max_det * dim_scale,
     )
     safe_scale = torch.where(
         is_huge,

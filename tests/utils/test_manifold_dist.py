@@ -85,6 +85,41 @@ class TestManifoldDist(unittest.TestCase):
                         atol=0.0,
                     )
 
+            # Wide extreme FP64 vectors (e.g. 256 x 1e306, 4 x 5e307, 4096 x 1e305) keep finite norms and grads.
+            for width, mag in ((256, 1e306), (4, 5e307), (4096, 1e305)):
+                with self.subTest(wide_fp64_dev=dev, width=width, mag=mag):
+                    yw = torch.full(
+                        (width,),
+                        mag,
+                        dtype=torch.float64,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    dw = m.dist(torch.zeros_like(yw), yw)
+                    (gw,) = torch.autograd.grad(dw, (yw,))
+                    self.assertTrue(
+                        torch.isfinite(dw).all() and torch.isfinite(gw).all()
+                    )
+                    torch.testing.assert_close(
+                        dw,
+                        torch.tensor(
+                            mag * (width**0.5), dtype=torch.float64, device=dev
+                        ),
+                        rtol=1e-12,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        gw,
+                        torch.full(
+                            (width,),
+                            1.0 / (width**0.5),
+                            dtype=torch.float64,
+                            device=dev,
+                        ),
+                        rtol=1e-12,
+                        atol=0.0,
+                    )
+
             # Unselected inf/NaN batch rows must not leak NaN gradients into masked backward.
             with self.subTest(unselected_inf_row_dev=dev):
                 x_rows = torch.tensor(
