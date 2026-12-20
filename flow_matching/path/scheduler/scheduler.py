@@ -161,11 +161,46 @@ class VPScheduler(Scheduler):
         dT = -(1 - t) * (B - b) - b
         variance = -torch.expm1(-T)
 
+        alpha_t = torch.exp(-0.5 * T)
+        if b == 0 and B > 0:
+            # When beta_min == 0, T = 0.5 * B * (1 - t)^2, so the (1 - t) factor
+            # cancels analytically and d_sigma_t -> -sqrt(B / 2) as t -> 1-.
+            # For T < 1e-2, evaluate T / (1 - exp(-T)) via its 4th-order Taylor
+            # polynomial (error < 3.3e-17) so first and second derivatives avoid
+            # catastrophic cancellation and float16 underflow; mask T == inf so
+            # exp(-inf) * sqrt(ratio) stays 0 instead of 0 * inf = NaN.
+            is_small = T < 1e-2
+            is_inf = torch.isinf(T)
+            safe_mask = is_small | is_inf
+            small_T = torch.where(is_small, T, torch.zeros_like(T))
+            poly = 1.0 + small_T * (
+                0.5 + small_T * (1.0 / 12.0 - small_T * small_T / 720.0)
+            )
+            safe_T = torch.where(safe_mask, torch.ones_like(T), T)
+            safe_variance = torch.where(safe_mask, torch.ones_like(variance), variance)
+            ratio = torch.where(
+                is_small,
+                poly,
+                torch.where(is_inf, torch.ones_like(T), safe_T / safe_variance),
+            )
+            abs_1mt = torch.where(t > 1, t - 1, 1 - t)
+            sign = torch.where(t > 1, torch.ones_like(T), -torch.ones_like(T))
+            sqrt_half_B = (0.5 * B) ** 0.5
+            sigma_t = torch.where(
+                is_small,
+                sqrt_half_B * abs_1mt * torch.rsqrt(poly),
+                torch.sqrt(safe_variance),
+            )
+            d_sigma_t = sign * sqrt_half_B * torch.exp(-T) * torch.sqrt(ratio)
+        else:
+            sigma_t = torch.sqrt(variance)
+            d_sigma_t = 0.5 * dT * torch.exp(-T) / sigma_t
+
         return SchedulerOutput(
-            alpha_t=torch.exp(-0.5 * T),
-            sigma_t=torch.sqrt(variance),
-            d_alpha_t=-0.5 * dT * torch.exp(-0.5 * T),
-            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(variance),
+            alpha_t=alpha_t,
+            sigma_t=sigma_t,
+            d_alpha_t=-0.5 * dT * alpha_t,
+            d_sigma_t=d_sigma_t,
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:

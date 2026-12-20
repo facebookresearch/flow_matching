@@ -1,0 +1,140 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import math
+import unittest
+
+import torch
+
+from flow_matching.path.scheduler import VPScheduler
+
+
+class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
+    """Regression tests for removable 0/0 d_sigma_t and sigma_t grad at t=1 when beta_min == 0."""
+
+    def test_d_sigma_and_sigma_autograd_at_and_near_t_one(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for beta_max in (1.0, 2.0, 20.0):
+                sched = VPScheduler(beta_min=0.0, beta_max=beta_max)
+                expected_end = -math.sqrt(beta_max / 2.0)
+                for dtype, atol in (
+                    (torch.float16, 2e-2),
+                    (torch.bfloat16, 5e-2),
+                    (torch.float32, 1e-5),
+                    (torch.float64, 1e-12),
+                ):
+                    with self.subTest(device=dev, beta_max=beta_max, dtype=dtype):
+                        one = torch.tensor(1.0, device=dev, dtype=dtype)
+                        prev_one = torch.nextafter(
+                            one, torch.tensor(0.0, device=dev, dtype=dtype)
+                        ).item()
+                        next_one = torch.nextafter(
+                            one, torch.tensor(2.0, device=dev, dtype=dtype)
+                        ).item()
+                        t = torch.tensor(
+                            [
+                                0.0,
+                                0.5,
+                                1.0 - 1e-4,
+                                prev_one,
+                                1.0,
+                                next_one,
+                                1.5,
+                            ],
+                            device=dev,
+                            dtype=dtype,
+                            requires_grad=True,
+                        )
+                        out = sched(t)
+                        self.assertTrue(torch.isfinite(out.sigma_t).all())
+                        self.assertTrue(torch.isfinite(out.d_sigma_t).all())
+                        self.assertEqual(out.sigma_t[4].item(), 0.0)
+                        torch.testing.assert_close(
+                            out.d_sigma_t[4],
+                            torch.tensor(expected_end, device=dev, dtype=dtype),
+                            rtol=0.0,
+                            atol=atol,
+                        )
+                        # Symmetric positive slope for t > 1.
+                        self.assertGreater(out.d_sigma_t[5].item(), 0.0)
+                        self.assertGreater(out.d_sigma_t[6].item(), 0.0)
+
+                        # Reverse-mode autograd through sigma_t must be finite and match d_sigma_t.
+                        (grad_sigma,) = torch.autograd.grad(
+                            out.sigma_t.sum(), (t,), retain_graph=True
+                        )
+                        self.assertTrue(torch.isfinite(grad_sigma).all())
+                        torch.testing.assert_close(
+                            grad_sigma, out.d_sigma_t, rtol=0.0, atol=atol
+                        )
+
+                        # Reverse-mode autograd through d_sigma_t must stay finite everywhere.
+                        (grad_dsigma,) = torch.autograd.grad(out.d_sigma_t.sum(), (t,))
+                        self.assertTrue(torch.isfinite(grad_dsigma).all())
+                        self.assertEqual(grad_dsigma[4].item(), 0.0)
+                        if dtype == torch.float64:
+                            # Near t = 1-, d^2(sigma)/dt^2 = -0.75 * sqrt(B/2) * B * (1 - t) + O((1-t)^3).
+                            dt_small = 1.0 - prev_one
+                            expected_d2_prev = (
+                                -0.75 * math.sqrt(beta_max / 2.0) * beta_max * dt_small
+                            )
+                            torch.testing.assert_close(
+                                grad_dsigma[3],
+                                torch.tensor(expected_d2_prev, device=dev, dtype=dtype),
+                                rtol=0.0,
+                                atol=1e-12,
+                            )
+
+                        # Forward-mode JVP through sigma_t at t=1 must match -sqrt(B / 2).
+                        t_eval = t.detach()
+                        jvp_sigma = torch.func.jvp(
+                            lambda x: sched(x).sigma_t,
+                            (t_eval,),
+                            (torch.ones_like(t_eval),),
+                        )[1]
+                        self.assertTrue(torch.isfinite(jvp_sigma).all())
+                        torch.testing.assert_close(
+                            jvp_sigma[4],
+                            torch.tensor(expected_end, device=dev, dtype=dtype),
+                            rtol=0.0,
+                            atol=atol,
+                        )
+
+    def test_large_t_overflow_in_float16_does_not_produce_nan(self) -> None:
+        sched = VPScheduler(beta_min=0.0, beta_max=20.0)
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                t = torch.tensor([-100.0, 100.0], device=dev, dtype=torch.float16)
+                out = sched(t)
+                self.assertTrue(torch.isfinite(out.sigma_t).all())
+                self.assertTrue(torch.isfinite(out.d_sigma_t).all())
+                self.assertEqual(out.sigma_t[0].item(), 1.0)
+                self.assertEqual(out.sigma_t[1].item(), 1.0)
+                self.assertEqual(out.d_sigma_t[0].item(), 0.0)
+                self.assertEqual(out.d_sigma_t[1].item(), 0.0)
+
+    def test_compile_fullgraph_with_zero_beta_min(self) -> None:
+        sched = VPScheduler(beta_min=0.0, beta_max=20.0)
+        try:
+            torch._dynamo.reset()
+            compiled = torch.compile(
+                lambda x: (sched(x).sigma_t, sched(x).d_sigma_t),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            t = torch.tensor([0.0, 0.5, 1.0 - 1e-4, 1.0], dtype=torch.float32)
+            s_c, ds_c = compiled(t)
+            out_e = sched(t)
+            torch.testing.assert_close(s_c, out_e.sigma_t, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(ds_c, out_e.d_sigma_t, rtol=0.0, atol=0.0)
+        finally:
+            torch._dynamo.reset()
+
+
+if __name__ == "__main__":
+    unittest.main()
