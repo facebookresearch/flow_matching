@@ -11,6 +11,18 @@ _EXACT_FLOAT64_INT_LIMIT = 1 << 53
 _UINT64_DTYPE = getattr(torch, "uint64", None)
 
 
+def _is_in_transform(tensor: Tensor) -> bool:
+    is_compiling_fn = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+    if is_compiling_fn is None:
+        is_compiling_fn = torch._dynamo.is_compiling
+    return (
+        is_compiling_fn()
+        or torch.jit.is_tracing()
+        or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+        or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+
+
 def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
     """Return overflow-free monotone distance scores for int64 tensors broadcast as (N, M)."""
     hi = torch.maximum(a, b)
@@ -26,32 +38,43 @@ def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
 def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     """Snap each requested time in ``time_grid`` to its nearest point in ``t_discretization``.
 
-    Pure integer pairs (excluding ``uint64``) compare exact 64-bit signed
+    Pure real integer pairs (excluding ``uint64``) compare exact 64-bit signed
     distances without overflow. Pure floating-point pairs compare distances in
     ``float64``. Mixed floating-point and integer pairs require all integer
     values to lie within ``[-2**53, 2**53]`` across all execution modes
     (eager, ``torch.vmap``, and ``torch.compile``) so conversion to ``float64``
     is exact; distances are then compared in ``float64`` (subject to standard
-    ``float64`` subtraction rounding). Eager mode enforces this bound for
-    ``int64`` inputs at runtime, while ``torch.vmap`` and ``torch.compile``
-    cannot perform data-dependent raises and assume callers satisfy the
-    ``[-2**53, 2**53]`` precondition beforehand.
+    ``float64`` subtraction rounding). Eager mode enforces finiteness for
+    floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed
+    ``int64`` inputs at runtime, while transformed or compiled execution
+    cannot perform data-dependent raises and assumes callers satisfy those
+    preconditions beforehand.
 
     Args:
-        time_grid (Tensor): 1-D tensor of requested evaluation times.
-        t_discretization (Tensor): 1-D tensor of solver discretization times.
+        time_grid (Tensor): 1-D real tensor of requested evaluation times.
+        t_discretization (Tensor): 1-D real tensor of solver discretization times.
 
     Raises:
+        TypeError: If ``time_grid`` or ``t_discretization`` is complex or boolean.
         ValueError: If ``time_grid`` or ``t_discretization`` is not 1-D, if
             ``t_discretization`` is empty, if either input has dtype
-            ``uint64``, or (in eager mode) if a mixed float/``int64`` call
-            contains integer values outside ``[-2**53, 2**53]`` (under
-            ``torch.vmap`` or ``torch.compile``, out-of-range ``int64`` values
-            violate the precondition without raising).
+            ``uint64``, or (in eager mode) if a floating-point input contains
+            non-finite values or a mixed float/``int64`` call contains integer
+            values outside ``[-2**53, 2**53]``.
 
     Returns:
         Tensor: 1-D tensor of nearest times from ``t_discretization``, matching ``time_grid.shape``.
     """
+    if (
+        time_grid.is_complex()
+        or t_discretization.is_complex()
+        or time_grid.dtype == torch.bool
+        or t_discretization.dtype == torch.bool
+    ):
+        raise TypeError(
+            f"get_nearest_times requires real floating-point or integer tensors, "
+            f"got {time_grid.dtype} and {t_discretization.dtype}."
+        )
     if time_grid.ndim != 1:
         raise ValueError(f"time_grid must be 1-D, got shape {tuple(time_grid.shape)}.")
     if t_discretization.ndim != 1 or t_discretization.numel() == 0:
@@ -72,22 +95,16 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
         distances = _int64_distance_scores(q, d)
     else:
+        if q_float and not _is_in_transform(time_grid):
+            if not bool(torch.isfinite(time_grid).all()):
+                raise ValueError("time_grid must contain only finite values.")
+        if d_float and not _is_in_transform(t_discretization):
+            if not bool(torch.isfinite(t_discretization).all()):
+                raise ValueError("t_discretization must contain only finite values.")
         if q_float != d_float:
             int_tensor = t_discretization if q_float else time_grid
-            # Narrower integer dtypes (uint8/int8/int16/int32/uint16/uint32)
-            # are always within [-2**53, 2**53] and need no runtime guard.
-            if int_tensor.dtype == torch.int64:
-                is_compiling_fn = getattr(
-                    getattr(torch, "compiler", None),
-                    "is_compiling",
-                    torch._dynamo.is_compiling,
-                )
-                in_transform = (
-                    is_compiling_fn()
-                    or torch.jit.is_tracing()
-                    or torch._C._functorch.is_functorch_wrapped_tensor(int_tensor)
-                )
-                if not in_transform and bool(
+            if int_tensor.dtype == torch.int64 and not _is_in_transform(int_tensor):
+                if bool(
                     (
                         (int_tensor < -_EXACT_FLOAT64_INT_LIMIT)
                         | (int_tensor > _EXACT_FLOAT64_INT_LIMIT)

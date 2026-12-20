@@ -212,6 +212,44 @@ class TestGetNearestTimes(unittest.TestCase):
                 finally:
                     torch._dynamo.reset()
 
+    def test_complex_bool_and_non_finite_inputs_are_rejected(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                with self.assertRaises(TypeError):
+                    get_nearest_times(
+                        torch.tensor([1 + 5j], device=dev),
+                        torch.tensor([0j, 2 + 5j], device=dev),
+                    )
+                with self.assertRaises(TypeError):
+                    get_nearest_times(
+                        torch.tensor([True], device=dev),
+                        torch.tensor([False, True], device=dev),
+                    )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([float("nan")], device=dev),
+                        torch.tensor([0.25, 0.75], device=dev),
+                    )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([0.75], device=dev),
+                        torch.tensor([0.25, float("nan"), 0.75], device=dev),
+                    )
+                with self.assertRaises(ValueError):
+                    get_nearest_times(
+                        torch.tensor([float("inf")], device=dev),
+                        torch.tensor([float("-inf"), 0.0, 1.0], device=dev),
+                    )
+                # float32 subtraction overflow near 3e38 must resolve via float64.
+                out_big = get_nearest_times(
+                    torch.tensor([3e38], device=dev, dtype=torch.float32),
+                    torch.tensor([-3e38, -2e38], device=dev, dtype=torch.float32),
+                )
+                self.assertEqual(
+                    out_big.item(), torch.tensor(-2e38, dtype=torch.float32).item()
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
