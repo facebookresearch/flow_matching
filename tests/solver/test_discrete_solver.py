@@ -110,6 +110,110 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
         self.assertEqual(result[-1], torch.ones_like(result[-1]) * 2)
         self.assertEqual(result.shape, (3, 1))
 
+    def test_entrance_law(self) -> None:
+        dense_p = torch.tensor([0.2, 0.3, 0.5])
+        mask_p = torch.tensor([1.0, 0.0, 0.0])
+        target = torch.tensor([0.0, 0.0, 1.0])
+        N = 20000
+        time_grid = torch.tensor([0.0, 0.3, 1.0])
+        configs = [
+            ("dense_linear_scalar", dense_p, 1.0, 1.0),
+            ("mask_poly_scalar", mask_p, 2.0, 1.0),
+            ("dense_cubic_smooth", dense_p, 3.0, None),
+        ]
+        for name, p, n, c in configs:
+            with self.subTest(name=name):
+                div_free = (lambda t: 1.0 + t) if c is None else c
+                solver = MixtureDiscreteEulerSolver(
+                    model=self.model,
+                    path=MixtureDiscreteProbPath(
+                        scheduler=PolynomialConvexScheduler(n=n)
+                    ),
+                    vocabulary_size=self.vocabulary_size,
+                    source_distribution_p=p,
+                )
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(2024)
+                    x_init = (
+                        torch.multinomial(p, N * 2, replacement=True)
+                        .reshape(N, 2)
+                        .long()
+                    )
+                    result = solver.sample(
+                        x_init,
+                        step_size=None,
+                        time_grid=time_grid,
+                        return_intermediates=True,
+                        div_free=div_free,
+                        dtype_categorical=torch.float32,
+                    )
+                first = result[1]
+                k_next = 0.3**n
+                expected = (1.0 - k_next) * p + k_next * target
+                flat = first.reshape(-1)
+                counts = torch.bincount(flat, minlength=self.vocabulary_size).float()
+                probs = counts / flat.numel()
+                for i in range(self.vocabulary_size):
+                    pp = expected[i].item()
+                    sigma = (pp * (1.0 - pp) / flat.numel()) ** 0.5
+                    self.assertLessEqual(abs(probs[i].item() - pp), 5.0 * sigma + 1e-12)
+                joint = ((first[:, 0] == 2) & (first[:, 1] == 2)).float().mean().item()
+                joint_expected = expected[2].item() ** 2
+                sigma_j = (joint_expected * (1.0 - joint_expected) / N) ** 0.5
+                self.assertLessEqual(abs(joint - joint_expected), 5.0 * sigma_j + 1e-12)
+
+    def test_entrance_law_duplicate_zero_grid_empty_batch_and_cuda_source_p(
+        self,
+    ) -> None:
+        source_p = torch.tensor([0.2, 0.3, 0.5])
+        solver = MixtureDiscreteEulerSolver(
+            model=self.model,
+            path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=1.0)),
+            vocabulary_size=self.vocabulary_size,
+            source_distribution_p=source_p,
+        )
+        # Duplicate t=0.0 step (h == 0) must keep x_t unchanged without dividing by k_t=0.
+        x_init = torch.tensor([[0, 1], [1, 0]], dtype=torch.long)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(2025)
+            traj = solver.sample(
+                x_init,
+                step_size=None,
+                time_grid=torch.tensor([0.0, 0.0, 0.3, 1.0]),
+                return_intermediates=True,
+                div_free=1.0,
+            )
+        self.assertEqual(traj.shape, (4, 2, 2))
+        torch.testing.assert_close(traj[0], x_init, rtol=0, atol=0)
+        torch.testing.assert_close(traj[1], x_init, rtol=0, atol=0)
+
+        # Empty batch (0, 2) must not crash torch.multinomial.
+        empty = torch.empty(0, 2, dtype=torch.long)
+        out_empty = solver.sample(
+            empty,
+            step_size=None,
+            time_grid=torch.tensor([0.0, 0.3, 1.0]),
+            return_intermediates=True,
+            div_free=1.0,
+        )
+        self.assertEqual(out_empty.shape, (3, 0, 2))
+
+        # CPU source_distribution_p must work across step 0 AND step 1+ on CUDA.
+        if torch.cuda.is_available():
+            dev_idx = torch.cuda.current_device()
+            with torch.random.fork_rng(devices=[dev_idx]):
+                torch.cuda.manual_seed(2026)
+                x_cuda = torch.tensor([[0, 1], [1, 0]], dtype=torch.long, device="cuda")
+                out_cuda = solver.sample(
+                    x_cuda,
+                    step_size=0.25,
+                    time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                    return_intermediates=True,
+                    div_free=1.0,
+                )
+            self.assertEqual(out_cuda.device.type, "cuda")
+            self.assertEqual(out_cuda.shape, (3, 2, 2))
+
 
 if __name__ == "__main__":
     unittest.main()
