@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 """The zero-tangent exponential map has a finite differential."""
+
 import unittest
 from itertools import product
 

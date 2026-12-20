@@ -160,9 +160,9 @@ def eval_model(
                     return_intermediates=False,
                     atol=ode_opts["atol"] if "atol" in ode_opts else 1e-5,
                     rtol=ode_opts["rtol"] if "atol" in ode_opts else 1e-5,
-                    step_size=ode_opts["step_size"]
-                    if "step_size" in ode_opts
-                    else None,
+                    step_size=(
+                        ode_opts["step_size"] if "step_size" in ode_opts else None
+                    ),
                     label=labels,
                     cfg_scale=args.cfg_scale,
                 )

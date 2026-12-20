@@ -4,7 +4,7 @@ channels:
   - conda-forge
   - nvidia
 dependencies:
-  - python=3.9
+  - python=3.10
   - pytorch
   - pytorch-cuda
   - matplotlib
@@ -14,12 +14,12 @@ dependencies:
   - tqdm
   - pip:
     - pre-commit
-    - black==22.6.0
+    - black==26.10.1
     - usort==1.0.4
     - ufmt==2.3.0
     - flake8==7.0.0
     - ipykernel
     - torchdiffeq>=0.2.4
     - scikit-learn
-    - pydoclint
+    - pydoclint==0.5.9
     - coverage

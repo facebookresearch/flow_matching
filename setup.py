@@ -26,7 +26,7 @@ AUTHOR = ",".join(
         "Yaron Lipman",
     ]
 )
-REQUIRES_PYTHON = ">=3.9.0"
+REQUIRES_PYTHON = ">=3.10.0"
 
 for line in open("flow_matching/__init__.py"):
     line = line.strip()
@@ -53,15 +53,16 @@ setuptools.setup(
     author_email=EMAIL,
     python_requires=REQUIRES_PYTHON,
     url=URL,
-    packages=setuptools.find_packages(),
+    packages=setuptools.find_packages(include=["flow_matching", "flow_matching.*"]),
     extras_require={
         "dev": [
             "pre-commit",
-            "black==22.6.0",
+            "black==26.10.1",
             "usort==1.0.4",
             "ufmt==2.3.0",
             "flake8==7.0.0",
-            "pydoclint",
+            "pydoclint==0.5.9",
+            "tqdm",
         ],
     },
     install_requires=["numpy", "torch", "torchdiffeq>=0.2.4"],
@@ -70,6 +71,10 @@ setuptools.setup(
         # Trove classifiers
         # Full list: https://pypi.python.org/pypi?%3Aaction=list_classifiers
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
-        "License :: OSI Approved :: MIT License",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
     ],
 )

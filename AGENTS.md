@@ -12,7 +12,7 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 | `tests/` | `unittest` / `pytest` tests for paths, solvers, loss, utilities, and examples. See `tests/test_compile_and_device.py` for device and compilation checks. | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.github/workflows/` | `ci.yaml` (lint, Python 3.9–3.12 CPU tests, ≥95% combined line and branch coverage, test typing on 3.12, packaging, and Sphinx docs), `gpu-tests.yaml` (T4 CUDA tests and compilation), and `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell). | — |
+| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests, `.[dev]` resolution, ≥95% combined line and branch coverage, test typing on 3.12, packaging, and Sphinx docs), `gpu-tests.yaml` (T4 CUDA tests and compilation), and `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell). | — |
 
 ## Core Mathematical Conventions
 
@@ -25,7 +25,7 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`setup.py` lists `numpy`, `torch`, and `torchdiffeq` without version constraints. Use PyTorch 2.1 or newer per `README.md` and `torchdiffeq>=0.2.4` for `heun3`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.9–3.12 on CPU and Python 3.11 on CUDA T4.
+`setup.py` requires Python `>=3.10.0` and lists `numpy`, `torch`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4.
 
 ```bash
 # Run full unit test suite with whole-package branch coverage (exact CI command)
@@ -39,10 +39,10 @@ pytest -q tests
 CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest tests/test_compile_and_device.py -v
 
 # Formatting, linting & typing (exact CI commands; formatter/linter pins match .pre-commit-config.yaml)
-ufmt check flow_matching/ examples/
+git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
 pydoclint --style=google flow_matching
-mypy --follow-imports=silent tests/  # note `flow_matching/` currently has 7 pre-existing mypy errors under `--ignore-missing-imports`
+mypy --follow-imports=silent tests/  # note `flow_matching/` currently has pre-existing mypy errors under `--ignore-missing-imports`
 
 # Build & validate wheel/sdist (exact CI package job)
 python -m build && twine check dist/*
@@ -54,10 +54,10 @@ cd docs && PYTHONPATH=../:. make html
 ## Non-Negotiable Architecture & PR Rules
 
 1. **Keep `flow_matching/` minimal and composable:** The library intentionally provides small, composable primitives (`ProbPath`, `Scheduler`, `Solver`, `ModelWrapper`, `Manifold`, `Loss`). Do not add heavy training frameworks or third-party dependencies (`einops`, `transformers`, `datasets`, `omegaconf`, `hydra`, `torchvision`, `torchmetrics`, `wandb`, `submitit`) to `flow_matching/`.
-2. **Respect the repository license (`LICENSE`):** Every Python source file in `flow_matching/` and `tests/` carries the repository's `CC-by-NC` license header. When updating packaging (`setup.py` or a future `pyproject.toml`), restrict `packages` to `flow_matching*` (`setup.py:56` currently calls un-excluded `find_packages()`) and align Trove classifiers with `LICENSE` (`setup.py:73` currently carries a stale MIT classifier).
+2. **Respect the repository license (`LICENSE`):** Every Python source file in `flow_matching/` and `tests/` carries the repository's `CC-by-NC` license header. Keep `setup.py` `packages` restricted to `flow_matching*` (`include=["flow_matching", "flow_matching.*"]`) and license metadata aligned with `LICENSE` (`CC-by-NC`).
 3. **One logical change per PR:** Keep bug fixes, refactors, and formatting sweeps separate; never push directly to `main`; never commit machine-specific paths or hardcoded non-zero CUDA ordinals (`cuda:6`).
 4. **Never touch `docs/deploy.py` to push directly:** GitHub Pages deployment is handled by `.github/workflows/ci.yaml`.
-5. **Preserve Python 3.9 syntax compatibility** (unless the Python floor is explicitly bumped in `setup.py` and `.github/workflows/ci.yaml`): avoid PEP 604 `X | Y` unions without `from __future__ import annotations`, `match`/`case`, and `zip(..., strict=True)`.
+5. **Preserve Python 3.10 syntax compatibility** (unless the Python floor is explicitly bumped in `setup.py` and `.github/workflows/ci.yaml`): avoid Python 3.11+ syntax such as `except*` or `typing.Self` without guards.
 
 ## Known Pitfalls to Watch For
 
