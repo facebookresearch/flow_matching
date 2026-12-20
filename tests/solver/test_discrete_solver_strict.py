@@ -278,7 +278,7 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                 div_free=0.0,
             )
 
-        # Model outputs with last dimension != vocabulary_size must fail loudly.
+        # Model outputs with mismatched shape (wrong vocab or leading dims) must fail loudly.
         bad_vocab_solver = MixtureDiscreteEulerSolver(
             model=DeterministicTargetModel(target_token=3, vocab_size=4),
             path=path,
@@ -290,6 +290,32 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                 step_size=0.25,
                 div_free=0.0,
             )
+
+        for bad_shape in ((2, 1, 3), (3, 3)):
+
+            class _BadShapeModel(ModelWrapper):
+                def __init__(self, shape: tuple[int, ...]) -> None:
+                    super().__init__(torch.nn.Identity())
+                    self._shape = shape
+
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, **extras: Any
+                ) -> torch.Tensor:
+                    probs = torch.zeros(self._shape, device=x.device)
+                    probs[..., 0] = 1.0
+                    return probs
+
+            bad_shape_solver = MixtureDiscreteEulerSolver(
+                model=_BadShapeModel(bad_shape),
+                path=path,
+                vocabulary_size=3,
+            )
+            with self.subTest(bad_shape=bad_shape), self.assertRaises(ValueError):
+                bad_shape_solver.sample(
+                    x_init=torch.zeros(2, 3, dtype=torch.long),
+                    step_size=0.25,
+                    div_free=0.0,
+                )
 
     def test_zero_div_free_fast_path_avoids_one_hot_and_supports_piecewise_callable(
         self,

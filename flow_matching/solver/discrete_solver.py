@@ -149,7 +149,7 @@ class MixtureDiscreteEulerSolver(Solver):
             ImportError: To run in verbose mode, tqdm must be installed.
             ValueError: Explicit integration times are not nondecreasing,
                 ``x_init`` has invalid dtype or out-of-range token IDs, or
-                model output last dimension does not match ``vocabulary_size``.
+                model output shape does not match ``(*x_t.shape, vocabulary_size)``.
         """
         if x_init.dtype != torch.long:
             raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
@@ -229,10 +229,11 @@ class MixtureDiscreteEulerSolver(Solver):
 
                 # Sample x_1 ~ p_1|t( \cdot |x_t)
                 p_1t = self.model(x=x_t, t=t.repeat(x_t.shape[0]), **model_extras)
-                if p_1t.shape[-1] != self.vocabulary_size:
+                expected_p1t_shape = (*x_t.shape, self.vocabulary_size)
+                if tuple(p_1t.shape) != expected_p1t_shape:
                     raise ValueError(
-                        f"model output last dimension must equal vocabulary_size ({self.vocabulary_size}), "
-                        f"got {p_1t.shape[-1]}."
+                        f"model output shape must equal {expected_p1t_shape}, "
+                        f"got {tuple(p_1t.shape)}."
                     )
                 if x_t.numel() > 0:
                     x_1 = categorical(p_1t.to(dtype=dtype_categorical))
