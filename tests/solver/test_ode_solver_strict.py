@@ -194,7 +194,7 @@ class TestODESolverStrict(unittest.TestCase):
                             )
 
     def test_compute_likelihood_hutchinson_unbiased_against_closed_form(self) -> None:
-        """Batched 512-probe Hutchinson mean matches closed-form log p_1(x_1) with >6 sigma margin."""
+        """Batched 512-probe Hutchinson mean matches closed-form log p_1(x_1) with ~5.9 sigma margin."""
         mat_f32 = self.matrix.float()
         model = LinearSystemModel(mat_f32)
         solver = ODESolver(velocity_model=model)

@@ -138,7 +138,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                                     atol=tol,
                                 )
 
-    def test_non_negativity_and_exact_optimum_at_true_posterior(self) -> None:
+    def test_non_negativity_and_near_zero_for_one_hot_target(self) -> None:
         path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
         loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
         vocab = 6
