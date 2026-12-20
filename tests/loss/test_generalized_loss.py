@@ -6,12 +6,27 @@
 
 import math
 import unittest
-from typing import List, Tuple
+from typing import Any, List, Tuple
 
 import torch
 from flow_matching.loss import MixturePathGeneralizedKL
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+from torch.overrides import TorchFunctionMode
+
+
+class _ExpInputObserver(TorchFunctionMode):
+    """Records input shapes passed to torch.exp / Tensor.exp."""
+
+    def __init__(self) -> None:
+        self.shapes: List[Tuple[int, ...]] = []
+
+    def __torch_function__(
+        self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+    ) -> Any:
+        if func in (torch.exp, torch.Tensor.exp) and args:
+            self.shapes.append(tuple(args[0].shape))
+        return func(*args, **(kwargs or {}))
 
 
 def _scalar_generalized_kl_oracle(
@@ -172,6 +187,82 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         t = torch.tensor([0.2, 0.7])
         with self.assertRaises(ValueError):
             loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+
+    def test_avoids_full_vocab_exp_and_supports_1d_through_3d_shapes(self) -> None:
+        path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
+        vocab = 64
+        for shape in ((4,), (4, 8), (2, 3, 4)):
+            for reduction in ("none", "mean", "sum"):
+                with self.subTest(shape=shape, reduction=reduction):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(211)
+                        logits_data = torch.randn(*shape, vocab, dtype=torch.float64)
+                        x_1 = torch.randint(0, vocab, shape)
+                        x_t = torch.randint(0, vocab, shape)
+                        t = torch.linspace(0.15, 0.85, shape[0], dtype=torch.float64)
+
+                    logits = logits_data.clone().requires_grad_(True)
+                    loss_fn = MixturePathGeneralizedKL(path=path, reduction=reduction)
+                    with _ExpInputObserver() as obs:
+                        actual = loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+
+                    self.assertEqual(len(obs.shapes), 1)
+                    self.assertEqual(math.prod(obs.shapes[0]), x_1.numel())
+
+                    # Compare against unreduced explicit reference over full vocab.
+                    logits_ref = logits_data.clone().requires_grad_(True)
+                    log_p = torch.log_softmax(logits_ref, dim=-1)
+                    p = torch.exp(log_p)
+                    log_p_x1 = torch.gather(log_p, -1, x_1.unsqueeze(-1)).view(*shape)
+                    p_xt = torch.gather(p, -1, x_t.unsqueeze(-1)).view(*shape)
+                    coeff = (2.0 * t / (1.0 - t**2)).reshape(
+                        shape[0], *([1] * (len(shape) - 1))
+                    )
+                    delta = (x_t == x_1).to(torch.float64)
+                    log_term = torch.where(
+                        x_t != x_1, log_p_x1, torch.zeros_like(log_p_x1)
+                    )
+                    expected = -coeff * (p_xt - delta + log_term)
+                    if reduction == "mean":
+                        expected = expected.mean()
+                    elif reduction == "sum":
+                        expected = expected.sum()
+
+                    self.assertEqual(actual.shape, expected.shape)
+                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+                    (g_act,) = torch.autograd.grad(actual.sum(), logits)
+                    (g_ref,) = torch.autograd.grad(expected.sum(), logits_ref)
+                    torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_forward_peak_memory_avoids_full_vocab_exp_buffer(self) -> None:
+        device = torch.device("cuda")
+        dev_idx = torch.cuda.current_device()
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="mean")
+        batch, seq_len, vocab = 8, 512, 16384
+        with torch.random.fork_rng(devices=[dev_idx]):
+            torch.cuda.manual_seed(212)
+            logits = torch.randn(
+                batch, seq_len, vocab, device=device, dtype=torch.float32
+            )
+            x_1 = torch.randint(0, vocab, (batch, seq_len), device=device)
+            x_t = torch.randint(0, vocab, (batch, seq_len), device=device)
+            t = torch.linspace(0.1, 0.9, batch, device=device, dtype=torch.float32)
+
+        logits_bytes = logits.numel() * logits.element_size()
+        torch.cuda.synchronize()
+        base_alloc = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        with torch.no_grad():
+            loss = loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated(device) - base_alloc
+
+        self.assertTrue(torch.isfinite(loss))
+        # Baseline exp(log_p_1t) allocates >= 2 * logits_bytes (log_p_1t + p_1t);
+        # gathering before exp allocates only log_p_1t (~1 * logits_bytes).
+        self.assertLess(peak_delta, int(1.3 * logits_bytes))
 
 
 if __name__ == "__main__":

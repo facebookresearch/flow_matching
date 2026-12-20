@@ -48,22 +48,20 @@ class MixturePathGeneralizedKL(_Loss):
         """
         x_1_shape = x_1.shape
 
-        # extract x_1 value of log(p_{1|t}(x|x_t)).
+        # Extract x_1 log-probability and gather x_t before exp to avoid a full
+        # (batch, ..., K) probability buffer.
         log_p_1t = torch.log_softmax(logits, dim=-1)
-        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1.unsqueeze(-1))
-        log_p_1t_x1 = log_p_1t_x1.view(*x_1_shape)
-
-        # extract x_t value of p_{1|t}(x|x_t).
-        p_1t = torch.exp(log_p_1t)
-        p_1t_xt = torch.gather(p_1t, dim=-1, index=x_t.unsqueeze(-1))
-        p_1t_xt = p_1t_xt.view(*x_1_shape)
+        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1.unsqueeze(-1)).view(
+            *x_1_shape
+        )
+        log_p_1t_xt = torch.gather(log_p_1t, dim=-1, index=x_t.unsqueeze(-1))
+        p_1t_xt = torch.exp(log_p_1t_xt).view(*x_1_shape)
 
         scheduler_output = self.path.scheduler(t)
 
         jump_coefficient = (
             scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
         )[(...,) + (None,) * (x_1.dim() - 1)]
-        jump_coefficient = jump_coefficient.repeat(1, *x_1_shape[1:])
         delta_x1_xt = (x_t == x_1).to(log_p_1t.dtype)
 
         # An aligned target has no log-probability jump contribution.
