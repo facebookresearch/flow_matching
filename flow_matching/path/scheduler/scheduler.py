@@ -165,8 +165,12 @@ class VPScheduler(Scheduler):
             )
             acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
             t_acc = t.to(dtype=acc_dtype)
-            T = 0.5 * (1 - t_acc) ** 2 * B
-            dT = -(1 - t_acc) * B
+            # Mask +/-inf times before squaring so unselected infinite rows do
+            # not produce 0 * inf = NaN in reverse-mode backward.
+            is_inf_t = torch.isinf(t_acc)
+            safe_t = torch.where(is_inf_t, torch.zeros_like(t_acc), t_acc)
+            T = 0.5 * (1 - safe_t) ** 2 * B
+            dT = -(1 - safe_t) * B
             variance = -torch.expm1(-T)
             # When beta_min == 0, T = 0.5 * B * (1 - t)^2, so the (1 - t) factor
             # cancels analytically and d_sigma_t -> -sqrt(B / 2) as t -> 1-.
@@ -175,8 +179,8 @@ class VPScheduler(Scheduler):
             # catastrophic cancellation; mask T == inf so exp(-inf) * sqrt(ratio)
             # stays 0 instead of 0 * inf = NaN.
             is_small = T < 1e-2
-            is_inf = torch.isinf(T)
-            safe_mask = is_small | is_inf
+            is_inf_T = torch.isinf(T)
+            safe_mask = is_small | is_inf_T
             small_T = torch.where(is_small, T, torch.zeros_like(T))
             poly = 1.0 + small_T * (
                 0.5 + small_T * (1.0 / 12.0 - small_T * small_T / 720.0)
@@ -186,20 +190,29 @@ class VPScheduler(Scheduler):
             ratio = torch.where(
                 is_small,
                 poly,
-                torch.where(is_inf, torch.ones_like(T), safe_T / safe_variance),
+                torch.where(is_inf_T, torch.ones_like(T), safe_T / safe_variance),
             )
-            abs_1mt = torch.where(t_acc > 1, t_acc - 1, 1 - t_acc)
-            sign = torch.where(t_acc > 1, torch.ones_like(T), -torch.ones_like(T))
+            abs_1mt = torch.where(safe_t > 1, safe_t - 1, 1 - safe_t)
+            sign = torch.where(safe_t > 1, torch.ones_like(T), -torch.ones_like(T))
             sqrt_half_B = (0.5 * B) ** 0.5
-            sigma_t = torch.where(
+            sigma_fin = torch.where(
                 is_small,
                 sqrt_half_B * abs_1mt * torch.rsqrt(poly),
                 torch.sqrt(safe_variance),
             )
-            d_sigma_t = sign * sqrt_half_B * torch.exp(-T) * torch.sqrt(ratio)
-            alpha_t = torch.exp(-0.5 * T)
-            safe_dT = torch.where(is_inf, torch.zeros_like(dT), dT)
-            d_alpha_t = -0.5 * safe_dT * alpha_t
+            d_sigma_fin = sign * sqrt_half_B * torch.exp(-T) * torch.sqrt(ratio)
+            alpha_fin = torch.exp(-0.5 * T)
+            safe_dT = torch.where(is_inf_T, torch.zeros_like(dT), dT)
+            d_alpha_fin = -0.5 * safe_dT * alpha_fin
+
+            alpha_t = torch.where(is_inf_t, torch.zeros_like(alpha_fin), alpha_fin)
+            sigma_t = torch.where(is_inf_t, torch.ones_like(sigma_fin), sigma_fin)
+            d_alpha_t = torch.where(
+                is_inf_t, torch.zeros_like(d_alpha_fin), d_alpha_fin
+            )
+            d_sigma_t = torch.where(
+                is_inf_t, torch.zeros_like(d_sigma_fin), d_sigma_fin
+            )
             return SchedulerOutput(
                 alpha_t=alpha_t.to(dtype=out_dtype),
                 sigma_t=sigma_t.to(dtype=out_dtype),

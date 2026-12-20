@@ -208,18 +208,35 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
         finally:
             torch.set_default_dtype(prev_default)
 
-        # Round-trip from snr=0 gives t=-inf; all four outputs must stay finite.
+        # Round-trip from snr=[0, 1] gives t=[-inf, finite]; forward values and
+        # unselected-row gradients must stay finite with exact 0 at t[0].
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
-            with self.subTest(device=dev):
-                t_inf = sched.snr_inverse(
-                    torch.tensor([0.0], device=dev, dtype=torch.float64)
-                )
-                out_inf = sched(t_inf)
-                self.assertEqual(out_inf.alpha_t.item(), 0.0)
-                self.assertEqual(out_inf.sigma_t.item(), 1.0)
-                self.assertEqual(out_inf.d_alpha_t.item(), 0.0)
-                self.assertEqual(out_inf.d_sigma_t.item(), 0.0)
+            for dt in (torch.float32, torch.float64):
+                with self.subTest(device=dev, dtype=dt):
+                    t_pair = (
+                        sched.snr_inverse(
+                            torch.tensor([0.0, 1.0], device=dev, dtype=dt)
+                        )
+                        .detach()
+                        .requires_grad_(True)
+                    )
+                    out_inf = sched(t_pair)
+                    self.assertEqual(out_inf.alpha_t[0].item(), 0.0)
+                    self.assertEqual(out_inf.sigma_t[0].item(), 1.0)
+                    self.assertEqual(out_inf.d_alpha_t[0].item(), 0.0)
+                    self.assertEqual(out_inf.d_sigma_t[0].item(), 0.0)
+                    for field in (
+                        out_inf.alpha_t,
+                        out_inf.sigma_t,
+                        out_inf.d_alpha_t,
+                        out_inf.d_sigma_t,
+                    ):
+                        (g,) = torch.autograd.grad(
+                            field[1], (t_pair,), retain_graph=True
+                        )
+                        self.assertTrue(torch.isfinite(g).all())
+                        self.assertEqual(g[0].item(), 0.0)
 
 
 if __name__ == "__main__":
