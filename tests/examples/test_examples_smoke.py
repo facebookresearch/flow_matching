@@ -335,6 +335,120 @@ class TestImageExampleComponents(unittest.TestCase):
                 eval_load_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
             )
 
+            # Partial eval-mode load (direct and via parent module) must preserve
+            # backups for omitted live keys rather than overwriting them with shadows.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(413)
+                p_la = torch.nn.Linear(2, 2, bias=False)
+                p_lb = torch.nn.Linear(2, 2, bias=False)
+                p_seq = torch.nn.Sequential(p_la, p_lb)
+            with torch.no_grad():
+                p_la.weight.fill_(1.0)
+                p_lb.weight.fill_(2.0)
+            partial_ema = ema_mod.EMA(p_seq, decay=0.9)
+            with torch.no_grad():
+                p_la.weight.fill_(10.0)
+                p_lb.weight.fill_(20.0)
+            parent_wrap = torch.nn.Sequential(partial_ema)
+            parent_wrap.eval()
+            # Unrelated partial load via parent must preserve both live backups (10, 20).
+            parent_wrap.load_state_dict(
+                {"0.num_updates": torch.tensor(1)}, strict=False
+            )
+            parent_wrap.train()
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 10.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                p_lb.weight, torch.full_like(p_lb.weight, 20.0), rtol=0.0, atol=0.0
+            )
+            # Loading ONLY layer 0 live weight=30 during eval() must restore (30, 20).
+            partial_ema.eval()
+            partial_ema.load_state_dict(
+                {"model.0.weight": torch.full_like(p_la.weight, 30.0)}, strict=False
+            )
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 1.0), rtol=0.0, atol=0.0
+            )
+            partial_ema.train()
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 30.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                p_lb.weight, torch.full_like(p_lb.weight, 20.0), rtol=0.0, atol=0.0
+            )
+
+            # Eval-mode assign=True load must never mutate source live weights or
+            # increment source autograd version counters (pending backward must pass).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(414)
+                src_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                dst_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                src_ema.shadow_params[0].zero_()
+                src_ema.shadow_params[1].fill_(2.0)
+                src_ema.model.weight.zero_()
+                src_ema.model.bias.fill_(10.0)
+            pending_loss = src_ema(torch.ones(1, 2)).sum()
+            dst_ema.eval()
+            dst_ema.load_state_dict(src_ema.state_dict(), assign=True)
+            # Source live bias must still be 10.0 and pending backward must succeed.
+            torch.testing.assert_close(
+                src_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            pending_loss.backward()
+            self.assertIsNotNone(src_ema.model.bias.grad)
+            # Destination eval outputs shadow 2.0 and train() restores live 10.0.
+            torch.testing.assert_close(
+                dst_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            dst_ema.train()
+            torch.testing.assert_close(
+                dst_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
+            # Saving while in eval() mode must still serialize live weights (10.0) under
+            # model.* so reloading into either the same or a fresh EMA restores 10.0.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(415)
+                save_eval_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                fresh_eval_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                fresh_train_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                save_eval_ema.shadow_params[0].zero_()
+                save_eval_ema.shadow_params[1].fill_(2.0)
+                save_eval_ema.model.weight.zero_()
+                save_eval_ema.model.bias.fill_(10.0)
+            save_eval_ema.eval()
+            eval_ckpt_sd = save_eval_ema.state_dict()
+            torch.testing.assert_close(
+                eval_ckpt_sd["model.bias"], torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                eval_ckpt_sd["shadow_params.1"], torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            # Same instance reload during eval -> train() restores live 10.0.
+            save_eval_ema.load_state_dict(eval_ckpt_sd)
+            save_eval_ema.train()
+            torch.testing.assert_close(
+                save_eval_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            # Fresh instance reload during eval -> eval uses 2.0, train() restores 10.0.
+            fresh_eval_ema.eval()
+            fresh_eval_ema.load_state_dict(eval_ckpt_sd)
+            torch.testing.assert_close(
+                fresh_eval_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            fresh_eval_ema.train()
+            torch.testing.assert_close(
+                fresh_eval_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            # Fresh train-mode instance reload gets live 10.0 directly.
+            fresh_train_ema.load_state_dict(eval_ckpt_sd)
+            torch.testing.assert_close(
+                fresh_train_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")

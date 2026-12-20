@@ -98,6 +98,11 @@ class TrainState:
         ckpt_path = Path(ckpt_dir)
         if ckpt_path.exists():
             loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+            if not isinstance(loaded_state, dict):
+                raise ValueError(
+                    f"Checkpoint at {ckpt_path} must be a dict, got "
+                    f"{type(loaded_state).__name__}."
+                )
 
             version = loaded_state.get("checkpoint_version")
             if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:

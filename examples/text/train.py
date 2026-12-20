@@ -5,7 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import math
 import os
+import pickle
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -14,7 +17,7 @@ from data import data
 from flow_matching.loss import MixturePathGeneralizedKL
 
 from logic import evaluate, flow, generate, training
-from logic.state import TrainState
+from logic.state import CHECKPOINT_FORMAT_VERSION, TrainState
 from model import Transformer
 from omegaconf import OmegaConf
 from torch import optim
@@ -23,26 +26,87 @@ from transformers import GPT2TokenizerFast
 from utils import checkpointing, logging
 
 
+def _is_valid_schedule_value(key: str, val: Any) -> bool:
+    if key == "fused":
+        return type(val) is bool
+    if key in ("warmup", "n_iters"):
+        return type(val) is int and val >= (1 if key == "n_iters" else 0)
+    if key in ("lr", "eta_min_ratio", "grad_clip"):
+        if type(val) not in (int, float) or not math.isfinite(val):
+            return False
+        if key == "lr":
+            return val >= 0.0
+        if key == "eta_min_ratio":
+            return 0.0 <= val <= 1.0
+        return True
+    return False
+
+
+def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
+    """Resolve persisted optim_schedule/control fields BEFORE constructing AdamW.
+
+    In particular, AdamW's AMP scaling flag (`_step_supports_amp_scaling`) is fixed at
+    construction time from `fused`, so the effective `fused` value must be resolved
+    before `optim.AdamW(...)` is instantiated.
+    """
+    path = Path(ckpt_path)
+    if not path.is_file():
+        return
+    try:
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+    except (RuntimeError, EOFError, OSError, pickle.UnpicklingError, ValueError):
+        return
+    if not isinstance(loaded, dict):
+        return
+    version = loaded.get("checkpoint_version")
+    if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
+        return
+    saved_schedule = loaded.get("optim_schedule")
+    if not isinstance(saved_schedule, dict):
+        return
+    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    for key in ("lr", "warmup", "eta_min_ratio", "n_iters", "grad_clip", "fused"):
+        if key not in explicit_optim_overrides and key in saved_schedule:
+            val = saved_schedule[key]
+            if _is_valid_schedule_value(key, val):
+                cfg.optim[key] = val
+
+
+def _build_optim_schedule_snapshot(cfg: Any) -> dict:
+    return {
+        "lr": float(cfg.optim.lr),
+        "warmup": int(cfg.optim.warmup),
+        "eta_min_ratio": float(cfg.optim.eta_min_ratio),
+        "n_iters": int(cfg.optim.n_iters),
+        "grad_clip": float(cfg.optim.grad_clip),
+        "fused": bool(cfg.optim.fused),
+    }
+
+
 def _apply_resume_optim_state(
     cfg: Any,
     state: TrainState,
     optimizer: optim.Optimizer,
     orig_opt_hparams: list,
 ) -> None:
-    """Restore persisted LR schedule unless overridden, then apply explicit optim overrides."""
+    """Restore persisted schedule/control fields unless overridden, then apply explicit optim overrides."""
     explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
     if state.optim_schedule is not None:
-        for sched_key in ("lr", "warmup", "eta_min_ratio"):
+        for sched_key in (
+            "lr",
+            "warmup",
+            "eta_min_ratio",
+            "n_iters",
+            "grad_clip",
+            "fused",
+        ):
             if (
                 sched_key not in explicit_optim_overrides
                 and sched_key in state.optim_schedule
+                and _is_valid_schedule_value(sched_key, state.optim_schedule[sched_key])
             ):
                 cfg.optim[sched_key] = state.optim_schedule[sched_key]
-        state.optim_schedule = {
-            "lr": float(cfg.optim.lr),
-            "warmup": int(cfg.optim.warmup),
-            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
-        }
+        state.optim_schedule = _build_optim_schedule_snapshot(cfg)
     if explicit_optim_overrides:
         for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
             for field in ("lr", "eps", "weight_decay", "fused"):
@@ -98,6 +162,9 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     model = DDP(model, device_ids=[rank], static_graph=True)
     logger.info(model)
 
+    # Resolve persisted fused/schedule/horizon settings before constructing AdamW.
+    _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
+
     # Optimizer initialization
     optimizer = optim.AdamW(
         model.parameters(),
@@ -124,11 +191,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         step=1,
         data_state=data_state,
         scaler=scaler,
-        optim_schedule={
-            "lr": float(cfg.optim.lr),
-            "warmup": int(cfg.optim.warmup),
-            "eta_min_ratio": float(cfg.optim.eta_min_ratio),
-        },
+        optim_schedule=_build_optim_schedule_snapshot(cfg),
     )
     state.restore_checkpoint(
         ckpt_dir=work_dirs.checkpoint,

@@ -82,7 +82,47 @@ _OPTIM_OVERRIDE_FIELDS = (
     "fused",
     "warmup",
     "eta_min_ratio",
+    "n_iters",
+    "grad_clip",
 )
+
+
+def _validate_and_record_resume_override(
+    override_cfg: DictConfig, explicit_optim_overrides: list
+) -> None:
+    if "flow" in override_cfg:
+        raise ValueError(
+            "Cannot override flow.* settings when resuming a checkpoint; "
+            "evaluation reads flow settings from .hydra/config.yaml. Start a new run."
+        )
+    if "model" in override_cfg:
+        model_sub = override_cfg["model"]
+        if not isinstance(model_sub, DictConfig) or any(
+            str(k) != "compile" for k in model_sub.keys()
+        ):
+            raise ValueError(
+                "Cannot override model architecture or sequence length when resuming "
+                "a checkpoint (only model.compile may change on resume)."
+            )
+    if "data" in override_cfg:
+        data_sub = override_cfg["data"]
+        if not isinstance(data_sub, DictConfig) or any(
+            str(k) != "num_workers" for k in data_sub.keys()
+        ):
+            raise ValueError(
+                "Cannot override dataset or data-layout settings when resuming "
+                "a checkpoint (only data.num_workers may change on resume)."
+            )
+    if "optim" in override_cfg:
+        optim_sub = override_cfg["optim"]
+        if isinstance(optim_sub, DictConfig):
+            for opt_key in optim_sub.keys():
+                opt_field = str(opt_key)
+                if (
+                    opt_field in _OPTIM_OVERRIDE_FIELDS
+                    and opt_field not in explicit_optim_overrides
+                ):
+                    explicit_optim_overrides.append(opt_field)
 
 
 def resolve_resume_config(
@@ -106,18 +146,18 @@ def resolve_resume_config(
                 if stripped == "load_dir" or stripped.startswith("load_dir="):
                     continue
                 if item.startswith("~"):
+                    del_root = item[1:].split("=", 1)[0].split(".", 1)[0]
+                    if del_root in ("flow", "model", "data"):
+                        raise ValueError(
+                            f"Cannot delete {del_root}.* settings when resuming a checkpoint."
+                        )
                     _delete_dotted_key(loaded_cfg, item[1:])
                 elif "=" in item:
                     clean_item = item.lstrip("+")
-                    key_name = clean_item.split("=", 1)[0]
-                    if key_name.startswith("optim."):
-                        opt_field = key_name.split(".", 1)[1]
-                        if (
-                            opt_field in _OPTIM_OVERRIDE_FIELDS
-                            and opt_field not in explicit_optim_overrides
-                        ):
-                            explicit_optim_overrides.append(opt_field)
                     override_cfg = OmegaConf.from_dotlist([clean_item])
+                    _validate_and_record_resume_override(
+                        override_cfg, explicit_optim_overrides
+                    )
                     loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
             if explicit_optim_overrides:
                 loaded_cfg._resume_optim_overrides = explicit_optim_overrides

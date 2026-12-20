@@ -592,6 +592,10 @@ class TestTextExampleFixes(unittest.TestCase):
                     # step, and out-of-bounds/fractional sampler cursors must all fail.
                     for bad_name, mutator in (
                         ("legacy_v1", lambda p: p.pop("checkpoint_version", None)),
+                        (
+                            "float_v2",
+                            lambda p: p.__setitem__("checkpoint_version", 2.0),
+                        ),
                         ("future_v3", lambda p: p.__setitem__("checkpoint_version", 3)),
                         ("missing_ws", lambda p: p.pop("world_size", None)),
                         ("frac_ws", lambda p: p.__setitem__("world_size", 1.5)),
@@ -616,6 +620,14 @@ class TestTextExampleFixes(unittest.TestCase):
                             ts2.restore_checkpoint(
                                 bad_ckpt, device=torch.device("cpu"), rank=0
                             )
+
+                    # Non-dict checkpoint payload must raise ValueError, not AttributeError.
+                    nondict_ckpt = Path(tmpdir) / "checkpoints" / "nondict.pth"
+                    torch.save([1, 2, 3], nondict_ckpt)
+                    with self.assertRaises(ValueError):
+                        ts2.restore_checkpoint(
+                            nondict_ckpt, device=torch.device("cpu"), rank=0
+                        )
 
                     # Missing explicit checkpoint with require_exists=True must fail fast.
                     missing_ckpt = Path(tmpdir) / "checkpoints" / "typo.pth"
@@ -729,7 +741,18 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertTrue(OmegaConf.is_struct(merged_cfg))
                 self.assertTrue(merged_cfg.optim._get_node_flag("struct"))
                 self.assertIsNone(merged_cfg.training._get_node_flag("struct"))
-                self.assertNotIn("_resume_optim_overrides", merged_cfg)
+                self.assertEqual(list(merged_cfg._resume_optim_overrides), ["n_iters"])
+                # Resuming without any optim.* override must not set _resume_optim_overrides.
+                with patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ):
+                    plain_cfg, _ = run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=["+load_dir=" + tmpdir],
+                    )
+                self.assertNotIn("_resume_optim_overrides", plain_cfg)
                 # Explicit optimizer overrides are recorded individually so a later
                 # resume without optimizer overrides does not clobber saved state.
                 with patch.object(
@@ -748,6 +771,42 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertEqual(
                     list(opt_cfg._resume_optim_overrides), ["lr", "weight_decay"]
                 )
+                # Grouped optim override must also record individual overridden keys.
+                with patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ):
+                    grp_cfg, _ = run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=[
+                            "+load_dir=" + tmpdir,
+                            "optim={lr: 0.01, weight_decay: 0.5}",
+                        ],
+                    )
+                self.assertEqual(
+                    sorted(grp_cfg._resume_optim_overrides), ["lr", "weight_decay"]
+                )
+                self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
+                self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
+
+                # Incompatible flow/model/data-layout resume overrides must be rejected.
+                for bad_override in (
+                    "flow.exponent=2",
+                    "model.length=4",
+                    "data.train=other",
+                    "~flow.exponent",
+                ):
+                    with self.subTest(bad_override=bad_override), patch.object(
+                        run_mod.checkpointing,
+                        "load_cfg_from_path",
+                        side_effect=_load_strict,
+                    ), self.assertRaises(ValueError):
+                        run_mod.resolve_resume_config(
+                            OmegaConf.create({"load_dir": tmpdir}),
+                            task_overrides=["+load_dir=" + tmpdir, bad_override],
+                        )
+
                 with open_dict(merged_cfg):
                     merged_cfg.training.extra = 99
                 self.assertEqual(merged_cfg.training.extra, 99)
@@ -842,12 +901,17 @@ class TestTextExampleFixes(unittest.TestCase):
             state_mod = importlib.import_module("logic.state")
             path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=1.0))
             loss_fn = torch.nn.CrossEntropyLoss()
-            scaler = torch.amp.GradScaler("cuda", enabled=False)
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
             ds = torch.utils.data.TensorDataset(torch.arange(8))
 
-            def _make_state(lr_val: float, step_val: int, sched_dict: dict):
-                m = _TinyModel()
-                opt = torch.optim.AdamW(m.parameters(), lr=lr_val)
+            def _make_state(cfg_obj: _RunCfg, step_val: int):
+                m = _TinyModel().to(device)
+                opt = torch.optim.AdamW(
+                    m.parameters(),
+                    lr=cfg_obj.optim.lr,
+                    fused=cfg_obj.optim.fused,
+                )
                 s_tr = data_utils.StatefulDistributedSampler(
                     ds, num_replicas=1, rank=0, shuffle=False
                 )
@@ -862,7 +926,7 @@ class TestTextExampleFixes(unittest.TestCase):
                         _SplitState(None, s_tr), _SplitState(None, s_te)
                     ),
                     scaler=scaler,
-                    optim_schedule=sched_dict,
+                    optim_schedule=train_entry._build_optim_schedule_snapshot(cfg_obj),
                 )
                 hparams = [
                     {
@@ -875,28 +939,38 @@ class TestTextExampleFixes(unittest.TestCase):
                 return st, opt, hparams
 
             ckpt_path = Path(tmpdir) / "checkpoints" / "checkpoint.pth"
-            # Initial run saved at step=3 with base lr=0.0003.
-            st0, _, _ = _make_state(
-                0.0003, 3, {"lr": 0.0003, "warmup": 1, "eta_min_ratio": 0.1}
+            # Initial run saved at step=3 with base lr=0.0003, n_iters=10, grad_clip=1.0,
+            # and fused=True on CUDA (False on CPU).
+            cfg0 = _RunCfg(
+                optim=_OptimCfg(
+                    lr=0.0003,
+                    warmup=1,
+                    n_iters=10,
+                    eta_min_ratio=0.1,
+                    log_lr_every=1,
+                    grad_clip=1.0,
+                    fused=(device.type == "cuda"),
+                )
             )
+            st0, _, _ = _make_state(cfg0, 3)
             st0.save_checkpoint(ckpt_path, rank=0)
 
-            # Resume #1: override optim.lr=0.002, n_iters=3 -> step 3 LR = 0.0002.
+            # Resume #1: override optim.lr=0.002, n_iters=20, grad_clip=0.5, fused=False.
             cfg1 = _RunCfg(
                 optim=_OptimCfg(
                     lr=0.002,
                     warmup=1,
-                    n_iters=3,
+                    n_iters=20,
                     eta_min_ratio=0.1,
                     log_lr_every=1,
-                    grad_clip=1.0,
+                    grad_clip=0.5,
+                    fused=False,
                 ),
-                _resume_optim_overrides=["lr"],
+                _resume_optim_overrides=["lr", "n_iters", "grad_clip", "fused"],
             )
-            st1, opt1, hp1 = _make_state(
-                0.002, 1, {"lr": 0.002, "warmup": 1, "eta_min_ratio": 0.1}
-            )
-            st1.restore_checkpoint(ckpt_path, torch.device("cpu"), rank=0)
+            train_entry._resolve_effective_optim_cfg(cfg1, ckpt_path)
+            st1, opt1, hp1 = _make_state(cfg1, 1)
+            st1.restore_checkpoint(ckpt_path, device, rank=0)
             train_entry._apply_resume_optim_state(cfg1, st1, opt1, hp1)
             step_mod.step(
                 state=st1,
@@ -904,49 +978,90 @@ class TestTextExampleFixes(unittest.TestCase):
                 path=path,
                 scaler=scaler,
                 iterator=iter([{"input_ids": torch.zeros((2, 4), dtype=torch.long)}]),
-                device=torch.device("cpu"),
+                device=device,
                 source_distribution=_ZeroSource(),
                 logger=_NoOpLogger(),
                 training=True,
                 optim_params=cfg1.optim,
                 time_epsilon=0.0,
             )
-            self.assertAlmostEqual(opt1.param_groups[0]["lr"], 0.0002, places=8)
-            st1.step = 4
+            st1.step = 13
             st1.save_checkpoint(ckpt_path, rank=0)
+            expected_cpu_draw = torch.randn(4)
 
-            # Resume #2: original .hydra config lr=0.0003 with ONLY n_iters=4 changed
-            # (no optim.lr override) -> must keep saved base lr=0.002 -> step 4 LR=0.0002!
+            # Resume #2: original .hydra config (lr=0.0003, n_iters=10, grad_clip=1.0,
+            # fused=True on CUDA) with NO overrides -> must resolve fused=False BEFORE
+            # AdamW construction (so CUDA GradScaler.step succeeds), keep n_iters=20 and
+            # grad_clip=0.5, and keep base lr=0.002!
             cfg2 = _RunCfg(
                 optim=_OptimCfg(
                     lr=0.0003,
                     warmup=1,
-                    n_iters=4,
+                    n_iters=10,
                     eta_min_ratio=0.1,
                     log_lr_every=1,
                     grad_clip=1.0,
+                    fused=(device.type == "cuda"),
                 ),
             )
-            st2, opt2, hp2 = _make_state(
-                0.0003, 1, {"lr": 0.0003, "warmup": 1, "eta_min_ratio": 0.1}
-            )
-            st2.restore_checkpoint(ckpt_path, torch.device("cpu"), rank=0)
+            train_entry._resolve_effective_optim_cfg(cfg2, ckpt_path)
+            self.assertFalse(cfg2.optim.fused)
+            self.assertEqual(cfg2.optim.n_iters, 20)
+            self.assertAlmostEqual(cfg2.optim.grad_clip, 0.5, places=8)
+            self.assertAlmostEqual(cfg2.optim.lr, 0.002, places=8)
+            st2, opt2, hp2 = _make_state(cfg2, 1)
+            st2.restore_checkpoint(ckpt_path, device, rank=0)
             train_entry._apply_resume_optim_state(cfg2, st2, opt2, hp2)
+            # Dedicated multi-worker DataLoader generator must not consume global CPU RNG.
+            local_gen = torch.Generator().manual_seed(0)
+            dl_it = iter(
+                torch.utils.data.DataLoader(
+                    ds, batch_size=2, num_workers=2, generator=local_gen
+                )
+            )
+            _ = next(dl_it)
+            del dl_it
+            torch.testing.assert_close(
+                torch.randn(4), expected_cpu_draw, rtol=0.0, atol=0.0
+            )
+            # Scaled optimizer step on Resume #2 must succeed on CUDA & CPU and use base lr=0.002.
             step_mod.step(
                 state=st2,
                 loss_fn=loss_fn,
                 path=path,
                 scaler=scaler,
                 iterator=iter([{"input_ids": torch.zeros((2, 4), dtype=torch.long)}]),
-                device=torch.device("cpu"),
+                device=device,
                 source_distribution=_ZeroSource(),
                 logger=_NoOpLogger(),
                 training=True,
                 optim_params=cfg2.optim,
                 time_epsilon=0.0,
             )
-            self.assertAlmostEqual(cfg2.optim.lr, 0.002, places=8)
-            self.assertAlmostEqual(opt2.param_groups[0]["lr"], 0.0002, places=8)
+            expected_lr_step13 = step_mod._get_lr(
+                lr=0.002, step=13, warmup=1, n_iters=20, eta_min_ratio=0.1
+            )
+            self.assertAlmostEqual(
+                opt2.param_groups[0]["lr"], expected_lr_step13, places=8
+            )
+
+            # _resolve_effective_optim_cfg must safely ignore float-version, non-dict,
+            # and corrupt checkpoint files so restore_checkpoint raises cleanly.
+            for bad_label, writer in (
+                (
+                    "float_v2",
+                    lambda p: torch.save(
+                        {"checkpoint_version": 2.0, "optim_schedule": {"lr": -5.0}}, p
+                    ),
+                ),
+                ("non_dict", lambda p: torch.save([1, 2, 3], p)),
+                ("corrupt", lambda p: p.write_bytes(b"not a checkpoint")),
+            ):
+                bad_p = Path(tmpdir) / f"{bad_label}.pth"
+                writer(bad_p)
+                probe_cfg = _RunCfg(optim=_OptimCfg(lr=0.0003, fused=False))
+                train_entry._resolve_effective_optim_cfg(probe_cfg, bad_p)
+                self.assertAlmostEqual(probe_cfg.optim.lr, 0.0003, places=8)
 
 
 if __name__ == "__main__":
