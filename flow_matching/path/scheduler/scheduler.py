@@ -201,7 +201,7 @@ class LinearVPScheduler(Scheduler):
         is_inf = torch.isinf(snr)
         safe_snr = torch.where(is_inf, torch.zeros_like(snr), snr)
         finite = safe_snr / torch.hypot(safe_snr, torch.ones_like(safe_snr))
-        return torch.where(is_inf, torch.ones_like(snr), finite)
+        return torch.where(is_inf, torch.sign(snr), finite)
 
 
 class CosineScheduler(Scheduler):
