@@ -11,6 +11,36 @@ import torch.nn as nn
 from torch import Tensor
 
 
+def _split_int_exact(z: Tensor) -> tuple[Tensor, Tensor]:
+    """Split any integer tensor into exact float64 (hi, lo) parts with hi + lo == z."""
+    if hasattr(torch, "uint64") and z.dtype == torch.uint64:
+        s = z.to(dtype=torch.int64)
+        s_hi_i = (s >> 11) << 11
+        hi = s_hi_i.to(dtype=torch.float64)
+        hi = torch.where(s < 0, hi + float(1 << 64), hi)
+        lo = (s - s_hi_i).to(dtype=torch.float64)
+        return hi, lo
+    z_i = z.to(dtype=torch.int64)
+    z_hi_i = (z_i >> 11) << 11
+    return z_hi_i.to(dtype=torch.float64), (z_i - z_hi_i).to(dtype=torch.float64)
+
+
+def _exact_int_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
+    """Compute exact (y - x) in float64 for any pair of integer tensors."""
+    x_hi, x_lo = _split_int_exact(x)
+    y_hi, y_lo = _split_int_exact(y)
+    return (y_hi - x_hi) + (y_lo - x_lo)
+
+
+def _exact_mixed_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
+    """Compute (y - x) in float64 preserving 64-bit integer low bits and float grads."""
+    if not x.is_floating_point():
+        x_hi, x_lo = _split_int_exact(x)
+        return (y.to(dtype=torch.float64) - x_hi) - x_lo
+    y_hi, y_lo = _split_int_exact(y)
+    return (y_hi - x.to(dtype=torch.float64)) + y_lo
+
+
 def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     if x.is_complex() or y.is_complex():
         raise TypeError("Manifold.dist does not support complex tensors.")
@@ -157,22 +187,9 @@ class Euclidean(Manifold):
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         if type(self).logmap is Euclidean.logmap:
             if not x.is_floating_point() and not y.is_floating_point():
-                # Use exact int64 differences for same-sign pairs (cannot overflow and
-                # preserves deltas above float32 precision) and float64 differences for
-                # opposite-sign pairs (cannot cancel and avoids int64 wraparound).
-                xi = x.to(dtype=torch.int64)
-                yi = y.to(dtype=torch.int64)
-                same_sign = (xi >= 0) == (yi >= 0)
-                return torch.where(
-                    same_sign,
-                    (yi - xi).to(dtype=torch.float64),
-                    yi.to(dtype=torch.float64) - xi.to(dtype=torch.float64),
-                )
+                return _exact_int_diff_to_float64(x, y)
             if not x.is_floating_point() or not y.is_floating_point():
-                # Mixed integer + float (e.g. int64 2**24+1 vs float32 2**24): widen
-                # both operands to float64 before subtracting so precision and gradients
-                # are preserved.
-                return y.to(dtype=torch.float64) - x.to(dtype=torch.float64)
+                return _exact_mixed_diff_to_float64(x, y)
         return super()._dist_components(x, y)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:

@@ -227,6 +227,80 @@ class TestManifoldDist(unittest.TestCase):
                     g_mix, torch.tensor([-1.0], device=dev), rtol=0.0, atol=1e-6
                 )
 
+                # Mixed int64(2**53 + 1) vs trainable float64(2**53) preserves distance=1 and grad=-1.
+                x_i64_53 = torch.tensor([2**53 + 1], dtype=torch.int64, device=dev)
+                y_f64_53 = torch.tensor(
+                    [float(2**53)], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                d_53 = Euclidean().dist(x_i64_53, y_f64_53)
+                self.assertEqual(d_53.dtype, torch.float64)
+                torch.testing.assert_close(
+                    d_53,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                (g_53,) = torch.autograd.grad(d_53, (y_f64_53,))
+                torch.testing.assert_close(
+                    g_53,
+                    torch.tensor([-1.0], dtype=torch.float64, device=dev),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                # Reverse order (float64 x vs int64 y) also preserves distance=1 and grad=-1.
+                d_53_rev = Euclidean().dist(y_f64_53, x_i64_53)
+                torch.testing.assert_close(
+                    d_53_rev,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                (g_53_rev,) = torch.autograd.grad(d_53_rev, (y_f64_53,))
+                torch.testing.assert_close(
+                    g_53_rev,
+                    torch.tensor([-1.0], dtype=torch.float64, device=dev),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # uint64 boundary (2**63 - 1 vs 2**63) must not wrap through signed int64.
+                if hasattr(torch, "uint64"):
+                    u_lo = torch.tensor(
+                        [[2**63 - 1, 0]], dtype=torch.uint64, device=dev
+                    )
+                    u_hi = torch.tensor([[2**63, 0]], dtype=torch.uint64, device=dev)
+                    torch.testing.assert_close(
+                        Euclidean().dist(u_lo, u_hi),
+                        torch.tensor([1.0], device=dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        Euclidean().dist(u_hi, u_lo),
+                        torch.tensor([1.0], device=dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+                # Custom subclass of built-in Euclidean overriding dist() directly must be honored.
+                class _DoubleDistEuclidean(Euclidean):
+                    def dist(
+                        self, x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+                    ) -> torch.Tensor:
+                        return 2.0 * super().dist(x, y, keepdim=keepdim)
+
+                pm_sub = ProductManifold((_DoubleDistEuclidean(), 1), (Euclidean(), 1))
+                d_sub = pm_sub.dist(
+                    torch.tensor([[0.0, 0.0]], device=dev),
+                    torch.tensor([[3.0, 4.0]], device=dev),
+                )
+                torch.testing.assert_close(
+                    d_sub,
+                    torch.tensor([math.sqrt(52.0)], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
                 pm_mix = ProductManifold((Euclidean(), 1), (FlatTorus(), 1))
                 x_pm = torch.tensor([[2**24 + 1, 0]], dtype=torch.int64, device=dev)
                 y_pm = torch.tensor(
