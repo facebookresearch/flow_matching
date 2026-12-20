@@ -50,38 +50,44 @@ class TrainState:
     def compile_model(self) -> None:
         self._model = torch.compile(self._model)
 
+    def _unwrap_model(self) -> nn.Module:
+        return self._model.module if hasattr(self._model, "module") else self._model
+
     def restore_checkpoint(
         self, ckpt_dir: Path, device: torch.device, rank: int
     ) -> None:
-        if ckpt_dir.exists():
-            loaded_state = torch.load(ckpt_dir, map_location=device, weights_only=True)
+        ckpt_path = Path(ckpt_dir)
+        if ckpt_path.exists():
+            loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
 
             self.optimizer.load_state_dict(loaded_state["optimizer"])
-            self.model.module.load_state_dict(loaded_state["model"])
+            self._unwrap_model().load_state_dict(loaded_state["model"])
             self.step = loaded_state["step"]
-            self._data_state.test.load_state_dict(loaded_state["test_sampler"])
+            self._data_state.test.sampler.load_state_dict(loaded_state["test_sampler"])
             self._data_state.train.sampler.load_state_dict(
                 loaded_state["train_sampler"]
             )
         else:
-            ckpt_dir.parent.mkdir(exist_ok=True, parents=True)
+            ckpt_path.parent.mkdir(exist_ok=True, parents=True)
 
             if rank == 0:
                 logging.warning(
-                    f"No checkpoint found at {ckpt_dir}. Returned the same state as input"
+                    f"No checkpoint found at {ckpt_path}. Returned the same state as input"
                 )
 
-    def save_checkpoint(self, ckpt_dir: str, rank: int) -> None:
+    def save_checkpoint(self, ckpt_dir: Path, rank: int) -> None:
+        ckpt_path = Path(ckpt_dir)
         saved_state = {
             "optimizer": self.optimizer.state_dict(),
-            "model": self.model.module.state_dict(),
+            "model": self._unwrap_model().state_dict(),
             "step": self.step,
             "train_sampler": self._data_state.train.sampler.state_dict(),
             "test_sampler": self._data_state.test.sampler.state_dict(),
         }
 
         if rank == 0:
-            torch.save(saved_state, ckpt_dir)
+            ckpt_path.parent.mkdir(exist_ok=True, parents=True)
+            torch.save(saved_state, ckpt_path)
 
     def eval(self) -> None:
         self.train(training=False)

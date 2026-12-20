@@ -34,24 +34,23 @@ def load_model_from_path(
     vocab_size: int,
     cfg: OmegaConf,
 ) -> nn.Module:
-    work_dir = Path(work_dir)
+    work_path = Path(work_dir)
 
-    if work_dir.is_dir():
-        root_dir = work_dir
-        ckpt_dir = work_dir / "checkpoints" / "checkpoint.pth"
+    if work_path.is_dir():
+        ckpt_path = work_path / "checkpoints" / "checkpoint.pth"
     else:
-        root_dir = work_dir.parents[1]
-        ckpt_dir = work_dir
+        ckpt_path = work_path
 
     model = Transformer(
         config=cfg, vocab_size=vocab_size, masked=source_distribution.masked
     ).to(device)
-    model = DDP(model, device_ids=[device])
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        ddp_kwargs = {"device_ids": [device]} if device.type == "cuda" else {}
+        model = DDP(model, **ddp_kwargs)
 
-    ckpt_dir = root_dir / "checkpoints" / "checkpoint.pth"
-    loaded_state = torch.load(ckpt_dir, map_location=device, weights_only=True)
-
-    model.module.load_state_dict(loaded_state["model"])
+    loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    target = model.module if isinstance(model, DDP) else model
+    target.load_state_dict(loaded_state["model"])
 
     return model
 

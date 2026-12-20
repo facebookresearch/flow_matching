@@ -248,7 +248,11 @@ class Transformer(nn.Module):
 
         rotary_cos_sin = self.rotary_emb(x=x)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast(
+            device_type=x.device.type,
+            dtype=torch.bfloat16,
+            enabled=x.device.type == "cuda",
+        ):
             for i in range(len(self.blocks)):
                 x = self.blocks[i](x=x, rotary_cos_sin=rotary_cos_sin, c=c)
 

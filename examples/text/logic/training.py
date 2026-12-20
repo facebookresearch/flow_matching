@@ -13,8 +13,7 @@ from flow_matching.loss import MixturePathGeneralizedKL
 from flow_matching.path import ProbPath
 from omegaconf.dictconfig import DictConfig
 from torch import nn, Tensor
-from torch.cuda.amp import GradScaler
-
+from torch.amp import GradScaler
 from torch.utils.data import DataLoader
 from utils.logging import TrainLogger
 
@@ -23,17 +22,16 @@ from .state import TrainState
 
 
 def _get_lr(lr: float, step: int, warmup: int, n_iters: int, eta_min_ratio: float):
-    if step < warmup:
+    if warmup > 0 and step < warmup:
         # Linear warmup
         return lr * (step / warmup)
-    else:
-        # Cosine annealing
-        total_steps = n_iters
-        eta_min = eta_min_ratio * lr
-        cosine_decay = 0.5 * (
-            1 + math.cos(math.pi * (step - warmup) / (total_steps - warmup))
-        )
-        return eta_min + (lr - eta_min) * cosine_decay
+    # Cosine annealing
+    total_steps = n_iters
+    eta_min = eta_min_ratio * lr
+    denom = max(total_steps - warmup, 1)
+    progress = min(max(step - warmup, 0) / denom, 1.0)
+    cosine_decay = 0.5 * (1 + math.cos(math.pi * progress))
+    return eta_min + (lr - eta_min) * cosine_decay
 
 
 def optimization_step(
@@ -107,11 +105,13 @@ def step(
         logits = state.model(x_t=path_sample.x_t, time=path_sample.t)
 
         if isinstance(loss_fn, nn.CrossEntropyLoss):
-            loss = loss_fn(logits.flatten(0, 1), x_1.flatten(0, 1)).mean()
+            loss = loss_fn(logits.flatten(0, 1), x_1.flatten(0, 1))
         elif isinstance(loss_fn, MixturePathGeneralizedKL):
+            # Upcast logits to float32 so bfloat16 autocast does not round near-one
+            # probabilities to 1.0 and hide 1 / (1 - t) penalties.
             loss = loss_fn(
-                logits=logits, x_1=x_1, x_t=path_sample.x_t, t=path_sample.t
-            ).mean()
+                logits=logits.float(), x_1=x_1, x_t=path_sample.x_t, t=path_sample.t
+            )
         else:
             raise ValueError("Invalid loss function")
 
