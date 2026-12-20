@@ -113,7 +113,7 @@ class TestTextRotaryCache(unittest.TestCase):
                 with self.subTest(case="bf16_roundtrip", device=device.type):
                     rotary = rotary_mod.Rotary(dim=64).to(device)
                     x = torch.zeros(1, 1024, 3, 1, 64, device=device)
-                    # Warm FP32 cache, then quantize inv_freq via .bfloat16().float()
+                    # Warm FP32 cache, then round-trip via .bfloat16().float()
                     # without an intervening forward call.
                     _ = rotary(x)
                     rotary = rotary.bfloat16().float()
@@ -201,7 +201,7 @@ class TestTextRotaryCache(unittest.TestCase):
                             self.assertTrue(torch.equal(s_fp, sin_low))
 
                         # Partial strict=False load omitting inv_freq must preserve
-                        # unquantized _inv_freq_fp32 accuracy.
+                        # authoritative float32 inv_freq accuracy.
                         rotary.load_state_dict({}, strict=False)
                         cos_partial, _ = rotary(x_low)
                         self.assertTrue(torch.equal(cos_partial, cos_low))
@@ -254,10 +254,77 @@ class TestTextRotaryCache(unittest.TestCase):
                             torch._dynamo.reset()
 
                 if device.type == "cuda":
-                    r_dev = rotary_mod.Rotary(dim=32).to("cuda")
-                    self.assertEqual(r_dev._inv_freq_fp32.device, r_dev.inv_freq.device)
+                    r_dev = rotary_mod.Rotary(dim=32).to("cuda").bfloat16()
+                    self.assertEqual(r_dev.inv_freq.device.type, "cuda")
+                    self.assertEqual(r_dev.inv_freq.dtype, torch.float32)
                     r_dev = r_dev.to("cpu")
-                    self.assertEqual(r_dev._inv_freq_fp32.device, r_dev.inv_freq.device)
+                    self.assertEqual(r_dev.inv_freq.device.type, "cpu")
+
+                # Upcast round-trip save/load (.bfloat16().float() -> state_dict ->
+                # load -> .bfloat16()) must stay bitwise equal with zero precision loss.
+                with self.subTest(case="upcast_save_then_downcast", device=device.type):
+                    x_bf = torch.zeros(
+                        1, 1024, 3, 2, 32, device=device, dtype=torch.bfloat16
+                    )
+                    src_r = (
+                        rotary_mod.Rotary(dim=32, base=500)
+                        .to(device)
+                        .bfloat16()
+                        .float()
+                    )
+                    dst_r = rotary_mod.Rotary(dim=32).to(device)
+                    dst_r.load_state_dict(src_r.state_dict())
+                    self.assertTrue(
+                        torch.equal(src_r(x_bf.float())[0], dst_r(x_bf.float())[0])
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            src_r.bfloat16()(x_bf)[0], dst_r.bfloat16()(x_bf)[0]
+                        )
+                    )
+                    # Direct in-place inv_freq.copy_ and register_buffer replacement
+                    # after cache warmup must both invalidate the cache immediately.
+                    r_mut = rotary_mod.Rotary(dim=32).to(device).bfloat16()
+                    _ = r_mut(x_bf)
+                    with torch.no_grad():
+                        r_mut.inv_freq.copy_(src_r.inv_freq)
+                    self.assertTrue(torch.equal(r_mut(x_bf)[0], dst_r(x_bf)[0]))
+                    r_mut.register_buffer(
+                        "inv_freq",
+                        rotary_mod.Rotary(dim=32, base=10_000).inv_freq.to(device),
+                    )
+                    self.assertFalse(torch.equal(r_mut(x_bf)[0], dst_r(x_bf)[0]))
+
+                    # Constructing/casting/assigning Rotary inside torch.inference_mode()
+                    # must not fail on inference-tensor _version access.
+                    with torch.inference_mode():
+                        r_inf = rotary_mod.Rotary(dim=32).to(device)
+                        c_inf, s_inf = r_inf(x_bf.float()[:, :16])
+                        self.assertEqual(c_inf.shape, (1, 16, 3, 1, 32))
+                        self.assertEqual(s_inf.shape, (1, 16, 3, 1, 32))
+                        r_inf = r_inf.double()
+                        c_inf64, _ = r_inf(x_bf.double()[:, :16])
+                        self.assertEqual(c_inf64.dtype, torch.float64)
+                        r_inf.load_state_dict(
+                            {
+                                "inv_freq": rotary_mod.Rotary(dim=32, base=500)
+                                .inv_freq.to(device)
+                                .double()
+                            },
+                            assign=True,
+                        )
+                        c_inf500, _ = r_inf(x_bf.double()[:, :16])
+                        self.assertFalse(torch.equal(c_inf500, c_inf64))
+
+                    # Dtype-preserving _apply calls (share_memory, live to_empty) must
+                    # still run fn on inv_freq even when Rotary is in bfloat16.
+                    if device.type == "cpu":
+                        r_sm = rotary_mod.Rotary(dim=32).bfloat16()
+                        r_sm.share_memory()
+                        self.assertTrue(r_sm.inv_freq.is_shared())
+                        old_ptr = r_sm.inv_freq.data_ptr()
+                        r_sm.to_empty(device="cpu")
+                        self.assertNotEqual(r_sm.inv_freq.data_ptr(), old_ptr)
 
                 with self.subTest(case="to_empty_recurse", device=device.type):
                     rotary = rotary_mod.Rotary(dim=64).to(device)

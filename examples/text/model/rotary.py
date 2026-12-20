@@ -15,21 +15,6 @@ from einops import repeat
 from torch import Tensor
 
 
-def _rotary_state_dict_hook(
-    module: "Rotary", destination, prefix: str, local_metadata
-) -> None:
-    key = f"{prefix}inv_freq"
-    if (
-        key in destination
-        and module._inv_freq_fp32_valid
-        and module.inv_freq.dtype not in (torch.float32, torch.float64)
-    ):
-        # Serialize the authoritative unquantized float32 frequencies under the
-        # existing `inv_freq` key so reloading a bf16/fp16 checkpoint has zero drift.
-        with torch.inference_mode(False), torch.no_grad():
-            destination[key] = module._inv_freq_fp32.detach().clone()
-
-
 class Rotary(torch.nn.Module):
     """
     From: https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
@@ -38,111 +23,94 @@ class Rotary(torch.nn.Module):
     def __init__(self, dim: int, base: int = 10_000):
         super().__init__()
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
+        # Keep one authoritative registered `inv_freq` buffer in >= float32 so
+        # DDP buffer broadcasts, checkpoints, and low-precision casts never
+        # diverge or quantize frequencies; track requested output dtype separately.
         self.register_buffer("inv_freq", inv_freq)
-        # Keep an unquantized float32 copy so .bfloat16()/.half() casts build
-        # rotary tables from accurate float32 frequencies before casting output.
-        self._inv_freq_fp32 = inv_freq.detach().clone()
-        self._inv_freq_fp32_valid = not self._inv_freq_fp32.is_meta
+        self._out_dtype: torch.dtype = inv_freq.dtype
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
-        self._register_state_dict_hook(_rotary_state_dict_hook)
+        self._inv_freq_cached = None
+        self._inv_freq_version_cached = None
 
     def _clear_cache(self) -> None:
         self.seq_len_cached = None
         self.cos_cached = None
         self.sin_cached = None
+        self._inv_freq_cached = None
+        self._inv_freq_version_cached = None
 
     def _apply(self, fn, recurse: bool = True):
         self._clear_cache()
-        out = super()._apply(fn, recurse=recurse)
-        target_dev = self.inv_freq.device
-        if self._inv_freq_fp32.device != target_dev:
-            with torch.inference_mode(False), torch.no_grad():
-                if self._inv_freq_fp32.is_meta or target_dev.type == "meta":
-                    self._inv_freq_fp32 = torch.empty(
-                        self.inv_freq.shape, device=target_dev, dtype=torch.float32
-                    )
-                    self._inv_freq_fp32_valid = False
-                else:
-                    self._inv_freq_fp32 = self._inv_freq_fp32.to(
-                        device=target_dev, dtype=torch.float32
-                    )
-        return out
-
-    def _load_from_state_dict(
-        self,
-        state_dict,
-        prefix,
-        local_metadata,
-        strict,
-        missing_keys,
-        unexpected_keys,
-        error_msgs,
-    ) -> None:
-        raw_inv_freq = state_dict.get(prefix + "inv_freq")
-        prev_dtype = self.inv_freq.dtype
-        prev_errors = len(error_msgs)
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
+        keep_dtype = (
+            self.inv_freq.dtype
+            if self.inv_freq.dtype in (torch.float32, torch.float64)
+            else torch.float32
         )
-        if (
-            isinstance(raw_inv_freq, torch.Tensor)
-            and len(error_msgs) == prev_errors
-            and raw_inv_freq.shape == self.inv_freq.shape
-        ):
-            with torch.inference_mode(False), torch.no_grad():
-                self._inv_freq_fp32 = (
-                    raw_inv_freq.detach()
-                    .to(device=self.inv_freq.device, dtype=torch.float32)
-                    .clone()
+        out_probe = fn(
+            torch.empty(0, device=self.inv_freq.device, dtype=self._out_dtype)
+        )
+        buf_probe = (
+            out_probe
+            if self._out_dtype == keep_dtype
+            else fn(torch.empty(0, device=self.inv_freq.device, dtype=keep_dtype))
+        )
+        self._out_dtype = out_probe.dtype
+        if buf_probe.dtype in (
+            torch.float32,
+            torch.float64,
+        ) and self.inv_freq.dtype in (torch.float32, torch.float64):
+            return super()._apply(fn, recurse=recurse)
+
+        if recurse:
+            for module in self.children():
+                module._apply(fn)
+        with torch.inference_mode(False), torch.no_grad():
+            if self.inv_freq.is_meta or buf_probe.is_meta:
+                self.inv_freq = torch.empty(
+                    self.inv_freq.shape, device=buf_probe.device, dtype=keep_dtype
                 )
-                self._inv_freq_fp32_valid = not self._inv_freq_fp32.is_meta
-                # If assign=True loaded our serialized fp32 frequencies into a
-                # bf16/fp16 module, preserve the module's low-precision output dtype.
-                if (
-                    prev_dtype not in (torch.float32, torch.float64)
-                    and self.inv_freq.dtype != prev_dtype
-                ):
-                    self.inv_freq = self.inv_freq.to(dtype=prev_dtype)
+            elif (
+                self.inv_freq.device != buf_probe.device
+                or self.inv_freq.dtype != keep_dtype
+            ):
+                self.inv_freq = self.inv_freq.to(
+                    device=buf_probe.device, dtype=keep_dtype
+                )
+        return self
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        if self.inv_freq.dtype not in (torch.float32, torch.float64):
+            with torch.inference_mode(False), torch.no_grad():
+                self.inv_freq = self.inv_freq.to(dtype=torch.float32)
         self._clear_cache()
 
     def _build_cos_sin(
         self, seq_len: int, device: torch.device
     ) -> Tuple[Tensor, Tensor]:
         inv_freq = self.inv_freq
-        # Compute positions, phases, and trig in at least float32 so
-        # bfloat16/float16 do not collapse positions >= 256 or accumulate
-        # quantized inv_freq phase drift.
-        if inv_freq.dtype in (torch.float32, torch.float64):
-            compute_dtype = inv_freq.dtype
-            inv_freq_src = inv_freq
-        elif self._inv_freq_fp32_valid:
-            compute_dtype = torch.float32
-            inv_freq_src = self._inv_freq_fp32
-        else:
-            compute_dtype = torch.float32
-            inv_freq_src = inv_freq
-        inv_freq_dev = inv_freq_src.to(device=device, dtype=compute_dtype)
+        # Compute positions, phases, and trig in >= float32 before casting to
+        # the requested output dtype so bf16/fp16 do not collapse positions >= 256.
+        compute_dtype = (
+            inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
+        )
+        inv_freq_dev = inv_freq.to(device=device, dtype=compute_dtype)
         t = torch.arange(seq_len, device=device, dtype=compute_dtype)
         freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
         emb = torch.cat((freqs, freqs), dim=-1)
 
+        out_dtype = self._out_dtype
         # dims are: batch, seq_len, qkv, head, dim; channel 2 (v) is identity (cos=1, sin=0).
         cos_qk = (
             emb.cos()
-            .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+            .to(dtype=out_dtype)[None, :, None, None, :]
             .expand(1, seq_len, 2, 1, -1)
         )
         sin_qk = (
             emb.sin()
-            .to(dtype=inv_freq.dtype)[None, :, None, None, :]
+            .to(dtype=out_dtype)[None, :, None, None, :]
             .expand(1, seq_len, 2, 1, -1)
         )
         cos_v = torch.ones_like(cos_qk[:, :, :1, :, :])
@@ -160,21 +128,31 @@ class Rotary(torch.nn.Module):
             return self._build_cos_sin(seq_len, x.device)
 
         inv_freq = self.inv_freq
+        inv_freq_version = None if inv_freq.is_inference() else inv_freq._version
         if (
             self.cos_cached is None
             or self.sin_cached is None
             or seq_len != self.seq_len_cached
             or self.cos_cached.device != x.device
-            or self.cos_cached.dtype != inv_freq.dtype
+            or self.cos_cached.dtype != self._out_dtype
+            or inv_freq_version is None
+            or inv_freq is not self._inv_freq_cached
+            or inv_freq_version != self._inv_freq_version_cached
             or self.cos_cached.is_inference()
             or self.sin_cached.is_inference()
         ):
             with torch.inference_mode(False), torch.no_grad():
                 cos, sin = self._build_cos_sin(seq_len, x.device)
-            if not cos.is_inference() and not sin.is_inference():
+            if (
+                inv_freq_version is not None
+                and not cos.is_inference()
+                and not sin.is_inference()
+            ):
                 self.seq_len_cached = seq_len
                 self.cos_cached = cos
                 self.sin_cached = sin
+                self._inv_freq_cached = inv_freq
+                self._inv_freq_version_cached = inv_freq_version
             return cos, sin
 
         return self.cos_cached, self.sin_cached
