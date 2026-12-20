@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Callable
+from typing import Callable, Optional
 
 import torch
 from torch import Tensor
@@ -40,7 +40,7 @@ class RiemannianODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: float,
+        step_size: Optional[float],
         projx: bool = True,
         proju: bool = True,
         method: str = "euler",
@@ -54,7 +54,7 @@ class RiemannianODESolver(Solver):
 
         Args:
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).
-            step_size (float): The step size.
+            step_size (Optional[float]): The step size. If None, uses ``time_grid`` directly.
             projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.
             proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.
             method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".
@@ -105,6 +105,14 @@ class RiemannianODESolver(Solver):
                 dtype=t_dtype,
             )
         # ---
+        if len(t_discretization) > 1:
+            keep = torch.cat(
+                (
+                    torch.ones(1, dtype=torch.bool, device=t_discretization.device),
+                    t_discretization[1:] != t_discretization[:-1],
+                )
+            )
+            t_discretization = t_discretization[keep]
         t0s = t_discretization[:-1]
 
         if verbose:
@@ -120,6 +128,12 @@ class RiemannianODESolver(Solver):
 
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
+            if len(t_discretization) == 1:
+                if projx:
+                    xt = self.manifold.projx(xt)
+                xt = xt.clone()
+                if return_intermediates:
+                    xts = [xt.clone() for _ in range(len(time_grid))]
             for t0, t1 in zip(t0s, t_discretization[1:]):
                 dt = t1 - t0
                 xt_next = step_fn(
