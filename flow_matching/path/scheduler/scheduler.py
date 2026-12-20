@@ -161,11 +161,7 @@ class VPScheduler(Scheduler):
             # Promote low-precision intermediates to >= float32 so scaled backward
             # passes and large beta_max do not overflow at t = 1.
             orig_dtype = t.dtype
-            acc_dtype = (
-                torch.promote_types(orig_dtype, torch.float32)
-                if orig_dtype.is_floating_point
-                else torch.float32
-            )
+            acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
             t_acc = t.to(dtype=acc_dtype)
             T = 0.5 * (1 - t_acc) ** 2 * B
             dT = -(1 - t_acc) * B
