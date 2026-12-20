@@ -42,6 +42,22 @@ class TestLinearVPSnrInverseNegInf(unittest.TestCase):
                     self.assertEqual(grad[-1].item(), 0.0)
                     torch.testing.assert_close(grad[1], grad[3], rtol=0.0, atol=0.0)
 
+    def test_half_and_bfloat16_finite_values_match_float64_rounded_oracle(self) -> None:
+        lvp = LinearVPScheduler()
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(device=dev, dtype=dtype):
+                    raw = torch.arange(-32768, 32768, device=dev, dtype=torch.int32)
+                    x = raw.to(dtype=torch.int16).view(dtype)
+                    x = x[torch.isfinite(x)]
+                    actual = lvp.snr_inverse(x)
+                    x64 = x.to(dtype=torch.float64)
+                    expected = (x64 / torch.hypot(x64, torch.ones_like(x64))).to(
+                        dtype=dtype
+                    )
+                    self.assertTrue(torch.equal(actual, expected))
+
 
 if __name__ == "__main__":
     unittest.main()
