@@ -4,11 +4,15 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib
 import importlib.util
 import math
 import pathlib
 import re
+import sys
+import types
 import unittest
+from contextlib import contextmanager
 
 import torch
 
@@ -22,6 +26,104 @@ def _load_module(rel_path: str, name: str):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+@contextmanager
+def _import_text_transformer():
+    """Import real examples/text/model/transformer.py cleanly even without optional deps."""
+    text_dir = str(_REPO_ROOT / "examples" / "text")
+    added_path = text_dir not in sys.path
+    if added_path:
+        sys.path.insert(0, text_dir)
+
+    saved_modules = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k in ("einops", "omegaconf", "omegaconf.dictconfig", "model")
+        or k.startswith("model.")
+    }
+    injected = []
+
+    class _AttrDict(dict):
+        def __getattr__(self, key: str):
+            try:
+                return self[key]
+            except KeyError as exc:
+                raise AttributeError(key) from exc
+
+    try:
+        if "einops" not in sys.modules:
+            try:
+                importlib.import_module("einops")
+            except ModuleNotFoundError:
+                einops_mod = types.ModuleType("einops")
+                einops_mod.rearrange = lambda x, *args, **kwargs: x  # type: ignore[attr-defined]
+                einops_mod.repeat = lambda x, *args, **kwargs: x  # type: ignore[attr-defined]
+                sys.modules["einops"] = einops_mod
+                injected.append("einops")
+
+        if "omegaconf" not in sys.modules:
+            try:
+                importlib.import_module("omegaconf")
+            except ModuleNotFoundError:
+                oc_mod = types.ModuleType("omegaconf")
+                oc_dict_mod = types.ModuleType("omegaconf.dictconfig")
+
+                class _OmegaConf:
+                    @staticmethod
+                    def create(data):
+                        return _AttrDict(data)
+
+                oc_mod.OmegaConf = _OmegaConf  # type: ignore[attr-defined]
+                oc_dict_mod.DictConfig = _AttrDict  # type: ignore[attr-defined]
+                sys.modules["omegaconf"] = oc_mod
+                sys.modules["omegaconf.dictconfig"] = oc_dict_mod
+                injected.extend(["omegaconf", "omegaconf.dictconfig"])
+
+        for k in [
+            k for k in list(sys.modules) if k == "model" or k.startswith("model.")
+        ]:
+            sys.modules.pop(k, None)
+
+        transformer_mod = importlib.import_module("model.transformer")
+        yield transformer_mod
+    finally:
+        for k in [
+            k for k in list(sys.modules) if k == "model" or k.startswith("model.")
+        ]:
+            sys.modules.pop(k, None)
+        for k in injected:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_modules)
+        if added_path and text_dir in sys.path:
+            sys.path.remove(text_dir)
+
+
+@contextmanager
+def _import_image_unet():
+    """Import real examples/image/models/unet.py cleanly with restored sys.modules."""
+    image_dir = str(_REPO_ROOT / "examples" / "image")
+    added_path = image_dir not in sys.path
+    if added_path:
+        sys.path.insert(0, image_dir)
+    saved_modules = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k == "models" or k.startswith("models.")
+    }
+    try:
+        for k in list(saved_modules):
+            sys.modules.pop(k, None)
+        unet_mod = importlib.import_module("models.unet")
+        yield unet_mod
+    finally:
+        for k in [
+            k for k in list(sys.modules) if k == "models" or k.startswith("models.")
+        ]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_modules)
+        if added_path and image_dir in sys.path:
+            sys.path.remove(image_dir)
 
 
 class TestTimestepScaling(unittest.TestCase):
@@ -89,7 +191,152 @@ class TestTimestepScaling(unittest.TestCase):
         cfg_text = (_REPO_ROOT / "examples/text/configs/config.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertRegex(cfg_text, re.compile(r"^\s*time_factor:\s*1000\.0\b", re.M))
+        match = re.search(r"^\s*time_factor:\s*([0-9]+(?:\.[0-9]+)?)\b", cfg_text, re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        cfg_time_factor = float(match.group(1))
+        self.assertEqual(cfg_time_factor, 1000.0)
+
+        base_cfg = {
+            "hidden_size": 16,
+            "cond_dim": 16,
+            "n_blocks": 1,
+            "n_heads": 2,
+            "dropout": 0.0,
+        }
+        new_cfg = {**base_cfg, "time_factor": cfg_time_factor}
+        t = torch.tensor([0.05, 0.5, 0.95])
+
+        with _import_text_transformer() as transformer_mod, torch.random.fork_rng(
+            devices=[]
+        ):
+            torch.default_generator.manual_seed(170)
+            legacy_model = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=base_cfg
+            )
+            saved_state = {k: v.clone() for k, v in legacy_model.state_dict().items()}
+            explicit_legacy = transformer_mod.Transformer(
+                vocab_size=32,
+                masked=True,
+                config={**base_cfg, "time_factor": 1.0},
+            )
+            new_model = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=new_cfg
+            )
+            explicit_legacy.load_state_dict(saved_state, strict=True)
+            new_model.load_state_dict(saved_state, strict=True)
+
+            self.assertEqual(legacy_model.time_embedding.time_factor, 1.0)
+            self.assertEqual(new_model.time_embedding.time_factor, 1000.0)
+
+            with torch.no_grad():
+                emb_legacy = legacy_model.time_embedding(t)
+                emb_explicit_legacy = explicit_legacy.time_embedding(t)
+                emb_new = new_model.time_embedding(t)
+                emb_legacy_at_scaled_t = legacy_model.time_embedding(t * 1000.0)
+
+            self.assertTrue(torch.equal(emb_legacy, emb_explicit_legacy))
+            torch.testing.assert_close(
+                emb_new, emb_legacy_at_scaled_t, rtol=0.0, atol=1e-5
+            )
+            self.assertGreater((emb_new - emb_legacy).abs().max().item(), 1e-2)
+
+    def test_image_unet_time_factor_default_and_scaling(self) -> None:
+        with _import_image_unet() as unet_mod, torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(171)
+            unet_default = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+            )
+            # UNetModel zero-initializes its output projection; populate non-zero
+            # weights so forward outputs depend non-trivially on time embeddings.
+            with torch.no_grad():
+                for p in unet_default.parameters():
+                    if p.abs().max().item() == 0.0:
+                        p.normal_(0.0, 0.2)
+            state = {k: v.clone() for k, v in unet_default.state_dict().items()}
+            unet_scaled = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+                time_factor=1000.0,
+            )
+            unet_scaled.load_state_dict(state, strict=True)
+            unet_default.eval()
+            unet_scaled.eval()
+
+            self.assertEqual(unet_default.time_factor, 1.0)
+            self.assertEqual(unet_scaled.time_factor, 1000.0)
+
+            x = torch.randn(2, 3, 8, 8)
+            t = torch.tensor([0.2, 0.8])
+            with torch.no_grad():
+                out_default_at_scaled_t = unet_default(x, t * 1000.0)
+                out_scaled = unet_scaled(x, t)
+                out_default = unet_default(x, t)
+
+            torch.testing.assert_close(
+                out_scaled, out_default_at_scaled_t, rtol=1e-5, atol=1e-5
+            )
+            self.assertGreater((out_scaled - out_default).abs().max().item(), 1e-3)
+
+            # Legacy positional arguments must preserve existing field binding (image_size=32, time_factor=1.0).
+            unet_pos = unet_mod.UNetModel(
+                3,
+                32,
+                3,
+                1,
+                (),
+                0.0,
+                (1,),
+                True,
+                2,
+                None,
+                False,
+                1,
+                -1,
+                -1,
+                True,
+                False,
+                False,
+                False,
+                False,
+                True,
+                32,
+            )
+            self.assertEqual(unet_pos.image_size, 32)
+            self.assertEqual(unet_pos.time_factor, 1.0)
+
+            for bad_tf in (0.0, 1e39):
+                with self.assertRaises(ValueError):
+                    unet_mod.UNetModel(
+                        in_channels=3,
+                        model_channels=32,
+                        out_channels=3,
+                        num_res_blocks=1,
+                        attention_resolutions=(),
+                        channel_mult=(1,),
+                        time_factor=bad_tf,
+                    )
+            with self.assertRaises(TypeError):
+                unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    time_factor=True,  # type: ignore[arg-type]
+                )
 
     def test_image_timestep_embedding_preserves_default_and_supports_time_factor(
         self,
@@ -114,7 +361,7 @@ class TestTimestepScaling(unittest.TestCase):
         nn_mod = _load_module("examples/image/models/nn.py", "_test_image_nn_val")
         t = torch.tensor([0.5])
 
-        for bad in (0.0, -10.0, float("inf"), float("nan")):
+        for bad in (0.0, -10.0, float("inf"), float("nan"), 1e39):
             with self.assertRaises(ValueError):
                 mod.TimestepEmbedder(hidden_size=16, time_factor=bad)
             with self.assertRaises(ValueError):

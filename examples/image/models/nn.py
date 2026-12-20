@@ -124,10 +124,15 @@ def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
         raise TypeError(
             f"time_factor must be a positive number, got {type(time_factor).__name__}."
         )
-    if not math.isfinite(max_period) or max_period <= 0:
-        raise ValueError(f"max_period must be positive and finite, got {max_period}.")
-    if not math.isfinite(time_factor) or time_factor <= 0:
-        raise ValueError(f"time_factor must be positive and finite, got {time_factor}.")
+    max_fp32 = th.finfo(th.float32).max
+    if not math.isfinite(max_period) or max_period <= 0 or max_period > max_fp32:
+        raise ValueError(
+            f"max_period must be positive and representable in float32, got {max_period}."
+        )
+    if not math.isfinite(time_factor) or time_factor <= 0 or time_factor > max_fp32:
+        raise ValueError(
+            f"time_factor must be positive and representable in float32, got {time_factor}."
+        )
     half = dim // 2
     freqs = th.exp(
         -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half

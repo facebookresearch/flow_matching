@@ -19,8 +19,11 @@ def _validate_positive_number(value: float, name: str) -> float:
         raise TypeError(
             f"{name} must be a positive number, got {type(value).__name__}."
         )
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be positive and finite, got {value}.")
+    max_fp32 = torch.finfo(torch.float32).max
+    if not math.isfinite(value) or value <= 0 or value > max_fp32:
+        raise ValueError(
+            f"{name} must be positive and representable in float32, got {value}."
+        )
     return float(value)
 
 
