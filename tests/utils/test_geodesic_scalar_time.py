@@ -81,6 +81,38 @@ class TestGeodesicScalarTime(unittest.TestCase):
         with self.assertRaises(ValueError):
             curve(torch.zeros(2, 2, dtype=torch.float32))
 
+    def test_mixed_precision_scalar_matches_length_one_dtype_and_gradient(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                x0 = torch.tensor([[0.0, 0.0]], device=dev, dtype=torch.float16)
+                x1 = torch.tensor([[40000.0, 40000.0]], device=dev, dtype=torch.float16)
+                curve = geodesic(Euclidean(), x0, x1)
+
+                t0 = torch.tensor(
+                    0.5, device=dev, dtype=torch.float32, requires_grad=True
+                )
+                t1 = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                p0 = curve(t0)
+                p1 = curve(t1).squeeze(-2)
+
+                self.assertEqual(p0.dtype, torch.float32)
+                self.assertEqual(p0.dtype, p1.dtype)
+                torch.testing.assert_close(p0, p1, rtol=0.0, atol=0.0)
+
+                (g0,) = torch.autograd.grad(p0.sum(), (t0,))
+                (g1,) = torch.autograd.grad(p1.sum(), (t1,))
+                self.assertTrue(torch.isfinite(g0).all())
+                torch.testing.assert_close(
+                    g0,
+                    torch.tensor(80000.0, device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-2,
+                )
+                torch.testing.assert_close(g0, g1.squeeze(0), rtol=0.0, atol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

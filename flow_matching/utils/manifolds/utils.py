@@ -41,7 +41,10 @@ def geodesic(
             Tensor: geodesic path evaluated at time t.
         """
         if t.ndim == 0:
-            return manifold.expmap(start_point, t * shooting_tangent_vec)
+            tangent_vecs = torch.einsum(
+                "i,...k->...ik", t.unsqueeze(0), shooting_tangent_vec
+            )
+            return manifold.expmap(start_point.unsqueeze(-2), tangent_vecs).squeeze(-2)
         if t.ndim != 1:
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
