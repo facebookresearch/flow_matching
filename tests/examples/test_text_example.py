@@ -790,12 +790,14 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
                 self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
 
-                # Incompatible flow/model/data-layout resume overrides must be rejected.
+                # Incompatible flow/model/data-layout & malformed compact optim overrides must fail.
                 for bad_override in (
                     "flow.exponent=2",
                     "model.length=4",
                     "data.train=other",
+                    "data.num_workers=2",
                     "~flow.exponent",
+                    "optim={lr:0.01,weight_decay:0.5}",
                 ):
                     with self.subTest(bad_override=bad_override), patch.object(
                         run_mod.checkpointing,
@@ -1044,6 +1046,31 @@ class TestTextExampleFixes(unittest.TestCase):
             self.assertAlmostEqual(
                 opt2.param_groups[0]["lr"], expected_lr_step13, places=8
             )
+
+            # Earlier 3-field v2 checkpoint without `fused` in optim_schedule must
+            # derive effective `fused` from saved optimizer param_groups before AdamW init.
+            v2_3field_ckpt = Path(tmpdir) / "v2_3field.pth"
+            saved_v2 = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            saved_v2["optim_schedule"] = {
+                "lr": 0.002,
+                "warmup": 1,
+                "eta_min_ratio": 0.1,
+            }
+            saved_v2["optimizer"]["param_groups"][0]["fused"] = False
+            torch.save(saved_v2, v2_3field_ckpt)
+            cfg_3f = _RunCfg(
+                optim=_OptimCfg(
+                    lr=0.0003,
+                    warmup=1,
+                    n_iters=10,
+                    eta_min_ratio=0.1,
+                    log_lr_every=1,
+                    grad_clip=1.0,
+                    fused=True,
+                )
+            )
+            train_entry._resolve_effective_optim_cfg(cfg_3f, v2_3field_ckpt)
+            self.assertFalse(cfg_3f.optim.fused)
 
             # _resolve_effective_optim_cfg must safely ignore float-version, non-dict,
             # and corrupt checkpoint files so restore_checkpoint raises cleanly.

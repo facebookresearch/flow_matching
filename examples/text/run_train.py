@@ -88,7 +88,10 @@ _OPTIM_OVERRIDE_FIELDS = (
 
 
 def _validate_and_record_resume_override(
-    override_cfg: DictConfig, explicit_optim_overrides: list
+    override_cfg: DictConfig,
+    loaded_cfg: DictConfig,
+    is_add: bool,
+    explicit_optim_overrides: list,
 ) -> None:
     if "flow" in override_cfg:
         raise ValueError(
@@ -105,24 +108,36 @@ def _validate_and_record_resume_override(
                 "a checkpoint (only model.compile may change on resume)."
             )
     if "data" in override_cfg:
-        data_sub = override_cfg["data"]
-        if not isinstance(data_sub, DictConfig) or any(
-            str(k) != "num_workers" for k in data_sub.keys()
-        ):
-            raise ValueError(
-                "Cannot override dataset or data-layout settings when resuming "
-                "a checkpoint (only data.num_workers may change on resume)."
-            )
+        raise ValueError(
+            "Cannot override data.* settings (including data.num_workers, which "
+            "changes preprocessing shard count and block layout) when resuming a "
+            "checkpoint."
+        )
     if "optim" in override_cfg:
         optim_sub = override_cfg["optim"]
-        if isinstance(optim_sub, DictConfig):
-            for opt_key in optim_sub.keys():
-                opt_field = str(opt_key)
-                if (
-                    opt_field in _OPTIM_OVERRIDE_FIELDS
-                    and opt_field not in explicit_optim_overrides
-                ):
-                    explicit_optim_overrides.append(opt_field)
+        if not isinstance(optim_sub, DictConfig):
+            raise ValueError(
+                "optim override on resume must be a mapping or dotted key."
+            )
+        existing_optim_keys = (
+            set(str(k) for k in loaded_cfg["optim"].keys())
+            if "optim" in loaded_cfg and isinstance(loaded_cfg["optim"], DictConfig)
+            else set()
+        )
+        allowed_optim_keys = existing_optim_keys | set(_OPTIM_OVERRIDE_FIELDS)
+        for opt_key in optim_sub.keys():
+            opt_field = str(opt_key)
+            if ":" in opt_field or (not is_add and opt_field not in allowed_optim_keys):
+                raise ValueError(
+                    f"Unrecognized or malformed optim resume override key "
+                    f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
+                    "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
+                )
+            if (
+                opt_field in _OPTIM_OVERRIDE_FIELDS
+                and opt_field not in explicit_optim_overrides
+            ):
+                explicit_optim_overrides.append(opt_field)
 
 
 def resolve_resume_config(
@@ -153,10 +168,11 @@ def resolve_resume_config(
                         )
                     _delete_dotted_key(loaded_cfg, item[1:])
                 elif "=" in item:
+                    is_add = item.startswith("+")
                     clean_item = item.lstrip("+")
                     override_cfg = OmegaConf.from_dotlist([clean_item])
                     _validate_and_record_resume_override(
-                        override_cfg, explicit_optim_overrides
+                        override_cfg, loaded_cfg, is_add, explicit_optim_overrides
                     )
                     loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
             if explicit_optim_overrides:

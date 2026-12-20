@@ -62,14 +62,27 @@ def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
     if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
         return
     saved_schedule = loaded.get("optim_schedule")
-    if not isinstance(saved_schedule, dict):
-        return
     explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
-    for key in ("lr", "warmup", "eta_min_ratio", "n_iters", "grad_clip", "fused"):
-        if key not in explicit_optim_overrides and key in saved_schedule:
-            val = saved_schedule[key]
-            if _is_valid_schedule_value(key, val):
-                cfg.optim[key] = val
+    if isinstance(saved_schedule, dict):
+        for key in ("lr", "warmup", "eta_min_ratio", "n_iters", "grad_clip", "fused"):
+            if key not in explicit_optim_overrides and key in saved_schedule:
+                val = saved_schedule[key]
+                if _is_valid_schedule_value(key, val):
+                    cfg.optim[key] = val
+
+    # Fallback for earlier 3-field v2 checkpoints whose optim_schedule omitted
+    # `fused`: derive effective `fused` from the saved optimizer param_groups so
+    # AdamW is constructed with matching AMP scaling support.
+    if "fused" not in explicit_optim_overrides and (
+        not isinstance(saved_schedule, dict) or "fused" not in saved_schedule
+    ):
+        saved_opt = loaded.get("optimizer")
+        if isinstance(saved_opt, dict):
+            groups = saved_opt.get("param_groups")
+            if isinstance(groups, list) and groups and isinstance(groups[0], dict):
+                opt_fused = groups[0].get("fused")
+                if type(opt_fused) is bool:
+                    cfg.optim["fused"] = opt_fused
 
 
 def _build_optim_schedule_snapshot(cfg: Any) -> dict:

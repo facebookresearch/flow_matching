@@ -4,20 +4,12 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 
 import torch
 from torch.nn import Module, Parameter, ParameterList
 
 logger = logging.getLogger(__name__)
-
-
-def _replace_submodule_parameter(
-    root: Module, dotted_name: str, new_param: Parameter
-) -> None:
-    parent_path, _, attr_name = dotted_name.rpartition(".")
-    parent = root.get_submodule(parent_path) if parent_path else root
-    setattr(parent, attr_name, new_param)
 
 
 def _ema_state_dict_hook(
@@ -28,11 +20,26 @@ def _ema_state_dict_hook(
     ):
         # In eval mode, live parameters hold active shadows while true live
         # training weights sit in backup_params; serialize live weights under
-        # model.* so eval-mode checkpoints match train-mode checkpoints.
-        for name, backup in zip(module._tracked_param_names, module.backup_params):
-            key = f"{prefix}model.{name}"
-            if key in destination:
-                destination[key] = backup.detach().clone()
+        # every alias (including tied/shared parameters) in current device/dtype
+        # as ordinary non-inference tensors.
+        param_id_to_backup = {
+            id(param): (param, backup)
+            for param, backup in zip(module._tracked_params(), module.backup_params)
+        }
+        with torch.inference_mode(False), torch.no_grad():
+            for alias_name, param in module.model.named_parameters(
+                remove_duplicate=False
+            ):
+                entry = param_id_to_backup.get(id(param))
+                if entry is not None:
+                    live_param, backup = entry
+                    key = f"{prefix}model.{alias_name}"
+                    if key in destination:
+                        destination[key] = (
+                            backup.detach()
+                            .to(device=live_param.device, dtype=live_param.dtype)
+                            .clone()
+                        )
 
 
 def _ema_pre_load_state_dict(
@@ -45,17 +52,35 @@ def _ema_pre_load_state_dict(
     unexpected_keys,
     error_msgs,
 ) -> None:
+    tracked = module._tracked_params()
+    param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
     loaded_live: Set[int] = set()
     loaded_shadow: Set[int] = set()
-    loaded_live_ptrs: Dict[int, int] = {}
-    tracked = module._tracked_params()
-    for idx, (name, param) in enumerate(zip(module._tracked_param_names, tracked)):
-        live_key = f"{prefix}model.{name}"
+    orig_entries: Dict[str, Any] = {}
+
+    for alias_name, param in module.model.named_parameters(remove_duplicate=False):
+        idx = param_id_to_idx.get(id(param))
+        if idx is None:
+            continue
+        live_key = f"{prefix}model.{alias_name}"
         if live_key in state_dict:
             src_val = state_dict[live_key]
             if isinstance(src_val, torch.Tensor) and src_val.shape == param.shape:
                 loaded_live.add(idx)
-                loaded_live_ptrs[idx] = src_val.data_ptr()
+                if not module.training and live_key not in orig_entries:
+                    # Isolate incoming storage before PyTorch assigns/copies so
+                    # activating eval shadows never mutates caller/source storage
+                    # and stays compatible with swap_tensors / attached optimizers.
+                    orig_entries[live_key] = src_val
+                    with torch.inference_mode(src_val.is_inference()), torch.no_grad():
+                        cloned = src_val.detach().clone()
+                    state_dict[live_key] = (
+                        Parameter(cloned, requires_grad=src_val.requires_grad)
+                        if isinstance(src_val, Parameter)
+                        else cloned
+                    )
+
+    for idx in range(len(tracked)):
         shadow_key = f"{prefix}shadow_params.{idx}"
         if shadow_key in state_dict:
             sh_val = state_dict[shadow_key]
@@ -64,7 +89,8 @@ def _ema_pre_load_state_dict(
                 and sh_val.shape == module.shadow_params[idx].shape
             ):
                 loaded_shadow.add(idx)
-    module._pending_load_info = (loaded_live, loaded_shadow, loaded_live_ptrs)
+
+    module._pending_load_info = (loaded_live, loaded_shadow, state_dict, orig_entries)
 
 
 def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
@@ -72,20 +98,20 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
 
+    if load_info is not None:
+        loaded_live, loaded_shadow, state_dict, orig_entries = load_info
+        for key, orig_val in orig_entries.items():
+            state_dict[key] = orig_val
+    else:
+        tracked_len = len(module._tracked_param_names)
+        loaded_live = set(range(tracked_len))
+        loaded_shadow = set(range(tracked_len))
+
     if module.training:
         module.backup_params = []
         return
 
     tracked = module._tracked_params()
-    if load_info is None:
-        loaded_live = set(range(len(tracked)))
-        loaded_shadow = set(range(len(tracked)))
-        loaded_live_ptrs: Dict[int, int] = {}
-    else:
-        loaded_live, loaded_shadow, loaded_live_ptrs = load_info
-
-    # Ensure backup_params is initialized for every slot without clobbering
-    # existing backups for parameters that were omitted in a partial load.
     if len(module.backup_params) != len(tracked):
         with torch.inference_mode(False), torch.no_grad():
             module.backup_params = [param.detach().clone() for param in tracked]
@@ -94,30 +120,16 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             for idx in loaded_live:
                 module.backup_params[idx] = tracked[idx].detach().clone()
 
-    # Activate shadow weights only on slots affected by this load. If assign=True
-    # aliased externally owned storage, replace the parameter with a fresh clone
-    # before writing shadow weights so the caller's source tensor is never mutated.
-    affected = loaded_live | loaded_shadow
-    for idx in affected:
+    for idx in loaded_live | loaded_shadow:
         param = tracked[idx]
         shadow = module.shadow_params[idx]
-        if idx in loaded_live_ptrs and param.data_ptr() == loaded_live_ptrs[idx]:
-            with torch.inference_mode(param.is_inference()), torch.no_grad():
-                shadow_val = (
-                    shadow.detach().clone()
-                    if (shadow.is_inference() and not param.is_inference())
-                    else shadow.detach()
-                )
-                new_param = Parameter(
-                    shadow_val.to(device=param.device, dtype=param.dtype).clone(),
-                    requires_grad=param.requires_grad,
-                )
-            _replace_submodule_parameter(
-                module.model, module._tracked_param_names[idx], new_param
+        with torch.inference_mode(param.is_inference()), torch.no_grad():
+            shadow_val = (
+                shadow.detach().clone()
+                if (shadow.is_inference() and not param.is_inference())
+                else shadow
             )
-        else:
-            with torch.inference_mode(param.is_inference()), torch.no_grad():
-                param.copy_(shadow)
+            param.copy_(shadow_val)
 
 
 class EMA(Module):
@@ -147,6 +159,15 @@ class EMA(Module):
             _ema_pre_load_state_dict, with_module=True
         )
         self.register_load_state_dict_post_hook(_ema_post_load_state_dict)
+
+    def _apply(self, fn, recurse: bool = True):
+        out = super()._apply(fn, recurse=recurse)
+        if self.backup_params:
+            with torch.inference_mode(False), torch.no_grad():
+                self.backup_params = [
+                    fn(b).detach().clone() for b in self.backup_params
+                ]
+        return out
 
     def _tracked_params(self) -> List[Parameter]:
         return [self.model.get_parameter(name) for name in self._tracked_param_names]

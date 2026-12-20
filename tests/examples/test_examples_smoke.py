@@ -449,6 +449,91 @@ class TestImageExampleComponents(unittest.TestCase):
                 fresh_train_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
             )
 
+            # Tied/shared parameters (Sequential(layer, layer)): eval state_dict must
+            # serialize live 10.0 under BOTH aliases (model.0.weight and model.1.weight),
+            # and partial alias load (model.1.weight=30) must update backup to 30.0.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(416)
+                shared_layer = torch.nn.Linear(2, 2, bias=False)
+                tied_ema = ema_mod.EMA(
+                    torch.nn.Sequential(shared_layer, shared_layer), decay=0.9
+                )
+                fresh_tied_layer = torch.nn.Linear(2, 2, bias=False)
+                fresh_tied_ema = ema_mod.EMA(
+                    torch.nn.Sequential(fresh_tied_layer, fresh_tied_layer), decay=0.9
+                )
+            with torch.no_grad():
+                tied_ema.shadow_params[0].fill_(2.0)
+                shared_layer.weight.fill_(10.0)
+            tied_ema.eval()
+            with torch.inference_mode():
+                tied_sd = tied_ema.state_dict()
+            self.assertFalse(tied_sd["model.0.weight"].is_inference())
+            torch.testing.assert_close(
+                tied_sd["model.0.weight"],
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                tied_sd["model.1.weight"],
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=0.0,
+            )
+            # Load outside inference_mode with assign=True into fresh tied model.
+            fresh_tied_ema.load_state_dict(tied_sd, assign=True)
+            torch.testing.assert_close(
+                fresh_tied_layer.weight, torch.full((2, 2), 10.0), rtol=0.0, atol=0.0
+            )
+            # Partial load via alias key model.1.weight=30 during eval restores 30.0.
+            tied_ema.load_state_dict(
+                {"model.1.weight": torch.full((2, 2), 30.0)}, strict=False
+            )
+            torch.testing.assert_close(
+                shared_layer.weight, torch.full((2, 2), 2.0), rtol=0.0, atol=0.0
+            )
+            tied_ema.train()
+            torch.testing.assert_close(
+                shared_layer.weight, torch.full((2, 2), 30.0), rtol=0.0, atol=0.0
+            )
+
+            # half().eval().float() must convert backup_params dtype so eval state_dict
+            # emits float32 live weights matching float32 shadows.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(417)
+                cast_ema = ema_mod.EMA(torch.nn.Linear(2, 2, bias=False), decay=0.9)
+            cast_ema = cast_ema.half().eval().float()
+            cast_sd = cast_ema.state_dict()
+            self.assertEqual(cast_sd["model.weight"].dtype, torch.float32)
+            self.assertEqual(cast_sd["shadow_params.0"].dtype, torch.float32)
+
+            # swap_tensors + eval assign=True must keep attached SGD optimizer synced.
+            prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+            torch.__future__.set_swap_module_params_on_conversion(True)
+            try:
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(418)
+                    swap_ema = ema_mod.EMA(torch.nn.Linear(1, 1, bias=False), decay=0.9)
+                swap_opt = torch.optim.SGD(swap_ema.model.parameters(), lr=1.0)
+                swap_ema.eval()
+                swap_ema.load_state_dict(
+                    {
+                        "num_updates": torch.tensor(0),
+                        "model.weight": torch.tensor([[10.0]]),
+                        "shadow_params.0": torch.tensor([[2.0]]),
+                    },
+                    assign=True,
+                )
+                swap_ema.train()
+                swap_ema(torch.ones(1, 1)).sum().backward()
+                swap_opt.step()
+                torch.testing.assert_close(
+                    swap_ema.model.weight, torch.tensor([[9.0]]), rtol=0.0, atol=1e-6
+                )
+            finally:
+                torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
