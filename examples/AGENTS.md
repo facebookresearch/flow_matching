@@ -30,7 +30,7 @@ examples/
 
 ## Notebooks (`examples/*.ipynb`)
 
-- **GPU CI contract:** On push, `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4`. The 600-second timeout applies to each executed cell, not the whole notebook. The workflow prints CUDA availability; it does not require the notebook to use CUDA.
+- **GPU CI contract:** On `push` to `main` and on `pull_request` touching `flow_matching/**`, `examples/*.ipynb`, or `.github/workflows/notebooks.yaml`, `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4`, asserts CUDA availability, and enforces a 600-second timeout per executed cell.
 - **Rules for notebook edits:**
   - Always use `device = "cuda:0" if torch.cuda.is_available() else "cpu"` — **never** hardcode `cuda:6` or multi-GPU indices.
   - Keep end-to-end runtime well under 600s on a single T4 GPU.

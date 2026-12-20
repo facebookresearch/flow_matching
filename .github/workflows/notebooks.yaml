@@ -1,26 +1,62 @@
 name: Notebooks
-on: push
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "flow_matching/**"
+      - "examples/*.ipynb"
+      - ".github/workflows/notebooks.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   run-notebooks:
     runs-on: 4-core-ubuntu-gpu-t4
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v2
-      - uses: mamba-org/setup-micromamba@v1.8.1
-        with:
-          environment-file: environment.yml
-          cache-environment: true
+      - uses: actions/checkout@v6
 
-      - name: Check GPU availability
-        shell: bash -l {0}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install CUDA PyTorch and notebook dependencies
         run: |
-          python -c "import torch; print('Is CUDA available:', torch.cuda.is_available())"
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch
+          python -m pip install \
+            numpy \
+            "torchdiffeq>=0.2.4" \
+            tqdm \
+            matplotlib \
+            scikit-learn \
+            jupyter \
+            ipykernel \
+            nbconvert
+
+      - name: Verify CUDA GPU availability
+        run: |
+          python - <<'EOF'
+          import torch
+
+          assert torch.cuda.is_available(), "CUDA GPU is required for Notebooks workflow."
+          print("PyTorch:", torch.__version__)
+          print("CUDA:", torch.version.cuda)
+          print("Device:", torch.cuda.get_device_name(0))
+          EOF
 
       - name: Run notebooks
-        shell: bash -l {0}
         run: |
           set -e
-          export PYTHONPATH=${PWD}:$PYTHONPATH
+          export PYTHONPATH="${PWD}:${PYTHONPATH:-}"
           for file in examples/*.ipynb; do
             jupyter nbconvert --to notebook --execute --ExecutePreprocessor.timeout=600 "$file"
           done

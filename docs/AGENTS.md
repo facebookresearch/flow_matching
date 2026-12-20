@@ -27,6 +27,6 @@ PYTHONPATH=../:. make html
 ## Rules for Documentation Edits
 
 1. **Sync API `.rst` files with `flow_matching/`:** When adding a public class or function to `flow_matching/`, add it to the appropriate `docs/source/flow_matching.*.rst` `.. autosummary::` block (and `modules.rst` if adding a new module). Note that functions (such as `geodesic`) should not use `classtemplate.rst` (`.. autoclass::`).
-2. **Keep Google-style docstrings clean:** CI runs `pydoclint --style=google flow_matching` before building docs. Match `Args`, `Returns`, and `Raises` exactly to function signatures and type hints.
+2. **Keep Google-style docstrings clean:** CI runs `pydoclint --style=google flow_matching` in the lint job. The docs build runs independently, but deployment requires both jobs to pass. Match `Args`, `Returns`, and `Raises` exactly to function signatures and type hints.
 3. **Do not commit generated artifacts or symlinks:** `docs/build/`, `docs/source/generated/`, `docs/source/notebooks/`, and `docs/source/_images/teaser.png` are generated during build.
 4. **Never run `docs/deploy.py` manually:** `.github/workflows/ci.yaml` handles `gh-pages` deployment automatically on `main`. (Note: `docs/deploy.py:13` contains a hardcoded remote URL and force-pushes `gh-pages`.)
