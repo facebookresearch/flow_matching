@@ -136,6 +136,13 @@
   <ul class="bd-navbar-elements navbar-nav">
     
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
   </a>
@@ -240,6 +247,13 @@
 <nav>
   <ul class="bd-navbar-elements navbar-nav">
     
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
@@ -398,15 +412,17 @@
 <div class="viewcode-block" id="expand_tensor_like">
 <a class="viewcode-back" href="../../../generated/flow_matching.utils.expand_tensor_like.html#flow_matching.utils.expand_tensor_like">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">expand_tensor_like</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">expand_to</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""`input_tensor` is a 1d vector of length equal to the batch size of `expand_to`,</span>
-<span class="sd">    expand `input_tensor` to have the same shape as `expand_to` along all remaining dimensions.</span>
+<span class="w">    </span><span class="sd">"""Expand a 1-D per-example tensor to match the shape of ``expand_to``.</span>
+
+<span class="sd">    Reshapes ``input_tensor`` from ``(batch_size,)`` to ``(batch_size, 1, ..., 1)``</span>
+<span class="sd">    and broadcasts it across all trailing dimensions of ``expand_to``.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        input_tensor (Tensor): (batch_size,).</span>
-<span class="sd">        expand_to (Tensor): (batch_size, ...).</span>
+<span class="sd">        input_tensor (Tensor): 1-D tensor of shape ``(batch_size,)``.</span>
+<span class="sd">        expand_to (Tensor): Target tensor of shape ``(batch_size, ...)``.</span>
 
 <span class="sd">    Returns:</span>
-<span class="sd">        Tensor: (batch_size, ...).</span>
+<span class="sd">        Tensor: Broadcast view with shape matching ``expand_to``.</span>
 <span class="sd">    """</span>
     <span class="k">assert</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">,</span> <span class="s2">"Input tensor must be a 1d vector."</span>
     <span class="k">assert</span> <span class="p">(</span>

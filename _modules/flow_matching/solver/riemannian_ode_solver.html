@@ -136,6 +136,13 @@
   <ul class="bd-navbar-elements navbar-nav">
     
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
   </a>
@@ -240,6 +247,13 @@
 <nav>
   <ul class="bd-navbar-elements navbar-nav">
     
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../modules.html">
     API Reference
@@ -509,7 +523,27 @@
 
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">interp</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">t_next</span><span class="p">,</span> <span class="n">t_ret</span><span class="p">):</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">interp</span><span class="p">(</span>
+    <span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">,</span>
+    <span class="n">xt</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">xt_next</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">t_next</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">t_ret</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Interpolate geodesically along ``manifold`` between ``xt`` at ``t`` and ``xt_next`` at ``t_next``.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        manifold (Manifold): Manifold defining the geodesic interpolation.</span>
+<span class="sd">        xt (Tensor): State tensor at time ``t``.</span>
+<span class="sd">        xt_next (Tensor): State tensor at time ``t_next``.</span>
+<span class="sd">        t (Tensor): Start time of the step.</span>
+<span class="sd">        t_next (Tensor): End time of the step.</span>
+<span class="sd">        t_ret (Tensor): Target time in ``[t, t_next]`` at which to evaluate the geodesic.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        Tensor: Interpolated state on ``manifold`` with the same shape as ``xt``.</span>
+<span class="sd">    """</span>
     <span class="k">return</span> <span class="n">geodesic</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)(</span>
         <span class="p">(</span><span class="n">t_ret</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">t_next</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
     <span class="p">)</span><span class="o">.</span><span class="n">reshape_as</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span>

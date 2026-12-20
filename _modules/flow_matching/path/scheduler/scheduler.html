@@ -136,6 +136,13 @@
   <ul class="bd-navbar-elements navbar-nav">
     
 <li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../../modules.html">
     API Reference
   </a>
@@ -240,6 +247,13 @@
 <nav>
   <ul class="bd-navbar-elements navbar-nav">
     
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
 <li class="nav-item ">
   <a class="nav-link nav-internal" href="../../../../modules.html">
     API Reference
@@ -372,13 +386,13 @@
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput">[docs]</a>
 <span class="nd">@dataclass</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">SchedulerOutput</span><span class="p">:</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a sample of a conditional-flow generated probability path.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Schedule coefficients and time derivatives evaluated at time :math:`t`.</span>
 
 <span class="sd">    Attributes:</span>
-<span class="sd">        alpha_t (Tensor): :math:`\alpha_t`, shape (...).</span>
-<span class="sd">        sigma_t (Tensor): :math:`\sigma_t`, shape (...).</span>
-<span class="sd">        d_alpha_t (Tensor): :math:`\frac{\partial}{\partial t}\alpha_t`, shape (...).</span>
-<span class="sd">        d_sigma_t (Tensor): :math:`\frac{\partial}{\partial t}\sigma_t`, shape (...).</span>
+<span class="sd">        alpha_t (Tensor): Signal coefficient :math:`\alpha_t`, shape (...).</span>
+<span class="sd">        sigma_t (Tensor): Noise coefficient :math:`\sigma_t`, shape (...).</span>
+<span class="sd">        d_alpha_t (Tensor): Time derivative :math:`\frac{\partial}{\partial t}\alpha_t`, shape (...).</span>
+<span class="sd">        d_sigma_t (Tensor): Time derivative :math:`\frac{\partial}{\partial t}\sigma_t`, shape (...).</span>
 
 <span class="sd">    """</span>
 
@@ -426,6 +440,13 @@
 <div class="viewcode-block" id="ConvexScheduler">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ConvexScheduler</span><span class="p">(</span><span class="n">Scheduler</span><span class="p">):</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Base class for convex schedulers where :math:`\alpha_t = \kappa_t` and :math:`\sigma_t = 1 - \kappa_t`.</span>
+
+<span class="sd">    Convex schedulers satisfy :math:`\kappa_0 = 0` and :math:`\kappa_1 = 1` and are</span>
+<span class="sd">    required by :class:`~flow_matching.path.MixtureDiscreteProbPath` and</span>
+<span class="sd">    :class:`~flow_matching.path.GeodesicProbPath`.</span>
+<span class="sd">    """</span>
+
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Scheduler for convex paths.</span>
