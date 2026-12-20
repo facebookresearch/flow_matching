@@ -1,0 +1,59 @@
+# AGENTS.md — `tests/` Suite
+
+Guide for writing, running, and reviewing tests in `flow_matching`.
+
+## Directory Layout
+
+Every subdirectory under `tests/` **must** contain an `__init__.py` file so `python -m unittest discover tests -v` (used by `.github/workflows/ci.yaml`) discovers it.
+
+```
+tests/
+├── __init__.py
+├── path/          # test_path.py, test_scheduler.py, test_schedule_transform.py
+├── solver/        # test_ode_solver.py, test_discrete_solver.py, test_riemannian_ode_solver.py
+└── utils/         # test_utils.py (add new manifold/wrapper/categorical tests here)
+```
+
+Place new tests for currently untested areas in matching subdirectories (with `__init__.py`), such as `tests/loss/` for `MixturePathGeneralizedKL` and `tests/examples/` for pure-PyTorch example smoke tests.
+
+Write tests as `unittest.TestCase` subclasses (with `self.subTest(...)` for parameter matrices) so they run identically under both `python -m unittest discover tests -v` and `pytest -v tests`.
+
+## Commands
+
+```bash
+# Exact CI test + coverage run
+coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
+coverage report -m
+
+# Branch coverage (recommended locally)
+coverage run --source=flow_matching --branch -m unittest discover tests -v
+coverage report -m --show-missing
+
+# CPU-only + no C++ compiler simulation (matches minimal CPU GitHub Actions runners)
+CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest discover tests -v
+
+# Run a single test file in isolation (verify zero test-order or RNG dependencies)
+python -m unittest tests/path/test_scheduler.py
+CUDA_VISIBLE_DEVICES="" python -m unittest tests/path/test_scheduler.py
+
+# Lint & optional local checks on tests
+flake8 flow_matching tests
+ufmt check tests/                    # local check (ci.yaml checks flow_matching/ and examples/ with pinned ufmt==2.3.0 / black==22.6.0 / usort==1.0.4)
+mypy --follow-imports=silent tests/  # optional (if mypy is installed; not run in ci.yaml)
+```
+
+## Mandatory Test Engineering Rules
+
+1. **Independent math oracles only:** Never test a module against itself or another helper under test.
+   - Schedulers: verify `alpha_t`, `sigma_t`, `d_alpha_t`, `d_sigma_t`, `kappa_inverse`, and `snr_inverse` against independent scalar closed-form expressions, `torch.autograd.grad`, and central finite differences in `float64`.
+   - ODE / Riemannian solvers: test against closed-form trajectories (`x_init @ torch.matrix_exp(A).T`, great-circle rotation $(\cos\omega t, \sin\omega t, 0)$, wrapped torus displacement, time-dependent $u(x,t)=2t \to x_0 + t^2$) and verify solver order (`rk4` < `midpoint` < `euler`).
+   - Likelihoods: test **non-zero divergence** flows ($u(x) = A x$ with $\operatorname{tr}(A) \ne 0$, closed-form $\log p_1(x_1) = \log p_0(e^{-A}x_1) - \operatorname{tr}(A)$) and fixed-point $x_1 = 0$ Hutchinson probes so source-density gradients cannot mask a broken trace gradient.
+   - Discrete CTMC: verify conditional outflow away from an already-correct token (distinguishing `div_free = 0` from `div_free > 0`), empirical marginal distributions, and actual `torch.multinomial` dtypes.
+2. **Explicit tolerances:** Never rely on `torch.allclose`'s hidden default `rtol=1e-5` when asserting tight `atol=1e-12`. Use `torch.testing.assert_close(..., rtol=0.0, atol=1e-12)` (or explicit `rtol`).
+3. **Zero RNG state leaks (CPU and CUDA):**
+   - For CPU tests: wrap random draws in `with torch.random.fork_rng(devices=[]):` and seed **`torch.default_generator.manual_seed(seed)`** (never bare `torch.manual_seed`, which resets global CUDA RNG!).
+   - For CUDA tests: wrap in `with torch.random.fork_rng(devices=[torch.cuda.current_device()]):` and call `torch.cuda.manual_seed(seed)`.
+4. **Statistical headroom:** Every Monte Carlo test must have **>= 5 sigma** headroom (accounting for both discretization bias and sampling SE) so tests never flake across PyTorch versions or CPU SIMD targets.
+5. **Portable `torch.compile` testing:** Use `backend="aot_eager"` for CPU/portable `fullgraph=True` tests (no `g++` dependency on CPU CI runners), guard `backend="inductor"` with `@unittest.skipUnless(torch.cuda.is_available(), ...)`, and call `torch._dynamo.reset()` in `finally:`.
+6. **Bug-fix PR proof:** Every bug-fix PR must include a regression test that fails a behavioral assertion (not `ImportError`/`TypeError`) on the parent commit and passes after the fix.
+7. **No optional third-party imports required in core tests:** Core CI installs only `environment.yml`. Guard or isolate any test touching `examples/` so missing `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics` never breaks `unittest discover tests`. When adding example paths to `sys.path`, clean up both file-backed modules and PEP 420 namespace packages (`__path__`) afterward.
