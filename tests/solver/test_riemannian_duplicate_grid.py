@@ -590,6 +590,64 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                 )(g001.unsqueeze(0))[0]
                 torch.testing.assert_close(out_v, out_e, rtol=0.0, atol=1e-6)
 
+    def test_state_time_coupled_singularity_paired_with_x_init_on_zero_width_step(
+        self,
+    ) -> None:
+        class CoupledSingular(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return 1.0 / (1.0 - x + t)
+
+        solver = RiemannianODESolver(Euclidean(), CoupledSingular())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+
+                def f(x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+                    return solver.sample(x, None, time_grid=g, enable_grad=True).sum()
+
+                x0 = torch.zeros(
+                    (1, 1), device=dev, dtype=torch.float32, requires_grad=True
+                )
+                g0 = torch.tensor(
+                    [0.0, 1.0, 1.0], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                y_e = f(x0, g0)
+                gx_e, gg_e = torch.autograd.grad(y_e, (x0, g0))
+                exp_gx = torch.tensor([[2.0]], device=dev, dtype=torch.float32)
+                exp_gg = torch.tensor([-2.0, 0.0, 1.0], device=dev, dtype=torch.float32)
+                torch.testing.assert_close(gx_e, exp_gx, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(gg_e, exp_gg, rtol=0.0, atol=1e-6)
+
+                gx_f, gg_f = torch.func.grad(f, argnums=(0, 1))(
+                    x0.detach(), g0.detach()
+                )
+                torch.testing.assert_close(gx_f, exp_gx, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(gg_f, exp_gg, rtol=0.0, atol=1e-6)
+
+                try:
+                    torch._dynamo.reset()
+                    f_c = torch.compile(f, backend="aot_eager", fullgraph=True)
+                    xc = torch.zeros(
+                        (1, 1), device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    gc = torch.tensor(
+                        [0.0, 1.0, 1.0],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    yc = f_c(xc, gc)
+                    gx_c, gg_c = torch.autograd.grad(yc, (xc, gc))
+                    torch.testing.assert_close(gx_c, exp_gx, rtol=0.0, atol=1e-6)
+                    torch.testing.assert_close(gg_c, exp_gg, rtol=0.0, atol=1e-6)
+                finally:
+                    torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()

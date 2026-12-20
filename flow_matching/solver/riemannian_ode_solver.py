@@ -203,11 +203,12 @@ class RiemannianODESolver(Solver):
             for t0, t1 in zip(t0s, t_eval[1:]):
                 dt = t1 - t0
                 is_zero = dt == 0
+                safe_xt = torch.where(is_zero, x_init.detach(), xt)
                 safe_t0 = torch.where(is_zero, t_anchor, t0)
                 safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
                 xt_next = step_fn(
                     velocity_func,
-                    xt,
+                    safe_xt,
                     safe_t0,
                     safe_dt,
                     manifold=self.manifold,
