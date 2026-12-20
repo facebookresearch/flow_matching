@@ -11,8 +11,6 @@ from typing import Any, Callable, List, Optional, Tuple, Union
 import torch
 from torch import Tensor
 
-from torch.nn import functional as F
-
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
 
@@ -181,8 +179,9 @@ class MixtureDiscreteEulerSolver(Solver):
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
             ValueError: Explicit integration times are not nondecreasing,
-                ``x_init`` has invalid dtype or out-of-range token IDs, or
-                model output shape does not match ``(*x_t.shape, vocabulary_size)``.
+                ``x_init`` has invalid dtype or out-of-range token IDs,
+                model output shape does not match ``(*x_t.shape, vocabulary_size)``,
+                or ``source_distribution_p`` is invalid when ``div_free != 0``.
         """
         if x_init.dtype != torch.long:
             raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
@@ -219,6 +218,46 @@ class MixtureDiscreteEulerSolver(Solver):
             if self.source_distribution_p is not None
             else None
         )
+        # Precompute independent left-inclusive and reversed right-inclusive
+        # cumulative sums once on CPU in float64 so positive div_free steps
+        # compute exact off-diagonal rates and sample p_0(. | x != x_t) in
+        # O(B * L + V) memory without subtraction cancellation (1 - (1 - eps)),
+        # (B, ..., V) one-hot rate tensors, or mask_jump.sum() host syncs.
+        p0_prefix_inc: Optional[Tensor] = None
+        p0_suffix_rev: Optional[Tensor] = None
+        p0_left_excl: Optional[Tensor] = None
+        p0_right_excl: Optional[Tensor] = None
+        if source_p is not None and (
+            div_free_fn is not None or bool(div_free_const != 0.0)
+        ):
+            p0_cpu = source_p.detach().to(device="cpu", dtype=torch.float64)
+            if not bool(torch.isfinite(p0_cpu).all()) or bool((p0_cpu < 0).any()):
+                raise ValueError(
+                    "source_distribution_p must be finite, non-negative, and have positive sum."
+                )
+            p0_prefix_inc_cpu = torch.cumsum(p0_cpu, dim=0)
+            p0_total_f64 = p0_prefix_inc_cpu[-1]
+            if not bool(torch.isfinite(p0_total_f64)) or not bool(p0_total_f64 > 0):
+                raise ValueError(
+                    "source_distribution_p must be finite, non-negative, and have positive sum."
+                )
+            p0_suffix_rev_cpu = torch.cumsum(p0_cpu.flip(0), dim=0)
+            # Keep 1-D cumulative tables and within-side inverse-CDF sampling in
+            # float64 (falling back to float32 only on MPS where float64 is
+            # unavailable) so small positive weights (e.g. 2^-25 across K=65536
+            # tokens) never collapse to zero-width intervals.
+            cdf_dtype = torch.float32 if x_init.device.type == "mps" else torch.float64
+            p0_prefix_inc = p0_prefix_inc_cpu.to(device=x_init.device, dtype=cdf_dtype)
+            p0_suffix_rev = p0_suffix_rev_cpu.to(device=x_init.device, dtype=cdf_dtype)
+            if not bool(torch.isfinite(p0_prefix_inc[-1])) or not bool(
+                torch.isfinite(p0_suffix_rev[-1])
+            ):
+                raise ValueError(
+                    f"source_distribution_p overflows {cdf_dtype}; rescale weights."
+                )
+            zero_dev = torch.zeros(1, device=x_init.device, dtype=cdf_dtype)
+            p0_left_excl = torch.cat([zero_dev, p0_prefix_inc[:-1]])
+            p0_right_excl = torch.cat([zero_dev, p0_suffix_rev[:-1]]).flip(0)
         t_final = time_grid[-1].item()
         if step_size is None:
             if (time_grid[1:] < time_grid[:-1]).any():
@@ -331,31 +370,94 @@ class MixtureDiscreteEulerSolver(Solver):
                             x_t = torch.where(gate, x_1, source_token)
                     else:
                         assert div_free_t is not None
-                        delta_1 = F.one_hot(x_1, num_classes=self.vocabulary_size).to(
-                            k_t.dtype
+                        assert (
+                            p0_prefix_inc is not None
+                            and p0_suffix_rev is not None
+                            and p0_left_excl is not None
+                            and p0_right_excl is not None
                         )
-                        assert source_p is not None
-                        p_0 = source_p[(None,) * x_t.dim()]
-                        u = (1 + div_free_t) * base_rate * delta_1 + (
-                            div_free_t * d_k_t / k_t
-                        ) * p_0
-
-                        # Set u_t(x_t|x_t,x_1) = 0
-                        delta_t = F.one_hot(x_t, num_classes=self.vocabulary_size)
-                        u = torch.where(
-                            delta_t.to(dtype=torch.bool), torch.zeros_like(u), u
+                        # Exact O(B * L + V) transition for div_free > 0:
+                        #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
+                        # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
+                        # b = div_free_t * d_k_t / k_t.
+                        rate_dtype = torch.promote_types(k_t.dtype, p0_left_excl.dtype)
+                        div_free_scalar = (
+                            div_free_t.reshape(())
+                            if isinstance(div_free_t, Tensor)
+                            else div_free_t
                         )
-
-                        # Sample x_t ~ u_t( \cdot |x_t,x_1)
-                        intensity = u.sum(dim=-1)  # Assuming u_t(xt|xt,x1) := 0
-                        mask_jump = torch.rand(
-                            size=x_t.shape, device=x_t.device
-                        ) < 1 - torch.exp(-h * intensity)
-
-                        if mask_jump.sum() > 0:
-                            x_t[mask_jump] = categorical(
-                                u[mask_jump].to(dtype=dtype_categorical)
+                        a_coef = (
+                            (base_rate * (1 + div_free_scalar))
+                            .to(dtype=rate_dtype)
+                            .reshape(())
+                        )
+                        b_coef = (
+                            (div_free_scalar * d_k_t / k_t)
+                            .to(dtype=rate_dtype)
+                            .reshape(())
+                        )
+                        left_mass = p0_left_excl[x_t]
+                        right_mass = p0_right_excl[x_t]
+                        other_mass = left_mass + right_mass
+                        zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
+                        lam_1 = torch.where(x_1 != x_t, a_coef, zero_rate)
+                        lam_0 = b_coef * other_mass.to(dtype=rate_dtype)
+                        intensity = lam_1 + lam_0
+                        jump_prob = -torch.expm1(-h.to(dtype=rate_dtype) * intensity)
+                        mask_jump = (
+                            torch.rand(
+                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
                             )
+                            < jump_prob
+                        )
+
+                        # Conditional on jumping: pick x_1 with probability
+                        # lam_1 / intensity, otherwise sample p_0(. | x != x_t)
+                        # by independently selecting left (< x_t) vs right (> x_t)
+                        # and searching the corresponding cumulative table from its
+                        # own origin (avoiding tail cancellation near total mass).
+                        safe_intensity = torch.where(
+                            intensity > 0, intensity, torch.ones_like(intensity)
+                        )
+                        choose_x1 = (
+                            torch.rand(
+                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                            )
+                            < lam_1 / safe_intensity
+                        )
+                        safe_other = torch.where(
+                            other_mass > 0, other_mass, torch.ones_like(other_mass)
+                        )
+                        pick_left = (right_mass == 0) | (
+                            torch.rand(
+                                size=x_t.shape,
+                                device=x_t.device,
+                                dtype=p0_left_excl.dtype,
+                            )
+                            < left_mass / safe_other
+                        )
+                        u_side = torch.rand(
+                            size=x_t.shape,
+                            device=x_t.device,
+                            dtype=p0_left_excl.dtype,
+                        )
+                        u_left = torch.minimum(
+                            u_side * left_mass,
+                            torch.nextafter(left_mass, torch.zeros_like(left_mass)),
+                        )
+                        left_sample = torch.searchsorted(
+                            p0_prefix_inc, u_left, right=True
+                        )
+                        u_right = torch.minimum(
+                            u_side * right_mass,
+                            torch.nextafter(right_mass, torch.zeros_like(right_mass)),
+                        )
+                        right_sample = (self.vocabulary_size - 1) - torch.searchsorted(
+                            p0_suffix_rev, u_right, right=True
+                        )
+                        p0_sample = torch.where(pick_left, left_sample, right_sample)
+                        jump_target = torch.where(choose_x1, x_1, p0_sample)
+                        x_t = torch.where(mask_jump, jump_target, x_t)
 
                 steps_counter += 1
                 t = t_next
