@@ -104,20 +104,35 @@ def normalization(channels):
     return GroupNorm32(32, channels)
 
 
-def timestep_embedding(timesteps, dim, max_period=10000):
+def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
     """
     Create sinusoidal timestep embeddings.
     :param timesteps: a 1-D Tensor of N indices, one per batch element.
                       These may be fractional.
     :param dim: the dimension of the output.
     :param max_period: controls the minimum frequency of the embeddings.
+    :param time_factor: optional multiplier applied to ``timesteps`` before
+                        sinusoidal encoding. Defaults to 1.0 to preserve
+                        compatibility with released image checkpoints.
     :return: an [N x dim] Tensor of positional embeddings.
     """
+    if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
+        raise TypeError(
+            f"max_period must be a positive number, got {type(max_period).__name__}."
+        )
+    if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
+        raise TypeError(
+            f"time_factor must be a positive number, got {type(time_factor).__name__}."
+        )
+    if not math.isfinite(max_period) or max_period <= 0:
+        raise ValueError(f"max_period must be positive and finite, got {max_period}.")
+    if not math.isfinite(time_factor) or time_factor <= 0:
+        raise ValueError(f"time_factor must be positive and finite, got {time_factor}.")
     half = dim // 2
     freqs = th.exp(
         -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
     ).to(device=timesteps.device)
-    args = timesteps[:, None].float() * freqs[None]
+    args = (timesteps[:, None].float() * float(time_factor)) * freqs[None]
     embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
     if dim % 2:
         embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)

@@ -10,7 +10,6 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
-import math
 from typing import Optional
 
 import torch
@@ -23,6 +22,7 @@ from omegaconf.dictconfig import DictConfig
 from torch import nn, Tensor
 
 from . import rotary
+from .timestep_embedder import TimestepEmbedder
 
 
 def bias_dropout_add_scale(
@@ -46,50 +46,6 @@ class LayerNorm(nn.Module):
             x = F.layer_norm(x.float(), [self.dim])
 
         return x * self.weight[None, None, :]
-
-
-class TimestepEmbedder(nn.Module):
-    """
-    Embeds scalar timesteps into vector representations.
-    """
-
-    def __init__(self, hidden_size: int, frequency_embedding_size: int = 256):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(frequency_embedding_size, hidden_size, bias=True),
-            nn.SiLU(),
-            nn.Linear(hidden_size, hidden_size, bias=True),
-        )
-        self.frequency_embedding_size = frequency_embedding_size
-
-    @staticmethod
-    def timestep_embedding(time: Tensor, dim: int, max_period: int = 10000) -> Tensor:
-        """
-        Create sinusoidal timestep embeddings.
-        :param t: a 1-D Tensor of N indices, one per batch element.
-                          These may be fractional.
-        :param dim: the dimension of the output.
-        :param max_period: controls the minimum frequency of the embeddings.
-        :return: an (N, D) Tensor of positional embeddings.
-        """
-        half = dim // 2
-        freqs = torch.exp(
-            -math.log(max_period)
-            * torch.arange(start=0, end=half, dtype=torch.float32)
-            / half
-        ).to(device=time.device)
-        args = time[:, None].float() * freqs[None]
-        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-        if dim % 2:
-            embedding = torch.cat(
-                [embedding, torch.zeros_like(embedding[:, :1])], dim=-1
-            )
-        return embedding
-
-    def forward(self, time: Tensor) -> Tensor:
-        t_freq = self.timestep_embedding(time=time, dim=self.frequency_embedding_size)
-        t_emb = self.mlp(t_freq)
-        return t_emb
 
 
 class DDiTBlock(nn.Module):
@@ -221,7 +177,12 @@ class Transformer(nn.Module):
 
         self.vocab_embed = nn.Embedding(self.vocab_size + add_token, config.hidden_size)
 
-        self.time_embedding = TimestepEmbedder(hidden_size=config.cond_dim)
+        # Default missing time_factor to 1.0 for backward compatibility with legacy
+        # checkpoints whose saved config predates scaled [0, 1] timestep embeddings.
+        time_factor = config.get("time_factor", 1.0)
+        self.time_embedding = TimestepEmbedder(
+            hidden_size=config.cond_dim, time_factor=time_factor
+        )
         self.rotary_emb = rotary.Rotary(dim=config.hidden_size // config.n_heads)
 
         self.blocks = nn.ModuleList(

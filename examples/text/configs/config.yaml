@@ -63,6 +63,7 @@ model:
   n_heads: 12
   dropout: 0.1
   compile: true
+  time_factor: 1000.0  # Use 1.0 when loading legacy checkpoints trained with unscaled [0, 1] timesteps
 
 hydra_dir: /path/to/hydra/dir
 
