@@ -182,7 +182,11 @@ jobs:
                           f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}"
                       )
                   if list(sys.path) != path_before:
-                      self.leaks.append(f"{test.id()}: sys.path mutated")
+                      added = [p for p in sys.path if p not in path_before]
+                      removed = [p for p in path_before if p not in sys.path]
+                      self.leaks.append(
+                          f"{test.id()}: sys.path mutated (added={added}, removed={removed})"
+                      )
                   extra_mods = sorted(
                       m
                       for m in (set(sys.modules.keys()) - mods_before)
@@ -193,6 +197,12 @@ jobs:
                   super().stopTest(test)
 
           def main() -> None:
+              # Pre-import setuptools so its first lazy import inside torch.compile
+              # does not append setuptools/_vendor to sys.path mid-suite.
+              try:
+                  import setuptools  # noqa: F401
+              except ImportError:
+                  pass
               suite = unittest.defaultTestLoader.discover("tests")
               result = _IsolationResult()
               suite.run(result)
