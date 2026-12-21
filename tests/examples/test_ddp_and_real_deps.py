@@ -7,9 +7,9 @@
 import importlib
 import importlib.util
 import os
+import socket
 import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import contextmanager
 from typing import Iterator
@@ -29,14 +29,21 @@ _HAS_TEXT_MODEL_DEPS = (
 )
 
 
-def _run_ddp_unet_worker(rank: int, world_size: int, store_path: str) -> None:
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _run_ddp_unet_worker(rank: int, world_size: int, port: int) -> None:
     """Two-rank CPU Gloo DDP smoke worker on real UNetModel."""
+    torch.set_num_threads(1)
     sys.path.insert(0, _IMAGE_DIR)
     from models.unet import UNetModel  # type: ignore[import-not-found]
 
     dist.init_process_group(
         backend="gloo",
-        init_method=f"file://{store_path}",
+        init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=world_size,
     )
@@ -58,7 +65,10 @@ def _run_ddp_unet_worker(rank: int, world_size: int, store_path: str) -> None:
                     param.normal_(0.0, 0.1)
 
         ddp_model = DDP(base)
-        opt = torch.optim.SGD(ddp_model.parameters(), lr=1e-2)
+        opt = torch.optim.SGD(ddp_model.parameters(), lr=1e-1)
+
+        in_before = ddp_model.module.input_blocks[0][0].weight.detach().clone()
+        out_before = ddp_model.module.out[-1].weight.detach().clone()
 
         torch.manual_seed(100 + rank)
         x = torch.randn(2, 3, 8, 8)
@@ -70,12 +80,27 @@ def _run_ddp_unet_worker(rank: int, world_size: int, store_path: str) -> None:
         loss.backward()
         opt.step()
 
-        # Every rank must hold identical synchronized weights after DDP step.
-        w_local = next(ddp_model.module.parameters()).detach().clone()
-        gathered = [torch.zeros_like(w_local) for _ in range(world_size)]
-        dist.all_gather(gathered, w_local)
-        if not torch.allclose(gathered[0], gathered[1], rtol=0.0, atol=1e-6):
-            raise AssertionError("DDP parameters diverged across ranks after step.")
+        in_after = ddp_model.module.input_blocks[0][0].weight.detach().clone()
+        out_after = ddp_model.module.out[-1].weight.detach().clone()
+
+        # Verify both ends of the UNet actually updated (fails if opt.step() is skipped
+        # or if the output head is detached).
+        if (in_after - in_before).abs().max().item() <= 1e-6:
+            raise AssertionError("DDP input convolution weight did not update.")
+        if (out_after - out_before).abs().max().item() <= 1e-6:
+            raise AssertionError("DDP output projection weight did not update.")
+
+        # Every rank must hold identical synchronized weights after the DDP step.
+        for name, param_tensor in (("input", in_after), ("output", out_after)):
+            gathered = [torch.zeros_like(param_tensor) for _ in range(world_size)]
+            dist.all_gather(gathered, param_tensor)
+            if not torch.allclose(gathered[0], gathered[1], rtol=0.0, atol=1e-6):
+                raise AssertionError(
+                    f"DDP {name} parameters diverged across ranks after step."
+                )
+
+        # Synchronize before teardown to prevent Gloo background-thread aborts on exit.
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -108,40 +133,41 @@ def _scoped_sys_path(directory: str, shadowed: tuple) -> Iterator[None]:
 
 class TestDDPAndRealExampleDeps(unittest.TestCase):
     def test_two_rank_cpu_gloo_ddp_unet_synchronizes_weights(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store_path = os.path.join(tmpdir, "gloo_store")
-            env = dict(os.environ)
-            env["CUDA_VISIBLE_DEVICES"] = ""
-            procs = [
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        os.path.abspath(__file__),
-                        "--ddp-worker",
-                        str(rank),
-                        "2",
-                        store_path,
-                    ],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                for rank in range(2)
-            ]
-            try:
-                outputs = [p.communicate(timeout=120) for p in procs]
-            finally:
-                for p in procs:
-                    if p.poll() is None:
-                        p.kill()
-                        p.wait()
-            for rank, (p, (out, err)) in enumerate(zip(procs, outputs)):
-                self.assertEqual(
-                    p.returncode,
-                    0,
-                    f"DDP rank {rank} failed (rc={p.returncode}):\n{out}\n{err}",
-                )
+        port = _find_free_port()
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["GLOO_SOCKET_IFNAME"] = "lo"
+        env["OMP_NUM_THREADS"] = "1"
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    os.path.abspath(__file__),
+                    "--ddp-worker",
+                    str(rank),
+                    "2",
+                    str(port),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for rank in range(2)
+        ]
+        try:
+            outputs = [p.communicate(timeout=120) for p in procs]
+        finally:
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        for rank, (p, (out, err)) in enumerate(zip(procs, outputs)):
+            self.assertEqual(
+                p.returncode,
+                0,
+                f"DDP rank {rank} failed (rc={p.returncode}):\n{out}\n{err}",
+            )
 
     @unittest.skipUnless(_HAS_TEXT_MODEL_DEPS, "Requires optional einops and omegaconf")
     def test_text_transformer_real_deps_forward_backward_and_state_dict(self) -> None:
@@ -171,9 +197,11 @@ class TestDDPAndRealExampleDeps(unittest.TestCase):
                 self.assertEqual(logits.shape, (2, 8, 17))
                 self.assertTrue(torch.isfinite(logits).all())
 
-                # Real cross-entropy training loss drives non-zero gradients even with
-                # DDitFinalLayer's zero-initialized output projection.
+                # Real cross-entropy training loss + optimizer step moves DDitFinalLayer
+                # off its zero initialization so restored logits are strictly non-zero.
+                opt = torch.optim.SGD(model.parameters(), lr=1e-1)
                 loss = F.cross_entropy(logits.reshape(-1, 17), targets.reshape(-1))
+                opt.zero_grad()
                 loss.backward()
                 grad_norms = [
                     p.grad.abs().sum().item()
@@ -182,20 +210,39 @@ class TestDDPAndRealExampleDeps(unittest.TestCase):
                 ]
                 self.assertGreater(len(grad_norms), 0)
                 self.assertGreater(sum(grad_norms), 0.0)
+                opt.step()
 
-                # State dict round-trip reproduces identical outputs.
+                model.eval()
+                with torch.no_grad():
+                    logits_updated = model(x_t=x_t, time=t)
+                self.assertGreater(logits_updated.abs().max().item(), 1e-4)
+
+                # Fresh model must differ BEFORE load_state_dict and match AFTER.
+                saved_state = {k: v.clone() for k, v in model.state_dict().items()}
                 reloaded = transformer_mod.Transformer(
                     vocab_size=16, masked=True, config=cfg
                 )
-                reloaded.load_state_dict(model.state_dict(), strict=True)
+                reloaded.eval()
+                with torch.no_grad():
+                    logits_before_load = reloaded(x_t=x_t, time=t)
+                self.assertGreater(
+                    (logits_before_load - logits_updated).abs().max().item(), 1e-4
+                )
+
+                reloaded.load_state_dict(saved_state, strict=True)
+                for key, expected_tensor in saved_state.items():
+                    self.assertTrue(
+                        torch.equal(reloaded.state_dict()[key], expected_tensor),
+                        f"Restored state tensor mismatch for {key}",
+                    )
                 with torch.no_grad():
                     torch.testing.assert_close(
-                        reloaded(x_t=x_t, time=t), logits.detach(), rtol=0.0, atol=1e-6
+                        reloaded(x_t=x_t, time=t), logits_updated, rtol=0.0, atol=1e-6
                     )
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "--ddp-worker":
-        _run_ddp_unet_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+        _run_ddp_unet_worker(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     else:
         unittest.main()

@@ -65,24 +65,54 @@ jobs:
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Run all example tests with zero skips allowed
+      - name: Run all CPU-capable example tests with zero missing-dependency skips
         run: |
-          python - <<'EOF'
+          cat <<'EOF' > /tmp/run_examples_full.py
           import unittest
+          import torch
 
-          suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.wasSuccessful():
-              raise SystemExit("Example tests failed.")
-          if result.skipped:
-              reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
-              raise SystemExit(
-                  f"Expected 0 skipped tests in examples-full, got {len(result.skipped)}: {reasons}"
+          def main() -> None:
+              suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful():
+                  raise SystemExit("Example tests failed.")
+
+              # Allow only explicit CUDA-hardware skips on CPU runners; any missing-dep or
+              # unexpected skip remains fatal.
+              bad_skips = []
+              for test, reason in result.skipped:
+                  is_cuda_only_on_cpu = (
+                      not torch.cuda.is_available() and "cuda" in reason.lower()
+                  )
+                  if not is_cuda_only_on_cpu:
+                      bad_skips.append(f"{test.id()}: {reason}")
+              if bad_skips:
+                  raise SystemExit(
+                      f"Unexpected skip(s) in examples-full ({len(bad_skips)}): {bad_skips}"
+                  )
+
+              skipped_ids = {test.id() for test, _ in result.skipped}
+              required_substrings = [
+                  "test_image_train_and_eval_loops_end_to_end",
+                  "test_text_transformer_real_deps_forward_backward_and_state_dict",
+                  "test_two_rank_cpu_gloo_ddp_unet_synchronizes_weights",
+              ]
+              for req in required_substrings:
+                  if any(req in sid for sid in skipped_ids):
+                      raise SystemExit(f"Required example test was skipped: {req}")
+
+              executed = result.testsRun - len(result.skipped)
+              if executed == 0:
+                  raise SystemExit("No example tests executed.")
+              print(
+                  f"Executed {executed} example tests with 0 unexpected skips "
+                  f"({len(result.skipped)} CUDA-only skip(s) on CPU)."
               )
-          if result.testsRun == 0:
-              raise SystemExit("No example tests were discovered.")
-          print(f"All {result.testsRun} example tests executed and passed with 0 skips.")
+
+          if __name__ == "__main__":
+              main()
           EOF
+          python /tmp/run_examples_full.py
 
   test-isolation-and-warnings:
     runs-on: ubuntu-24.04
@@ -113,48 +143,64 @@ jobs:
 
       - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
         run: |
-          python - <<'EOF'
+          cat <<'EOF' > /tmp/run_isolation_audit.py
           import sys
           import unittest
           import torch
 
           SHADOWED = ("models", "training", "data", "logic", "model", "utils")
 
-          def walk(suite):
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      yield from walk(item)
-                  else:
-                      yield item
+          class _IsolationResult(unittest.TestResult):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.leaks: list[str] = []
+                  self._snap = None
 
-          leaks = []
-          suite = unittest.defaultTestLoader.discover("tests")
-          for test in walk(suite):
-              dtype_before = torch.get_default_dtype()
-              path_before = list(sys.path)
-              mods_before = set(sys.modules.keys())
+              def startTest(self, test: unittest.TestCase) -> None:
+                  super().startTest(test)
+                  self._snap = (
+                      torch.get_default_dtype(),
+                      list(sys.path),
+                      set(sys.modules.keys()),
+                  )
 
-              result = unittest.TestResult()
-              test.run(result)
-              if result.failures or result.errors:
-                  raise SystemExit(f"Test failed during isolation check: {test.id()}")
+              def stopTest(self, test: unittest.TestCase) -> None:
+                  assert self._snap is not None
+                  dtype_before, path_before, mods_before = self._snap
+                  if torch.get_default_dtype() != dtype_before:
+                      self.leaks.append(
+                          f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}"
+                      )
+                  if list(sys.path) != path_before:
+                      self.leaks.append(f"{test.id()}: sys.path mutated")
+                  extra_mods = sorted(
+                      m
+                      for m in (set(sys.modules.keys()) - mods_before)
+                      if m in SHADOWED or m.startswith(tuple(f"{p}." for p in SHADOWED))
+                  )
+                  if extra_mods:
+                      self.leaks.append(f"{test.id()}: leaked shadowed modules {extra_mods}")
+                  super().stopTest(test)
 
-              if torch.get_default_dtype() != dtype_before:
-                  leaks.append(f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}")
-              if list(sys.path) != path_before:
-                  leaks.append(f"{test.id()}: sys.path mutated")
-              extra_mods = sorted(
-                  m
-                  for m in (set(sys.modules.keys()) - mods_before)
-                  if m in SHADOWED or m.startswith(tuple(f"{p}." for p in SHADOWED))
+          def main() -> None:
+              suite = unittest.defaultTestLoader.discover("tests")
+              result = _IsolationResult()
+              suite.run(result)
+              if not result.wasSuccessful():
+                  msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]
+                  raise SystemExit("Test failed during isolation audit:\n" + "\n".join(msgs))
+              if result.leaks:
+                  raise SystemExit("Isolation leaks detected:\n" + "\n".join(result.leaks))
+              executed = result.testsRun - len(result.skipped)
+              print(
+                  f"Isolation audit passed: {executed} executed, {len(result.skipped)} skipped, "
+                  "0 default_dtype, sys.path, or shadowed sys.modules leaks."
               )
-              if extra_mods:
-                  leaks.append(f"{test.id()}: leaked shadowed modules {extra_mods}")
 
-          if leaks:
-              raise SystemExit("Isolation leaks detected:\n" + "\n".join(leaks))
-          print("Isolation audit passed: 0 default_dtype, sys.path, or shadowed sys.modules leaks.")
+          if __name__ == "__main__":
+              main()
           EOF
+          python /tmp/run_isolation_audit.py
 
   sdist-and-docs-snippets:
     runs-on: ubuntu-24.04
@@ -266,7 +312,7 @@ jobs:
           )
           EOF
 
-  min-deps:
+  min-deps-core:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -278,12 +324,48 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install minimum supported dependency floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
+      - name: Install core library minimum floor (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run core library tests against PyTorch 2.1.2 floor
+        run: |
+          python -m unittest discover -s tests/loss -t . -v
+          python -m unittest discover -s tests/path -t . -v
+          python -m unittest discover -s tests/solver -t . -v
+          python -m unittest discover -s tests/utils -t . -v
+          python -m unittest \
+            tests/test_affine_batch_coefficients.py \
+            tests/test_compile_and_device.py \
+            tests/test_discrete_intermediate_queries.py \
+            tests/test_generalized_kl_masked_support.py \
+            tests/test_manifolds_and_schedulers_hardening.py \
+            tests/test_riemannian_time_origin.py \
+            tests/test_sphere_expmap_zero_tangent.py \
+            tests/test_vp_scheduler_conditioning.py \
+            -v
+
+  min-deps-examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install examples minimum floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
         run: |
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1"
           python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Run unittest suite against minimum supported dependency floor
+      - name: Run full unittest suite against PyTorch 2.5.1 floor
         run: python -m unittest discover tests -v
