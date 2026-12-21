@@ -390,7 +390,7 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
-    def test_torch_compile_dynamic_unbacked_broadcast(self) -> None:
+    def _run_torch_compile_dynamic_unbacked_broadcast(self, dev: str) -> None:
         # Dynamic unbacked batch sizes (k = 5, 1, 0) in one compiled function with
         # broadcast token x_t=(1,) must trace fullgraph without Eq(u0, 1) guards,
         # while eager execution of the same shape skips F.one_hot.
@@ -399,73 +399,64 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
             torch._dynamo.exc.UserError,
             torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
         )
-        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
-        ran_any = False
-        skipped_reasons = []
         try:
-            for dev in devices:
-                with self.subTest(dynamic_unbacked_device=dev):
-                    z = torch.zeros(8, 4, device=dev)
-                    x_tok = torch.tensor([1], device=dev, dtype=torch.long)
-                    t_val = torch.tensor([0.5], device=dev)
-                    with _OneHotObserver() as obs:
-                        eager_5 = cond_path.posterior_to_velocity(
-                            z[torch.arange(8, device=dev) < 5], x_tok, t_val
-                        )
-                    self.assertEqual(obs.one_hot_calls, 0)
-                    torch.testing.assert_close(
-                        eager_5,
-                        torch.tensor([0.5, -1.5, 0.5, 0.5], device=dev).expand(5, 4),
-                        rtol=0.0,
-                        atol=1e-6,
+            z = torch.zeros(8, 4, device=dev)
+            x_tok = torch.tensor([1], device=dev, dtype=torch.long)
+            t_val = torch.tensor([0.5], device=dev)
+            with _OneHotObserver() as obs:
+                eager_5 = cond_path.posterior_to_velocity(
+                    z[torch.arange(8, device=dev) < 5], x_tok, t_val
+                )
+            self.assertEqual(obs.one_hot_calls, 0)
+            torch.testing.assert_close(
+                eager_5,
+                torch.tensor([0.5, -1.5, 0.5, 0.5], device=dev).expand(5, 4),
+                rtol=0.0,
+                atol=1e-6,
+            )
+
+            # Probe whether PyTorch's own torch.softmax supports unbacked u0
+            # on this device (PyTorch 2.6 _softmax decomp fails; 2.7+ passes).
+            try:
+                with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+                    _probe = torch.compile(
+                        lambda z_in, m_in: torch.softmax(z_in[m_in], dim=-1),
+                        backend="aot_eager",
+                        dynamic=True,
+                        fullgraph=True,
                     )
+                    _probe(z, torch.arange(8, device=dev) < 5)
+            except dyn_errors:
+                torch._dynamo.reset()
+                self.skipTest(
+                    f"{dev}: torch.softmax does not support unbacked u0 in PyTorch {torch.__version__}"
+                )
+            torch._dynamo.reset()
 
-                    # Probe whether PyTorch's own torch.softmax supports unbacked u0
-                    # on this device (PyTorch 2.6 _softmax decomp fails; 2.7+ passes).
-                    try:
-                        with torch._dynamo.config.patch(
-                            capture_dynamic_output_shape_ops=True
-                        ):
-                            _probe = torch.compile(
-                                lambda z_in, m_in: torch.softmax(z_in[m_in], dim=-1),
-                                backend="aot_eager",
-                                dynamic=True,
-                                fullgraph=True,
-                            )
-                            _probe(z, torch.arange(8, device=dev) < 5)
-                    except dyn_errors:
-                        torch._dynamo.reset()
-                        skipped_reasons.append(
-                            f"{dev}: torch.softmax does not support unbacked u0 in PyTorch {torch.__version__}"
-                        )
-                        continue
-                    torch._dynamo.reset()
-
-                    ran_any = True
-                    with torch._dynamo.config.patch(
-                        capture_dynamic_output_shape_ops=True
-                    ):
-                        compiled_dyn = torch.compile(
-                            lambda z_in, m_in: cond_path.posterior_to_velocity(
-                                z_in[m_in], x_tok, t_val
-                            ),
-                            backend="aot_eager",
-                            dynamic=True,
-                            fullgraph=True,
-                        )
-                        for k in (5, 1, 0):
-                            out_k = compiled_dyn(z, torch.arange(8, device=dev) < k)
-                            expected_k = torch.tensor(
-                                [0.5, -1.5, 0.5, 0.5], device=dev
-                            ).expand(k, 4)
-                            torch.testing.assert_close(
-                                out_k, expected_k, rtol=0.0, atol=1e-6
-                            )
-                    torch._dynamo.reset()
+            with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+                compiled_dyn = torch.compile(
+                    lambda z_in, m_in: cond_path.posterior_to_velocity(
+                        z_in[m_in], x_tok, t_val
+                    ),
+                    backend="aot_eager",
+                    dynamic=True,
+                    fullgraph=True,
+                )
+                for k in (5, 1, 0):
+                    out_k = compiled_dyn(z, torch.arange(8, device=dev) < k)
+                    expected_k = torch.tensor([0.5, -1.5, 0.5, 0.5], device=dev).expand(
+                        k, 4
+                    )
+                    torch.testing.assert_close(out_k, expected_k, rtol=0.0, atol=1e-6)
         finally:
             torch._dynamo.reset()
-        if skipped_reasons and not ran_any:
-            self.skipTest("; ".join(skipped_reasons))
+
+    def test_torch_compile_dynamic_unbacked_broadcast(self) -> None:
+        self._run_torch_compile_dynamic_unbacked_broadcast("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_torch_compile_dynamic_unbacked_broadcast_cuda(self) -> None:
+        self._run_torch_compile_dynamic_unbacked_broadcast("cuda")
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GPU memory test")
     def test_cuda_peak_memory_avoids_int64_one_hot_buffer(self) -> None:

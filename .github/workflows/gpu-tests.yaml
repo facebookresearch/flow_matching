@@ -87,8 +87,7 @@ jobs:
           pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
-            -o "filterwarnings=error::UserWarning:flow_matching" \
-            -o "filterwarnings=error::ResourceWarning:flow_matching" \
+            -o $'filterwarnings=error::UserWarning:flow_matching\nerror::ResourceWarning:flow_matching' \
             tests
 
       - name: Verify CUDA parity and torch.compile tests execute without skips
@@ -103,7 +102,7 @@ jobs:
               "test_core_paths_schedulers_and_loss_compile_fullgraph_cuda_inductor",
               "tests.utils.test_product_manifold.TestProductManifold.test_cuda_parity",
               "tests.path.test_mixture_posterior_to_velocity.TestMixturePosteriorToVelocityFastPath."
-              "test_torch_compile_dynamic_unbacked_broadcast",
+              "test_torch_compile_dynamic_unbacked_broadcast_cuda",
               "tests.examples.test_examples_smoke.TestImageExampleComponents."
               "test_image_train_and_eval_loops_end_to_end",
           ]
