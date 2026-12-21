@@ -149,6 +149,44 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
         self.assertNotIn('href="javascript:', body_ml)
         self.assertNotIn('<img alt="https://evil.example.com/pwn.png"', body_ml)
 
+        # 1b. Card description HTML must be escaped (kills removing html.escape on card_description).
+        rst_desc_xss = (
+            ".. customcarditem::\n"
+            "   :header: Safe Title\n"
+            '   :card_description: a <img src="x" onerror="y">\n'
+            "   :image: _static/img/demo.png\n"
+            "   :link: notebooks/demo.html\n"
+        )
+        body_desc, warn_desc = _render(rst_desc_xss)
+        self.assertEqual(warn_desc, "")
+        self.assertIn(
+            "a &lt;img src=&quot;x&quot; onerror=&quot;y&quot;&gt;", body_desc
+        )
+        self.assertNotIn('onerror="y"', body_desc)
+
+        # 1c. Directive must validate :link: and :image: URLs directly (kills removing _validate_safe_url calls).
+        for bad_opt_name in ("link", "image"):
+            with self.subTest(directive_bad_url=bad_opt_name):
+                link_val = (
+                    "javascript:alert(1)"
+                    if bad_opt_name == "link"
+                    else "notebooks/demo.html"
+                )
+                image_val = (
+                    "javascript:alert(1)"
+                    if bad_opt_name == "image"
+                    else "_static/img/demo.png"
+                )
+                bad_card_rst = (
+                    ".. customcarditem::\n"
+                    "   :header: Safe Title\n"
+                    "   :card_description: desc\n"
+                    f"   :image: {image_val}\n"
+                    f"   :link: {link_val}\n"
+                )
+                with self.assertRaises(ValueError):
+                    _render(bad_card_rst)
+
         # 3. Every card in docs/source/notebooks.rst renders cleanly with 0 warnings.
         real_rst = _NOTEBOOKS_RST_PATH.read_text(encoding="utf-8")
         expected_cards = real_rst.count(".. customcarditem::")
@@ -207,12 +245,13 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
                     mod._download(bad_url, dest)
 
-            # 3xx redirect responses must be rejected and never cached as an SVG file.
+            # 3xx redirect responses must be rejected even with SVG Content-Type and valid SVG body
+            # (kills removing the status_code != 200 check).
             redirect_resp = MagicMock()
             redirect_resp.__enter__.return_value = redirect_resp
             redirect_resp.status_code = 302
-            redirect_resp.headers = {"Content-Type": "text/html"}
-            redirect_resp.iter_content.return_value = [b"<html>302 Found</html>"]
+            redirect_resp.headers = {"Content-Type": "image/svg+xml"}
+            redirect_resp.iter_content.return_value = [b"<svg></svg>"]
             with (
                 patch.object(mod.requests, "get", return_value=redirect_resp),
                 self.assertRaises(ValueError),
@@ -220,12 +259,13 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 mod._download("https://img.shields.io/static/v1?label=redir", dest)
             self.assertFalse(dest.exists())
 
-            # Wrong Content-Type (e.g. text/html) or SVG containing <script> must fail.
+            # Wrong Content-Type (e.g. text/html) must fail even with HTTP 200 and valid SVG body
+            # (kills removing the Content-Type check).
             html_resp = MagicMock()
             html_resp.__enter__.return_value = html_resp
             html_resp.status_code = 200
             html_resp.headers = {"Content-Type": "text/html; charset=utf-8"}
-            html_resp.iter_content.return_value = [b"<html><body>oops</body></html>"]
+            html_resp.iter_content.return_value = [b"<svg></svg>"]
             with (
                 patch.object(mod.requests, "get", return_value=html_resp),
                 self.assertRaises(ValueError),
