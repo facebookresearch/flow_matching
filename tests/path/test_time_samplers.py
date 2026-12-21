@@ -481,6 +481,37 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             self.assertTrue(
                 (g_cot_ext > 0.0).all() and (g_cot_ext[1:] > g_cot_ext[:-1]).all()
             )
+            # VPScheduler straddling softplus threshold -20.0 stays strictly increasing (no threshold jump)!
+            g_vp_thr = logsnr_time_grid(
+                4,
+                scheduler=VPScheduler(beta_min=100.0, beta_max=100.0),
+                logsnr_min=-20.000000001,
+                logsnr_max=-19.999999999,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            self.assertTrue((g_vp_thr[1:] > g_vp_thr[:-1]).all())
+            # Extreme alpha=1e308 concentrates tightly near 0.5 (no g1+g2 overflow to 0 -> 1e-5)!
+            t_huge_a = sample_u_shaped(
+                (128,),
+                alpha=1e308,
+                dtype=torch.float64,
+                device=dev,
+                generator=torch.Generator(device=dev).manual_seed(14),
+            )
+            self.assertTrue(torch.isfinite(t_huge_a).all())
+            self.assertAlmostEqual(float(t_huge_a.mean().item()), 0.5, delta=1e-6)
+            # Extreme mean=1e39, std=1e39 in float32 stays NaN-free via float64 promotion!
+            t_huge_ln = sample_logit_normal(
+                (1024,),
+                mean=1e39,
+                std=1e39,
+                dtype=torch.float32,
+                device=dev,
+                generator=torch.Generator(device=dev).manual_seed(14),
+            )
+            self.assertTrue(torch.isfinite(t_huge_ln).all())
 
         # Constant-beta VPScheduler (B == b) and float16 EDM/logSNR valid small grids.
         g_vp_const = logsnr_time_grid(

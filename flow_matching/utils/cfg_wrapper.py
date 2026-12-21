@@ -74,17 +74,21 @@ class CFGModelWrapper(ModelWrapper):
         guidance_interval (Tuple[float, float]): Closed time interval
             ``(t_min, t_max)`` with ``0.0 <= t_min <= t_max <= 1.0`` over which
             CFG is active. Outside this interval, the conditional prediction is
-            returned verbatim. Defaults to ``(0.0, 1.0)``.
+            returned verbatim for ``batched=False`` or batch-independent models
+            with ``batched=True``. Defaults to ``(0.0, 1.0)``.
         batched (bool): If ``True``, concatenate conditional and unconditional
             inputs along batch dimension ``0`` into a single model forward pass
-            whenever all differing keyword values are batch-aligned tensors of
-            matching shape, dtype, and device. Any extra ``Tensor`` whose
-            leading dimension equals ``x.shape[0]`` is treated as batch-aligned
-            along dimension ``0``; set ``batched=False`` if passing shared
-            non-batch tensors whose first dimension happens to equal the batch
-            size. Falls back to two sequential forward passes when replacement
-            values are not batch-concatenable (for example ``None``). Defaults
-            to ``True``.
+            of size ``2 * B`` whenever all differing keyword values are
+            batch-aligned tensors of matching shape, dtype, and device. Assumes
+            the wrapped ``model`` evaluates batch elements independently along
+            dimension ``0``; pass ``batched=False`` for models with cross-sample
+            batch coupling (for example eval-mode ``BatchNorm`` with
+            ``track_running_stats=False``). Any extra ``Tensor`` whose leading
+            dimension equals ``x.shape[0]`` is treated as batch-aligned along
+            dimension ``0``; set ``batched=False`` if passing shared non-batch
+            tensors whose first dimension happens to equal the batch size. Falls
+            back to two sequential forward passes when replacement values are
+            not batch-concatenable (for example ``None``). Defaults to ``True``.
 
     Raises:
         TypeError: If ``model`` is not an ``nn.Module``, ``guidance_scale`` or
@@ -178,7 +182,10 @@ class CFGModelWrapper(ModelWrapper):
         cat_extras: Dict[str, Any] = {}
         for key, cond_val in extras.items():
             uncond_val = uncond_extras[key]
-            if cond_val is uncond_val:
+            is_replaced = (
+                key in self._uncond_buffer_map or key in self._uncond_non_tensor_kwargs
+            )
+            if not is_replaced:
                 if isinstance(cond_val, Tensor):
                     if cond_val.ndim >= 1 and cond_val.shape[0] == batch_size:
                         cat_extras[key] = torch.cat((cond_val, cond_val), dim=0)
@@ -198,6 +205,12 @@ class CFGModelWrapper(ModelWrapper):
                 and cond_val.device == uncond_val.device
             ):
                 cat_extras[key] = torch.cat((cond_val, uncond_val), dim=0)
+            elif (
+                not isinstance(cond_val, Tensor)
+                and not isinstance(uncond_val, Tensor)
+                and cond_val == uncond_val
+            ):
+                cat_extras[key] = cond_val
             else:
                 return None
 

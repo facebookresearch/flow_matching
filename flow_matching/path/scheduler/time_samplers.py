@@ -309,7 +309,12 @@ def sample_logit_normal(
     if not (0.0 <= eps_f < 0.5):
         raise ValueError(f"eps must satisfy 0.0 <= eps < 0.5, got {eps}.")
     out_dtype = _resolve_float_dtype(dtype)
-    work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    # Promote to float64 when mean/std approach float32 overflow so z*std + mean never produces inf - inf = NaN.
+    work_dtype = (
+        torch.float64
+        if (out_dtype == torch.float64 or abs(mean_f) > 1e18 or std_f > 1e18)
+        else torch.float32
+    )
 
     z = torch.randn(norm_shape, generator=generator, device=device, dtype=work_dtype)
     t = torch.sigmoid(z * std_f + mean_f)
@@ -427,7 +432,11 @@ def sample_u_shaped(
     else:
         conc = torch.full(norm_shape, alpha_f, device=device, dtype=work_dtype)
         g1, g2 = _sample_standard_gamma_pair(conc, generator)
-        t = g1 / (g1 + g2)
+        # Scale by max(g1, g2) so g1 + g2 never overflows float64 even at alpha = 1e308!
+        scale = torch.maximum(g1, g2).clamp_min(1.0)
+        g1_s = g1 / scale
+        g2_s = g2 / scale
+        t = g1_s / (g1_s + g2_s)
 
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
@@ -696,6 +705,9 @@ def logsnr_time_grid(
         ValueError: If ``num_steps < 1``, ``logsnr_min >= logsnr_max``, the
             scheduler produces non-finite or out-of-range times, or the cast
             grid is not strictly increasing in ``dtype``.
+        NotImplementedError: If a custom ``Scheduler`` subclass is passed
+            under ``torch.compile`` (where runtime grid validation cannot run
+            without graph breaks).
 
     Returns:
         Tensor: 1-D strictly increasing time grid of shape ``(num_steps + 1,)``.
@@ -740,25 +752,13 @@ def logsnr_time_grid(
             n_steps, sched, lo, hi, include_endpoints, device, out_dtype, validate=False
         )
 
-    # Custom Scheduler: validate on CPU when not compiling to avoid CUDA syncs.
-    if not _is_compiling():
-        grid_cpu = _logsnr_grid_on_device(
-            n_steps, sched, lo, hi, include_endpoints, "cpu", out_dtype, validate=True
+    # Custom Scheduler: validate the actual returned tensor on target device once.
+    # Under torch.compile, fail loud rather than silently skipping validation and returning an invalid grid.
+    if _is_compiling():
+        raise NotImplementedError(
+            "logsnr_time_grid does not support custom Scheduler subclasses under torch.compile; "
+            "precompute the grid eagerly or use a built-in Scheduler."
         )
-        target_dev = torch.empty((), device=device).device
-        if target_dev.type == "cpu":
-            return grid_cpu
-        return _logsnr_grid_on_device(
-            n_steps,
-            sched,
-            lo,
-            hi,
-            include_endpoints,
-            target_dev,
-            out_dtype,
-            validate=False,
-        )
-
     return _logsnr_grid_on_device(
         n_steps, sched, lo, hi, include_endpoints, device, out_dtype, validate=True
     )
