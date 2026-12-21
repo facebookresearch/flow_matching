@@ -143,32 +143,37 @@ class Rotary(torch.nn.Module):
         self, seq_len: int, device: torch.device
     ) -> Tuple[Tensor, Tensor]:
         inv_freq = self.inv_freq
-        # Compute positions, phases, and trig in >= float32 before casting to
-        # the requested output dtype so bf16/fp16 do not collapse positions >= 256.
+        # Compute positions, phases, and trig in >= float32 with AMP autocast
+        # disabled (and elementwise outer product instead of einsum/mm) so
+        # bf16/fp16 autocast or low-precision casts never collapse positions >= 256.
         compute_dtype = (
             inv_freq.dtype if inv_freq.dtype == torch.float64 else torch.float32
         )
-        inv_freq_dev = inv_freq.to(device=device, dtype=compute_dtype)
-        t = torch.arange(seq_len, device=device, dtype=compute_dtype)
-        freqs = torch.einsum("i,j->ij", t, inv_freq_dev)
-        emb = torch.cat((freqs, freqs), dim=-1)
-
         out_dtype = self._out_dtype
-        # dims are: batch, seq_len, qkv, head, dim; channel 2 (v) is identity (cos=1, sin=0).
-        cos_qk = (
-            emb.cos()
-            .to(dtype=out_dtype)[None, :, None, None, :]
-            .expand(1, seq_len, 2, 1, -1)
-        )
-        sin_qk = (
-            emb.sin()
-            .to(dtype=out_dtype)[None, :, None, None, :]
-            .expand(1, seq_len, 2, 1, -1)
-        )
-        cos_v = torch.ones_like(cos_qk[:, :, :1, :, :])
-        sin_v = torch.zeros_like(sin_qk[:, :, :1, :, :])
-        cos = torch.cat((cos_qk, cos_v), dim=2)
-        sin = torch.cat((sin_qk, sin_v), dim=2)
+        with torch.amp.autocast(
+            device_type=device.type if device.type in ("cuda", "cpu") else "cpu",
+            enabled=False,
+        ):
+            inv_freq_dev = inv_freq.to(device=device, dtype=compute_dtype)
+            t = torch.arange(seq_len, device=device, dtype=compute_dtype)
+            freqs = t[:, None] * inv_freq_dev[None, :]
+            emb = torch.cat((freqs, freqs), dim=-1)
+
+            # dims are: batch, seq_len, qkv, head, dim; channel 2 (v) is identity (cos=1, sin=0).
+            cos_qk = (
+                emb.cos()
+                .to(dtype=out_dtype)[None, :, None, None, :]
+                .expand(1, seq_len, 2, 1, -1)
+            )
+            sin_qk = (
+                emb.sin()
+                .to(dtype=out_dtype)[None, :, None, None, :]
+                .expand(1, seq_len, 2, 1, -1)
+            )
+            cos_v = torch.ones_like(cos_qk[:, :, :1, :, :])
+            sin_v = torch.zeros_like(sin_qk[:, :, :1, :, :])
+            cos = torch.cat((cos_qk, cos_v), dim=2)
+            sin = torch.cat((sin_qk, sin_v), dim=2)
         return cos, sin
 
     def forward(self, x: Tensor, seq_dim: int = 1) -> Tuple[Tensor, Tensor]:

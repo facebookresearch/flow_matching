@@ -505,6 +505,82 @@ class TestTextRotaryCache(unittest.TestCase):
             # Cache must remain rank-local (never registered as a DDP buffer).
             self.assertEqual(list(rotary.state_dict().keys()), ["inv_freq"])
 
+    def test_rotary_preserves_fp32_phases_under_amp_autocast(self) -> None:
+        with _load_rotary_module() as rotary_mod:
+            devices = [torch.device("cpu")]
+            if torch.cuda.is_available():
+                devices.append(torch.device("cuda"))
+
+            for device in devices:
+                ac_dtypes = (
+                    (torch.bfloat16, torch.float16)
+                    if device.type == "cuda"
+                    else (torch.bfloat16,)
+                )
+                # Independent closed-form FP32 oracle: positions[:, None] * inv_freq[None, :].
+                inv_ref = 1.0 / (
+                    10_000.0
+                    ** (torch.arange(0, 32, 2, device=device, dtype=torch.float32) / 32)
+                )
+                pos_ref = torch.arange(1024, device=device, dtype=torch.float32)
+                ph_ref = pos_ref[:, None] * inv_ref[None, :]
+                cos_ref = torch.cos(ph_ref)
+                sin_ref = torch.sin(ph_ref)
+
+                for ac_dtype in ac_dtypes:
+                    with self.subTest(device=device.type, autocast_dtype=str(ac_dtype)):
+                        rotary = rotary_mod.Rotary(dim=32).to(device)
+                        x = torch.zeros(
+                            1, 1024, 3, 2, 32, device=device, dtype=torch.float32
+                        )
+                        with torch.amp.autocast(
+                            device_type=device.type, dtype=ac_dtype
+                        ):
+                            cos_ac, sin_ac = rotary(x)
+                        cos_after, sin_after = rotary(x)
+
+                        for cos_t, sin_t in (
+                            (cos_ac, sin_ac),
+                            (cos_after, sin_after),
+                        ):
+                            self.assertEqual(cos_t.dtype, torch.float32)
+                            self.assertEqual(sin_t.dtype, torch.float32)
+                            cos_rows = cos_t[0, :, 0, 0, :16]
+                            sin_rows = sin_t[0, :, 0, 0, :16]
+                            self.assertEqual(
+                                torch.unique(cos_rows, dim=0).shape[0], 1024
+                            )
+                            self.assertNotEqual(
+                                cos_rows[256, 0].item(), cos_rows[257, 0].item()
+                            )
+                            torch.testing.assert_close(
+                                cos_rows, cos_ref, rtol=0.0, atol=1e-5
+                            )
+                            torch.testing.assert_close(
+                                sin_rows, sin_ref, rtol=0.0, atol=1e-5
+                            )
+                        self.assertTrue(torch.equal(cos_ac, cos_after))
+                        self.assertTrue(torch.equal(sin_ac, sin_after))
+
+                        # Compiled fullgraph=True inside autocast must also stay exact.
+                        r_cmp = rotary_mod.Rotary(dim=32).to(device)
+                        compiled = torch.compile(
+                            r_cmp, backend="aot_eager", fullgraph=True
+                        )
+                        try:
+                            with torch.amp.autocast(
+                                device_type=device.type, dtype=ac_dtype
+                            ):
+                                cos_c, sin_c = compiled(x)
+                            torch.testing.assert_close(
+                                cos_c[0, :, 0, 0, :16], cos_ref, rtol=0.0, atol=1e-5
+                            )
+                            torch.testing.assert_close(
+                                sin_c[0, :, 0, 0, :16], sin_ref, rtol=0.0, atol=1e-5
+                            )
+                        finally:
+                            torch._dynamo.reset()
+
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(),
         "Requires Gloo distributed backend",
