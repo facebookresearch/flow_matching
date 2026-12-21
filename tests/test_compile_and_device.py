@@ -26,6 +26,11 @@ from flow_matching.utils import ModelWrapper
 from flow_matching.utils.manifolds import Euclidean, FlatTorus, ProductManifold, Sphere
 
 
+def _torch_major_minor() -> tuple[int, int]:
+    parts = torch.__version__.split("+")[0].split(".")
+    return int(parts[0]), int(parts[1])
+
+
 def _dynamo_supported() -> bool:
     if not hasattr(torch, "compile") or not hasattr(torch, "_dynamo"):
         return False
@@ -211,30 +216,39 @@ class TestTorchCompileCompatibility(unittest.TestCase):
             )
             torch.testing.assert_close(c_lvp(t), lvp_sched(t).sigma_t)
 
-            pm = ProductManifold((Sphere(), 3), (FlatTorus(), 1), (Euclidean(), 2))
-            px0 = pm.projx(
-                torch.tensor(
-                    [[1.0, 0.0, 0.0, 0.2, 1.0, -1.0], [0.0, 1.0, 0.0, 6.1, -0.5, 2.0]],
-                    device=device,
+            # TorchDynamo on PyTorch < 2.5 cannot trace torch.promote_types or
+            # class-dict dtype lookups inside Sphere.logmap / Sphere.expmap.
+            if _torch_major_minor() >= (2, 5):
+                pm = ProductManifold((Sphere(), 3), (FlatTorus(), 1), (Euclidean(), 2))
+                px0 = pm.projx(
+                    torch.tensor(
+                        [
+                            [1.0, 0.0, 0.0, 0.2, 1.0, -1.0],
+                            [0.0, 1.0, 0.0, 6.1, -0.5, 2.0],
+                        ],
+                        device=device,
+                    )
                 )
-            )
-            px1 = pm.projx(
-                torch.tensor(
-                    [[0.0, 0.0, 1.0, 6.2, 0.5, 1.5], [1.0, 0.0, 0.0, 0.3, 1.0, -0.5]],
-                    device=device,
+                px1 = pm.projx(
+                    torch.tensor(
+                        [
+                            [0.0, 0.0, 1.0, 6.2, 0.5, 1.5],
+                            [1.0, 0.0, 0.0, 0.3, 1.0, -0.5],
+                        ],
+                        device=device,
+                    )
                 )
-            )
-            c_pm_exp_log = torch.compile(
-                lambda a, b: pm.expmap(a, pm.logmap(a, b)),
-                fullgraph=True,
-                backend=backend,
-            )
-            torch.testing.assert_close(
-                c_pm_exp_log(px0, px1),
-                pm.expmap(px0, pm.logmap(px0, px1)),
-                rtol=1e-5,
-                atol=1e-5,
-            )
+                c_pm_exp_log = torch.compile(
+                    lambda a, b: pm.expmap(a, pm.logmap(a, b)),
+                    fullgraph=True,
+                    backend=backend,
+                )
+                torch.testing.assert_close(
+                    c_pm_exp_log(px0, px1),
+                    pm.expmap(px0, pm.logmap(px0, px1)),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
         finally:
             torch._dynamo.reset()
 

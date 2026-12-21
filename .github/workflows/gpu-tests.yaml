@@ -38,7 +38,7 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch torchvision
           python -m pip install \
             numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly \
-            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Verify CUDA GPU availability
@@ -54,22 +54,29 @@ jobs:
 
       - name: Run full test suite on CUDA with zero skips allowed (unittest)
         run: |
-          python - <<'EOF'
+          cat <<'EOF' > /tmp/run_gpu_zero_skip.py
           import unittest
 
-          suite = unittest.defaultTestLoader.discover("tests")
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.wasSuccessful():
-              raise SystemExit("CUDA unittest suite failed.")
-          if result.skipped:
-              reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
-              raise SystemExit(
-                  f"Expected 0 skipped tests on CUDA GPU, got {len(result.skipped)}: {reasons}"
-              )
-          if result.testsRun == 0:
-              raise SystemExit("No tests were discovered.")
-          print(f"All {result.testsRun} tests passed on CUDA GPU with 0 skips.")
+
+          def main() -> None:
+              suite = unittest.defaultTestLoader.discover("tests")
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if not result.wasSuccessful():
+                  raise SystemExit("CUDA unittest suite failed.")
+              if result.skipped:
+                  reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
+                  raise SystemExit(
+                      f"Expected 0 skipped tests on CUDA GPU, got {len(result.skipped)}: {reasons}"
+                  )
+              if result.testsRun == 0:
+                  raise SystemExit("No tests were discovered.")
+              print(f"All {result.testsRun} tests passed on CUDA GPU with 0 skips.")
+
+
+          if __name__ == "__main__":
+              main()
           EOF
+          python /tmp/run_gpu_zero_skip.py
 
       - name: Run randomized test suite on CUDA with strict warnings (pytest)
         run: |
