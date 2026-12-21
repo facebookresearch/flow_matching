@@ -99,6 +99,11 @@ class TrainLogger:
                 f"Normalized log path {joined_norm} escapes log directory {base_norm}."
             )
         self._logger = get_logger(log_path=Path(joined_norm), rank=rank)
+        self._owned_handlers = (
+            [h for h in self._logger.handlers if getattr(h, _OWNED_HANDLER_ATTR, False)]
+            if rank == 0
+            else []
+        )
 
     def _init_wandb(
         self,
@@ -147,7 +152,13 @@ class TrainLogger:
         self._logger.warning(msg)
 
     def finish(self) -> None:
-        _close_owned_handlers(self._logger)
+        # Remove and close only the exact handlers installed by this TrainLogger instance
+        # so a stale or repeated finish() never removes a newer run's or caller's handlers.
+        for handler in list(self._owned_handlers):
+            if handler in self._logger.handlers:
+                self._logger.removeHandler(handler)
+            handler.close()
+        self._owned_handlers.clear()
 
         if self.enable_wandb:
             wandb.finish()

@@ -12,9 +12,15 @@ from models.model_configs import SUPPORTED_DATASETS
 from torchdiffeq._impl.odeint import SOLVERS
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise argparse.ArgumentTypeError(
+        f"Non-finite JSON constant {token!r} is not allowed."
+    )
+
+
 def _parse_json_dict(raw: str) -> Dict[str, Any]:
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise argparse.ArgumentTypeError(f"Invalid JSON object: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -24,14 +30,25 @@ def _parse_json_dict(raw: str) -> Dict[str, Any]:
     return parsed
 
 
-def _positive_int(raw: str) -> int:
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"Expected an integer, got {raw!r}.") from exc
-    if val <= 0:
-        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {val}.")
-    return val
+def _min_int(minimum: int):
+    def _validator(raw: str) -> int:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"Expected an integer, got {raw!r}."
+            ) from exc
+        if val < minimum:
+            raise argparse.ArgumentTypeError(
+                f"Expected an integer >= {minimum}, got {val}."
+            )
+        return val
+
+    return _validator
+
+
+_positive_int = _min_int(1)
+_non_negative_int = _min_int(0)
 
 
 def _finite_float(raw: str) -> float:
@@ -41,6 +58,13 @@ def _finite_float(raw: str) -> float:
         raise argparse.ArgumentTypeError(f"Expected a float, got {raw!r}.") from exc
     if not math.isfinite(val):
         raise argparse.ArgumentTypeError(f"Expected a finite float, got {raw!r}.")
+    return val
+
+
+def _non_negative_finite_float(raw: str) -> float:
+    val = _finite_float(raw)
+    if val < 0.0:
+        raise argparse.ArgumentTypeError(f"Expected a non-negative float, got {val}.")
     return val
 
 
@@ -69,15 +93,34 @@ def _unit_interval_float(raw: str) -> float:
     return val
 
 
+class _ValidatedArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser enforcing cross-flag constraints for discrete vs continuous runs."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extras = super().parse_known_args(args=args, namespace=namespace)
+        if getattr(parsed, "cfg_scale", None) is None:
+            parsed.cfg_scale = (
+                0.0 if getattr(parsed, "discrete_flow_matching", False) else 0.2
+            )
+        elif (
+            getattr(parsed, "discrete_flow_matching", False) and parsed.cfg_scale != 0.0
+        ):
+            self.error(
+                "--cfg_scale must be 0.0 when --discrete_flow_matching is enabled "
+                f"(got {parsed.cfg_scale})."
+            )
+        return parsed, extras
+
+
 def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser("Image Flow Matching training", add_help=add_help)
+    parser = _ValidatedArgumentParser("Image Flow Matching training", add_help=add_help)
     parser.add_argument(
         "--batch_size",
         default=32,
         type=_positive_int,
         help="Batch size per GPU (effective batch size is batch_size * accum_iter * world_size).",
     )
-    parser.add_argument("--epochs", default=921, type=int)
+    parser.add_argument("--epochs", default=921, type=_non_negative_int)
     parser.add_argument(
         "--accum_iter",
         default=1,
@@ -159,7 +202,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--sym",
         default=0.0,
-        type=_finite_float,
+        type=_non_negative_finite_float,
         help="Divergence-free coefficient for discrete flow sampling.",
     )
     parser.add_argument(
@@ -175,9 +218,9 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--cfg_scale",
-        default=0.2,
+        default=None,
         type=_finite_float,
-        help="Classifier-free guidance scale for sampling.",
+        help="Classifier-free guidance scale for sampling (defaults to 0.2 for continuous models and 0.0 for discrete models).",
     )
     parser.add_argument(
         "--fid_samples",
@@ -193,8 +236,8 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--discrete_fm_steps",
         default=1024,
-        type=_positive_int,
-        help="Number of sampling steps for discrete flow matching.",
+        type=_min_int(2),
+        help="Number of sampling steps for discrete flow matching (must be >= 2).",
     )
     parser.add_argument(
         "--time_factor",

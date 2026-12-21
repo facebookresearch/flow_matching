@@ -75,6 +75,21 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
             self.assertEqual(parsed.ode_options, {"step_size": 0.05, "atol": 1e-4})
             self.assertEqual(parsed.batch_size, 16)
             self.assertEqual(parsed.time_factor, 1000.0)
+            self.assertEqual(parsed.cfg_scale, 0.2)
+
+            # Discrete mode defaults cfg_scale to 0.0 and accepts >= 2 steps.
+            parsed_disc = parser.parse_args(
+                [
+                    "--discrete_flow_matching",
+                    "--discrete_fm_steps",
+                    "2",
+                    "--epochs",
+                    "0",
+                ]
+            )
+            self.assertEqual(parsed_disc.cfg_scale, 0.0)
+            self.assertEqual(parsed_disc.discrete_fm_steps, 2)
+            self.assertEqual(parsed_disc.epochs, 0)
 
             for bad_args in (
                 ["--ode_options", "123"],
@@ -82,10 +97,16 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                 ["--ode_options", '"text"'],
                 ["--ode_options", "null"],
                 ["--ode_options", "{not-json"],
+                ["--ode_options", '{"step_size": NaN}'],
+                ["--ode_options", '{"step_size": Infinity}'],
+                ["--ode_options", '{"step_size": -Infinity}'],
                 ["--batch_size", "0"],
                 ["--batch_size", "-4"],
+                ["--epochs", "-1"],
                 ["--accum_iter", "0"],
                 ["--discrete_fm_steps", "0"],
+                ["--discrete_fm_steps", "1"],
+                ["--discrete_flow_matching", "--cfg_scale", "0.2"],
                 ["--fid_samples", "-1"],
                 ["--world_size", "0"],
                 ["--lr", "0"],
@@ -100,6 +121,7 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                 ["--class_drop_prob", "-0.1"],
                 ["--class_drop_prob", "1.1"],
                 ["--cfg_scale", "nan"],
+                ["--sym", "-1.0"],
                 ["--sym", "inf"],
             ):
                 with (
@@ -167,17 +189,38 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                     self.assertIn(caller_sh, root_logger.handlers)
                     self.assertIsNotNone(caller_fh.stream)
 
-                    cfg = SimpleNamespace(
+                    cfg_a = SimpleNamespace(
                         logging=SimpleNamespace(
-                            log_file_name="train.log",
+                            log_file_name="a.log",
                             enable_wandb=False,
                             project="p",
                             group=None,
                             entity="e",
                         )
                     )
-                    tl = log_mod.TrainLogger(log_dir=tmpdir, rank=0, cfg=cfg)
-                    tl.finish()
+                    cfg_b = SimpleNamespace(
+                        logging=SimpleNamespace(
+                            log_file_name="b.log",
+                            enable_wandb=False,
+                            project="p",
+                            group=None,
+                            entity="e",
+                        )
+                    )
+                    tl_a = log_mod.TrainLogger(log_dir=tmpdir, rank=0, cfg=cfg_a)
+                    tl_a.finish()
+                    tl_b = log_mod.TrainLogger(log_dir=tmpdir, rank=0, cfg=cfg_b)
+                    tl_b.info("new run")
+                    # Stale / repeated finish on tl_a must NOT touch tl_b's handlers.
+                    tl_a.finish()
+                    tl_b.info("last")
+                    tl_b.finish()
+
+                    b_text = (pathlib.Path(tmpdir) / "b.log").read_text(
+                        encoding="utf-8"
+                    )
+                    self.assertIn("new run", b_text)
+                    self.assertIn("last", b_text)
 
                     # Caller handlers must still be open and recording logs after finish().
                     self.assertIn(caller_fh, root_logger.handlers)
