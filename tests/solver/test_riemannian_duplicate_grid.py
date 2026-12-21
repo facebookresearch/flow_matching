@@ -1166,6 +1166,59 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         torch.testing.assert_close(dx_d, dx_ref, rtol=0.0, atol=1e-3)
                         torch.testing.assert_close(da_d, da_ref, rtol=0.0, atol=1e-4)
 
+                # Strict CPU float32 grid with bf16 state must skip per-step zero-width correction.
+                if dev == "cpu":
+                    from torch.utils._python_dispatch import TorchDispatchMode
+
+                    class _CountOps(TorchDispatchMode):
+                        def __init__(self) -> None:
+                            super().__init__()
+                            self.n = 0
+
+                        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                            self.n += 1
+                            return func(*args, **(kwargs or {}))
+
+                    g_strict = torch.linspace(0.0, 1.0, 51, dtype=torch.float32)
+                    s_cnt = RiemannianODESolver(Sphere(), _StateTimeField())
+                    x_cnt = Sphere().projx(torch.ones((8, 3), dtype=torch.float32))
+                    with _CountOps() as c32:
+                        s_cnt.sample(x_cnt, None, time_grid=g_strict)
+                    with _CountOps() as cbf:
+                        s_cnt.sample(x_cnt.to(torch.bfloat16), None, time_grid=g_strict)
+                    self.assertLess(cbf.n, c32.n + 30)
+
+                    # Mixed-dtype final-only sample traces cleanly under make_fx (fake, symbolic, real).
+                    from torch.fx.experimental.proxy_tensor import make_fx
+
+                    class _EightSinField(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            return 8.0 * torch.sin(x)
+
+                    s_fx = RiemannianODESolver(FlatTorus(), _EightSinField())
+                    x_fx = torch.tensor([[6.28125]], dtype=torch.float16)
+                    for g_fx_vals, exp_fx in (
+                        ([0.0, 0.0, 1.0], 6.265625),
+                        ([0.0, 0.5, 1.0], 6.234375),
+                    ):
+                        g_fx = torch.tensor(g_fx_vals, dtype=torch.float32)
+                        for tmode in ("fake", "symbolic", "real"):
+                            gm = make_fx(
+                                lambda xi, gi: s_fx.sample(xi, None, time_grid=gi),
+                                tracing_mode=tmode,
+                            )(x_fx, g_fx)
+                            torch.testing.assert_close(
+                                gm(x_fx, g_fx).item(),
+                                exp_fx,
+                                rtol=0.0,
+                                atol=1e-4,
+                            )
+
                 # Mixed-dtype trainable Euclidean (FP16 x, FP32 grid) must not double dx/dg/param grad.
                 class ScaledOneField(ModelWrapper):
                     def __init__(self, device_str: str) -> None:

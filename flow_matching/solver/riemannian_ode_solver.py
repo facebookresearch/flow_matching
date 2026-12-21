@@ -34,6 +34,21 @@ _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH = _torch_major_minor() >= (2, 5)
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
+def _is_abstract_or_proxy(tensor: Tensor) -> bool:
+    if tensor.is_meta:
+        return True
+    sub = getattr(torch, "_subclasses", None)
+    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
+    is_fake = getattr(ft, "is_fake", None) if ft is not None else None
+    if is_fake is not None and is_fake(tensor):
+        return True
+    fx_mod = getattr(torch, "fx", None)
+    exp = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt = getattr(exp, "proxy_tensor", None) if exp is not None else None
+    get_mode = getattr(pt, "get_proxy_mode", None) if pt is not None else None
+    return get_mode is not None and get_mode() is not None
+
+
 class RiemannianODESolver(Solver):
     r"""Riemannian ODE solver
     Initialize the ``RiemannianODESolver``.
@@ -123,6 +138,7 @@ class RiemannianODESolver(Solver):
                 is_compiling
                 or torch.jit.is_tracing()
                 or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+                or _is_abstract_or_proxy(raw_time_grid)
                 or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
             )
             if (
@@ -225,6 +241,40 @@ class RiemannianODESolver(Solver):
                 use_eager_while = not in_transform
                 mask_zero_width = in_transform
 
+        # Final-only calls need the zero-width carried-state correction only when
+        # the grid can repeat an entry and dtypes differ. A concrete CPU grid is
+        # checked once on the host (no device sync); device grids, compilation,
+        # tracing, and functorch transforms keep the fixed-shape correction on.
+        need_zero_width_check = (
+            projx
+            and step_size is None
+            and (
+                return_intermediates
+                or x_init.dtype != t_discretization.dtype
+                or not t_discretization.dtype.is_floating_point
+            )
+        )
+        correct_zero_width = need_zero_width_check
+        if (
+            correct_zero_width
+            and not return_intermediates
+            and raw_time_grid.device.type == "cpu"
+        ):
+            if _TORCH_IS_COMPILING is not None:
+                compiling = _TORCH_IS_COMPILING()
+            else:
+                compiling = (
+                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+                )
+            if not (
+                compiling
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+                or _is_abstract_or_proxy(raw_time_grid)
+            ):
+                sorted_grid = torch.sort(raw_time_grid.detach().reshape(-1)).values
+                correct_zero_width = bool((sorted_grid[1:] == sorted_grid[:-1]).any())
+
         # Precompute a 1-element true-division zero tensor once so direct
         # boundary snapshots match interp's dtype promotion without per-step
         # allocations or torch.promote_types (PyTorch 2.1.2 Dynamo-safe).
@@ -236,13 +286,8 @@ class RiemannianODESolver(Solver):
                     t_discretization[:1] / torch.ones_like(t_discretization[:1])
                 ).dtype,
             )
-            if projx
-            and step_size is None
-            and (
-                return_intermediates
-                or x_init.dtype != t_discretization.dtype
-                or not t_discretization.dtype.is_floating_point
-            )
+            if (return_intermediates and projx and step_size is None)
+            or correct_zero_width
             else None
         )
 
@@ -297,7 +342,7 @@ class RiemannianODESolver(Solver):
                         projx=projx,
                         proju=proju,
                     )
-                    if frac_zero is not None:
+                    if correct_zero_width:
                         assert frac_zero is not None
                         snap_dtype = (
                             xt_next.new_empty(1) + frac_zero
