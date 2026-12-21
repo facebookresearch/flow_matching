@@ -6,7 +6,6 @@
 
 import math
 import numbers
-import sys
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
@@ -16,17 +15,13 @@ from flow_matching.path.scheduler import LinearVPScheduler, Scheduler, VPSchedul
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
-_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+_IS_COMPILING_FN: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-)
+) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
 
 
 def _is_compiling() -> bool:
-    if callable(_COMPILER_IS_COMPILING):
-        return bool(_COMPILER_IS_COMPILING())
-    dynamo = sys.modules.get("torch._dynamo")
-    dyn_fn = getattr(dynamo, "is_compiling", None)
-    return bool(dyn_fn()) if callable(dyn_fn) else False
+    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
