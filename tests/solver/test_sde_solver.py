@@ -107,19 +107,54 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                             self.assertTrue(torch.isfinite(gt0).all())
                         torch.testing.assert_close(gx0, -torch.ones_like(x_req))
 
-            # Variance-preserving schedules (LinearVP & VP(beta_min>0)) stay finite at t=1.0!
-            t1 = torch.ones(2, dtype=torch.float64, device=dev)
+            # Variance-preserving schedules (LinearVP & VP(beta_min>0)) stay finite at t=1.0
+            # AND preserve exact ds/dt at t=0.0 (LinearVP: x=1, u=2 => ds/dt = 2.0)!
             for vp_sched in (
                 LinearVPScheduler(),
                 VPScheduler(beta_min=0.1, beta_max=20.0),
             ):
-                # Stationary N(0, I) -> u=0, exact score = -x at t=1.0.
+                t1 = torch.ones(2, dtype=torch.float64, device=dev, requires_grad=True)
                 s1 = velocity_to_score(torch.zeros_like(x), x, t1, vp_sched)
                 torch.testing.assert_close(s1, -x, rtol=1e-12, atol=1e-12)
-                u1 = score_to_velocity(-x, x, t1, vp_sched)
+                (gt1,) = torch.autograd.grad(s1.sum(), (t1,))
+                torch.testing.assert_close(
+                    gt1, torch.zeros_like(t1), rtol=1e-12, atol=1e-12
+                )
+                u1 = score_to_velocity(-x, x, t1.detach(), vp_sched)
                 torch.testing.assert_close(
                     u1, torch.zeros_like(x), rtol=1e-12, atol=1e-12
                 )
+            t0_lvp = torch.zeros(1, dtype=torch.float64, device=dev, requires_grad=True)
+            s0_lvp = velocity_to_score(
+                torch.tensor([[2.0]], dtype=torch.float64, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+                t0_lvp,
+                LinearVPScheduler(),
+            )
+            (gt0_lvp,) = torch.autograd.grad(s0_lvp.sum(), (t0_lvp,))
+            torch.testing.assert_close(
+                gt0_lvp,
+                torch.tensor([2.0], dtype=torch.float64, device=dev),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            # Singular CondOT t=1 row must NOT poison interior row t=0.5 backward gradient!
+            t_mix = torch.tensor(
+                [0.0, 0.5, 1.0], dtype=torch.float64, device=dev, requires_grad=True
+            )
+            s_mix = velocity_to_score(
+                torch.full((3, 1), 2.0, dtype=torch.float64, device=dev),
+                torch.ones((3, 1), dtype=torch.float64, device=dev),
+                t_mix,
+                CondOTScheduler(),
+            )
+            (gt_mix,) = torch.autograd.grad(s_mix[1].sum(), (t_mix,))
+            torch.testing.assert_close(
+                gt_mix,
+                torch.tensor([0.0, 4.0, 0.0], dtype=torch.float64, device=dev),
+                rtol=1e-12,
+                atol=1e-12,
+            )
 
             # Excess trailing singleton dim on t squeezes cleanly instead of expanding output!
             t_extra = torch.tensor([[0.5], [0.5]], dtype=torch.float64, device=dev)

@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import sys
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
@@ -15,13 +16,17 @@ from flow_matching.path.scheduler import LinearVPScheduler, Scheduler, VPSchedul
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
-_IS_COMPILING_FN = getattr(
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+)
 
 
 def _is_compiling() -> bool:
-    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
+    if callable(_COMPILER_IS_COMPILING):
+        return bool(_COMPILER_IS_COMPILING())
+    dynamo = sys.modules.get("torch._dynamo")
+    dyn_fn = getattr(dynamo, "is_compiling", None)
+    return bool(dyn_fn()) if callable(dyn_fn) else False
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
@@ -163,25 +168,37 @@ def velocity_to_score(
     x = x_t.to(dtype=acc_dtype)
     t_b = _align_time_to_state(t, x).to(dtype=acc_dtype)
 
-    # Probe alpha_t without autograd through singular d_alpha_t at t=0.
+    # Probe schedule terms without autograd so we only route truly singular source
+    # endpoints (0/0 or inf/inf at alpha_t == 0, e.g. PolynomialConvex(n != 1)) to the
+    # source formula, keeping exact ds/dt at t = 0 for CondOT/Cosine/LinearVP/VP,
+    # and isolating singular terminal rows (denom == 0) from sibling backward gradients.
     with torch.no_grad():
-        raw_alpha = scheduler(t_b.detach()).alpha_t
-        is_source = raw_alpha == 0.0
+        a_probe, _, da_probe, d_probe = _scheduler_score_terms(
+            scheduler, t_b.detach(), acc_dtype
+        )
+        needs_source = (a_probe == 0.0) & (
+            (d_probe == 0.0) | (~torch.isfinite(da_probe)) | (~torch.isfinite(d_probe))
+        )
+        singular_non_src = (~needs_source) & (
+            (d_probe == 0.0) | (~torch.isfinite(d_probe))
+        )
 
-    # Evaluate both branches on safe times so reverse-mode autograd never multiplies
-    # 0 * inf on unselected endpoints (e.g. Poly(n < 1) at t = 0 or LinearVP/VP at t = 1).
-    t_safe_non_src = torch.where(is_source, torch.full_like(t_b, 0.5), t_b)
+    t_safe_non_src = torch.where(
+        needs_source | singular_non_src, torch.full_like(t_b, 0.5), t_b
+    )
     alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
         scheduler, t_safe_non_src, acc_dtype
     )
-    t_safe_src = torch.where(is_source, t_b, torch.full_like(t_b, 0.5))
+    t_safe_src = torch.where(needs_source, t_b, torch.full_like(t_b, 0.5))
     sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
-    safe_sigma_sq = torch.where(is_source, sigma_sq_src, torch.ones_like(sigma_sq_src))
-    score = torch.where(
-        is_source,
-        -x / safe_sigma_sq,
-        (alpha_t * u - d_alpha_t * x) / denom,
+    safe_sigma_sq = torch.where(
+        needs_source, sigma_sq_src, torch.ones_like(sigma_sq_src)
     )
+    score_reg = (alpha_t * u - d_alpha_t * x) / denom
+    score_reg = torch.where(
+        singular_non_src, torch.full_like(score_reg, float("nan")), score_reg
+    )
+    score = torch.where(needs_source, -x / safe_sigma_sq, score_reg)
     return score.to(dtype=out_dtype)
 
 
