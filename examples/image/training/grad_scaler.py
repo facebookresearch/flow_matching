@@ -36,6 +36,13 @@ def get_grad_norm_(
         return torch.tensor(0.0)
     device = grads[0].device
 
+    if norm_type == 0.0:
+        return (
+            torch.stack([torch.count_nonzero(g).to(device) for g in grads])
+            .sum()
+            .to(torch.float32)
+        )
+
     # Use multi-tensor torch._foreach_norm per (device, dtype) group for
     # non-empty real floating-point CPU/CUDA gradients with PyTorch 2.1+-portable
     # norm orders (1.0, 2.0, inf) to avoid O(#params) kernel launches and
@@ -78,8 +85,6 @@ def get_grad_norm_(
         with torch.amp.autocast(device_type=device.type, enabled=False):
             return torch.stack(per_tensor_norms).amax()
     stacked = torch.stack(per_tensor_norms)
-    if norm_type == 0.0:
-        return stacked.sum()
     return torch.linalg.vector_norm(stacked, ord=norm_type)
 
 

@@ -82,7 +82,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     ]
 
                     orig_sub = torch._foreach_sub
-                    orig_addcmul = torch._foreach_addcmul_
+                    orig_sub_ = torch._foreach_sub_
                     foreach_calls = 0
 
                     def spy_sub(*args, **kwargs):
@@ -92,9 +92,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
 
                     with (
                         patch("torch._foreach_sub", side_effect=spy_sub),
-                        patch(
-                            "torch._foreach_addcmul_", side_effect=orig_addcmul
-                        ) as spy_addcmul,
+                        patch("torch._foreach_sub_", side_effect=orig_sub_) as spy_sub_,
                     ):
                         for step in range(1, 5):
                             with torch.no_grad():
@@ -106,7 +104,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                                 rs.sub_((1.0 - decay) * (rs - p.detach().double()))
 
                     self.assertEqual(foreach_calls, 4)
-                    self.assertEqual(spy_addcmul.call_count, 4)
+                    self.assertGreaterEqual(spy_sub_.call_count, 4)
                     self.assertEqual(int(ema.num_updates.item()), 4)
                     for sh, rs in zip(ema.shadow_params, ref_shadows):
                         torch.testing.assert_close(
@@ -181,6 +179,24 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                             self.assertTrue(
                                 torch.equal(fp_ema.shadow_params[0], orig_sh)
                             )
+
+                    # Wide-range fp16 update (-40000 -> +40000): difference 80000
+                    # exceeds fp16 max (65504), so fp32 scratch must keep the
+                    # convex combination finite (~25455, not inf).
+                    wide_p = nn.Parameter(
+                        torch.full((4,), -40000.0, device=dev, dtype=torch.float16)
+                    )
+                    wide_ema = EMA(nn.ParameterList([wide_p]), decay=0.999)
+                    with torch.no_grad():
+                        wide_p.fill_(40000.0)
+                    wide_ema.update_ema()
+                    expected_wide = -40000.0 - (1.0 - 2.0 / 11.0) * (-40000.0 - 40000.0)
+                    torch.testing.assert_close(
+                        wide_ema.shadow_params[0].float(),
+                        torch.full((4,), expected_wide, device=dev),
+                        rtol=1e-2,
+                        atol=64.0,
+                    )
 
                     # Sparse COO parameters must fall back cleanly (never sparse lerp_).
                     sp_model = nn.ParameterList(
@@ -290,6 +306,19 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 self.assertAlmostEqual(n1_ac.item(), 160000.0, delta=1.0)
                 self.assertAlmostEqual(ninf_ac.item(), 40000.0, delta=1.0)
 
+                # Global L0 norm (norm_type=0.0) must not overflow fp16 (> 65504)
+                # or round in bf16.
+                for l0_dt in (torch.float16, torch.bfloat16, torch.float32):
+                    with self.subTest(l0_dev=dev, dtype=l0_dt):
+                        p_a = nn.Parameter(
+                            torch.zeros(256, 256, device=dev, dtype=l0_dt)
+                        )
+                        p_b = nn.Parameter(torch.zeros(1000, device=dev, dtype=l0_dt))
+                        p_a.grad = torch.ones_like(p_a)
+                        p_b.grad = torch.ones_like(p_b)
+                        l0_val = get_grad_norm_([p_a, p_b], norm_type=0.0)
+                        self.assertEqual(l0_val.item(), 66536.0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_ema_update_and_grad_norm_zero_host_syncs(self) -> None:
         device = torch.device("cuda")
@@ -306,9 +335,11 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 ).to(device)
                 for p in model.parameters():
                     p.grad = torch.randn_like(p)
-            ema = ema_mod.EMA(model, decay=0.999).to(device)
-            # Even the VERY FIRST ema.update_ema() and get_grad_norm_ (2.0 & inf)
-            # must execute with ZERO CUDA host syncs.
+            # Construct EMA directly around an already-on-CUDA model WITHOUT
+            # calling ema.to(device): num_updates must start on CUDA so step 1
+            # has ZERO CUDA host syncs (same for get_grad_norm_ 2.0, inf, 0.0).
+            ema = ema_mod.EMA(model, decay=0.999)
+            self.assertEqual(ema.num_updates.device, next(model.parameters()).device)
             prev_mode = torch.cuda.get_sync_debug_mode()
             try:
                 torch.cuda.synchronize()
@@ -317,10 +348,12 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     ema.update_ema()
                 n2 = gs_mod.get_grad_norm_(model.parameters(), norm_type=2.0)
                 ninf = gs_mod.get_grad_norm_(model.parameters(), norm_type=math.inf)
+                n0 = gs_mod.get_grad_norm_(model.parameters(), norm_type=0.0)
                 torch.cuda.set_sync_debug_mode(0)
                 torch.cuda.synchronize()
                 self.assertTrue(torch.isfinite(n2))
                 self.assertTrue(torch.isfinite(ninf))
+                self.assertTrue(torch.isfinite(n0))
             finally:
                 torch.cuda.set_sync_debug_mode(prev_mode)
 
