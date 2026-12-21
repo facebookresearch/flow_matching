@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import sys
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -23,13 +24,17 @@ from flow_matching.path.scheduler.scheduler import (
 ShapeLike = Union[int, Sequence[int]]
 
 
-_IS_COMPILING_FN: Optional[Callable[[], bool]] = getattr(
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+)
 
 
 def _is_compiling() -> bool:
-    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
 
 
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
