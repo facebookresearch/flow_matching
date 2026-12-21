@@ -4,6 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
+
 import torch
 import torch.nn.functional as F
 
@@ -14,6 +16,17 @@ from flow_matching.path.path import ProbPath
 from flow_matching.path.path_sample import DiscretePathSample
 from flow_matching.path.scheduler import ConvexScheduler
 from flow_matching.utils import expand_tensor_like, unsqueeze_to_match
+
+_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_HAS_COMPILER_IS_COMPILING = _compiler_is_compiling is not None
+
+
+def _is_compiling() -> bool:
+    if _compiler_is_compiling is not None:
+        return bool(_compiler_is_compiling())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
 
 
 class MixtureDiscreteProbPath(ProbPath):
@@ -90,6 +103,22 @@ class MixtureDiscreteProbPath(ProbPath):
 
         return DiscretePathSample(x_t=x_t, x_1=x_1, x_0=x_0, t=t)
 
+    def _one_hot_velocity(
+        self, posterior: Tensor, x_t_long: Tensor, t: Tensor, vocabulary_size: int
+    ) -> Tensor:
+        if _HAS_COMPILER_IS_COMPILING or not _is_compiling():
+            one_hot = F.one_hot(x_t_long, num_classes=vocabulary_size)
+        else:
+            # PyTorch 2.1-2.2 cannot trace F.one_hot under fullgraph=True.
+            one_hot = x_t_long.new_zeros((*x_t_long.shape, vocabulary_size)).scatter(
+                -1, x_t_long.unsqueeze(-1), 1
+            )
+        t_aligned = unsqueeze_to_match(source=t, target=one_hot)
+        scheduler_output = self.scheduler(t_aligned)
+        return (scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)) * (
+            posterior - one_hot
+        )
+
     def posterior_to_velocity(
         self, posterior_logits: Tensor, x_t: Tensor, t: Tensor
     ) -> Tensor:
@@ -117,14 +146,49 @@ class MixtureDiscreteProbPath(ProbPath):
             raise TypeError(
                 f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
             )
+
         posterior = torch.softmax(posterior_logits, dim=-1)
         vocabulary_size = posterior.shape[-1]
-        x_t = F.one_hot(x_t.to(dtype=torch.long), num_classes=vocabulary_size)
-        t = unsqueeze_to_match(source=t, target=x_t)
 
-        scheduler_output = self.scheduler(t)
+        # Under torch.compile, F.one_hot handles symbolic/unbacked shapes without
+        # data-dependent guards and fuses into a single output buffer under Inductor.
+        if _is_compiling():
+            return self._one_hot_velocity(posterior, x_t.long(), t, vocabulary_size)
 
-        kappa_t = scheduler_output.alpha_t
-        d_kappa_t = scheduler_output.d_alpha_t
+        t_target_ndim = x_t.ndim + 1
+        if x_t.shape != posterior.shape[:-1]:
+            batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
+            if x_t.numel() > 0 and 0 in batch_shape:
+                # Rare empty-broadcast path: run both a 1-element zero gather (for
+                # vmap bounds checking) and F.one_hot to match eager/vmap bounds.
+                x_t_long = x_t.long()
+                vocab_zeros = (
+                    posterior.new_zeros(1).expand(vocabulary_size)
+                    if vocabulary_size > 0
+                    else posterior.new_zeros(0)
+                )
+                marker = vocab_zeros.gather(0, x_t_long.flatten()).sum(
+                    dim=0, keepdim=True
+                )
+                posterior = posterior.expand(*batch_shape, vocabulary_size)
+                return (
+                    self._one_hot_velocity(posterior, x_t_long, t, vocabulary_size)
+                    + marker
+                )
+            if posterior.shape[:-1] != batch_shape:
+                posterior = posterior.expand(*batch_shape, vocabulary_size)
+            if x_t.shape != batch_shape:
+                x_t = x_t.expand(*batch_shape)
 
-        return (d_kappa_t / (1 - kappa_t)) * (posterior - x_t)
+        # Preserve main's exact t alignment against the (..., V) one-hot shape of x_t.
+        t_aligned = t
+        for _ in range(t_target_ndim - t.dim()):
+            t_aligned = t_aligned.unsqueeze(-1)
+        scheduler_output = self.scheduler(t_aligned)
+        scale = scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
+
+        # Out-of-place scatter_add subtracts 1 at x_t without materializing an int64 one_hot
+        # tensor and remains safe under autograd and torch.vmap.
+        idx = x_t.long().unsqueeze(-1)
+        minus_one = torch.full_like(x_t, -1.0, dtype=posterior.dtype).unsqueeze(-1)
+        return scale * posterior.scatter_add(-1, idx, minus_one)
