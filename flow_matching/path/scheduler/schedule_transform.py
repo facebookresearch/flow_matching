@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast
+from typing import cast, Optional
 
 import torch
 from torch import Tensor
@@ -38,6 +38,20 @@ def _is_identical_builtin_scheduler(orig: Scheduler, new: Scheduler) -> bool:
             orig_vp.beta_min == new_vp.beta_min and orig_vp.beta_max == new_vp.beta_max
         )
     return False
+
+
+def _eval_new_scheduler(
+    scheduler: Scheduler, r_val: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
+    if type(scheduler) is LinearVPScheduler and not r_val.dtype.is_complex:
+        at_end = (r_val == 1.0) | (r_val == -1.0)
+        safe_r = torch.where(at_end, torch.zeros_like(r_val), r_val)
+        out = scheduler(t=safe_r)
+        alpha_r = r_val
+        sigma_r = torch.where(at_end, torch.zeros_like(out.sigma_t), out.sigma_t)
+        return alpha_r, sigma_r, out.d_alpha_t, out.d_sigma_t, at_end
+    out = scheduler(t=r_val)
+    return out.alpha_t, out.sigma_t, out.d_alpha_t, out.d_sigma_t, None
 
 
 def _promote_float_dtypes(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
@@ -120,6 +134,13 @@ class ScheduleTransformedModel(ModelWrapper):
         super().__init__(model=velocity_model)
         self.original_scheduler = original_scheduler
         self.new_scheduler = new_scheduler
+        # Precompute once in __init__ so PyTorch 2.1-2.4 TorchDynamo does not
+        # mis-evaluate class-attribute inspection inside forward().
+        self._uses_default_convex_snr_inverse: bool = (
+            isinstance(original_scheduler, ConvexScheduler)
+            and "snr_inverse" not in original_scheduler.__dict__
+            and type(original_scheduler).snr_inverse is ConvexScheduler.snr_inverse
+        )
 
         if not (
             hasattr(self.original_scheduler, "snr_inverse")
@@ -196,6 +217,7 @@ class ScheduleTransformedModel(ModelWrapper):
         r = r_orig.to(dtype=acc_dtype)
 
         orig_type = type(self.original_scheduler)
+        lvp_sing: Optional[Tensor] = None
         new_type = type(self.new_scheduler)
         if _is_identical_builtin_scheduler(self.original_scheduler, self.new_scheduler):
             zero_r = 0.0 * r
@@ -248,6 +270,7 @@ class ScheduleTransformedModel(ModelWrapper):
             vp_acc_dtype = (
                 torch.float32 if r_orig.device.type == "mps" else torch.float64
             )
+            lvp_sing_vp: Optional[Tensor] = None
             if new_type in (
                 CondOTScheduler,
                 PolynomialConvexScheduler,
@@ -255,11 +278,9 @@ class ScheduleTransformedModel(ModelWrapper):
                 LinearVPScheduler,
             ):
                 r_vp = r_orig.to(dtype=vp_acc_dtype)
-                r_vp_out = self.new_scheduler(t=r_vp)
-                alpha_r = r_vp_out.alpha_t
-                sigma_r = r_vp_out.sigma_t
-                d_alpha_r = r_vp_out.d_alpha_t
-                d_sigma_r = r_vp_out.d_sigma_t
+                alpha_r, sigma_r, d_alpha_r, d_sigma_r, lvp_sing_vp = (
+                    _eval_new_scheduler(self.new_scheduler, r_vp)
+                )
             else:
                 r_vp_out = self.new_scheduler(t=r)
                 alpha_r = r_vp_out.alpha_t.to(dtype=vp_acc_dtype)
@@ -279,22 +300,23 @@ class ScheduleTransformedModel(ModelWrapper):
                 s_vp_sq = s_vp * s_vp
                 d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
             near_one = alpha_r >= sigma_r
+            zero_a0 = (~near_one) & (alpha_r == 0)
+            safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
             if new_type is LinearVPScheduler and not (b == 0 and B > 0):
-                # For LinearVP, alpha_r = r and sigma_r = sqrt(1 - r^2), so
-                # T(t_r) = log(1 + (1 - r^2) / r^2) = -2 * log(r), which is smooth
-                # at r = 1 without passing through LinearVP's singular d(sigma_r)/dr.
-                T = -2.0 * torch.log(alpha_r)
+                # For LinearVP on near_one, T(t_r) = -2 * log(r) avoids
+                # LinearVP's singular d(sigma_r)/dr at r = 1; r = 0 is outside
+                # the finite VP inverse domain and masked to NaN without leaking
+                # into unselected batch rows.
                 z = torch.zeros_like(alpha_r)
                 z2 = z
-                safe_a0 = alpha_r
+                T_near1 = -2.0 * torch.log(safe_a1)
             else:
-                safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
                 z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
                 z2 = z * z
                 T_near1 = torch.log1p(z2)
-                safe_a0 = torch.where(near_one, torch.ones_like(alpha_r), alpha_r)
-                T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
-                T = torch.where(near_one, T_near1, T_near0)
+            safe_a0 = torch.where(near_one | zero_a0, torch.ones_like(alpha_r), alpha_r)
+            T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
+            T = torch.where(near_one, T_near1, T_near0)
             if b == 0 and B > 0:
                 # Cancel sigma_r analytically via g(z^2) = log1p(z^2) / z^2.
                 is_small_z = z2 < 1e-2
@@ -317,7 +339,7 @@ class ScheduleTransformedModel(ModelWrapper):
                     * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
                     / (s_vp_sq * sqrt_g)
                 )
-                safe_T0 = torch.where(near_one, torch.ones_like(T), T)
+                safe_T0 = torch.where(near_one | zero_a0, torch.ones_like(T), T)
                 q_near0 = torch.sqrt(2.0 * safe_T0 / B)
                 dt_near0 = (
                     2.0
@@ -341,17 +363,26 @@ class ScheduleTransformedModel(ModelWrapper):
                         * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
                         / (safe_a * s_vp_sq * sqrt_disc)
                     )
+            nan_vp = torch.full_like(q_vp, float("nan"))
+            q_vp = torch.where(zero_a0, nan_vp, q_vp)
+            dt_vp = torch.where(zero_a0, nan_vp, dt_vp)
+            if lvp_sing_vp is not None and b == 0 and B > 0:
+                dt_vp = torch.where(
+                    lvp_sing_vp,
+                    torch.copysign(
+                        torch.full_like(dt_vp, float("inf")),
+                        r_orig.detach().to(dtype=vp_acc_dtype),
+                    ),
+                    dt_vp,
+                )
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)
             s_r = s_vp.to(dtype=acc_dtype)
             dt_r = dt_vp.to(dtype=acc_dtype)
             d_log_s_r = d_log_s_vp.to(dtype=acc_dtype)
         else:
-            r_scheduler_output = self.new_scheduler(t=r)
-
-            alpha_r = r_scheduler_output.alpha_t
-            sigma_r = r_scheduler_output.sigma_t
-            d_alpha_r = r_scheduler_output.d_alpha_t
-            d_sigma_r = r_scheduler_output.d_sigma_t
+            alpha_r, sigma_r, d_alpha_r, d_sigma_r, lvp_sing = _eval_new_scheduler(
+                self.new_scheduler, r
+            )
 
             # Restrict closed-form inverses to exact built-in scheduler types so
             # user subclasses overriding __call__/snr_inverse are never bypassed.
@@ -399,52 +430,106 @@ class ScheduleTransformedModel(ModelWrapper):
                         t_acc = r
                         dt_r = 1.0 + zero_r
                     else:
-                        t_acc = torch.pow(r, exp_ratio)
                         dt_exp = exp_ratio - 1.0
-                        if 0.0 < dt_exp < 1.0:
+                        if 0.0 < exp_ratio < 1.0:
                             r_zero = r == 0
                             safe_r = torch.where(r_zero, torch.ones_like(r), r)
+                            t_acc = torch.where(
+                                r_zero,
+                                torch.zeros_like(r),
+                                torch.pow(safe_r, exp_ratio),
+                            )
+                            dt_r = torch.where(
+                                r_zero,
+                                torch.full_like(r, float("inf")),
+                                exp_ratio * t_acc / safe_r,
+                            )
+                        elif 0.0 < dt_exp < 1.0:
+                            r_zero = r == 0
+                            safe_r = torch.where(r_zero, torch.ones_like(r), r)
+                            t_acc = torch.pow(r, exp_ratio)
                             dt_r = torch.where(
                                 r_zero,
                                 torch.zeros_like(r),
                                 exp_ratio * torch.pow(safe_r, dt_exp),
                             )
                         else:
+                            t_acc = torch.pow(r, exp_ratio)
                             dt_r = exp_ratio * torch.pow(r, dt_exp)
                 else:
-                    s_r = alpha_r + sigma_r
-                    d_log_s_r = (d_alpha_r + d_sigma_r) / s_r
-                    kappa_r = alpha_r / s_r
-                    d_kappa_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
-                        s_r * s_r
+                    poly_acc_dtype = (
+                        torch.float32 if r_orig.device.type == "mps" else torch.float64
                     )
+                    if new_type in (CosineScheduler, LinearVPScheduler, VPScheduler):
+                        r_p = r_orig.to(dtype=poly_acc_dtype)
+                        a_p, sg_p, da_p, dsg_p, lvp_sing_p = _eval_new_scheduler(
+                            self.new_scheduler, r_p
+                        )
+                        if lvp_sing_p is not None:
+                            lvp_sing = lvp_sing_p
+                    else:
+                        a_p = alpha_r.to(dtype=poly_acc_dtype)
+                        sg_p = sigma_r.to(dtype=poly_acc_dtype)
+                        da_p = d_alpha_r.to(dtype=poly_acc_dtype)
+                        dsg_p = d_sigma_r.to(dtype=poly_acc_dtype)
+                    s_p = a_p + sg_p
+                    d_log_s_p = (da_p + dsg_p) / s_p
+                    kappa_p = a_p / s_p
+                    d_kappa_p = (sg_p * da_p - a_p * dsg_p) / (s_p * s_p)
                     inv_n = 1.0 / n_orig
                     if inv_n == 1.0:
-                        t_acc = kappa_r
-                        dt_r = d_kappa_r
+                        t_p = kappa_p
+                        dt_p = d_kappa_p
                     else:
-                        t_acc = torch.pow(kappa_r, inv_n)
                         dt_exp = inv_n - 1.0
-                        if 0.0 < dt_exp < 1.0:
-                            k_zero = kappa_r == 0
+                        if 0.0 < inv_n < 1.0:
+                            k_zero = kappa_p == 0
                             safe_k = torch.where(
-                                k_zero, torch.ones_like(kappa_r), kappa_r
+                                k_zero, torch.ones_like(kappa_p), kappa_p
                             )
-                            dt_r = torch.where(
+                            t_p = torch.where(
                                 k_zero,
-                                torch.zeros_like(kappa_r),
-                                inv_n * torch.pow(safe_k, dt_exp) * d_kappa_r,
+                                torch.zeros_like(kappa_p),
+                                torch.pow(safe_k, inv_n),
+                            )
+                            dt_p = torch.where(
+                                k_zero,
+                                torch.where(
+                                    d_kappa_p == 0,
+                                    torch.zeros_like(kappa_p),
+                                    torch.copysign(
+                                        torch.full_like(kappa_p, float("inf")),
+                                        d_kappa_p,
+                                    ),
+                                ),
+                                inv_n * t_p * (d_kappa_p / safe_k),
+                            )
+                        elif 0.0 < dt_exp < 1.0:
+                            k_zero = kappa_p == 0
+                            safe_k = torch.where(
+                                k_zero, torch.ones_like(kappa_p), kappa_p
+                            )
+                            t_p = torch.pow(kappa_p, inv_n)
+                            dt_p = torch.where(
+                                k_zero,
+                                torch.zeros_like(kappa_p),
+                                inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
                             )
                         else:
-                            dt_r = inv_n * torch.pow(kappa_r, dt_exp) * d_kappa_r
+                            t_p = torch.pow(kappa_p, inv_n)
+                            dt_p = inv_n * torch.pow(kappa_p, dt_exp) * d_kappa_p
+                    t_acc = t_p.to(dtype=acc_dtype)
+                    s_r = s_p.to(dtype=acc_dtype)
+                    dt_r = dt_p.to(dtype=acc_dtype)
+                    d_log_s_r = d_log_s_p.to(dtype=acc_dtype)
             else:
                 if (
                     isinstance(self.original_scheduler, ConvexScheduler)
-                    and type(self.original_scheduler).snr_inverse
-                    is ConvexScheduler.snr_inverse
+                    and self._uses_default_convex_snr_inverse
                 ):
-                    orig_convex = cast(ConvexScheduler, self.original_scheduler)
-                    t_acc = orig_convex.kappa_inverse(alpha_r / (alpha_r + sigma_r))
+                    t_acc = self.original_scheduler.kappa_inverse(
+                        kappa=alpha_r / (alpha_r + sigma_r)
+                    )
                 elif orig_type is CosineScheduler:
                     t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
                 else:
@@ -479,23 +564,76 @@ class ScheduleTransformedModel(ModelWrapper):
                     d_sigma_r / safe_sigma_r - (d_sigma_t / safe_sigma_t) * dt_r,
                 )
 
+        if lvp_sing is not None:
+            # LinearVP has singular d_sigma_r = -copysign(inf, r) at r = +-1;
+            # restore exact singular d_log_s_r and dt_r detached after finite
+            # intermediate algebra so unselected rows do not leak 0 * inf = NaN.
+            sing_dlog = torch.copysign(
+                torch.full_like(d_log_s_r, float("inf")), -r.detach()
+            )
+            sing_dt = torch.copysign(torch.full_like(dt_r, float("inf")), r.detach())
+            if orig_type is CosineScheduler:
+                # Cosine and LinearVP are both unit-norm (alpha^2 + sigma^2 = 1),
+                # so s_r == 1 and d_log_s_r == 0 identically at r = +-1.
+                d_log_s_r = torch.where(
+                    lvp_sing, torch.zeros_like(d_log_s_r), d_log_s_r
+                )
+            else:
+                d_log_s_r = torch.where(lvp_sing, sing_dlog, d_log_s_r)
+            dt_r = torch.where(lvp_sing, sing_dt, dt_r)
+
         s_r = unsqueeze_to_match(s_r, x)
         d_log_s_r = unsqueeze_to_match(d_log_s_r, x)
         dt_r = unsqueeze_to_match(dt_r, x)
 
         r_out_dtype = r_dtype if r_dtype.is_floating_point else acc_dtype
-        t_model = t_acc.to(dtype=r_dtype) if r_dtype.is_floating_point else t_acc
+        t_model_raw = t_acc.to(dtype=r_dtype) if r_dtype.is_floating_point else t_acc
         comb_dtype = _promote_float_dtypes(x.dtype, acc_dtype)
         x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
-        x_in = (x.to(dtype=comb_dtype) / s_r).to(dtype=x_in_dtype)
+        # Identify rows with nonfinite schedule coefficients before computing x_in
+        # or calling self.model so singular derivatives (e.g. LinearVP at r = 1.0
+        # or out-of-domain VP at r = 0.0) cannot poison unselected rows, broadcast
+        # inputs x, or shared model weights with 0 * inf / 0 * NaN.
+        invalid_t = ~torch.isfinite(t_model_raw)
+        invalid_t_x = unsqueeze_to_match(invalid_t, x)
+        nonfin_coeff = (
+            (~torch.isfinite(dt_r))
+            | (~torch.isfinite(d_log_s_r))
+            | (~torch.isfinite(s_r))
+            | invalid_t_x
+        )
+        safe_s_for_x = torch.where(nonfin_coeff, torch.ones_like(s_r), s_r)
+        x_in_raw = (x.to(dtype=comb_dtype) / safe_s_for_x).to(dtype=x_in_dtype)
+        invalid_x = ~torch.isfinite(x_in_raw)
+        nonfin_all = nonfin_coeff | invalid_x
+        t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
+        # Only zero x_in when x_in_raw or t_model_raw is itself non-finite; on
+        # rows with finite inputs and infinite dt_r/d_log_s_r, pass x_in_raw.detach()
+        # so self.model sees the true x / s_r (preserving exact +/-inf signs) while
+        # blocking gradient leakage into broadcast x or unselected batch rows.
+        x_in_sanitized = torch.where(nonfin_coeff, x_in_raw.detach(), x_in_raw)
+        x_in = torch.where(
+            invalid_x | invalid_t_x, torch.zeros_like(x_in_raw), x_in_sanitized
+        )
         u_t = self.model(x=x_in, t=t_model, **extras)
         out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
         u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
-        u_r = (
-            d_log_s_r.to(dtype=u_comb_dtype) * x.to(dtype=u_comb_dtype)
-            + dt_r.to(dtype=u_comb_dtype)
-            * s_r.to(dtype=u_comb_dtype)
-            * u_t.to(dtype=u_comb_dtype)
-        ).to(dtype=out_dtype)
-
+        dt_u = dt_r.to(dtype=u_comb_dtype)
+        s_u = safe_s_for_x.to(dtype=u_comb_dtype)
+        u_u = u_t.to(dtype=u_comb_dtype)
+        dlog_u = d_log_s_r.to(dtype=u_comb_dtype)
+        x_u = x.to(dtype=u_comb_dtype)
+        nonfin_out = nonfin_all
+        safe_dlog_u = torch.where(nonfin_out, torch.zeros_like(dlog_u), dlog_u)
+        safe_x_u = torch.where(nonfin_out, torch.zeros_like(x_u), x_u)
+        safe_dt_u = torch.where(nonfin_out, torch.zeros_like(dt_u), dt_u)
+        safe_u_u = torch.where(nonfin_out, torch.zeros_like(u_u), u_u)
+        u_r_fin = safe_dlog_u * safe_x_u + safe_dt_u * s_u * safe_u_u
+        u_r_nonfin = torch.where(
+            invalid_t_x,
+            torch.full_like(u_r_fin, float("nan")),
+            dlog_u.detach() * x_u.detach()
+            + dt_u.detach() * s_r.to(dtype=u_comb_dtype).detach() * u_u.detach(),
+        )
+        u_r = torch.where(nonfin_out, u_r_nonfin, u_r_fin).to(dtype=out_dtype)
         return u_r
