@@ -582,17 +582,20 @@ class TestTextTrainReliability(unittest.TestCase):
             ):
                 run_mod.main(OmegaConf.create({"load_dir": tmpdir}))
 
-            # Bool vs int mismatch on a protected key (1 vs True) must be rejected on same-dir relaunch.
-            with (
-                patch.object(
-                    run_mod,
-                    "HydraConfig",
-                    _make_hydra(["flow.exponent=true"]),
-                ),
-                patch.object(run_mod, "run_mp_training"),
-                self.assertRaises(ValueError),
-            ):
-                run_mod.main(drifted_cfg)
+            # Bool vs int mismatch (1 vs True) AND float-for-saved-int (32.0 for
+            # hidden_size=32) must both be rejected on same-dir relaunch.
+            for bad_type_ov in (["flow.exponent=true"], ["model.hidden_size=32.0"]):
+                with (
+                    self.subTest(bad_type_ov=bad_type_ov),
+                    patch.object(
+                        run_mod,
+                        "HydraConfig",
+                        _make_hydra(bad_type_ov),
+                    ),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(drifted_cfg)
 
             # 4b. Safe same-dir relaunch preserves original model.time_factor=1.0,
             #    applies optim.lr + model.compile overrides, and restores .hydra/config.yaml!

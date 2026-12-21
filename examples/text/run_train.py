@@ -260,19 +260,23 @@ def _freeze_protected_sections_for_snapshot(cfg: DictConfig) -> DictConfig:
     return OmegaConf.create(raw_container)
 
 
-def _protected_values_equal(a: Any, b: Any) -> bool:
-    """Compare resolved protected config structures without conflating bool and int."""
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, dict) and isinstance(b, dict):
-        if a.keys() != b.keys():
+def _protected_values_equal(actual: Any, expected: Any) -> bool:
+    """Compare resolved protected config structures without conflating bool, int, and float."""
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(actual) is type(expected) and actual == expected
+    # Preserve exact integer types for saved int fields (e.g. hidden_size, n_blocks,
+    # num_workers) so float overrides like 16.0 cannot leak into Transformer/DataLoader.
+    if isinstance(expected, int):
+        return type(actual) is int and actual == expected
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if expected.keys() != actual.keys():
             return False
-        return all(_protected_values_equal(a[k], b[k]) for k in a)
-    if isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
+        return all(_protected_values_equal(actual[k], expected[k]) for k in expected)
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
             return False
-        return all(_protected_values_equal(x, y) for x, y in zip(a, b))
-    return a == b
+        return all(_protected_values_equal(x, y) for x, y in zip(actual, expected))
+    return actual == expected
 
 
 def _apply_resume_overrides(
