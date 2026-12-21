@@ -60,6 +60,10 @@ class ProbPath(ABC, Generic[PathSampleT]):
             raise AssertionError(
                 f"The time vector t must have shape [batch_size]. Got {t.shape}."
             )
+        if x_0.ndim < 1 or x_1.ndim < 1:
+            raise AssertionError(
+                f"x_0 and x_1 must have a batch dimension. Got shapes {tuple(x_0.shape)} and {tuple(x_1.shape)}."
+            )
         if not (t.shape[0] == x_0.shape[0] == x_1.shape[0]):
             raise AssertionError(
                 f"Time t dimension must match the batch size [{x_1.shape[0]}]. Got {t.shape}"

@@ -128,8 +128,30 @@ class TestUtils(unittest.TestCase):
         torch.testing.assert_close(out, expected)
 
     def test_expand_tensor_like_rejects_scalar_target(self) -> None:
+        from flow_matching.path import (
+            AffineProbPath,
+            GeodesicProbPath,
+            MixtureDiscreteProbPath,
+        )
+        from flow_matching.path.scheduler import CondOTScheduler
+        from flow_matching.utils.manifolds import Euclidean
+
         with self.assertRaises(AssertionError):
             expand_tensor_like(torch.tensor([1.0]), torch.tensor(0.0))
+
+        t = torch.tensor([0.5])
+        with self.assertRaises(AssertionError):
+            AffineProbPath(CondOTScheduler()).sample(
+                x_0=torch.tensor(0.0), x_1=torch.tensor(1.0), t=t
+            )
+        with self.assertRaises(AssertionError):
+            MixtureDiscreteProbPath(CondOTScheduler()).sample(
+                x_0=torch.tensor(0), x_1=torch.tensor(1), t=t
+            )
+        with self.assertRaises(AssertionError):
+            GeodesicProbPath(CondOTScheduler(), Euclidean()).sample(
+                x_0=torch.tensor(0.0), x_1=torch.tensor(1.0), t=t
+            )
 
 
 if __name__ == "__main__":
