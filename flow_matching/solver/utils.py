@@ -134,20 +134,50 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     if time_grid.numel() == 0:
         return t_discretization[:0]
 
+    dev = t_discretization.device
     if not q_float and not d_float:
-        q = time_grid.to(device=t_discretization.device, dtype=torch.int64).unsqueeze(1)
-        d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
-        distances = _int64_distance_scores(q, d)
+        q = time_grid.to(device=dev, dtype=torch.int64)
+        d = t_discretization.to(dtype=torch.int64)
+    elif dev.type == "mps":
+        # MPS does not support float64; compute exact float64 distances on CPU
+        # and move only the 1-D int64 index vector back to MPS.
+        q = time_grid.detach().to(device="cpu", dtype=torch.float64)
+        d = t_discretization.detach().to(device="cpu", dtype=torch.float64)
     else:
-        q64 = time_grid.to(
-            device=t_discretization.device, dtype=torch.float64
-        ).unsqueeze(1)
-        d64 = t_discretization.to(dtype=torch.float64).unsqueeze(0)
-        distances = (q64 - d64).abs()
-        row_overflow = torch.isinf(distances).any(dim=1, keepdim=True)
-        distances = torch.where(row_overflow, (0.5 * q64 - 0.5 * d64).abs(), distances)
+        q = time_grid.to(device=dev, dtype=torch.float64)
+        d = t_discretization.to(dtype=torch.float64)
 
-    nearest_indices = distances.argmin(dim=1)
+    # O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.
+    # For each query, resolve both bracketing neighbors to the leftmost index of
+    # their equal run in d_sorted so stable=True order[] gives the exact first
+    # original index in t_discretization (matching O(N * M) argmin tie-breaking).
+    d_sorted, order = torch.sort(d, stable=True)
+    m_len = d_sorted.shape[0]
+    pos = torch.searchsorted(d_sorted, q, right=False)
+    lo_pos = (pos - 1).clamp(min=0)
+    hi_pos = pos.clamp(max=m_len - 1)
+    v_lo = d_sorted[lo_pos]
+    v_hi = d_sorted[hi_pos]
+    orig_lo = order[torch.searchsorted(d_sorted, v_lo, right=False)]
+    orig_hi = order[torch.searchsorted(d_sorted, v_hi, right=False)]
+
+    if not q_float and not d_float:
+        pair_scores = _int64_distance_scores(
+            q.unsqueeze(1), torch.stack((v_lo, v_hi), dim=1)
+        )
+        s_lo = pair_scores[:, 0]
+        s_hi = pair_scores[:, 1]
+    else:
+        dist_lo = (q - v_lo).abs()
+        dist_hi = (q - v_hi).abs()
+        overflow = torch.isinf(dist_lo) | torch.isinf(dist_hi)
+        s_lo = torch.where(overflow, (0.5 * q - 0.5 * v_lo).abs(), dist_lo)
+        s_hi = torch.where(overflow, (0.5 * q - 0.5 * v_hi).abs(), dist_hi)
+
+    pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
+    nearest_indices = torch.where(pick_lo, orig_lo, orig_hi)
+    if nearest_indices.device != dev:
+        nearest_indices = nearest_indices.to(device=dev)
 
     if t_discretization.dtype in _UINT16_32_DTYPES:
         return t_discretization.to(dtype=torch.int64)[nearest_indices].to(

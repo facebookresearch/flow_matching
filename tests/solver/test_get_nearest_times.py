@@ -343,6 +343,91 @@ class TestGetNearestTimes(unittest.TestCase):
             self.assertEqual(out_fake.shape, (2,))
             self.assertEqual(out_fake.dtype, torch.float32)
 
+    def test_unsorted_duplicates_exact_tie_breaking_vmap_and_subquadratic_memory(
+        self,
+    ) -> None:
+        # 1. Exact first-index tie-breaking on unsorted + duplicate grids verified
+        # via autograd gradients w.r.t. t_discretization (proving exact index choice).
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(tie_device=dev):
+                # Tie at 0.5 between 0.0 (first at idx 1, dup at idx 2) and 1.0 (idx 0):
+                # argmin must pick idx 0 (1.0), NOT idx 1 (0.0); query -1.0 must pick
+                # idx 1 (first 0.0), NOT idx 2 (second 0.0).
+                d = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                q = torch.tensor([0.5, -1.0, 2.0], device=dev, dtype=torch.float64)
+                out = get_nearest_times(q, d)
+                torch.testing.assert_close(
+                    out,
+                    torch.tensor([1.0, 0.0, 1.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                (g_d,) = torch.autograd.grad(out.sum(), (d,))
+                torch.testing.assert_close(
+                    g_d,
+                    torch.tensor([2.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # Right-clamped duplicate: query 5.0 must pick first occurrence of 1.0 (idx 1).
+                d2 = torch.tensor(
+                    [0.0, 1.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out2 = get_nearest_times(
+                    torch.tensor([5.0], device=dev, dtype=torch.float64), d2
+                )
+                (g_d2,) = torch.autograd.grad(out2.sum(), (d2,))
+                torch.testing.assert_close(
+                    g_d2,
+                    torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # vmap over both queries and unsorted duplicate grids: in_dims=(0, 0).
+                qb = torch.tensor(
+                    [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                )
+                db = torch.tensor(
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]], device=dev, dtype=torch.float32
+                )
+                out_v = torch.vmap(get_nearest_times, in_dims=(0, 0))(qb, db)
+                torch.testing.assert_close(
+                    out_v,
+                    torch.tensor(
+                        [[1.0, 0.0], [0.0, 1.0]], device=dev, dtype=torch.float32
+                    ),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+        # 2. Subquadratic memory: on CUDA (N=2000, M=10000), O(N*M) float64
+        # allocates ~458 MiB while O((N+M) log M) stays well below 10 MiB.
+        if torch.cuda.is_available():
+            cuda_dev = torch.device("cuda")
+            q_big = torch.linspace(0.0, 1.0, 2000, device=cuda_dev, dtype=torch.float32)
+            d_big = torch.linspace(
+                0.0, 1.0, 10000, device=cuda_dev, dtype=torch.float32
+            )
+            torch.cuda.synchronize()
+            b0 = torch.cuda.memory_allocated(cuda_dev)
+            torch.cuda.reset_peak_memory_stats(cuda_dev)
+            out_big = get_nearest_times(q_big, d_big)
+            torch.cuda.synchronize()
+            peak_mb = (torch.cuda.max_memory_allocated(cuda_dev) - b0) / (1024**2)
+            self.assertEqual(out_big.shape, (2000,))
+            self.assertLess(peak_mb, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
