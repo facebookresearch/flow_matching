@@ -9,7 +9,11 @@ from typing import Tuple
 import torch
 from torch import Tensor
 
-from flow_matching.utils.manifolds.manifold import _promoted_float_dtype, Manifold
+from flow_matching.utils.manifolds.manifold import (
+    _promoted_float_dtype,
+    _safe_l2_norm,
+    Manifold,
+)
 
 
 def _broadcast_pair(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
@@ -238,28 +242,35 @@ class SO3(Manifold):
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_mat = torch.where(nf_mat, eye, mat)
 
-        with torch.no_grad():
-            safe_det = safe_mat.detach()
-            u, _, vh = torch.linalg.svd(safe_det)
-            uvh = torch.matmul(u, vh)
-            det = torch.linalg.det(uvh)
-            sign = torch.where(det < 0.0, -torch.ones_like(det), torch.ones_like(det))
-            ones = torch.ones_like(sign)
-            diag_fix = torch.stack((ones, ones, sign), dim=-1)
-            r0 = torch.matmul(u * diag_fix.unsqueeze(-2), vh)
-            s0 = torch.matmul(r0.transpose(-2, -1), safe_det)
-            s0 = 0.5 * (s0 + s0.transpose(-2, -1))
-            tr_s0 = s0[..., 0, 0] + s0[..., 1, 1] + s0[..., 2, 2]
-            m0 = tr_s0.unsqueeze(-1).unsqueeze(-1) * eye - s0
+        with torch.autocast(device_type=mat.device.type, enabled=False):
+            with torch.no_grad():
+                safe_det = safe_mat.detach()
+                u, _, vh = torch.linalg.svd(safe_det)
+                uvh = torch.matmul(u, vh)
+                det = torch.linalg.det(uvh)
+                sign = torch.where(
+                    det < 0.0, -torch.ones_like(det), torch.ones_like(det)
+                )
+                ones = torch.ones_like(sign)
+                diag_fix = torch.stack((ones, ones, sign), dim=-1)
+                r0 = torch.matmul(u * diag_fix.unsqueeze(-2), vh)
 
-        # Exact first-order implicit polar perturbation:
-        # rhs = vee(R0^T X - X^T R0) == 0 in forward, exact tangent in backward & JVP!
-        r0_t_x = torch.matmul(r0.transpose(-2, -1), safe_mat)
-        rhs = _vee(r0_t_x - r0_t_x.transpose(-2, -1))
-        omega = _solve_sym_3x3_safe(m0, rhs)
-        theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
-        rot = torch.matmul(r0, _rodrigues_exp(_hat(omega), theta_sq))
-        rot = torch.where(nf_mat, torch.full_like(rot, float("nan")), rot)
+            # Two differentiable Sylvester-Newton polar steps around r0:
+            # Because Newton's method is quadratically convergent, two attached steps
+            # give exact forward value, 1st derivative (reverse & JVP), and 2nd/3rd
+            # derivatives (Hessian) everywhere including equal singular values (SO(3)).
+            r_cur = r0
+            for _ in range(2):
+                r_t_x = torch.matmul(r_cur.transpose(-2, -1), safe_mat)
+                s_cur = 0.5 * (r_t_x + r_t_x.transpose(-2, -1))
+                tr_s = s_cur[..., 0, 0] + s_cur[..., 1, 1] + s_cur[..., 2, 2]
+                m_cur = tr_s.unsqueeze(-1).unsqueeze(-1) * eye - s_cur
+                rhs = _vee(r_t_x - r_t_x.transpose(-2, -1))
+                omega = _solve_sym_3x3_safe(m_cur, rhs)
+                theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
+                r_cur = torch.matmul(r_cur, _rodrigues_exp(_hat(omega), theta_sq))
+
+            rot = torch.where(nf_mat, torch.full_like(r_cur, float("nan")), r_cur)
         return rot.reshape(*rot.shape[:-2], 9).to(dtype=out_dtype)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
@@ -385,18 +396,15 @@ class SO3(Manifold):
         safe_r0 = torch.where(nf_mat, eye, r0)
         safe_r1 = torch.where(nf_mat, eye, r1)
 
-        rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
-        v = _vee(0.5 * (rel - rel.transpose(-2, -1)))
-        v_sq = (v * v).sum(dim=-1)
-        has_v = v_sq > 0.0
-        sin_theta = torch.where(
-            has_v,
-            torch.sqrt(torch.where(has_v, v_sq, torch.ones_like(v_sq))),
-            torch.zeros_like(v_sq),
-        )
-        cos_theta = 0.5 * (rel[..., 0, 0] + rel[..., 1, 1] + rel[..., 2, 2] - 1.0)
-        out = torch.atan2(sin_theta, cos_theta)
-        out = torch.where(non_finite, torch.full_like(out, float("nan")), out)
+        with torch.autocast(device_type=r0.device.type, enabled=False):
+            rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
+            v = _vee(0.5 * (rel - rel.transpose(-2, -1)))
+            # Use scale-safe L2 norm so tiny FP32 angles (e.g. 1e-25) do not underflow squaring
+            # and agree with ProductManifold((SO3(), 9)).dist!
+            sin_theta = _safe_l2_norm(v, keepdim=False)
+            cos_theta = 0.5 * (rel[..., 0, 0] + rel[..., 1, 1] + rel[..., 2, 2] - 1.0)
+            out = torch.atan2(sin_theta, cos_theta)
+            out = torch.where(non_finite, torch.full_like(out, float("nan")), out)
         if keepdim:
             out = out.unsqueeze(-1)
         return out.to(dtype=out_dtype)
@@ -436,24 +444,32 @@ class SO3(Manifold):
         a_b = alpha_t.to(device=r0.device, dtype=acc_dtype).expand(*batch_shape, 1)
         da_b = d_alpha_t.to(device=r0.device, dtype=acc_dtype).expand(*batch_shape, 1)
 
-        nf_coeff = (~torch.isfinite(a_b)).squeeze(-1) | (~torch.isfinite(da_b)).squeeze(
-            -1
-        )
+        nf_a = (~torch.isfinite(a_b)).squeeze(-1)
+        nf_da = (~torch.isfinite(da_b)).squeeze(-1)
         omega, safe_r0, nf_pts = _rot_rel_log_vec(r0, r1)
-        non_finite = nf_pts | nf_coeff
-        nf_c = non_finite.unsqueeze(-1)
-        safe_a = torch.where(nf_c, torch.zeros_like(a_b), a_b)
-        safe_da = torch.where(nf_c, torch.zeros_like(da_b), da_b)
+        # Keep position valid when d_alpha_t is singular (e.g. Poly(0.5) at t=0 where alpha=0, d_alpha=+inf).
+        nf_pos = nf_pts | nf_a
+        nf_vel = nf_pos | nf_da
+        safe_a = torch.where(nf_pos.unsqueeze(-1), torch.zeros_like(a_b), a_b)
+        safe_da = torch.where(nf_vel.unsqueeze(-1), torch.zeros_like(da_b), da_b)
 
-        skew = _hat(omega)
-        scaled_skew = safe_a.unsqueeze(-1) * skew
-        theta_sq = (safe_a * omega).square().sum(dim=-1, keepdim=True)
-        r_t = torch.matmul(safe_r0, _rodrigues_exp(scaled_skew, theta_sq))
-        dr_t = safe_da.unsqueeze(-1) * torch.matmul(r_t, skew)
+        with torch.autocast(device_type=r0.device.type, enabled=False):
+            skew = _hat(omega)
+            scaled_skew = safe_a.unsqueeze(-1) * skew
+            theta_sq = (safe_a * omega).square().sum(dim=-1, keepdim=True)
+            r_t = torch.matmul(safe_r0, _rodrigues_exp(scaled_skew, theta_sq))
+            dr_t = safe_da.unsqueeze(-1) * torch.matmul(r_t, skew)
 
-        nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
-        r_t = torch.where(nf_mat, torch.full_like(r_t, float("nan")), r_t)
-        dr_t = torch.where(nf_mat, torch.full_like(dr_t, float("nan")), dr_t)
+            r_t = torch.where(
+                nf_pos.unsqueeze(-1).unsqueeze(-1),
+                torch.full_like(r_t, float("nan")),
+                r_t,
+            )
+            dr_t = torch.where(
+                nf_vel.unsqueeze(-1).unsqueeze(-1),
+                torch.full_like(dr_t, float("nan")),
+                dr_t,
+            )
         return (
             r_t.reshape(*batch_shape, 9).to(dtype=out_dtype),
             dr_t.reshape(*batch_shape, 9).to(dtype=out_dtype),

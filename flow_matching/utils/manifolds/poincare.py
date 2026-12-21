@@ -55,10 +55,20 @@ def _sinh_over_x(z_sq: Tensor) -> Tensor:
     return 1.0 + z_sq / 6.0 + (z_sq * z_sq) / 120.0 + (z_sq * z_sq * z_sq) / 5040.0
 
 
-def _conformal_denom(x: Tensor, sqrt_c: float, eps: float) -> Tensor:
-    """Cancellation-free ``1 - c * ||x||^2 = (1 - sqrt(c)||x||)(1 + sqrt(c)||x||)``."""
-    r = sqrt_c * _safe_l2_norm(x, keepdim=True)
-    return ((1.0 - r) * (1.0 + r)).clamp_min(eps)
+def _conformal_denom(x: Tensor, c: float, sqrt_c: float, eps: float) -> Tensor:
+    """Smooth and cancellation-free ``1 - c * ||x||^2``.
+
+    Uses direct ``1 - c * sum(x^2)`` away from the boundary (preserving exact
+    2nd-order Hessians at ``x = 0`` without ``sqrt(0)``) and factored
+    ``(1 - sqrt(c)||x||)(1 + sqrt(c)||x||)`` near the boundary for precision.
+    """
+    x_sq = (x * x).sum(dim=-1, keepdim=True)
+    near_origin = (c * x_sq) < 0.5
+    safe_far = torch.where(near_origin, torch.zeros_like(x), x)
+    r_far = sqrt_c * _safe_l2_norm(safe_far, keepdim=True)
+    s_far = (1.0 - r_far) * (1.0 + r_far)
+    s_near = 1.0 - c * x_sq
+    return torch.where(near_origin, s_near, s_far).clamp_min(eps)
 
 
 class PoincareBall(Manifold):
@@ -183,7 +193,7 @@ class PoincareBall(Manifold):
         safe_u = torch.where(non_finite, torch.zeros_like(u_acc), u_acc)
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
-        s_x = _conformal_denom(safe_x, self._sqrt_c, eps_work)
+        s_x = _conformal_denom(safe_x, self.c, self._sqrt_c, eps_work)
         u_norm = _safe_l2_norm(safe_u, keepdim=True)
         # Geodesic step angle psi = sqrt(c) * lambda_x * ||u|| = 2 * sqrt(c) * ||u|| / s_x.
         psi = (2.0 * self._sqrt_c / s_x) * u_norm
@@ -268,16 +278,27 @@ class PoincareBall(Manifold):
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
-        s_x = _conformal_denom(safe_x, self._sqrt_c, eps_work)
-        s_y = _conformal_denom(safe_y, self._sqrt_c, eps_work)
+        s_x = _conformal_denom(safe_x, self.c, self._sqrt_c, eps_work)
+        s_y = _conformal_denom(safe_y, self.c, self._sqrt_c, eps_work)
         diff = safe_y - safe_x
-        diff_norm = _safe_l2_norm(diff, keepdim=True)
-        u = (self._sqrt_c * diff_norm) / torch.sqrt(s_x * s_y)
-        u_sq = u * u
-        # theta / sinh(theta) = (asinh(u) / u) / hypot(1, u) — smooth at u=0, overflow-free for large u!
-        ratio = _asinh_over_x(u_sq) / torch.hypot(torch.ones_like(u), u)
+        # Use direct sum-of-squares for smooth exact 2nd-order Hessians at x == y (no sqrt(0)),
+        # while staying cancellation-free near the boundary via s_x * s_y!
+        diff_sq = (diff * diff).sum(dim=-1, keepdim=True)
+        u_sq = (self.c * diff_sq) / (s_x * s_y)
+        # theta / sinh(theta) = (asinh(u) / u) / sqrt(1 + u^2) — smooth at u=0, overflow-free for large u!
+        huge_u = u_sq > 1e30
+        safe_u_sq = torch.where(huge_u, torch.ones_like(u_sq), u_sq)
+        u_hi = (self._sqrt_c * _safe_l2_norm(diff, keepdim=True)) / torch.sqrt(
+            s_x * s_y
+        )
+        denom_hypot = torch.where(
+            huge_u,
+            torch.hypot(torch.ones_like(u_hi), u_hi),
+            torch.sqrt(1.0 + safe_u_sq),
+        )
+        ratio = _asinh_over_x(u_sq) / denom_hypot
         # Exact tangent direction: (s_x * (y - x) - c * ||y - x||^2 * x) / s_y.
-        tang = (s_x * diff - (self.c * diff_norm * diff_norm) * safe_x) / s_y
+        tang = (s_x * diff - (self.c * diff_sq) * safe_x) / s_y
         out = ratio * tang
         out = torch.where(non_finite, torch.full_like(out, float("nan")), out)
         return out.to(dtype=out_dtype)
@@ -297,14 +318,14 @@ class PoincareBall(Manifold):
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
-        s_x = _conformal_denom(safe_x, self._sqrt_c, eps_work)
-        s_y = _conformal_denom(safe_y, self._sqrt_c, eps_work)
+        s_x = _conformal_denom(safe_x, self.c, self._sqrt_c, eps_work)
+        s_y = _conformal_denom(safe_y, self.c, self._sqrt_c, eps_work)
         diff = safe_y - safe_x
-        diff_norm = _safe_l2_norm(diff, keepdim=True)
+        diff_sq = (diff * diff).sum(dim=-1, keepdim=True)
         denom_sqrt = torch.sqrt(s_x * s_y)
-        u = (self._sqrt_c * diff_norm) / denom_sqrt
+        u_sq = (self.c * diff_sq) / (s_x * s_y)
         # ||comp||_2 = 2 * asinh(u) / sqrt(c) = d_c(x, y), smooth at x == y!
-        comp = (2.0 * _asinh_over_x(u * u) / denom_sqrt) * diff
+        comp = (2.0 * _asinh_over_x(u_sq) / denom_sqrt) * diff
         return torch.where(non_finite, torch.full_like(comp, float("nan")), comp)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
@@ -368,20 +389,22 @@ class PoincareBall(Manifold):
         a_t = alpha_t.to(device=x0.device, dtype=acc_dtype).expand(coeff_shape)
         da_t = d_alpha_t.to(device=x0.device, dtype=acc_dtype).expand(coeff_shape)
 
-        non_finite = (
+        # Separate validity masks so a singular rate (e.g. Poly(0.5) d_alpha_t=+inf at t=0)
+        # does not invalidate the known finite position x_t.
+        nf_pos = (
             (~torch.isfinite(x0)).any(dim=-1, keepdim=True)
             | (~torch.isfinite(x1)).any(dim=-1, keepdim=True)
             | (~torch.isfinite(a_t))
-            | (~torch.isfinite(da_t))
         )
-        safe_x0 = torch.where(non_finite, torch.zeros_like(x0), x0)
-        safe_x1 = torch.where(non_finite, torch.zeros_like(x1), x1)
-        safe_a = torch.where(non_finite, torch.zeros_like(a_t), a_t)
-        safe_da = torch.where(non_finite, torch.zeros_like(da_t), da_t)
+        nf_vel = nf_pos | (~torch.isfinite(da_t))
+        safe_x0 = torch.where(nf_pos, torch.zeros_like(x0), x0)
+        safe_x1 = torch.where(nf_pos, torch.zeros_like(x1), x1)
+        safe_a = torch.where(nf_pos, torch.zeros_like(a_t), a_t)
+        safe_da = torch.where(nf_vel, torch.zeros_like(da_t), da_t)
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
-        s0 = _conformal_denom(safe_x0, self._sqrt_c, eps_work)
-        s1 = _conformal_denom(safe_x1, self._sqrt_c, eps_work)
+        s0 = _conformal_denom(safe_x0, self.c, self._sqrt_c, eps_work)
+        s1 = _conformal_denom(safe_x1, self.c, self._sqrt_c, eps_work)
 
         # Lift to hyperboloid H_c^d: (p0, p_vec) and (q0, q_vec), where sqrt(c)*p0 = (1+c||x0||^2)/s0.
         sqrt_c_p0 = (1.0 + self.c * (safe_x0 * safe_x0).sum(dim=-1, keepdim=True)) / s0
@@ -394,12 +417,13 @@ class PoincareBall(Manifold):
         u = (self._sqrt_c * diff_norm) / torch.sqrt(s0 * s1)
         theta = 2.0 * torch.asinh(u)
         theta_sq = theta * theta
-        small = theta < 1e-2
-
-        # Scaled SLERP weights (a0, a1, d) and derivative weights (b0, b1):
-        # For small theta, divide by theta cleanly with even Taylor series in theta^2 (smooth at x0 == x1!).
         u0 = (1.0 - safe_a) * theta
         u1 = safe_a * theta
+        m_max = torch.maximum(theta, torch.maximum(u0.abs(), u1.abs()))
+        # Require ALL THREE arguments (theta, |u0|, |u1|) to be small before using the polynomial branch!
+        small = m_max < 1e-2
+
+        # Small-angle branch: divide by theta cleanly with even Taylor series in theta^2 (smooth at x0 == x1!).
         safe_th_s = torch.where(small, theta_sq, torch.zeros_like(theta_sq))
         safe_u0_sq = torch.where(small, u0 * u0, torch.zeros_like(u0))
         safe_u1_sq = torch.where(small, u1 * u1, torch.zeros_like(u1))
@@ -409,30 +433,19 @@ class PoincareBall(Manifold):
         b0_s = -torch.cosh(torch.where(small, u0, torch.zeros_like(u0)))
         b1_s = torch.cosh(torch.where(small, u1, torch.zeros_like(u1)))
 
-        # General branch: normalize by exp(-M) with M = max(theta, |u0|, |u1|) so every exponent <= 0!
-        abs_u0 = u0.abs()
-        abs_u1 = u1.abs()
-        m_max = torch.maximum(theta, torch.maximum(abs_u0, abs_u1))
+        # General branch: signed scaled sinh(u) * exp(-M) = 0.5*(exp(u - M) - exp(-u - M))
+        # has exact non-zero derivative at u = 0 (both endpoints t = 0 and t = 1!) and zero overflow.
         safe_m = torch.where(small, torch.ones_like(m_max), m_max)
         safe_th = torch.where(small, torch.ones_like(theta), theta)
-        safe_au0 = torch.where(small, torch.zeros_like(abs_u0), abs_u0)
-        safe_au1 = torch.where(small, torch.zeros_like(abs_u1), abs_u1)
-        s0_sign = torch.where(u0 < 0.0, -torch.ones_like(u0), torch.ones_like(u0))
-        s1_sign = torch.where(u1 < 0.0, -torch.ones_like(u1), torch.ones_like(u1))
+        safe_u0 = torch.where(small, torch.zeros_like(u0), u0)
+        safe_u1 = torch.where(small, torch.zeros_like(u1), u1)
 
-        a0_l = (
-            s0_sign
-            * 0.5
-            * (torch.exp(safe_au0 - safe_m) - torch.exp(-safe_au0 - safe_m))
-        )
-        a1_l = (
-            s1_sign
-            * 0.5
-            * (torch.exp(safe_au1 - safe_m) - torch.exp(-safe_au1 - safe_m))
-        )
-        d_l = 0.5 * (torch.exp(safe_th - safe_m) - torch.exp(-safe_th - safe_m))
-        b0_l = -0.5 * (torch.exp(safe_au0 - safe_m) + torch.exp(-safe_au0 - safe_m))
-        b1_l = 0.5 * (torch.exp(safe_au1 - safe_m) + torch.exp(-safe_au1 - safe_m))
+        a0_l = 0.5 * (torch.exp(safe_u0 - safe_m) - torch.exp(-safe_u0 - safe_m))
+        a1_l = 0.5 * (torch.exp(safe_u1 - safe_m) - torch.exp(-safe_u1 - safe_m))
+        # Cancellation-free exp(-M) * sinh(theta) = exp(theta - M) * (-0.5 * expm1(-2*theta)).
+        d_l = torch.exp(safe_th - safe_m) * (-0.5 * torch.expm1(-2.0 * safe_th))
+        b0_l = -0.5 * (torch.exp(safe_u0 - safe_m) + torch.exp(-safe_u0 - safe_m))
+        b1_l = 0.5 * (torch.exp(safe_u1 - safe_m) + torch.exp(-safe_u1 - safe_m))
 
         a0 = torch.where(small, a0_s, a0_l)
         a1 = torch.where(small, a1_s, a1_l)
@@ -442,13 +455,15 @@ class PoincareBall(Manifold):
         vel_scale = torch.where(small, safe_da, safe_da * safe_th)
 
         num = a0 * p_vec + a1 * q_vec
-        den = (d_w + a0 * sqrt_c_p0 + a1 * sqrt_c_q0).clamp_min(eps_work)
+        den = (d_w + a0 * sqrt_c_p0 + a1 * sqrt_c_q0).clamp_min(
+            float(torch.finfo(acc_dtype).tiny)
+        )
         d_num = vel_scale * (b0 * p_vec + b1 * q_vec)
         d_den = vel_scale * (b0 * sqrt_c_p0 + b1 * sqrt_c_q0)
 
         x_t = self._clamp_ball_acc(num / den, out_dtype)
         dx_t = (d_num * den - num * d_den) / (den * den)
 
-        x_t = torch.where(non_finite, torch.full_like(x_t, float("nan")), x_t)
-        dx_t = torch.where(non_finite, torch.full_like(dx_t, float("nan")), dx_t)
+        x_t = torch.where(nf_pos, torch.full_like(x_t, float("nan")), x_t)
+        dx_t = torch.where(nf_vel, torch.full_like(dx_t, float("nan")), dx_t)
         return x_t.to(dtype=out_dtype), dx_t.to(dtype=out_dtype)

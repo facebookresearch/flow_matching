@@ -749,6 +749,119 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
         with self.assertRaises(ValueError):
             SO3.to_matrix(torch.zeros(3, 3))
 
+    def test_autocast_hessians_tiny_angle_and_singular_rate_position(self) -> None:
+        so3 = SO3()
+        ball = PoincareBall(c=1.0)
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                # 1. Outer bfloat16 autocast does not break SO3.projx SVD/det!
+                x_ac = torch.eye(3, device=dev, dtype=torch.float32).flatten()
+                with torch.autocast(device_type=dev, dtype=torch.bfloat16):
+                    y_ac = so3.projx(x_ac)
+                torch.testing.assert_close(y_ac, x_ac, rtol=1e-6, atol=1e-6)
+
+                # 2. Exact 2nd-order Hessian of SO3.projx at w=0.5 via 2-step Sylvester-Newton!
+                I3 = torch.eye(3, dtype=torch.float64, device=dev)
+                K = torch.tensor(
+                    [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                w05 = torch.tensor(0.5, dtype=torch.float64, device=dev)
+                h_so3 = torch.autograd.functional.hessian(
+                    lambda ww: so3.projx((I3 + ww * K).flatten())[3], w05
+                )
+                expected_h = -3.0 * 0.5 / ((1.0 + 0.25) ** 2.5)
+                self.assertAlmostEqual(float(h_so3.item()), expected_h, delta=1e-11)
+
+                # 3. Tiny FP32 angle 1e-25 standalone SO3.dist matches ProductManifold((SO3(), 9))!
+                w_tiny = torch.tensor(
+                    1e-25, dtype=torch.float32, device=dev, requires_grad=True
+                )
+                r_tiny = (
+                    torch.eye(3, dtype=torch.float32, device=dev) + w_tiny * K.float()
+                ).flatten()
+                r_id = torch.eye(3, dtype=torch.float32, device=dev).flatten()
+                d_s = so3.dist(r_id, r_tiny)
+                (gd_s,) = torch.autograd.grad(d_s, (w_tiny,))
+                d_p = ProductManifold((SO3(), 9)).dist(r_id, r_tiny)
+                self.assertAlmostEqual(float(d_s.item()), 1e-25, delta=1e-30)
+                self.assertAlmostEqual(float(gd_s.item()), 1.0, delta=1e-5)
+                self.assertAlmostEqual(
+                    float(d_s.item()), float(d_p.item()), delta=1e-30
+                )
+
+                # 4. Separate pos/vel validity masks on Poly(0.5) at t=0 (d_alpha_t=+inf): finite x_t!
+                r90 = SO3.from_matrix(
+                    torch.tensor(
+                        [[[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]],
+                        dtype=torch.float64,
+                        device=dev,
+                    )
+                )
+                s_so3 = GeodesicProbPath(PolynomialConvexScheduler(n=0.5), so3).sample(
+                    r_id.double().unsqueeze(0),
+                    r90,
+                    torch.tensor([0.0], dtype=torch.float64, device=dev),
+                )
+                torch.testing.assert_close(
+                    s_so3.x_t, r_id.double().unsqueeze(0), rtol=1e-12, atol=1e-12
+                )
+                s_ball = GeodesicProbPath(
+                    PolynomialConvexScheduler(n=0.5), ball
+                ).sample(
+                    torch.tensor([[0.0]], dtype=torch.float64, device=dev),
+                    torch.tensor([[0.5]], dtype=torch.float64, device=dev),
+                    torch.tensor([0.0], dtype=torch.float64, device=dev),
+                )
+                torch.testing.assert_close(
+                    s_ball.x_t,
+                    torch.tensor([[0.0]], dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # 5. PoincareBall endpoint time derivative d(x_t)/dt == dx_t at t=[0, 0.5, 1] + alpha=5000!
+                t_ep = torch.tensor(
+                    [0.0, 0.5, 1.0], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                samp_ep = GeodesicProbPath(CondOTScheduler(), ball).sample(
+                    torch.zeros((3, 1), dtype=torch.float64, device=dev),
+                    torch.full((3, 1), 0.5, dtype=torch.float64, device=dev),
+                    t_ep,
+                )
+                (dxt_ad,) = torch.autograd.grad(samp_ep.x_t.sum(), (t_ep,))
+                torch.testing.assert_close(
+                    dxt_ad, samp_ep.dx_t.squeeze(-1), rtol=1e-11, atol=1e-11
+                )
+                xt_big, dxt_big = ball.geodesic_and_velocity(
+                    torch.tensor([[0.0]], dtype=torch.float64, device=dev),
+                    torch.tensor([[0.001]], dtype=torch.float64, device=dev),
+                    torch.tensor([[5000.0]], dtype=torch.float64, device=dev),
+                    torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+                )
+                self.assertAlmostEqual(
+                    float(xt_big.item()),
+                    math.tanh(5000.0 * math.atanh(0.001)),
+                    delta=1e-10,
+                )
+                self.assertGreater(float(dxt_big.item()), 0.0)
+
+                # 6. Exact 2nd-order PoincareBall.logmap Hessians at x=y=0.5 (4/3) and x=0, y=0.4!
+                x_half = torch.tensor([0.5], dtype=torch.float64, device=dev)
+                h1 = torch.autograd.functional.hessian(
+                    lambda y: ball.logmap(x_half, y).sum(), x_half
+                )
+                self.assertAlmostEqual(float(h1.item()), 4.0 / 3.0, delta=1e-11)
+                x_zero = torch.tensor([0.0], dtype=torch.float64, device=dev)
+                y_04 = torch.tensor([0.4], dtype=torch.float64, device=dev)
+                h2 = torch.autograd.functional.hessian(
+                    lambda x: ball.logmap(x, y_04).sum(), x_zero
+                )
+                self.assertAlmostEqual(
+                    float(h2.item()), -2.0 * math.atanh(0.4), delta=1e-11
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
