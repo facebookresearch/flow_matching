@@ -632,6 +632,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 (PolynomialConvexScheduler(2.0), CosineScheduler()),
                 (PolynomialConvexScheduler(2.0), LinearVPScheduler()),
                 (PolynomialConvexScheduler(2.0), VPScheduler(0.1, 20.0)),
+                (PolynomialConvexScheduler(2.0), PolynomialConvexScheduler(4.0)),
+                (PolynomialConvexScheduler(0.4), CosineScheduler()),
+                (PolynomialConvexScheduler(0.75), CosineScheduler()),
             ):
                 with self.subTest(
                     device=dev, orig=type(orig).__name__, new=type(new).__name__
@@ -654,3 +657,57 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     dt_u = unsqueeze_to_match(dt_r, x)
                     expected = dlog_s * x + s_u * dt_u * _XPlusT()(x=x / s_u, t=t_r)
                     torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+
+    def test_inherited_polynomial_call_and_fp16_overflow_preserved(self) -> None:
+        class _SamePoly(PolynomialConvexScheduler):
+            pass
+
+        class _CustomQuadConvex(ConvexScheduler):
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    alpha_t=t * t,
+                    sigma_t=1.0 - t * t,
+                    d_alpha_t=2.0 * t,
+                    d_sigma_t=-2.0 * t,
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return torch.sqrt(kappa)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            x = torch.full((2, 1), 0.3, dtype=torch.float64, device=dev)
+            r = torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev)
+            for n_orig, m_new in ((2.0, 2.0), (3.0, 2.0), (2.0, 3.0)):
+                with self.subTest(device=dev, n_orig=n_orig, m_new=m_new):
+                    ref = ScheduleTransformedModel(
+                        _XPlusT(),
+                        PolynomialConvexScheduler(n_orig),
+                        PolynomialConvexScheduler(m_new),
+                    )
+                    sub = ScheduleTransformedModel(
+                        _XPlusT(),
+                        PolynomialConvexScheduler(n_orig),
+                        _SamePoly(m_new),
+                    )
+                    torch.testing.assert_close(
+                        sub(x=x, t=r), ref(x=x, t=r), rtol=0.0, atol=0.0, equal_nan=True
+                    )
+
+            with self.subTest(device=dev, case="custom_zero_dkappa_returns_nan"):
+                st_unk = ScheduleTransformedModel(
+                    _XPlusT(), PolynomialConvexScheduler(2.0), _CustomQuadConvex()
+                )
+                out_unk = st_unk(x=x, t=r)
+                self.assertTrue(torch.isnan(out_unk[0]).all())
+                self.assertTrue(torch.isfinite(out_unk[1]).all())
+
+            with self.subTest(device=dev, case="fp16_overflow_preserved"):
+                st_ov = ScheduleTransformedModel(
+                    _XPlusT(), CosineScheduler(), CondOTScheduler()
+                )
+                out_ov = st_ov(
+                    x=torch.tensor([[60000.0]], dtype=torch.float16, device=dev),
+                    t=torch.tensor([0.5], dtype=torch.float16, device=dev),
+                )
+                self.assertTrue(torch.isposinf(out_ov).all())

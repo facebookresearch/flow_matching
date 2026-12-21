@@ -141,6 +141,14 @@ class ScheduleTransformedModel(ModelWrapper):
             and "snr_inverse" not in original_scheduler.__dict__
             and type(original_scheduler).snr_inverse is ConvexScheduler.snr_inverse
         )
+        # New schedulers inheriting the built-in CondOT/Polynomial __call__ have
+        # a known power order at r = 0, so the exact r^(m/n) closed form applies.
+        new_call = type(new_scheduler).__call__
+        self._new_is_condot_call: bool = new_call is CondOTScheduler.__call__
+        self._new_is_poly_call: bool = (
+            isinstance(new_scheduler, PolynomialConvexScheduler)
+            and new_call is PolynomialConvexScheduler.__call__
+        )
 
         if not (
             hasattr(self.original_scheduler, "snr_inverse")
@@ -414,10 +422,10 @@ class ScheduleTransformedModel(ModelWrapper):
                 # unselected-row backward and zero-at-origin models do not leak NaN.
                 orig_poly = cast(PolynomialConvexScheduler, self.original_scheduler)
                 n_orig = float(orig_poly.n)
-                if new_type in (CondOTScheduler, PolynomialConvexScheduler):
+                if self._new_is_condot_call or self._new_is_poly_call:
                     m_new = (
                         1.0
-                        if new_type is CondOTScheduler
+                        if self._new_is_condot_call
                         else float(
                             cast(PolynomialConvexScheduler, self.new_scheduler).n
                         )
@@ -496,7 +504,9 @@ class ScheduleTransformedModel(ModelWrapper):
                                 k_zero,
                                 torch.where(
                                     d_kappa_p == 0,
-                                    torch.zeros_like(kappa_p),
+                                    # 0 * inf: limit depends on the unknown order
+                                    # of kappa at r = 0.
+                                    torch.full_like(kappa_p, float("nan")),
                                     torch.copysign(
                                         torch.full_like(kappa_p, float("inf")),
                                         d_kappa_p,
@@ -596,44 +606,33 @@ class ScheduleTransformedModel(ModelWrapper):
         # inputs x, or shared model weights with 0 * inf / 0 * NaN.
         invalid_t = ~torch.isfinite(t_model_raw)
         invalid_t_x = unsqueeze_to_match(invalid_t, x)
-        nonfin_coeff = (
+        nonfin = (
             (~torch.isfinite(dt_r))
             | (~torch.isfinite(d_log_s_r))
             | (~torch.isfinite(s_r))
             | invalid_t_x
         )
-        safe_s_for_x = torch.where(nonfin_coeff, torch.ones_like(s_r), s_r)
-        x_in_raw = (x.to(dtype=comb_dtype) / safe_s_for_x).to(dtype=x_in_dtype)
-        invalid_x = ~torch.isfinite(x_in_raw)
-        nonfin_all = nonfin_coeff | invalid_x
+        safe_s = torch.where(nonfin, torch.ones_like(s_r), s_r)
+        x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
         t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
-        # Only zero x_in when x_in_raw or t_model_raw is itself non-finite; on
-        # rows with finite inputs and infinite dt_r/d_log_s_r, pass x_in_raw.detach()
-        # so self.model sees the true x / s_r (preserving exact +/-inf signs) while
-        # blocking gradient leakage into broadcast x or unselected batch rows.
-        x_in_sanitized = torch.where(nonfin_coeff, x_in_raw.detach(), x_in_raw)
-        x_in = torch.where(
-            invalid_x | invalid_t_x, torch.zeros_like(x_in_raw), x_in_sanitized
-        )
         u_t = self.model(x=x_in, t=t_model, **extras)
         out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
         u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
         dt_u = dt_r.to(dtype=u_comb_dtype)
-        s_u = safe_s_for_x.to(dtype=u_comb_dtype)
-        u_u = u_t.to(dtype=u_comb_dtype)
         dlog_u = d_log_s_r.to(dtype=u_comb_dtype)
+        s_u = s_r.to(dtype=u_comb_dtype)
         x_u = x.to(dtype=u_comb_dtype)
-        nonfin_out = nonfin_all
-        safe_dlog_u = torch.where(nonfin_out, torch.zeros_like(dlog_u), dlog_u)
-        safe_x_u = torch.where(nonfin_out, torch.zeros_like(x_u), x_u)
-        safe_dt_u = torch.where(nonfin_out, torch.zeros_like(dt_u), dt_u)
-        safe_u_u = torch.where(nonfin_out, torch.zeros_like(u_u), u_u)
-        u_r_fin = safe_dlog_u * safe_x_u + safe_dt_u * s_u * safe_u_u
-        u_r_nonfin = torch.where(
+        u_u = u_t.to(dtype=u_comb_dtype)
+        # Mask the (B, 1, ...) factors before multiplying so backward never
+        # forms 0 * inf on a masked row while keeping x-sized ops minimal and
+        # preserving genuine x / s_r overflows (e.g. fp16 x = 60000).
+        safe_dlog_u = torch.where(nonfin, torch.zeros_like(dlog_u), dlog_u)
+        safe_dt_u = torch.where(nonfin, torch.zeros_like(dt_u), dt_u)
+        u_r = safe_dlog_u * x_u + safe_dt_u * safe_s.to(dtype=u_comb_dtype) * u_u
+        nonfin_val = torch.where(
             invalid_t_x,
-            torch.full_like(u_r_fin, float("nan")),
-            dlog_u.detach() * x_u.detach()
-            + dt_u.detach() * s_r.to(dtype=u_comb_dtype).detach() * u_u.detach(),
+            torch.full_like(dt_u, float("nan")),
+            dlog_u.detach() * x_u.detach() + (dt_u * s_u).detach() * u_u.detach(),
         )
-        u_r = torch.where(nonfin_out, u_r_nonfin, u_r_fin).to(dtype=out_dtype)
+        u_r = torch.where(nonfin, nonfin_val, u_r).to(dtype=out_dtype)
         return u_r
