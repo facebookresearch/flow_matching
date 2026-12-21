@@ -12,6 +12,8 @@ import math
 
 import torch as th
 import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
 
 
 # PyTorch 1.7 has SiLU, but we support PyTorch 1.5.
@@ -22,7 +24,13 @@ class SiLU(nn.Module):
 
 class GroupNorm32(nn.GroupNorm):
     def forward(self, x):
-        return super().forward(x.float()).type(x.dtype)
+        return F.group_norm(
+            x.float(),
+            self.num_groups,
+            None if self.weight is None else self.weight.float(),
+            None if self.bias is None else self.bias.float(),
+            self.eps,
+        ).to(dtype=x.dtype)
 
 
 def conv_nd(dims, *args, **kwargs):
@@ -209,10 +217,9 @@ def checkpoint(func, inputs, params, flag):
     :param flag: if False, disable gradient checkpointing.
     """
     if flag:
-        # Use pytorch's activation checkpointing.  This has support for fp16 autocast
-        return th.utils.checkpoint.checkpoint(func, *inputs)
-        # args = tuple(inputs) + tuple(params)
-        # return CheckpointFunction.apply(func, len(inputs), *args)
+        # Use non-reentrant activation checkpointing so fp16 autocast, DDP,
+        # and inputs with requires_grad=False all compute gradients reliably.
+        return th.utils.checkpoint.checkpoint(func, *inputs, use_reentrant=False)
     else:
         return func(*inputs)
 

@@ -49,8 +49,9 @@ def _build_optimizer_and_scheduler(
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
     if args.lr <= 0:
         raise ValueError(f"Learning rate must be positive, got {args.lr}.")
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, betas=tuple(args.optimizer_betas)
+        trainable_params, lr=args.lr, betas=tuple(args.optimizer_betas)
     )
     if args.decay_lr:
         end_factor = min(1.0, 1e-8 / args.lr)
@@ -98,6 +99,19 @@ def main(args: argparse.Namespace) -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.discrete_flow_matching and args.cfg_scale != 0.0:
+        raise ValueError(
+            "CFG scaling is not supported with --discrete_flow_matching; "
+            f"pass --cfg_scale 0.0 (got {args.cfg_scale})."
+        )
+    if (
+        isinstance(args.accum_iter, bool)
+        or not isinstance(args.accum_iter, int)
+        or args.accum_iter < 1
+    ):
+        raise ValueError(
+            f"accum_iter must be a positive integer, got {args.accum_iter!r}."
+        )
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info("%s", str(args).replace(", ", ",\n"))
 
@@ -116,13 +130,22 @@ def _run(args: argparse.Namespace) -> None:
     sampler_train = torch.utils.data.DistributedSampler(
         dataset_train, num_replicas=world_size, rank=global_rank, shuffle=True
     )
+    pin_mem = args.pin_mem and device.type == "cuda"
     data_loader_train = torch.utils.data.DataLoader(
         dataset_train,
         sampler=sampler_train,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
-        pin_memory=args.pin_mem and device.type == "cuda",
+        pin_memory=pin_mem,
         drop_last=True,
+    )
+    data_loader_eval = torch.utils.data.DataLoader(
+        dataset_train,
+        sampler=sampler_train,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=pin_mem,
+        drop_last=False,
     )
 
     model = instantiate_model(
@@ -145,9 +168,12 @@ def _run(args: argparse.Namespace) -> None:
         model_without_ddp = model.module
 
     eff_batch_size = args.batch_size * args.accum_iter * world_size
+    trainable_param_count = sum(
+        p.numel() for p in model_without_ddp.parameters() if p.requires_grad
+    )
     logger.info(
-        "Model parameters: %d | lr: %.2e | accum_iter: %d | eff_batch_size: %d",
-        sum(p.numel() for p in model_without_ddp.parameters()),
+        "Model parameters (trainable): %d | lr: %.2e | accum_iter: %d | eff_batch_size: %d",
+        trainable_param_count,
         args.lr,
         args.accum_iter,
         eff_batch_size,
@@ -165,17 +191,18 @@ def _run(args: argparse.Namespace) -> None:
     )
     if args.output_dir and distributed_mode.is_main_process():
         Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-        args_filepath = Path(args.output_dir) / "args.json"
-        logger.info("Saving args to %s", args_filepath)
-        with open(args_filepath, "w", encoding="utf-8") as f:
-            json.dump(vars(args), f, indent=2)
+        if not args.eval_only:
+            args_filepath = Path(args.output_dir) / "args.json"
+            logger.info("Saving args to %s", args_filepath)
+            with open(args_filepath, "w", encoding="utf-8") as f:
+                json.dump(vars(args), f, indent=2)
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
         sampler_train.set_epoch(0)
         eval_stats = eval_model(
             model=model,
-            data_loader=data_loader_train,
+            data_loader=data_loader_eval,
             device=device,
             epoch=args.start_epoch,
             fid_samples=local_fid_samples,
@@ -209,24 +236,27 @@ def _run(args: argparse.Namespace) -> None:
             "epoch": epoch,
         }
 
+        is_last_epoch = epoch + 1 == args.epochs
         should_eval = (
-            args.eval_frequency > 0 and (epoch + 1) % args.eval_frequency == 0
+            args.eval_frequency > 0
+            and ((epoch + 1) % args.eval_frequency == 0 or is_last_epoch)
         ) or args.test_run
+        should_save = should_eval or is_last_epoch
+        if should_save and args.output_dir:
+            save_model(
+                args=args,
+                model=model,
+                model_without_ddp=model_without_ddp,
+                optimizer=optimizer,
+                lr_schedule=lr_schedule,
+                loss_scaler=loss_scaler,
+                epoch=epoch,
+            )
         if should_eval:
-            if args.output_dir:
-                save_model(
-                    args=args,
-                    model=model,
-                    model_without_ddp=model_without_ddp,
-                    optimizer=optimizer,
-                    lr_schedule=lr_schedule,
-                    loss_scaler=loss_scaler,
-                    epoch=epoch,
-                )
             sampler_train.set_epoch(0)
             eval_stats = eval_model(
                 model=model,
-                data_loader=data_loader_train,
+                data_loader=data_loader_eval,
                 device=device,
                 epoch=epoch,
                 fid_samples=local_fid_samples,

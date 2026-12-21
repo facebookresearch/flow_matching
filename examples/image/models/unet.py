@@ -32,7 +32,8 @@ class ConstantEmbedding(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.embedding_table = nn.Parameter(torch.empty((1, out_channels)))
-        nn.init.uniform_(self.embedding_table, -(in_channels**0.5), in_channels**0.5)
+        bound = in_channels**-0.5
+        nn.init.uniform_(self.embedding_table, -bound, bound)
 
     def forward(self, emb):
         return self.embedding_table.repeat(emb.shape[0], 1)
@@ -565,15 +566,54 @@ class UNetModel(nn.Module):
         ):
             missing_keys.append(key)
 
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if self.ignore_time:
+            return
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        if key not in state_dict:
+            return
+        loaded_val = state_dict[key]
+        if (
+            not isinstance(loaded_val, torch.Tensor)
+            or loaded_val.numel() != 1
+            or loaded_val.dtype == torch.bool
+            or loaded_val.is_meta
+        ):
+            return
+        _, validated_tf = validate_timestep_embedding_params(
+            dim=self.model_channels,
+            max_period=10000,
+            time_factor=float(loaded_val.item()),
+        )
+        if validated_tf != self.time_factor:
+            raise ValueError(
+                f"Checkpoint time_factor ({validated_tf}) does not match "
+                f"configured UNetModel time_factor ({self.time_factor})."
+            )
+
     def __post_init__(self):
         super().__init__()
 
         _, self.time_factor = validate_timestep_embedding_params(
             dim=self.model_channels, max_period=10000, time_factor=self.time_factor
         )
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
 
         if self.with_fourier_features:
-            self.in_channels += 12
+            if not self.input_projection:
+                raise ValueError(
+                    "with_fourier_features=True requires input_projection=True."
+                )
+            self.in_channels += 4 * self.in_channels
 
         if self.num_heads_upsample == -1:
             self.num_heads_upsample = self.num_heads
@@ -815,6 +855,6 @@ def base2_fourier_features(
 
     # Compute features
     h = torch.repeat_interleave(inputs, len(freqs), dim=1)
-    h = w[:, :, None, None] * h
+    h = w.view(1, -1, *([1] * (inputs.ndim - 2))) * h
     h = torch.cat([torch.sin(h), torch.cos(h)], dim=1)
     return h

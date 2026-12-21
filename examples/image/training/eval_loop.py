@@ -39,35 +39,41 @@ class CFGScaledModel(ModelWrapper):
         super().__init__(model)
         self.nfe_counter = 0
 
-    def _is_discrete(self) -> bool:
+    def _unwrap_inner_model(self) -> Module:
         module = (
             self.model.module
             if isinstance(self.model, DistributedDataParallel)
             else self.model
         )
-        return isinstance(module, DiscreteUNetModel) or (
-            isinstance(module, EMA) and isinstance(module.model, DiscreteUNetModel)
-        )
+        return module.model if isinstance(module, EMA) else module
+
+    def _is_discrete(self) -> bool:
+        return isinstance(self._unwrap_inner_model(), DiscreteUNetModel)
+
+    def _is_class_conditional(self) -> bool:
+        return getattr(self._unwrap_inner_model(), "num_classes", None) is not None
 
     def forward(
         self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float, label: torch.Tensor
     ) -> torch.Tensor:
         is_discrete = self._is_discrete()
-        assert cfg_scale == 0.0 or not is_discrete, (
-            "CFG scaling does not work for the logit outputs of discrete models. "
-            f"Got cfg_scale={cfg_scale} and model {type(self.model)}."
-        )
+        if cfg_scale != 0.0 and is_discrete:
+            raise ValueError(
+                "CFG scaling does not work for the logit outputs of discrete models. "
+                f"Got cfg_scale={cfg_scale} and model {type(self.model)}."
+            )
         if t.ndim == 0:
             t_batch = t.to(device=x.device).expand(x.shape[0])
         else:
             t_batch = t.to(device=x.device)
 
         use_autocast = x.device.type == "cuda"
+        apply_cfg = cfg_scale != 0.0 and self._is_class_conditional()
         with torch.amp.autocast(
             device_type=x.device.type, enabled=use_autocast
         ), torch.no_grad():
             conditional = self.model(x, t_batch, extra={"label": label})
-            if cfg_scale != 0.0:
+            if apply_cfg:
                 unconditional = self.model(x, t_batch, extra={})
                 result = (1.0 + cfg_scale) * conditional - cfg_scale * unconditional
             else:
@@ -75,7 +81,11 @@ class CFGScaledModel(ModelWrapper):
 
         self.nfe_counter += 1
         result = result.to(dtype=torch.float32)
-        return torch.softmax(result, dim=-1) if is_discrete else result
+        if is_discrete:
+            result = result.clone()
+            result[..., MASK_TOKEN] = float("-inf")
+            return torch.softmax(result, dim=-1)
+        return result
 
     def reset_nfe_counter(self) -> None:
         self.nfe_counter = 0
@@ -108,7 +118,14 @@ def _sample_batch(
     args: Namespace,
 ) -> torch.Tensor:
     if args.discrete_flow_matching:
-        assert isinstance(solver, MixtureDiscreteEulerSolver)
+        if not isinstance(solver, MixtureDiscreteEulerSolver):
+            raise TypeError(
+                f"Expected MixtureDiscreteEulerSolver, got {type(solver).__name__}."
+            )
+        if args.discrete_fm_steps <= 0:
+            raise ValueError(
+                f"discrete_fm_steps must be positive, got {args.discrete_fm_steps}."
+            )
         x_0 = torch.full(sample_shape, MASK_TOKEN, dtype=torch.long, device=device)
         div_free = _default_sym_func if args.sym_func else args.sym
         dtype = torch.float64 if args.sampling_dtype == "float64" else torch.float32
@@ -123,13 +140,21 @@ def _sample_batch(
         )
         return samples.clamp(0, 255).to(torch.float32) / 255.0
 
-    assert isinstance(solver, ODESolver)
+    if not isinstance(solver, ODESolver):
+        raise TypeError(f"Expected ODESolver, got {type(solver).__name__}.")
     ode_opts = args.ode_options
     x_0 = torch.randn(sample_shape, dtype=torch.float32, device=device)
     if args.edm_schedule:
+        if "nfe" not in ode_opts:
+            raise ValueError(
+                "When --edm_schedule is enabled, --ode_options must specify 'nfe' "
+                "(for example --ode_options '{\"nfe\": 50}')."
+            )
         time_grid = get_time_discretization(nfes=ode_opts["nfe"]).to(device=device)
+        step_size = None
     else:
         time_grid = torch.tensor([0.0, 1.0], device=device)
+        step_size = ode_opts.get("step_size")
 
     samples = solver.sample(
         time_grid=time_grid,
@@ -138,7 +163,7 @@ def _sample_batch(
         return_intermediates=False,
         atol=ode_opts.get("atol", 1e-5),
         rtol=ode_opts.get("rtol", 1e-5),
-        step_size=ode_opts.get("step_size"),
+        step_size=step_size,
         label=labels,
         cfg_scale=args.cfg_scale,
     )
@@ -190,6 +215,7 @@ def eval_model(
             device=device, non_blocking=True
         )
 
+    num_real = 0
     num_synthetic = 0
     snapshots_saved = False
     if args.output_dir and distributed_mode.is_main_process():
@@ -200,6 +226,7 @@ def eval_model(
         labels = labels.to(device, non_blocking=True)
         if fid_metric is not None:
             fid_metric.update(samples, real=True)
+            num_real += samples.shape[0]
 
         if num_synthetic < fid_samples:
             cfg_scaled_model.reset_nfe_counter()
@@ -239,9 +266,20 @@ def eval_model(
                 _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
 
         if fid_metric is None:
-            return {}
+            if (
+                not args.save_fid_samples
+                or num_synthetic >= fid_samples
+                or args.test_run
+            ):
+                return {}
+            continue
 
-        if data_iter_step % PRINT_FREQUENCY == 0:
+        if (
+            data_iter_step > 0
+            and data_iter_step % PRINT_FREQUENCY == 0
+            and num_real >= 2
+            and num_synthetic >= 2
+        ):
             gc.collect()
             running_fid = fid_metric.compute()
             logger.info(

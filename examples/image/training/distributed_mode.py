@@ -46,7 +46,11 @@ def init_distributed_mode(args) -> bool:
             else:
                 local_rank_env = os.environ.get("LOCAL_RANK")
                 num_gpus = torch.cuda.device_count()
-                if local_rank_env is not None and local_rank_env.isdigit():
+                if (
+                    local_rank_env is not None
+                    and local_rank_env.isascii()
+                    and local_rank_env.isdigit()
+                ):
                     candidate = int(local_rank_env)
                     args.gpu = (
                         candidate
@@ -73,9 +77,19 @@ def init_distributed_mode(args) -> bool:
     elif "SLURM_PROCID" in os.environ and os.environ.get("SLURM_JOB_NAME") != "bash":
         args.rank = int(os.environ["SLURM_PROCID"])
         args.world_size = int(os.environ.get("SLURM_NTASKS", args.world_size))
-        args.gpu = (
-            args.rank % torch.cuda.device_count() if torch.cuda.is_available() else 0
-        )
+        num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if num_gpus > 0:
+            slurm_local_id = os.environ.get("SLURM_LOCALID")
+            if (
+                slurm_local_id is not None
+                and slurm_local_id.isascii()
+                and slurm_local_id.isdigit()
+            ):
+                args.gpu = int(slurm_local_id) % num_gpus
+            else:
+                args.gpu = args.rank % num_gpus
+        else:
+            args.gpu = 0
     else:
         logger.info("Not using distributed mode")
         args.distributed = False

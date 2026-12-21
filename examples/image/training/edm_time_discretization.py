@@ -9,6 +9,8 @@ import torch
 
 
 def get_time_discretization(nfes: int, rho=7):
+    if type(nfes) is not int or nfes < 2:
+        raise ValueError(f"nfes must be an integer >= 2, got {nfes!r}.")
     step_indices = torch.arange(nfes, dtype=torch.float64)
     sigma_min = 0.002
     sigma_max = 80.0

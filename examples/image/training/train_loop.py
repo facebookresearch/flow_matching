@@ -7,7 +7,7 @@ import argparse
 import gc
 import logging
 import math
-from typing import Dict, Iterable, Mapping
+from typing import Dict, Iterable, Mapping, Optional
 
 import torch
 import torch.nn.functional as F
@@ -94,6 +94,12 @@ def train_one_epoch(
     epoch_loss = MeanMetric().to(device, non_blocking=True)
 
     accum_iter = args.accum_iter
+    if (
+        isinstance(accum_iter, bool)
+        or not isinstance(accum_iter, int)
+        or accum_iter < 1
+    ):
+        raise ValueError(f"accum_iter must be a positive integer, got {accum_iter!r}.")
     if args.discrete_flow_matching:
         path: ProbPath = MixtureDiscreteProbPath(
             scheduler=PolynomialConvexScheduler(n=3.0)
@@ -101,7 +107,12 @@ def train_one_epoch(
     else:
         path = CondOTProbPath()
 
+    try:
+        num_batches: Optional[int] = len(data_loader)  # type: ignore[arg-type]
+    except TypeError:
+        num_batches = None
     optimizer.zero_grad()
+    any_optimizer_step = False
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
         if data_iter_step % accum_iter == 0:
@@ -129,23 +140,33 @@ def train_one_epoch(
         batch_loss.update(loss.detach())
         epoch_loss.update(loss.detach())
 
-        apply_update = (data_iter_step + 1) % accum_iter == 0
+        if num_batches is not None:
+            window_start = (data_iter_step // accum_iter) * accum_iter
+            window_len = min(accum_iter, num_batches - window_start)
+            apply_update = (
+                data_iter_step + 1
+            ) % accum_iter == 0 or data_iter_step + 1 == num_batches
+        else:
+            window_len = accum_iter
+            apply_update = (data_iter_step + 1) % accum_iter == 0
+
         loss_scaler(
-            loss / accum_iter,
+            loss / window_len,
             optimizer,
             parameters=model.parameters(),
             update_grad=apply_update,
         )
-        if apply_update:
+        if apply_update and not getattr(loss_scaler, "last_step_skipped", False):
             _update_ema(model)
+            any_optimizer_step = True
 
         if data_iter_step % PRINT_FREQUENCY == 0:
             lr = optimizer.param_groups[0]["lr"]
             logger.info(
-                "Epoch %d [%d/%d]: loss = %.6f, lr = %.2e",
+                "Epoch %d [%d/%s]: loss = %.6f, lr = %.2e",
                 epoch,
                 data_iter_step,
-                len(data_loader),
+                num_batches if num_batches is not None else "?",
                 batch_loss.compute().item(),
                 lr,
             )
@@ -153,5 +174,6 @@ def train_one_epoch(
         if args.test_run and apply_update:
             break
 
-    lr_schedule.step()
+    if any_optimizer_step:
+        lr_schedule.step()
     return {"loss": float(epoch_loss.compute().detach().cpu())}
