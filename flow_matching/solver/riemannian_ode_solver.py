@@ -6,7 +6,7 @@
 
 import math
 import sys
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -140,6 +140,7 @@ class RiemannianODESolver(Solver):
         time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
 
         is_compiling = False
+        is_eager_concrete = False
         if return_intermediates:
             if _TORCH_IS_COMPILING is not None:
                 is_compiling = _TORCH_IS_COMPILING()
@@ -300,10 +301,57 @@ class RiemannianODESolver(Solver):
                     t_discretization[:1] / torch.ones_like(t_discretization[:1])
                 ).dtype,
             )
-            if (return_intermediates and projx and step_size is None)
-            or correct_zero_width
+            if (return_intermediates and projx) or correct_zero_width
             else None
         )
+
+        # Pre-plan intermediate checkpoint intervals once on CPU in plain eager
+        # mode so the ODE loop performs zero per-step GPU-CPU syncs and skips
+        # redundant geodesic interpolation when a query time lands on a step
+        # boundary. Under torch.compile, tracing, functorch transforms, CUDA
+        # graph capture, or forward-AD dual time_grid, keep use_cpu_plan = False
+        # so #125's transform/capture/dual paths run untouched.
+        use_cpu_plan = False
+        step_checkpoints: List[List[Tuple[int, int]]] = []
+        last_plan_step = -1
+        if use_eager_while and is_eager_concrete and len(t_discretization) > 1:
+            if step_size is None:
+                use_cpu_plan = True
+            else:
+                has_time_dual = (
+                    torch.autograd.forward_ad.unpack_dual(raw_time_grid).tangent
+                    is not None
+                )
+                use_cpu_plan = not has_time_dual
+        if use_cpu_plan:
+            tg_cpu = time_grid.detach().to(device="cpu").tolist()
+            td_cpu = t_discretization.detach().to(device="cpu").tolist()
+            n_query = len(tg_cpu)
+            allow_boundary_fast_path = projx and not (
+                enable_grad and time_grid.requires_grad
+            )
+            i_plan = 0
+            for plan_idx in range(len(td_cpu) - 1):
+                a = td_cpu[plan_idx]
+                b = td_cpu[plan_idx + 1]
+                entries: List[Tuple[int, int]] = []
+                while i_plan < n_query and a <= tg_cpu[i_plan] <= b:
+                    q_t = tg_cpu[i_plan]
+                    if (
+                        allow_boundary_fast_path
+                        and q_t == a
+                        and (q_t != b or i_plan == 0)
+                    ):
+                        kind = 0
+                    elif allow_boundary_fast_path and q_t == b:
+                        kind = 1
+                    else:
+                        kind = 2
+                    entries.append((i_plan, kind))
+                    i_plan += 1
+                if entries:
+                    last_plan_step = plan_idx
+                step_checkpoints.append(entries)
 
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
@@ -313,8 +361,10 @@ class RiemannianODESolver(Solver):
                 xt = xt.clone()
                 if return_intermediates:
                     xts = [xt.clone() for _ in range(len(time_grid))]
-            for t0, t1 in zip(t0s, t_discretization[1:]):
-                if use_eager_while and i_ret >= len(time_grid):
+            for step_idx, (t0, t1) in enumerate(zip(t0s, t_discretization[1:])):
+                if (use_cpu_plan and step_idx > last_plan_step) or (
+                    use_eager_while and not use_cpu_plan and i_ret >= len(time_grid)
+                ):
                     # Every requested timestamp is emitted; skip remaining steps
                     # without breaking so verbose tqdm finishes at 100%.
                     continue
@@ -373,7 +423,49 @@ class RiemannianODESolver(Solver):
                             ).detach() + (xt_next - xt_next.detach())
                             xt_next = torch.where(is_zero_proj, proj_step, xt_next)
                 if return_intermediates:
-                    if not use_eager_while:
+                    if use_cpu_plan:
+                        for q_idx, kind in step_checkpoints[step_idx]:
+                            if kind == 0:
+                                assert frac_zero is not None
+                                snap_dtype = (
+                                    xt.new_empty(1) + frac_zero
+                                    if xt.dtype != frac_zero.dtype
+                                    else frac_zero
+                                ).dtype
+                                base = (
+                                    xt.to(dtype=snap_dtype)
+                                    if xt.dtype != snap_dtype
+                                    else xt
+                                )
+                                xts.append(
+                                    self.manifold.projx(base)
+                                    if step_idx == 0
+                                    else base.clone()
+                                )
+                            elif kind == 1:
+                                assert frac_zero is not None
+                                snap_dtype = (
+                                    xt_next.new_empty(1) + frac_zero
+                                    if xt_next.dtype != frac_zero.dtype
+                                    else frac_zero
+                                ).dtype
+                                xts.append(
+                                    xt_next.to(dtype=snap_dtype)
+                                    if xt_next.dtype != snap_dtype
+                                    else xt_next.clone()
+                                )
+                            else:
+                                xts.append(
+                                    interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[q_idx],
+                                    )
+                                )
+                    elif not use_eager_while:
                         if projx:
                             assert frac_zero is not None
                             snap_dtype = (
