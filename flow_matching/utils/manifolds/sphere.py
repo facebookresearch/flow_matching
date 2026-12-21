@@ -41,7 +41,7 @@ class Sphere(Manifold):
         raw = torch.where(inner >= 0, y_acc - x_acc, y_acc + x_acc)
         u = self.proju(x_acc, raw)
         u_norm_sq = (u * u).sum(dim=-1, keepdim=True)
-        dist = self.dist(x_acc, y_acc, keepdim=True)
+        dist = self._angle(x_acc, y_acc, keepdim=True)
 
         eps = self.EPS[orig_dtype]
         is_coincident = dist <= eps
@@ -52,13 +52,10 @@ class Sphere(Manifold):
         )
         scaled = u * dist / safe_u_norm
         # Coincident points use u (~ y - x tangent, exact Jacobian proju(x, I));
-        # exact antipodes (has_dir == False) have non-unique log and return 0.
+        # exact antipodes (has_dir == False) have non-unique log and return 0;
+        # non-finite inputs propagate NaN via u (when dist == 0) or explicit guard.
         result = torch.where(
             scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
-        )
-        # dist is NaN only for non-finite rows: propagate NaN instead of antipode 0.
-        result = torch.where(
-            torch.isnan(dist), torch.full_like(result, float("nan")), result
         )
         return result.to(dtype=orig_dtype)
 
@@ -118,6 +115,24 @@ class Sphere(Manifold):
         out = diff * ratio
         return torch.where(non_finite, torch.full_like(out, float("nan")), out)
 
+    @staticmethod
+    def _angle(x: Tensor, y: Tensor, keepdim: bool) -> Tensor:
+        diff_sq = (x - y).square().sum(dim=-1, keepdim=keepdim)
+        sum_sq = (x + y).square().sum(dim=-1, keepdim=keepdim)
+        has_diff = diff_sq > 0
+        has_sum = sum_sq > 0
+        norm_diff = torch.where(
+            has_diff,
+            torch.sqrt(torch.where(has_diff, diff_sq, torch.ones_like(diff_sq))),
+            torch.zeros_like(diff_sq),
+        )
+        norm_sum = torch.where(
+            has_sum,
+            torch.sqrt(torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))),
+            torch.zeros_like(sum_sq),
+        )
+        return 2.0 * torch.atan2(norm_diff, norm_sum)
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
@@ -131,21 +146,7 @@ class Sphere(Manifold):
         safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
-        diff_sq = (safe_x - safe_y).square().sum(dim=-1, keepdim=keepdim)
-        sum_sq = (safe_x + safe_y).square().sum(dim=-1, keepdim=keepdim)
-        has_diff = diff_sq > 0
-        has_sum = sum_sq > 0
-        norm_diff = torch.where(
-            has_diff,
-            torch.sqrt(torch.where(has_diff, diff_sq, torch.ones_like(diff_sq))),
-            torch.zeros_like(diff_sq),
-        )
-        norm_sum = torch.where(
-            has_sum,
-            torch.sqrt(torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))),
-            torch.zeros_like(sum_sq),
-        )
-        out = 2.0 * torch.atan2(norm_diff, norm_sum)
+        out = self._angle(safe_x, safe_y, keepdim=keepdim)
         non_finite_out = non_finite if keepdim else non_finite.squeeze(-1)
         out = torch.where(non_finite_out, torch.full_like(out, float("nan")), out)
         return out.to(dtype=orig_dtype)

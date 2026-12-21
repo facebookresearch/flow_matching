@@ -469,6 +469,46 @@ class TestManifoldDist(unittest.TestCase):
                         atol=1e-6,
                     )
 
+                # Custom Manifold factor only defining maps promotes uint8 inside ProductManifold.
+                class _Line(Manifold):
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return x + u
+
+                    def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                        return y - x
+
+                    def projx(self, x: torch.Tensor) -> torch.Tensor:
+                        return x
+
+                    def proju(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return u
+
+                torch.testing.assert_close(
+                    ProductManifold((_Line(), 1)).dist(
+                        torch.tensor([1], dtype=torch.uint8, device=dev),
+                        torch.tensor([0], dtype=torch.uint8, device=dev),
+                    ),
+                    torch.tensor(1.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Subclass of built-in FlatTorus overriding dist() must be honored in ProductManifold.
+                class _ScaledTorus(FlatTorus):
+                    def dist(
+                        self, x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+                    ) -> torch.Tensor:
+                        return 2.0 * super().dist(x, y, keepdim=keepdim)
+
+                torch.testing.assert_close(
+                    ProductManifold((_ScaledTorus(), 1)).dist(
+                        torch.zeros(1, device=dev), torch.ones(1, device=dev)
+                    ),
+                    torch.tensor(2.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
                 # Custom subclass of built-in Euclidean overriding dist() directly must be honored.
                 class _DoubleDistEuclidean(Euclidean):
                     def dist(
