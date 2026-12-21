@@ -279,13 +279,22 @@ class ScheduleTransformedModel(ModelWrapper):
                 s_vp_sq = s_vp * s_vp
                 d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
             near_one = alpha_r >= sigma_r
-            safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
-            z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
-            z2 = z * z
-            T_near1 = torch.log1p(z2)
-            safe_a0 = torch.where(near_one, torch.ones_like(alpha_r), alpha_r)
-            T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
-            T = torch.where(near_one, T_near1, T_near0)
+            if new_type is LinearVPScheduler and not (b == 0 and B > 0):
+                # For LinearVP, alpha_r = r and sigma_r = sqrt(1 - r^2), so
+                # T(t_r) = log(1 + (1 - r^2) / r^2) = -2 * log(r), which is smooth
+                # at r = 1 without passing through LinearVP's singular d(sigma_r)/dr.
+                T = -2.0 * torch.log(alpha_r)
+                z = torch.zeros_like(alpha_r)
+                z2 = z
+                safe_a0 = alpha_r
+            else:
+                safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
+                z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
+                z2 = z * z
+                T_near1 = torch.log1p(z2)
+                safe_a0 = torch.where(near_one, torch.ones_like(alpha_r), alpha_r)
+                T_near0 = 2.0 * (torch.log(s_vp) - torch.log(safe_a0))
+                T = torch.where(near_one, T_near1, T_near0)
             if b == 0 and B > 0:
                 # Cancel sigma_r analytically via g(z^2) = log1p(z^2) / z^2.
                 is_small_z = z2 < 1e-2
@@ -367,8 +376,73 @@ class ScheduleTransformedModel(ModelWrapper):
                         / (s_r_sq * s_r)
                     )
                     d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
+            elif orig_type is PolynomialConvexScheduler:
+                # Closed-form PolynomialConvexScheduler (kappa_t = t^n) avoids 0 / 0
+                # and inf / inf removable singularities at r = 0.0 in dt_r. When the
+                # derivative exponent lies in (0, 1), mask zero bases before pow so
+                # unselected-row backward and zero-at-origin models do not leak NaN.
+                orig_poly = cast(PolynomialConvexScheduler, self.original_scheduler)
+                n_orig = float(orig_poly.n)
+                if new_type in (CondOTScheduler, PolynomialConvexScheduler):
+                    m_new = (
+                        1.0
+                        if new_type is CondOTScheduler
+                        else float(
+                            cast(PolynomialConvexScheduler, self.new_scheduler).n
+                        )
+                    )
+                    exp_ratio = m_new / n_orig
+                    zero_r = 0.0 * r
+                    s_r = 1.0 + zero_r
+                    d_log_s_r = zero_r
+                    if exp_ratio == 1.0:
+                        t_acc = r
+                        dt_r = 1.0 + zero_r
+                    else:
+                        t_acc = torch.pow(r, exp_ratio)
+                        dt_exp = exp_ratio - 1.0
+                        if 0.0 < dt_exp < 1.0:
+                            r_zero = r == 0
+                            safe_r = torch.where(r_zero, torch.ones_like(r), r)
+                            dt_r = torch.where(
+                                r_zero,
+                                torch.zeros_like(r),
+                                exp_ratio * torch.pow(safe_r, dt_exp),
+                            )
+                        else:
+                            dt_r = exp_ratio * torch.pow(r, dt_exp)
+                else:
+                    s_r = alpha_r + sigma_r
+                    d_log_s_r = (d_alpha_r + d_sigma_r) / s_r
+                    kappa_r = alpha_r / s_r
+                    d_kappa_r = (sigma_r * d_alpha_r - alpha_r * d_sigma_r) / (
+                        s_r * s_r
+                    )
+                    inv_n = 1.0 / n_orig
+                    if inv_n == 1.0:
+                        t_acc = kappa_r
+                        dt_r = d_kappa_r
+                    else:
+                        t_acc = torch.pow(kappa_r, inv_n)
+                        dt_exp = inv_n - 1.0
+                        if 0.0 < dt_exp < 1.0:
+                            k_zero = kappa_r == 0
+                            safe_k = torch.where(
+                                k_zero, torch.ones_like(kappa_r), kappa_r
+                            )
+                            dt_r = torch.where(
+                                k_zero,
+                                torch.zeros_like(kappa_r),
+                                inv_n * torch.pow(safe_k, dt_exp) * d_kappa_r,
+                            )
+                        else:
+                            dt_r = inv_n * torch.pow(kappa_r, dt_exp) * d_kappa_r
             else:
-                if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
+                if (
+                    isinstance(self.original_scheduler, ConvexScheduler)
+                    and type(self.original_scheduler).snr_inverse
+                    is ConvexScheduler.snr_inverse
+                ):
                     orig_convex = cast(ConvexScheduler, self.original_scheduler)
                     t_acc = orig_convex.kappa_inverse(alpha_r / (alpha_r + sigma_r))
                 elif orig_type is CosineScheduler:
