@@ -16,11 +16,7 @@ from flow_matching.utils.manifolds.manifold import (
     _safe_l2_norm,
     Manifold,
 )
-
-
-def _broadcast_pair(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
-    shape = torch.broadcast_shapes(a.shape, b.shape)  # type: ignore[no-untyped-call]
-    return a.expand(shape), b.expand(shape)
+from flow_matching.utils.manifolds.so3 import _broadcast_pair
 
 
 def _eps_for_dtype(dtype: torch.dtype) -> float:
@@ -55,6 +51,11 @@ def _sinh_over_x(z_sq: Tensor) -> Tensor:
     return 1.0 + z_sq / 6.0 + (z_sq * z_sq) / 120.0 + (z_sq * z_sq * z_sq) / 5040.0
 
 
+def _cosh_series(z_sq: Tensor) -> Tensor:
+    """Smooth even Taylor series for ``cosh(sqrt(z_sq))`` preserving exact 2nd grads at 0."""
+    return 1.0 + z_sq / 2.0 + (z_sq * z_sq) / 24.0 + (z_sq * z_sq * z_sq) / 720.0
+
+
 def _conformal_denom(x: Tensor, c: float, sqrt_c: float, eps: float) -> Tensor:
     """Smooth and cancellation-free ``1 - c * ||x||^2``.
 
@@ -87,24 +88,31 @@ class PoincareBall(Manifold):
     Args:
         c (float): Positive curvature magnitude (sectional curvature is ``-c``).
             Defaults to ``1.0``.
-
-    Raises:
-        TypeError: If ``c`` is a ``bool`` or not a real number.
-        ValueError: If ``c <= 0`` or non-finite.
     """
 
     def __init__(self, c: float = 1.0) -> None:
         super().__init__()
-        if isinstance(c, bool) or not isinstance(c, numbers.Real):
-            raise TypeError(f"c must be a real number, got {type(c).__name__}.")
+        self._c: float = 1.0
+        self._sqrt_c: float = 1.0
+        self.c = c
+
+    @property
+    def c(self) -> float:
+        """Positive curvature magnitude ``c`` (sectional curvature ``-c``)."""
+        return self._c
+
+    @c.setter
+    def c(self, value: float) -> None:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise TypeError(f"c must be a real number, got {type(value).__name__}.")
         try:
-            c_f = float(c)
+            c_f = float(value)
         except OverflowError as exc:
-            raise ValueError(f"c must be finite, got {c}.") from exc
+            raise ValueError(f"c must be finite, got {value}.") from exc
         if not (math.isfinite(c_f) and c_f > 0.0):
-            raise ValueError(f"c must be finite and > 0, got {c}.")
-        self.c: float = c_f
-        self._sqrt_c: float = math.sqrt(c_f)
+            raise ValueError(f"c must be finite and > 0, got {value}.")
+        self._c = c_f
+        self._sqrt_c = math.sqrt(c_f)
 
     def _clamp_ball_acc(self, x_acc: Tensor, out_dtype: torch.dtype) -> Tensor:
         """Clamp finite ``x_acc`` strictly inside ``B_c^d`` without overflow."""
@@ -303,7 +311,7 @@ class PoincareBall(Manifold):
         out = torch.where(non_finite, torch.full_like(out, float("nan")), out)
         return out.to(dtype=out_dtype)
 
-    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+    def _base_dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         out_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         x_acc, y_acc = _broadcast_pair(x.to(dtype=acc_dtype), y.to(dtype=acc_dtype))
@@ -328,6 +336,11 @@ class PoincareBall(Manifold):
         comp = (2.0 * _asinh_over_x(u_sq) / denom_sqrt) * diff
         return torch.where(non_finite, torch.full_like(comp, float("nan")), comp)
 
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        if type(self).dist is not PoincareBall.dist:
+            return self.dist(x, y, keepdim=True)
+        return self._base_dist_components(x, y)
+
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute exact hyperbolic geodesic distance :math:`d_c(x, y)` on :math:`\mathbb{B}_c^d`.
 
@@ -344,7 +357,7 @@ class PoincareBall(Manifold):
             Tensor: Non-negative hyperbolic distance :math:`d_c(x, y)`.
         """
         out_dtype = _promoted_float_dtype(x, y)
-        return _safe_l2_norm(self._dist_components(x, y), keepdim=keepdim).to(
+        return _safe_l2_norm(self._base_dist_components(x, y), keepdim=keepdim).to(
             dtype=out_dtype
         )
 
@@ -413,10 +426,14 @@ class PoincareBall(Manifold):
         q_vec = (2.0 / s1) * safe_x1
 
         # Exact angle theta = sqrt(c) * d_c(x0, x1) = 2 * asinh(sqrt(c)||x0 - x1|| / sqrt(s0*s1)).
-        diff_norm = _safe_l2_norm(safe_x1 - safe_x0, keepdim=True)
+        # Compute u_sq and theta_sq directly from smooth sum-of-squares so 2nd derivatives
+        # (Hessians) remain exact at coincident points x_0 == x_1 without sqrt(0) cutoff.
+        diff01 = safe_x1 - safe_x0
+        u_sq = self.c * (diff01 * diff01).sum(dim=-1, keepdim=True) / (s0 * s1)
+        theta_sq = 4.0 * u_sq * _asinh_over_x(u_sq).square()
+        diff_norm = _safe_l2_norm(diff01, keepdim=True)
         u = (self._sqrt_c * diff_norm) / torch.sqrt(s0 * s1)
         theta = 2.0 * torch.asinh(u)
-        theta_sq = theta * theta
         u0 = (1.0 - safe_a) * theta
         u1 = safe_a * theta
         m_max = torch.maximum(theta, torch.maximum(u0.abs(), u1.abs()))
@@ -425,13 +442,17 @@ class PoincareBall(Manifold):
 
         # Small-angle branch: divide by theta cleanly with even Taylor series in theta^2 (smooth at x0 == x1!).
         safe_th_s = torch.where(small, theta_sq, torch.zeros_like(theta_sq))
-        safe_u0_sq = torch.where(small, u0 * u0, torch.zeros_like(u0))
-        safe_u1_sq = torch.where(small, u1 * u1, torch.zeros_like(u1))
+        safe_u0_sq = torch.where(
+            small, (1.0 - safe_a).square() * theta_sq, torch.zeros_like(theta_sq)
+        )
+        safe_u1_sq = torch.where(
+            small, safe_a.square() * theta_sq, torch.zeros_like(theta_sq)
+        )
         a0_s = (1.0 - safe_a) * _sinh_over_x(safe_u0_sq)
         a1_s = safe_a * _sinh_over_x(safe_u1_sq)
         d_s = _sinh_over_x(safe_th_s)
-        b0_s = -torch.cosh(torch.where(small, u0, torch.zeros_like(u0)))
-        b1_s = torch.cosh(torch.where(small, u1, torch.zeros_like(u1)))
+        b0_s = -_cosh_series(safe_u0_sq)
+        b1_s = _cosh_series(safe_u1_sq)
 
         # General branch: signed scaled sinh(u) * exp(-M) = 0.5*(exp(u - M) - exp(-u - M))
         # has exact non-zero derivative at u = 0 (both endpoints t = 0 and t = 1!) and zero overflow.

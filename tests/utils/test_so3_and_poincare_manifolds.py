@@ -884,7 +884,7 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 )
                 self.assertGreater(float(dxt_big.item()), 0.0)
 
-                # 6. Exact 2nd-order PoincareBall.logmap Hessians at x=y=0.5 (4/3) and x=0, y=0.4!
+                # 6. Exact 2nd-order PoincareBall.logmap & geodesic_and_velocity Hessians + 3-D gradgradcheck!
                 x_half = torch.tensor([0.5], dtype=torch.float64, device=dev)
                 h1 = torch.autograd.functional.hessian(
                     lambda y: ball.logmap(x_half, y).sum(), x_half
@@ -898,6 +898,172 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 self.assertAlmostEqual(
                     float(h2.item()), -2.0 * math.atanh(0.4), delta=1e-11
                 )
+                # Coincident geodesic_and_velocity Hessians at x_0 == x_1 == 0.5:
+                # alpha=0.3 -> d^2(x_t)/dx1^2 = 0.28, d^2(dx_t)/dx1^2 = 4/3 - 0.8 = 8/15;
+                # alpha=0.5 -> d^2(x_t)/dx1^2 = 1/3!
+                a03 = torch.tensor([0.3], dtype=torch.float64, device=dev)
+                a05 = torch.tensor([0.5], dtype=torch.float64, device=dev)
+                da1 = torch.tensor([1.0], dtype=torch.float64, device=dev)
+                h_xt = torch.autograd.functional.hessian(
+                    lambda x1: ball.geodesic_and_velocity(x_half, x1, a03, da1)[
+                        0
+                    ].sum(),
+                    x_half.clone(),
+                )
+                h_dxt = torch.autograd.functional.hessian(
+                    lambda x1: ball.geodesic_and_velocity(x_half, x1, a03, da1)[
+                        1
+                    ].sum(),
+                    x_half.clone(),
+                )
+                h_xt_mid = torch.autograd.functional.hessian(
+                    lambda x1: ball.geodesic_and_velocity(x_half, x1, a05, da1)[
+                        0
+                    ].sum(),
+                    x_half.clone(),
+                )
+                self.assertAlmostEqual(float(h_xt.item()), 0.28, delta=1e-11)
+                self.assertAlmostEqual(
+                    float(h_dxt.item()), 4.0 / 3.0 - 0.8, delta=1e-11
+                )
+                self.assertAlmostEqual(float(h_xt_mid.item()), 1.0 / 3.0, delta=1e-11)
+                # Full 3-D gradgradcheck at coincident x_0 == x_1 (clone x_0 so gradgradcheck does not alias it)!
+                p3_fixed = torch.tensor(
+                    [0.2, -0.3, 0.15], dtype=torch.float64, device=dev
+                )
+                p3 = p3_fixed.clone().requires_grad_(True)
+                all_cuda = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_available()
+                    else []
+                )
+                with torch.random.fork_rng(devices=all_cuda):
+                    torch.manual_seed(17)
+                    self.assertTrue(
+                        torch.autograd.gradgradcheck(
+                            lambda y: ball.geodesic_and_velocity(p3_fixed, y, a03, da1),
+                            (p3,),
+                            eps=1e-6,
+                            atol=1e-5,
+                            rtol=1e-4,
+                        )
+                    )
+
+                # 7. Curvature setter updates _sqrt_c atomically (projx radius & expmap(logmap) == y)!
+                ball_mut = PoincareBall(c=1.0)
+                ball_mut.c = 2.0
+                xm = torch.tensor([0.2, -0.15], dtype=torch.float64, device=dev)
+                ym = torch.tensor([-0.2, 0.1], dtype=torch.float64, device=dev)
+                torch.testing.assert_close(
+                    ball_mut.expmap(xm, ball_mut.logmap(xm, ym)),
+                    ym,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                self.assertLess(
+                    float(
+                        ball_mut.projx(
+                            torch.tensor([10.0, 0.0], dtype=torch.float64, device=dev)
+                        )
+                        .norm()
+                        .item()
+                    ),
+                    1.0 / math.sqrt(2.0),
+                )
+
+                # 8. ProductManifold.dist honors subclass dist overrides on SO3 and PoincareBall!
+                class _FrobeniusSO3(SO3):
+                    def dist(
+                        self, x: Tensor, y: Tensor, *, keepdim: bool = False
+                    ) -> Tensor:
+                        return (x - y).norm(dim=-1, keepdim=keepdim)
+
+                class _DoubleBall(PoincareBall):
+                    def dist(
+                        self, x: Tensor, y: Tensor, *, keepdim: bool = False
+                    ) -> Tensor:
+                        return 2.0 * super().dist(x, y, keepdim=keepdim)
+
+                f_so3 = _FrobeniusSO3()
+                torch.testing.assert_close(
+                    ProductManifold((f_so3, 9)).dist(rz_a, rz_b),
+                    f_so3.dist(rz_a, rz_b),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                d_ball = _DoubleBall(c=1.0)
+                torch.testing.assert_close(
+                    ProductManifold((d_ball, 2)).dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    d_ball.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # 9. Small-step PoincareBall expmap Möbius oracle (kills Möbius sign/denom/conformal mutants)
+                #    + small-angle SO3 Rodrigues & near-pi axis accuracy + small-theta geodesic branch!
+                x_mob = torch.tensor([[0.4, -0.3]], dtype=torch.float64, device=dev)
+                u_mob = torch.tensor([[1e-5, 2e-5]], dtype=torch.float64, device=dev)
+                # Exact Möbius addition oracle: x ⊕_1 (tanh(||u|| / (1 - ||x||^2)) * u / ||u||)
+                x2 = (x_mob * x_mob).sum(dim=-1, keepdim=True)
+                u_norm = u_mob.norm(dim=-1, keepdim=True)
+                y_mob = torch.tanh(u_norm / (1.0 - x2)) * (u_mob / u_norm)
+                xy = (x_mob * y_mob).sum(dim=-1, keepdim=True)
+                y2 = (y_mob * y_mob).sum(dim=-1, keepdim=True)
+                oracle_exp = ((1.0 + 2.0 * xy + y2) * x_mob + (1.0 - x2) * y_mob) / (
+                    1.0 + 2.0 * xy + x2 * y2
+                )
+                torch.testing.assert_close(
+                    ball.expmap(x_mob, u_mob), oracle_exp, rtol=1e-12, atol=1e-14
+                )
+                # Near-pi SO3.logmap recovers exact rotation vector at theta = pi - 1e-4!
+                ax_npi = torch.tensor(
+                    [[1.0, -2.0, 2.0]], dtype=torch.float64, device=dev
+                )
+                ax_npi = ax_npi / ax_npi.norm(dim=-1, keepdim=True)
+                th_npi = torch.tensor([math.pi - 1e-4], dtype=torch.float64, device=dev)
+                r_npi = SO3.from_matrix(_axis_angle_to_rot(ax_npi, th_npi))
+                log_npi = SO3.to_matrix(so3.logmap(r_id.double().unsqueeze(0), r_npi))
+                w_npi = torch.stack(
+                    (log_npi[..., 2, 1], log_npi[..., 0, 2], log_npi[..., 1, 0]), dim=-1
+                )
+                torch.testing.assert_close(
+                    w_npi, ax_npi * th_npi.unsqueeze(-1), rtol=1e-10, atol=1e-10
+                )
+                # Small-theta PoincareBall geodesic (||x1 - x0|| = 1e-4) matches Ganea expmap(x0, a * logmap)!
+                x_sm1 = x_mob + torch.tensor(
+                    [[3e-4, -4e-4]], dtype=torch.float64, device=dev
+                )
+                xt_sm, dxt_sm = ball.geodesic_and_velocity(
+                    x_mob, x_sm1, a03.unsqueeze(0), da1.unsqueeze(0)
+                )
+                oracle_sm = ball.expmap(x_mob, 0.3 * ball.logmap(x_mob, x_sm1))
+                torch.testing.assert_close(xt_sm, oracle_sm, rtol=1e-12, atol=1e-14)
+                torch.testing.assert_close(
+                    dxt_sm,
+                    (
+                        ball.expmap(x_mob, 0.300001 * ball.logmap(x_mob, x_sm1))
+                        - ball.expmap(x_mob, 0.299999 * ball.logmap(x_mob, x_sm1))
+                    )
+                    / 2e-6,
+                    rtol=1e-7,
+                    atol=1e-10,
+                )
+
+        # 10. Meta-device SO3 ops succeed without autocast RuntimeError!
+        x_meta = torch.empty((4, 9), device="meta", dtype=torch.float32)
+        self.assertEqual(so3.projx(x_meta).shape, (4, 9))
+        self.assertEqual(so3.proju(x_meta, x_meta).shape, (4, 9))
+        self.assertEqual(so3.expmap(x_meta, x_meta).shape, (4, 9))
+        self.assertEqual(so3.logmap(x_meta, x_meta).shape, (4, 9))
+        self.assertEqual(so3.dist(x_meta, x_meta).shape, (4,))
+        xt_m, dxt_m = so3.geodesic_and_velocity(
+            x_meta,
+            x_meta,
+            torch.empty((4, 1), device="meta"),
+            torch.empty((4, 1), device="meta"),
+        )
+        self.assertEqual(xt_m.shape, (4, 9))
+        self.assertEqual(dxt_m.shape, (4, 9))
 
 
 if __name__ == "__main__":

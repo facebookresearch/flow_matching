@@ -4,7 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Tuple
+import contextlib
+from typing import ContextManager, Tuple
 
 import torch
 from torch import Tensor
@@ -14,6 +15,38 @@ from flow_matching.utils.manifolds.manifold import (
     _safe_l2_norm,
     Manifold,
 )
+
+
+def _parse_torch_major_minor() -> Tuple[int, int]:
+    parts = torch.__version__.split(".", 2)
+    try:
+        minor_digits = ""
+        for ch in parts[1]:
+            if ch.isdigit():
+                minor_digits += ch
+            else:
+                break
+        return int(parts[0]), int(minor_digits or "0")
+    except (IndexError, ValueError):
+        return (2, 0)
+
+
+_TORCH_MAJOR_MINOR: Tuple[int, int] = _parse_torch_major_minor()
+
+
+def _autocast_disabled(device_type: str) -> ContextManager[object]:
+    """Disable outer autocast only on device types whose ``torch.autocast`` supports it.
+
+    ``torch.autocast`` rejects ``"mps"`` on PyTorch < 2.5, ``"xpu"`` on
+    PyTorch < 2.4, and ``"meta"`` on all versions even when ``enabled=False``.
+    """
+    if (
+        device_type in ("cpu", "cuda")
+        or (device_type == "mps" and _TORCH_MAJOR_MINOR >= (2, 5))
+        or (device_type == "xpu" and _TORCH_MAJOR_MINOR >= (2, 4))
+    ):
+        return torch.autocast(device_type=device_type, enabled=False)
+    return contextlib.nullcontext()
 
 
 def _broadcast_pair(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
@@ -118,7 +151,7 @@ def _rot_rel_log_vec(r0: Tensor, r1: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     safe_r0 = torch.where(nf_mat, eye, r0)
     safe_r1 = torch.where(nf_mat, eye, r1)
 
-    with torch.autocast(device_type=r0.device.type, enabled=False):
+    with _autocast_disabled(r0.device.type):
         rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
     skew = 0.5 * (rel - rel.transpose(-2, -1))
     v = _vee(skew)  # v = sin(theta) * axis
@@ -243,7 +276,7 @@ class SO3(Manifold):
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_mat = torch.where(nf_mat, eye, mat)
 
-        with torch.autocast(device_type=mat.device.type, enabled=False):
+        with _autocast_disabled(mat.device.type):
             with torch.no_grad():
                 safe_det = safe_mat.detach()
                 u, _, vh = torch.linalg.svd(safe_det)
@@ -298,7 +331,7 @@ class SO3(Manifold):
         safe_r = torch.where(nf_mat, eye, r_mat)
         safe_u = torch.where(nf_mat, torch.zeros_like(u_mat), u_mat)
 
-        with torch.autocast(device_type=r_mat.device.type, enabled=False):
+        with _autocast_disabled(r_mat.device.type):
             body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
             skew = 0.5 * (body - body.transpose(-2, -1))
             out = torch.matmul(safe_r, skew)
@@ -329,7 +362,7 @@ class SO3(Manifold):
         safe_r = torch.where(nf_mat, eye, r_mat)
         safe_u = torch.where(nf_mat, torch.zeros_like(u_mat), u_mat)
 
-        with torch.autocast(device_type=r_mat.device.type, enabled=False):
+        with _autocast_disabled(r_mat.device.type):
             body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
             skew = 0.5 * (body - body.transpose(-2, -1))
             omega = _vee(skew)
@@ -355,7 +388,7 @@ class SO3(Manifold):
             _as_flat_so3(x.to(dtype=acc_dtype), "x"),
             _as_flat_so3(y.to(dtype=acc_dtype), "y"),
         )
-        with torch.autocast(device_type=r0.device.type, enabled=False):
+        with _autocast_disabled(r0.device.type):
             omega, safe_r0, non_finite = _rot_rel_log_vec(r0, r1)
             out = torch.matmul(safe_r0, _hat(omega))
             nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
@@ -363,6 +396,8 @@ class SO3(Manifold):
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        if type(self).dist is not SO3.dist:
+            return self.dist(x, y, keepdim=True)
         out_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         r0, r1 = _broadcast_pair(
@@ -400,7 +435,7 @@ class SO3(Manifold):
         safe_r0 = torch.where(nf_mat, eye, r0)
         safe_r1 = torch.where(nf_mat, eye, r1)
 
-        with torch.autocast(device_type=r0.device.type, enabled=False):
+        with _autocast_disabled(r0.device.type):
             rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
             v = _vee(0.5 * (rel - rel.transpose(-2, -1)))
             # Use scale-safe L2 norm so tiny FP32 angles (e.g. 1e-25) do not underflow squaring
@@ -457,7 +492,7 @@ class SO3(Manifold):
         safe_a = torch.where(nf_pos.unsqueeze(-1), torch.zeros_like(a_b), a_b)
         safe_da = torch.where(nf_vel.unsqueeze(-1), torch.zeros_like(da_b), da_b)
 
-        with torch.autocast(device_type=r0.device.type, enabled=False):
+        with _autocast_disabled(r0.device.type):
             skew = _hat(omega)
             scaled_skew = safe_a.unsqueeze(-1) * skew
             theta_sq = (safe_a * omega).square().sum(dim=-1, keepdim=True)
