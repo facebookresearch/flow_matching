@@ -154,7 +154,9 @@ class ScheduleTransformedModel(ModelWrapper):
 
         Scale and time transformation coefficients are computed in at least
         ``float32`` to avoid reduced-precision cancellation and overflow during
-        backward reductions. ``t`` is passed to the wrapped model in ``t.dtype``
+        backward reductions. Floating-point ``t`` is passed to the wrapped model in
+        ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per
+        ``torch.get_default_dtype()``)
         for compatibility with half-precision model weights; when a model's own
         internal gradient w.r.t. ``t`` exceeds ``float16`` range (for example,
         an unscaled sum over large spatial tensors), pass ``t`` in ``float32``.
@@ -254,9 +256,16 @@ class ScheduleTransformedModel(ModelWrapper):
                 d_sigma_r = r_vp_out.d_sigma_t.to(dtype=vp_acc_dtype)
             b = self.original_scheduler.beta_min
             B = self.original_scheduler.beta_max
-            s_vp = torch.hypot(alpha_r, sigma_r)
-            s_vp_sq = s_vp * s_vp
-            d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
+            unit_norm_new = new_type in (CosineScheduler, LinearVPScheduler)
+            if unit_norm_new:
+                zero_vp = 0.0 * alpha_r
+                s_vp = 1.0 + zero_vp
+                s_vp_sq = s_vp
+                d_log_s_vp = zero_vp
+            else:
+                s_vp = torch.hypot(alpha_r, sigma_r)
+                s_vp_sq = s_vp * s_vp
+                d_log_s_vp = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_vp_sq
             near_one = alpha_r >= sigma_r
             safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
             z = torch.where(near_one, sigma_r / safe_a1, torch.zeros_like(alpha_r))
@@ -302,12 +311,15 @@ class ScheduleTransformedModel(ModelWrapper):
                 sqrt_disc = torch.sqrt(disc)
                 q_vp = 2.0 * T / (b + sqrt_disc)
                 safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
-                dt_vp = (
-                    2.0
-                    * sigma_r
-                    * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                    / (safe_a * s_vp_sq * sqrt_disc)
-                )
+                if unit_norm_new:
+                    dt_vp = 2.0 * d_alpha_r / (safe_a * sqrt_disc)
+                else:
+                    dt_vp = (
+                        2.0
+                        * sigma_r
+                        * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                        / (safe_a * s_vp_sq * sqrt_disc)
+                    )
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)
             s_r = s_vp.to(dtype=acc_dtype)
             dt_r = dt_vp.to(dtype=acc_dtype)
@@ -327,15 +339,22 @@ class ScheduleTransformedModel(ModelWrapper):
                 # alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow
                 # directly from (alpha_r, sigma_r) without calling LinearVP's
                 # singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.
-                s_r = torch.hypot(alpha_r, sigma_r)
-                s_r_sq = s_r * s_r
-                t_acc = alpha_r / s_r
-                dt_r = (
-                    sigma_r
-                    * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                    / (s_r_sq * s_r)
-                )
-                d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
+                if new_type in (CosineScheduler, VPScheduler):
+                    zero_r = 0.0 * r
+                    s_r = 1.0 + zero_r
+                    t_acc = alpha_r
+                    dt_r = d_alpha_r
+                    d_log_s_r = zero_r
+                else:
+                    s_r = torch.hypot(alpha_r, sigma_r)
+                    s_r_sq = s_r * s_r
+                    t_acc = alpha_r / s_r
+                    dt_r = (
+                        sigma_r
+                        * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
+                        / (s_r_sq * s_r)
+                    )
+                    d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
             else:
                 if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
                     assert isinstance(

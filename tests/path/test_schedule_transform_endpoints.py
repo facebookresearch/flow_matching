@@ -750,6 +750,77 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                     g0, torch.zeros_like(r1), rtol=0.0, atol=1e-12
                 )
 
+                # VP(0, 20) -> VP(0.1, 20) exercises the b_o == 0, b_n > 0 VP-to-VP branch.
+                st_zero_pos = ScheduleTransformedModel(
+                    XPlusTModel(),
+                    VPScheduler(beta_min=0.0, beta_max=20.0),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                )
+                r_zp = torch.tensor([0.5, 0.9], device=dev, dtype=torch.float64)
+                y_zp = st_zero_pos(
+                    x=torch.full((2, 1), 0.3, device=dev, dtype=torch.float64),
+                    t=r_zp,
+                ).squeeze(-1)
+                expected_zp = []
+                for rv in (0.5, 0.9):
+                    T_v = 0.1 * (1.0 - rv) + 9.95 * (1.0 - rv) ** 2
+                    q_v = math.sqrt(T_v / 10.0)
+                    dt_v = (0.1 + 19.9 * (1.0 - rv)) / (20.0 * q_v)
+                    expected_zp.append(dt_v * (0.3 + 1.0 - q_v))
+                torch.testing.assert_close(
+                    y_zp,
+                    torch.tensor(expected_zp, device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # Unit-norm LinearVP <-> VP(2, 2) backward & JVP at 1 - 1 ulp and 1 - 16 ulp.
+                unit_cases = (
+                    (
+                        "lvp_to_vp",
+                        LinearVPScheduler(),
+                        VPScheduler(2.0, 2.0),
+                        lambda rv: 0.3 * math.exp(rv - 1.0)
+                        + 2.0 * math.exp(2.0 * (rv - 1.0)),
+                    ),
+                    (
+                        "vp_to_lvp",
+                        VPScheduler(2.0, 2.0),
+                        LinearVPScheduler(),
+                        lambda rv: -(0.3 + math.log(rv)) / (rv * rv),
+                    ),
+                )
+                for cname, orig_u, new_u, exact_fn in unit_cases:
+                    st_u = ScheduleTransformedModel(XPlusTModel(), orig_u, new_u)
+                    for dt_u, ulp in (
+                        (torch.float32, 2.0**-24),
+                        (torch.float64, 2.0**-53),
+                    ):
+                        tol_u = 1e-4 if dt_u == torch.float32 else 1e-10
+                        for k_u in (1, 16):
+                            r_u = torch.tensor(
+                                [1.0 - k_u * ulp],
+                                device=dev,
+                                dtype=dt_u,
+                                requires_grad=True,
+                            )
+                            x_u = torch.full((1, 1), 0.3, device=dev, dtype=dt_u)
+                            (g_u,) = torch.autograd.grad(
+                                st_u(x=x_u, t=r_u).sum(), (r_u,)
+                            )
+                            jvp_u = torch.func.jvp(
+                                lambda z: st_u(x=x_u, t=z),
+                                (r_u.detach(),),
+                                (torch.ones_like(r_u),),
+                            )
+                            exact_val = exact_fn(float(r_u.item()))
+                            torch.testing.assert_close(
+                                g_u.item(), exact_val, rtol=0.0, atol=tol_u
+                            )
+                            torch.testing.assert_close(
+                                jvp_u[1].item(), exact_val, rtol=0.0, atol=tol_u
+                            )
+
             # 4) Non-identity parameter checks: Poly(2) -> Poly(3) and VP(0.1, 20) -> VP(0.2, 10) at r = 0.5
             with self.subTest(case="nonidentity_parameter_guards", device=dev):
                 x03 = torch.full((1, 1), 0.3, device=dev, dtype=torch.float64)
