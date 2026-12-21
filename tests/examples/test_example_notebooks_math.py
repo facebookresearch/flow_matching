@@ -294,11 +294,13 @@ class TestExampleNotebooksMath(unittest.TestCase):
                 logits.scatter_(-1, x_t.unsqueeze(-1), -20.0)
                 return logits
 
+        self.assertEqual(sd_sample_cell.count("h = min(0.1, 1.0 - t)"), 1)
+        sd_stress_cell = sd_sample_cell.replace("h = min(0.1, 1.0 - t)", "h = 0.6", 1)
         with torch.random.fork_rng(devices=all_cuda):
             torch.manual_seed(0)
             exec(
                 compile(
-                    sd_sample_cell.replace("h = 0.001", "h = 0.6"),
+                    sd_stress_cell,
                     "standalone_dfm#sample",
                     "exec",
                 ),
