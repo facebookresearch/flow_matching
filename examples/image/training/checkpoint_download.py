@@ -99,6 +99,21 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._url_validator = url_validator
         self._max_redirects = max_redirects
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Validate (with redacted messages) before urllib's own scheme check, whose
+        # HTTPError message would contain the full Location URL including query strings.
+        newurl = headers.get("location") or headers.get("uri")
+        if newurl is not None:
+            try:
+                self._url_validator(urljoin(req.full_url, newurl))
+            except BaseException:
+                if fp is not None:
+                    fp.close()
+                raise
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         redirect_count = getattr(req, "_fm_redirect_count", 0) + 1
         try:

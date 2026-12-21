@@ -440,8 +440,8 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             )
             self.assertNotIn("SECRET123", str(saved_ckpt["args"]))
 
-            # Validation errors from _validate_checkpoint_url must never leak query tokens
-            # or userinfo passwords in exception messages across any scheme or failure mode (EX-10).
+            # Validation errors from both _validate_checkpoint_url and _validate_download_hop
+            # must never leak query tokens or userinfo passwords (EX-10).
             for leaky_url in (
                 "http://example.org/run/checkpoint.pth?X-Amz-Signature=SECRET123",
                 "ftp://user:SECRETPW@example.org/run/checkpoint.pth",
@@ -451,12 +451,34 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 "https://example.org:notaport/run/checkpoint.pth?X-Amz-Signature=SECRET123",
                 "https:///run/checkpoint.pth?X-Amz-Signature=SECRET123",
             ):
-                with self.subTest(leaky_url=leaky_url):
-                    with self.assertRaises(ValueError) as err_ctx:
-                        ls_mod._validate_checkpoint_url(leaky_url)
-                    msg = str(err_ctx.exception)
-                    self.assertNotIn("SECRET123", msg)
-                    self.assertNotIn("SECRETPW", msg)
+                for validate in (
+                    ls_mod._validate_checkpoint_url,
+                    ls_mod._validate_download_hop,
+                ):
+                    with self.subTest(leaky_url=leaky_url, validator=validate.__name__):
+                        with self.assertRaises(ValueError) as err_ctx:
+                            validate(leaky_url)
+                        msg = str(err_ctx.exception)
+                        self.assertNotIn("SECRET123", msg)
+                        self.assertNotIn("SECRETPW", msg)
+
+            # Non-HTTP redirect target (e.g. s3:// with query token) must raise a
+            # redacted ValueError before urllib's own HTTPError prints the raw Location.
+            s3_handler = cd_mod.HTTPSOnlyRedirectHandler(
+                url_validator=ls_mod._validate_download_hop
+            )
+            s3_req = urllib.request.Request("https://hub.example.org/ckpt.pth")
+            s3_fp = io.BytesIO()
+            with self.assertRaises(ValueError) as s3_ctx:
+                s3_handler.http_error_302(
+                    s3_req,
+                    s3_fp,
+                    302,
+                    "Found",
+                    {"location": "s3://bucket/obj?X-Amz-Signature=SIGSECRET"},
+                )
+            self.assertTrue(s3_fp.closed)
+            self.assertNotIn("SIGSECRET", str(s3_ctx.exception))
 
             # Post-connect peer IP check rejects connections resolving to loopback (e.g. localhost4)
             # before TLS or request bytes are ever sent, including when tunneling via HTTPS proxy.
