@@ -98,19 +98,33 @@ def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     return float(torch.tensor(value, dtype=dtype, device="cpu").item())
 
 
+_MIN_POS_FLOAT = {
+    torch.float16: 2.0**-24,
+    torch.bfloat16: 2.0**-133,
+    torch.float32: 2.0**-149,
+    torch.float64: 2.0**-1074,
+}
+_MAX_BELOW_ONE_FLOAT = {
+    torch.float16: 1.0 - 2.0**-11,
+    torch.bfloat16: 1.0 - 2.0**-8,
+    torch.float32: 1.0 - 2.0**-24,
+    torch.float64: 1.0 - 2.0**-53,
+}
+
+
 def _representable_open_unit_bounds(
     eps: float, out_dtype: torch.dtype
 ) -> Tuple[float, float]:
     """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)``."""
-    zero = torch.tensor(0.0, dtype=out_dtype, device="cpu")
-    one = torch.tensor(1.0, dtype=out_dtype, device="cpu")
-    lo_t = torch.tensor(eps, dtype=out_dtype, device="cpu")
-    if float(lo_t.item()) <= 0.0:
-        lo_t = torch.nextafter(zero, one)
-    hi_t = torch.tensor(1.0 - eps, dtype=out_dtype, device="cpu")
-    if float(hi_t.item()) >= 1.0:
-        hi_t = torch.nextafter(one, zero)
-    return float(lo_t.item()), float(hi_t.item())
+    lo = _round_py_float_to_dtype(eps, out_dtype)
+    if lo <= 0.0:
+        lo = _MIN_POS_FLOAT.get(out_dtype, float(torch.finfo(out_dtype).tiny))
+    hi = _round_py_float_to_dtype(1.0 - eps, out_dtype)
+    if hi >= 1.0:
+        hi = _MAX_BELOW_ONE_FLOAT.get(
+            out_dtype, 1.0 - float(torch.finfo(out_dtype).eps)
+        )
+    return lo, hi
 
 
 def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> Tensor:
@@ -215,7 +229,7 @@ def sample_logit_normal(
 
     Args:
         shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
-            non-negative ``int``s).
+            non-negative integers).
         mean (float): Mean of the underlying normal distribution. Defaults to
             ``0.0``.
         std (float): Standard deviation of the underlying normal distribution
@@ -308,7 +322,7 @@ def sample_u_shaped(
 
     Args:
         shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
-            non-negative ``int``s).
+            non-negative integers).
         alpha (float): Symmetric Beta concentration parameter (must be ``> 0``).
             Defaults to ``0.5``.
         device (Optional[Union[torch.device, str]]): Target device. Defaults to
