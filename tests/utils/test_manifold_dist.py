@@ -18,6 +18,7 @@ from flow_matching.utils.manifolds import (
     ProductManifold,
     Sphere,
 )
+from flow_matching.utils.manifolds.manifold import _safe_l2_norm_in_dtype
 
 
 class _ScaledEuclidean(Manifold):
@@ -87,8 +88,14 @@ class TestManifoldDist(unittest.TestCase):
                         atol=0.0,
                     )
 
-            # Wide extreme FP64 vectors (e.g. 256 x 1e306, 4 x 5e307, 4096 x 1e305) keep finite norms and grads.
-            for width, mag in ((256, 1e306), (4, 5e307), (4096, 1e305)):
+            # Wide extreme FP64 vectors (incl. below-threshold width*mag^2 overflow) keep finite norms and grads.
+            for width, mag in (
+                (256, 1e306),
+                (4, 5e307),
+                (4096, 1e305),
+                (512, 9e149),
+                (4096, 5e149),
+            ):
                 with self.subTest(wide_fp64_dev=dev, width=width, mag=mag):
                     yw = torch.full(
                         (width,),
@@ -119,6 +126,42 @@ class TestManifoldDist(unittest.TestCase):
                             device=dev,
                         ),
                         rtol=1e-12,
+                        atol=0.0,
+                    )
+
+            # Exercise the FP32 accumulation branch directly (used on MPS) for wide vectors
+            # whose sum of squares exceeds FP32 max even when max_abs < 1e18.
+            for width, mag in ((512, 9e17), (1024, 8e17), (4096, 5e17)):
+                with self.subTest(wide_fp32_accum_dev=dev, width=width, mag=mag):
+                    yv = torch.full(
+                        (width,),
+                        mag,
+                        dtype=torch.float32,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    dv = _safe_l2_norm_in_dtype(yv, torch.float32)
+                    (gv,) = torch.autograd.grad(dv, (yv,))
+                    self.assertTrue(
+                        torch.isfinite(dv).all() and torch.isfinite(gv).all()
+                    )
+                    torch.testing.assert_close(
+                        dv,
+                        torch.tensor(
+                            mag * (width**0.5), dtype=torch.float32, device=dev
+                        ),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        gv,
+                        torch.full(
+                            (width,),
+                            1.0 / (width**0.5),
+                            dtype=torch.float32,
+                            device=dev,
+                        ),
+                        rtol=1e-5,
                         atol=0.0,
                     )
 

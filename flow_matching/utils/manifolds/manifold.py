@@ -59,21 +59,10 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     return torch.float32
 
 
-def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
-    """Overflow-, underflow-, and zero-gradient-safe L2 norm along the last axis.
-
-    Uses pure PyTorch ops (compatible with ``torch.func`` transforms and
-    ``torch.compile(..., fullgraph=True)``) in ``float64``. Large ``float64``
-    magnitudes (``> 1e150``) scale by ``sqrt(max_abs)`` so both forward
-    squaring (up to ``~1e307``) and quadratic-loss backward products (such as
-    ``y = [3e154, 4e154]``, ``(d - 4e154)^2``) stay finite; tiny magnitudes
-    (``< 1e-150``) scale by ``max_abs`` to avoid subnormal underflow; non-finite
-    rows are sanitized before division so unselected ``inf``/``NaN`` batch rows
-    never leak ``NaN`` gradients.
-    """
+def _safe_l2_norm_in_dtype(
+    v: Tensor, work_dtype: torch.dtype, *, keepdim: bool = False
+) -> Tensor:
     orig_dtype = v.dtype
-    use_fp64 = orig_dtype == torch.float64 or v.device.type != "mps"
-    work_dtype = torch.float64 if use_fp64 else torch.float32
     v_w = v.to(dtype=work_dtype) if orig_dtype != work_dtype else v
     has_nan = torch.isnan(v_w).any(dim=-1, keepdim=True)
     is_inf_row = torch.isinf(v_w).any(dim=-1, keepdim=True) & ~has_nan
@@ -83,9 +72,10 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     max_abs = safe_v.abs().amax(dim=-1, keepdim=True)
     huge_thresh = 1e150 if work_dtype == torch.float64 else 1e18
     tiny_thresh = 1e-150 if work_dtype == torch.float64 else 1e-18
-    is_huge = max_abs > huge_thresh
+    sqrt_dim = v_w.shape[-1] ** 0.5
+    is_huge = max_abs > (huge_thresh / sqrt_dim)
     is_tiny = (max_abs > 0) & (max_abs < tiny_thresh)
-    dim_scale = (v_w.shape[-1] ** 0.5) / huge_thresh
+    dim_scale = sqrt_dim / huge_thresh
     max_det = max_abs.detach()
     safe_huge_sqrt = torch.maximum(
         torch.sqrt(torch.where(is_huge, max_det, torch.ones_like(max_abs))),
@@ -111,6 +101,24 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     )
     out = torch.where(has_nan_out, torch.full_like(out, float("nan")), out)
     return out.to(dtype=orig_dtype) if orig_dtype != work_dtype else out
+
+
+def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
+    """Overflow-, underflow-, and zero-gradient-safe L2 norm along the last axis.
+
+    Uses pure PyTorch ops (compatible with ``torch.func`` transforms and
+    ``torch.compile(..., fullgraph=True)``) in ``float64`` (falling back to
+    ``float32`` on MPS for non-float64 inputs). Width-aware ``sqrt(max_abs)``
+    scaling keeps both forward squaring and quadratic-loss backward products
+    finite across wide vectors, while non-finite rows are sanitized before
+    division so unselected ``inf``/``NaN`` batch rows never leak ``NaN`` grads.
+    """
+    work_dtype = (
+        torch.float64
+        if (v.dtype == torch.float64 or v.device.type != "mps")
+        else torch.float32
+    )
+    return _safe_l2_norm_in_dtype(v, work_dtype, keepdim=keepdim)
 
 
 class Manifold(nn.Module, metaclass=abc.ABCMeta):
