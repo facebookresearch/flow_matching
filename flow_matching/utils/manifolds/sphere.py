@@ -53,7 +53,7 @@ class Sphere(Manifold):
         scaled = u * dist / safe_u_norm
         # Coincident points use u (~ y - x tangent, exact Jacobian proju(x, I));
         # exact antipodes (has_dir == False) have non-unique log and return 0;
-        # non-finite inputs propagate NaN via u (when dist == 0) or explicit guard.
+        # NaN inputs propagate NaN via u (since dist == 0 takes the coincident branch).
         result = torch.where(
             scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
         )
