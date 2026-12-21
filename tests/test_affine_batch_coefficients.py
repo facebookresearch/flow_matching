@@ -146,6 +146,199 @@ def _case_test_schedule_transformation_matches_new_conditional_velocity(shape, k
 class TestAffineBatchCoefficients(unittest.TestCase):
     """Analytic parameter cases collected by the repository unittest workflow."""
 
+    def test_mixed_rank_samples_preserve_batch_independence(self) -> None:
+        path = AffineProbPath(CondOTScheduler())
+        time = torch.tensor([0.25, 0.5], dtype=torch.float64)
+        for squeeze_source in (False, True):
+            with self.subTest(squeeze_source=squeeze_source):
+                narrow = torch.tensor(
+                    [[10.0], [100.0]], dtype=time.dtype, requires_grad=True
+                )
+                wide = torch.arange(4, dtype=time.dtype).reshape(2, 2, 1)
+                x0, x1 = (narrow, wide) if squeeze_source else (wide, narrow)
+                sample = path.sample(x0, x1, time)
+                self.assertIs(sample.x_0, x0)
+                self.assertIs(sample.x_1, x1)
+                for i in range(2):
+                    expected = (1 - time[i]) * x0[i] + time[i] * x1[i]
+                    torch.testing.assert_close(sample.x_t[i], expected, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        sample.dx_t[i], x1[i] - x0[i], rtol=0, atol=0
+                    )
+                grad = torch.autograd.grad(sample.x_t[0].sum(), narrow)[0]
+                self.assertEqual(grad[1].item(), 0.0)
+
+    def test_mixed_rank_conversions_keep_coefficients_per_example(self) -> None:
+        path = AffineProbPath(CondOTScheduler())
+        t = torch.tensor([0.25, 0.5], dtype=torch.float64)
+        narrow = torch.tensor([[2.0], [8.0]], dtype=t.dtype)
+        wide = torch.arange(4, dtype=t.dtype).reshape(2, 2, 1)
+        for method, reverse in product(CONVERSIONS, (False, True)):
+            with self.subTest(method=method, reverse=reverse):
+                value, state = (wide, narrow) if reverse else (narrow, wide)
+                source, dest = CONVERSIONS[method]
+                expected = []
+                for i in range(len(t)):
+                    if source == "velocity":
+                        v = value[i]
+                    elif source == "target":
+                        v = (value[i] - state[i]) / (1 - t[i])
+                    else:
+                        v = (state[i] - value[i]) / t[i]
+                    expected.append(
+                        {
+                            "velocity": v,
+                            "target": state[i] + (1 - t[i]) * v,
+                            "epsilon": state[i] - t[i] * v,
+                        }[dest]
+                    )
+                actual = getattr(path, method)(value, state, t)
+                torch.testing.assert_close(
+                    actual, torch.stack(expected), rtol=0, atol=1e-12
+                )
+
+    def test_vmap_scalar_t_singleton_batch_and_dynamic_compile_conversions(
+        self,
+    ) -> None:
+        path = AffineProbPath(CondOTScheduler())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. vmap parity and scalar-t unbatched broadcasting when L == D.
+                x_t = torch.arange(5 * 3 * 3, dtype=torch.float64, device=dev).reshape(
+                    5, 3, 3
+                )
+                x_1 = (
+                    torch.arange(5 * 3, dtype=torch.float64, device=dev).reshape(5, 3)
+                    * 10.0
+                )
+                t = torch.linspace(0.2, 0.7, 5, dtype=torch.float64, device=dev)
+                direct = path.target_to_velocity(x_1, x_t, t)
+                vmapped = torch.vmap(path.target_to_velocity)(x_1, x_t, t)
+                torch.testing.assert_close(direct, vmapped, rtol=0.0, atol=1e-12)
+
+                x_tu = torch.arange(9, dtype=torch.float64, device=dev).reshape(3, 3)
+                x_1u = torch.tensor([10.0, 20.0, 30.0], dtype=torch.float64, device=dev)
+                t_u = torch.tensor(0.5, dtype=torch.float64, device=dev)
+                torch.testing.assert_close(
+                    path.target_to_velocity(x_1u, x_tu, t_u),
+                    (x_1u - x_tu) / (1.0 - t_u),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # 2. Lower-rank x_t aligns a_t/b_t to max(x.ndim, y.ndim).
+                t2 = torch.tensor([0.2, 0.7], dtype=torch.float64, device=dev)
+                y_wide = (
+                    torch.arange(16, dtype=torch.float64, device=dev).reshape(2, 2, 4)
+                    + 10.0
+                )
+                x_narrow = (
+                    torch.arange(4, dtype=torch.float64, device=dev).reshape(1, 4) + 1.0
+                )
+                out_low_xt = path.target_to_velocity(y_wide, x_narrow, t2)
+                for i in range(2):
+                    torch.testing.assert_close(
+                        out_low_xt[i],
+                        (y_wide[i] - x_narrow[0]) / (1.0 - t2[i]),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                out_shared_ev = path.target_to_velocity(
+                    torch.ones((2, 3, 4), dtype=torch.float64, device=dev),
+                    torch.ones((3, 4), dtype=torch.float64, device=dev),
+                    t2,
+                )
+                self.assertEqual(tuple(out_shared_ev.shape), (2, 3, 4))
+
+                # 3. Explicit singleton batch (1, L, D) with batched (B, D) and t=(B,).
+                y_b = (
+                    torch.arange(8, dtype=torch.float64, device=dev).reshape(2, 4)
+                    + 10.0
+                )
+                x_sing = (
+                    torch.arange(8, dtype=torch.float64, device=dev).reshape(1, 2, 4)
+                    + 1.0
+                )
+                out_sing = path.target_to_velocity(y_b, x_sing, t2)
+                self.assertEqual(tuple(out_sing.shape), (2, 2, 4))
+                for i in range(2):
+                    torch.testing.assert_close(
+                        out_sing[i],
+                        (y_b[i] - x_sing[0]) / (1.0 - t2[i]),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                out_sing_3 = path.target_to_velocity(
+                    torch.ones((2, 4), dtype=torch.float64, device=dev),
+                    torch.ones((1, 3, 4), dtype=torch.float64, device=dev),
+                    t2,
+                )
+                self.assertEqual(tuple(out_sing_3.shape), (2, 3, 4))
+
+                # 3b. Scalar 0-D t disambiguation: t.reshape(1) vs explicit v[:, None, :].
+                v_m = torch.tensor([[2.0], [8.0]], dtype=torch.float64, device=dev)
+                x_m = torch.zeros((2, 2, 1), dtype=torch.float64, device=dev)
+                t_s = torch.tensor(0.25, dtype=torch.float64, device=dev)
+                torch.testing.assert_close(
+                    path.velocity_to_target(v_m, x_m, t_s.reshape(1)),
+                    path.velocity_to_target(v_m[:, None, :], x_m, t_s),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # 4. Dynamic unbacked SymInt batch (u0, 3, 4) across shared, matched, and singleton cases.
+                import flow_matching.path.affine as affine_mod
+
+                if (
+                    dev == "cpu"
+                    and affine_mod._TORCH_GUARD_OR_FALSE is not None
+                    and hasattr(
+                        torch._dynamo.config, "capture_dynamic_output_shape_ops"
+                    )
+                ):
+                    z_wide = torch.arange(
+                        6 * 3 * 4, dtype=torch.float32, device=dev
+                    ).reshape(6, 3, 4)
+                    z_shared = torch.arange(
+                        3 * 4, dtype=torch.float32, device=dev
+                    ).reshape(3, 4)
+                    z_narrow = torch.arange(
+                        6 * 4, dtype=torch.float32, device=dev
+                    ).reshape(6, 4)
+                    z_sing = torch.arange(
+                        1 * 3 * 4, dtype=torch.float32, device=dev
+                    ).reshape(1, 3, 4)
+                    t_all = torch.linspace(0.1, 0.9, 6, dtype=torch.float32, device=dev)
+                    mask = torch.arange(6, device=dev) < 4
+                    for fn_eager in (
+                        lambda m: path.target_to_velocity(
+                            z_shared, z_wide[m], t_all[m]
+                        ),
+                        lambda m: path.target_to_velocity(
+                            z_narrow[m], z_wide[m], t_all[m]
+                        ),
+                        lambda m: path.target_to_velocity(
+                            z_narrow[m], z_sing, t_all[m]
+                        ),
+                    ):
+                        try:
+                            with torch._dynamo.config.patch(
+                                capture_dynamic_output_shape_ops=True
+                            ):
+                                fn = torch.compile(
+                                    fn_eager,
+                                    backend="aot_eager",
+                                    dynamic=True,
+                                    fullgraph=True,
+                                )
+                                out_dyn = fn(mask)
+                            torch.testing.assert_close(
+                                out_dyn, fn_eager(mask), rtol=0.0, atol=1e-6
+                            )
+                        finally:
+                            torch._dynamo.reset()
+
 
 def _install_parameter_cases(case_class, function, names, parameter_values):
     for index, values in enumerate(product(*parameter_values)):

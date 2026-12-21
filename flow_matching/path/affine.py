@@ -9,7 +9,62 @@ from torch import Tensor
 from flow_matching.path.path import ProbPath
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler.scheduler import CondOTScheduler, Scheduler
-from flow_matching.utils import expand_tensor_like, unsqueeze_to_match
+from flow_matching.utils import expand_tensor_like
+
+try:
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false as _TORCH_GUARD_OR_FALSE,
+    )
+except ImportError:
+    _TORCH_GUARD_OR_FALSE = None  # type: ignore[assignment]
+
+
+def _guard_or_false(cond: bool) -> bool:
+    if _TORCH_GUARD_OR_FALSE is not None:
+        return _TORCH_GUARD_OR_FALSE(cond)
+    return bool(cond)
+
+
+def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
+    while x.ndim < y.ndim:
+        x = x.unsqueeze(1)
+    while y.ndim < x.ndim:
+        y = y.unsqueeze(1)
+    return x, y
+
+
+def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
+    """Align event axes for batched conversions without breaking scalar-t, vmap, or dynamic compile."""
+    if t.ndim == 0 or x.ndim == y.ndim or x.ndim == 0 or y.ndim == 0:
+        return x, y
+    wide, narrow = (x, y) if x.ndim > y.ndim else (y, x)
+    same_leading = _guard_or_false(wide.shape[0] == narrow.shape[0])
+    singleton_wide_batched_narrow = (
+        _guard_or_false(wide.shape[0] == 1)
+        and not _guard_or_false(narrow.shape[0] == 1)
+        and _guard_or_false(narrow.shape[0] == t.shape[0])
+    )
+    if not (same_leading or singleton_wide_batched_narrow):
+        return x, y
+    while narrow.ndim < wide.ndim:
+        narrow = narrow.unsqueeze(1)
+    return (wide, narrow) if x.ndim > y.ndim else (narrow, wide)
+
+
+def _unsqueeze_to_rank(source: Tensor, target_ndim: int) -> Tensor:
+    dim_diff = target_ndim - source.ndim
+    if dim_diff <= 0:
+        return source
+    return source.reshape(*source.shape, *([1] * dim_diff))
+
+
+def _combine(a: Tensor, x: Tensor, b: Tensor, y: Tensor, t: Tensor) -> Tensor:
+    x, y = _align_conversion_axes(x, y, t)
+    target_ndim = max(x.ndim, y.ndim)
+    return (
+        _unsqueeze_to_rank(a, target_ndim) * x + _unsqueeze_to_rank(b, target_ndim) * y
+    )
 
 
 class AffineProbPath(ProbPath[PathSample]):
@@ -23,6 +78,16 @@ class AffineProbPath(ProbPath[PathSample]):
     where :math:`X_t` is the transformed data point at time `t`. :math:`X_0` and :math:`X_1` are the source and target data points, respectively. :math:`\alpha_t` and :math:`\sigma_t` are the parameters of the affine transformation at time `t`.
 
     The scheduler is responsible for providing the time-dependent parameters :math:`\alpha_t` and :math:`\sigma_t`, as well as their derivatives, which define the affine transformation at any given time `t`.
+
+    For batched operands of different ranks (when ``t.ndim >= 1`` for conversions,
+    or always in ``sample``), missing event axes are inserted after the batch axis.
+    For example, ``(B, D)`` and ``(B, L, D)`` combine independently for each
+    example, even when ``B == L``. Batched conversions treat equal leading sizes
+    (or an explicit singleton batch axis ``1`` paired with ``t.shape[0]``) as
+    batches. With a 0-D scalar ``t`` (such as unbatched calls or inside
+    ``torch.vmap``), conversions keep standard right-aligned broadcasting; pass
+    ``t.reshape(1)`` or insert singleton event axes explicitly (e.g.
+    ``v[:, None, :]``) to align mixed-rank batched states under a shared time.
 
     Using ``AffineProbPath`` in the flow matching framework:
 
@@ -70,24 +135,15 @@ class AffineProbPath(ProbPath[PathSample]):
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
 
+        x0, x1 = _align_sample_axes(x_0, x_1)
         scheduler_output = self.scheduler(t)
+        alpha_t = expand_tensor_like(scheduler_output.alpha_t, x1)
+        sigma_t = expand_tensor_like(scheduler_output.sigma_t, x1)
+        d_alpha_t = expand_tensor_like(scheduler_output.d_alpha_t, x1)
+        d_sigma_t = expand_tensor_like(scheduler_output.d_sigma_t, x1)
 
-        alpha_t = expand_tensor_like(
-            input_tensor=scheduler_output.alpha_t, expand_to=x_1
-        )
-        sigma_t = expand_tensor_like(
-            input_tensor=scheduler_output.sigma_t, expand_to=x_1
-        )
-        d_alpha_t = expand_tensor_like(
-            input_tensor=scheduler_output.d_alpha_t, expand_to=x_1
-        )
-        d_sigma_t = expand_tensor_like(
-            input_tensor=scheduler_output.d_sigma_t, expand_to=x_1
-        )
-
-        # construct xt ~ p_t(x|x1).
-        x_t = sigma_t * x_0 + alpha_t * x_1
-        dx_t = d_sigma_t * x_0 + d_alpha_t * x_1
+        x_t = sigma_t * x0 + alpha_t * x1
+        dx_t = d_sigma_t * x0 + d_alpha_t * x1
 
         return PathSample(x_t=x_t, dx_t=dx_t, x_1=x_1, x_0=x_0, t=t)
 
@@ -115,7 +171,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = d_sigma_t / sigma_t
         b_t = (d_alpha_t * sigma_t - d_sigma_t * alpha_t) / sigma_t
 
-        return unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * x_1
+        return _combine(a_t, x_t, b_t, x_1, t)
 
     def epsilon_to_velocity(self, epsilon: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from epsilon representation to velocity.
@@ -141,9 +197,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = d_alpha_t / alpha_t
         b_t = (d_sigma_t * alpha_t - d_alpha_t * sigma_t) / alpha_t
 
-        return (
-            unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * epsilon
-        )
+        return _combine(a_t, x_t, b_t, epsilon, t)
 
     def velocity_to_target(self, velocity: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from velocity to x_1 representation.
@@ -169,9 +223,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = -d_sigma_t / (d_alpha_t * sigma_t - d_sigma_t * alpha_t)
         b_t = sigma_t / (d_alpha_t * sigma_t - d_sigma_t * alpha_t)
 
-        return (
-            unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * velocity
-        )
+        return _combine(a_t, x_t, b_t, velocity, t)
 
     def epsilon_to_target(self, epsilon: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from epsilon representation to x_1 representation.
@@ -195,9 +247,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = 1 / alpha_t
         b_t = -sigma_t / alpha_t
 
-        return (
-            unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * epsilon
-        )
+        return _combine(a_t, x_t, b_t, epsilon, t)
 
     def velocity_to_epsilon(self, velocity: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from velocity to noise representation.
@@ -223,9 +273,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = -d_alpha_t / (d_sigma_t * alpha_t - d_alpha_t * sigma_t)
         b_t = alpha_t / (d_sigma_t * alpha_t - d_alpha_t * sigma_t)
 
-        return (
-            unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * velocity
-        )
+        return _combine(a_t, x_t, b_t, velocity, t)
 
     def target_to_epsilon(self, x_1: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from x_1 representation to epsilon.
@@ -249,7 +297,7 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = 1 / sigma_t
         b_t = -alpha_t / sigma_t
 
-        return unsqueeze_to_match(a_t, x_t) * x_t + unsqueeze_to_match(b_t, x_t) * x_1
+        return _combine(a_t, x_t, b_t, x_1, t)
 
 
 class CondOTProbPath(AffineProbPath):
