@@ -373,10 +373,25 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">abc</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">torch.func</span><span class="w"> </span><span class="kn">import</span> <span class="n">jvp</span><span class="p">,</span> <span class="n">vmap</span>
+
+<span class="n">_COMPILER_IS_COMPILING</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[],</span> <span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">):</span>
+        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">())</span>
+    <span class="n">dynamo</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"torch._dynamo"</span><span class="p">)</span>
+    <span class="n">dyn_fn</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dynamo</span><span class="p">,</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">dyn_fn</span><span class="p">())</span> <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">dyn_fn</span><span class="p">)</span> <span class="k">else</span> <span class="kc">False</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_split_int_exact</span><span class="p">(</span><span class="n">z</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
@@ -622,7 +637,106 @@
         <span class="n">y_acc</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
         <span class="n">components</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x_acc</span><span class="p">,</span> <span class="n">y_acc</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">_safe_l2_norm</span><span class="p">(</span><span class="n">components</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="n">keepdim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span></div>
-</div>
+
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_validate_geodesic_coefficients</span><span class="p">(</span>
+        <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">point_shape</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_shapes</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+        <span class="n">coeff_target</span> <span class="o">=</span> <span class="p">(</span><span class="o">*</span><span class="n">point_shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="mi">1</span><span class="p">)</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">point_shape</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="p">()</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">coeff</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">"alpha_t"</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">),</span> <span class="p">(</span><span class="s2">"d_alpha_t"</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)):</span>
+            <span class="k">if</span> <span class="n">coeff</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">coeff</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be a scalar per manifold point (0-D or trailing "</span>
+                    <span class="sa">f</span><span class="s2">"dimension 1), got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">merged</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_shapes</span><span class="p">(</span><span class="n">coeff_target</span><span class="p">,</span> <span class="n">coeff</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">RuntimeError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> with shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to "</span>
+                    <span class="sa">f</span><span class="s2">"manifold point shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff_target</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
+            <span class="k">if</span> <span class="n">merged</span> <span class="o">!=</span> <span class="n">coeff_target</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> with shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> must broadcast to "</span>
+                    <span class="sa">f</span><span class="s2">"manifold point shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff_target</span><span class="p">)</span><span class="si">}</span><span class="s2"> without expanding "</span>
+                    <span class="sa">f</span><span class="s2">"point axes (would expand to </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">merged</span><span class="p">)</span><span class="si">}</span><span class="s2">)."</span>
+                <span class="p">)</span>
+
+<div class="viewcode-block" id="Manifold.geodesic_and_velocity">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold.geodesic_and_velocity">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the scheduled geodesic point and its time derivative.</span>
+
+<span class="sd">        Evaluates :math:`x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))` and</span>
+<span class="sd">        :math:`\dot{x}_t = \frac{d}{dt} x_t` using :func:`torch.func.jvp`</span>
+<span class="sd">        (mapped per example with :func:`torch.func.vmap` for batched inputs)</span>
+<span class="sd">        by default. Subclasses may override this method with closed-form formulas.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_0 (Tensor): Source point on the manifold.</span>
+<span class="sd">            x_1 (Tensor): Target point on the manifold.</span>
+<span class="sd">            alpha_t (Tensor): Scalar-per-point schedule value (0-D or trailing</span>
+<span class="sd">                dimension 1, broadcastable to the common endpoint ``[..., :1]``</span>
+<span class="sd">                shape without expanding point axes).</span>
+<span class="sd">            d_alpha_t (Tensor): Scalar-per-point schedule time derivative (0-D or</span>
+<span class="sd">                trailing dimension 1, broadcastable to the common endpoint</span>
+<span class="sd">                ``[..., :1]`` shape without expanding point axes).</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the</span>
+<span class="sd">            common broadcast shape of ``x_0`` and ``x_1``.</span>
+<span class="sd">        """</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_inference_mode_enabled</span><span class="p">():</span>
+            <span class="c1"># Older PyTorch releases drop forward-AD tangents inside</span>
+            <span class="c1"># inference_mode; exit inference_mode under no_grad and clone</span>
+            <span class="c1"># inference tensors as normal tensors before calling jvp.</span>
+            <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">inference_mode</span><span class="p">(</span><span class="kc">False</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+                <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_jvp_geodesic_and_velocity</span><span class="p">(</span>
+                    <span class="n">x_0</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">x_1</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+                <span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_jvp_geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span></div>
+
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_jvp_geodesic_and_velocity</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+        <span class="n">x_0_b</span><span class="p">,</span> <span class="n">x_1_b</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
+        <span class="n">common_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+        <span class="n">alpha_b</span><span class="p">,</span> <span class="n">d_alpha_b</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span>
+            <span class="n">alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">common_dtype</span><span class="p">),</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">common_dtype</span><span class="p">)</span>
+        <span class="p">)</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">_jvp_single</span><span class="p">(</span>
+            <span class="n">x0_i</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x1_i</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">a_i</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">da_i</span><span class="p">:</span> <span class="n">Tensor</span>
+        <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+            <span class="n">shooting</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">x0_i</span><span class="p">,</span> <span class="n">x1_i</span><span class="p">)</span>
+            <span class="c1"># Clone primal so stride-0 / expanded views can carry jvp tangents.</span>
+            <span class="n">jvp_out</span> <span class="o">=</span> <span class="n">jvp</span><span class="p">(</span>
+                <span class="k">lambda</span> <span class="n">a</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">x0_i</span><span class="p">,</span> <span class="n">a</span> <span class="o">*</span> <span class="n">shooting</span><span class="p">),</span>
+                <span class="p">(</span><span class="n">a_i</span><span class="o">.</span><span class="n">clone</span><span class="p">(),),</span>
+                <span class="p">(</span><span class="n">da_i</span><span class="p">,),</span>
+            <span class="p">)</span>
+            <span class="k">return</span> <span class="n">jvp_out</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">jvp_out</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
+
+        <span class="c1"># Run custom manifolds per example via vmap so implementations that</span>
+        <span class="c1"># reduce over all axes (e.g., u.norm() without dim=-1) never mix batch items.</span>
+        <span class="k">if</span> <span class="n">x_0_b</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">2</span> <span class="ow">and</span> <span class="n">x_0_b</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">alpha_b</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">x_0_b</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">vmap</span><span class="p">(</span><span class="n">_jvp_single</span><span class="p">,</span> <span class="n">in_dims</span><span class="o">=</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">))(</span>
+                    <span class="n">x_0_b</span><span class="p">,</span> <span class="n">x_1_b</span><span class="p">,</span> <span class="n">alpha_b</span><span class="p">,</span> <span class="n">d_alpha_b</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="n">alpha_b</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="n">x_0_b</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">and</span> <span class="n">alpha_b</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">vmap</span><span class="p">(</span><span class="n">_jvp_single</span><span class="p">,</span> <span class="n">in_dims</span><span class="o">=</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">))(</span>
+                    <span class="n">x_0_b</span><span class="p">,</span> <span class="n">x_1_b</span><span class="p">,</span> <span class="n">alpha_b</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">d_alpha_b</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="n">vmap</span><span class="p">(</span><span class="n">_jvp_single</span><span class="p">)(</span><span class="n">x_0_b</span><span class="p">,</span> <span class="n">x_1_b</span><span class="p">,</span> <span class="n">alpha_b</span><span class="p">,</span> <span class="n">d_alpha_b</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">_jvp_single</span><span class="p">(</span><span class="n">x_0_b</span><span class="p">,</span> <span class="n">x_1_b</span><span class="p">,</span> <span class="n">alpha_b</span><span class="p">,</span> <span class="n">d_alpha_b</span><span class="p">)</span></div>
 
 
 
@@ -676,6 +790,22 @@
             <span class="n">diff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">_safe_l2_norm</span><span class="p">(</span><span class="n">diff</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="n">keepdim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
         <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">dist</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="n">keepdim</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="Euclidean.geodesic_and_velocity">
+<a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.geodesic_and_velocity">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Euclidean</span><span class="p">:</span>
+            <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">x_1</span> <span class="o">-</span> <span class="n">x_0</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_0</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span>
+        <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">u</span>
+        <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+            <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_t</span>
+        <span class="k">return</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">dx_t</span></div>
 </div>
 
 </pre></div>

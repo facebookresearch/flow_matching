@@ -374,7 +374,7 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">contextlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">nullcontext</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">math</span><span class="w"> </span><span class="kn">import</span> <span class="n">ceil</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Union</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
@@ -382,6 +382,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="kn">import</span> <span class="n">functional</span> <span class="k">as</span> <span class="n">F</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixtureDiscreteProbPath</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">Solver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">categorical</span><span class="p">,</span> <span class="n">ModelWrapper</span>
@@ -458,6 +459,38 @@
 
         <span class="bp">self</span><span class="o">.</span><span class="n">source_distribution_p</span> <span class="o">=</span> <span class="n">source_distribution_p</span>
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_scheduler_rate_components</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return ``(k_t, d_k_t, base_rate)`` in ``k_t.dtype`` preserving small ``1 - k_t``."""</span>
+        <span class="n">scheduler</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span>
+        <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
+        <span class="n">k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span>
+        <span class="n">d_k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span>
+        <span class="c1"># For exact PolynomialConvexScheduler instances, compute the scalar ratio</span>
+        <span class="c1"># d_k_t / (1 - k_t) in float64 using -expm1(n * log(t)) on (0, 1) so small</span>
+        <span class="c1"># complements near t=1 (e.g. n=0.125 at u=1-2^-23) do not round to 0, then</span>
+        <span class="c1"># return base_rate in k_t.dtype to avoid promoting dense buffers to float64.</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="p">:</span>
+            <span class="n">calc_device</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">(</span><span class="s2">"cpu"</span><span class="p">)</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span> <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span>
+            <span class="n">t_f64</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">calc_device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+            <span class="n">n</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">n</span>
+            <span class="n">in_unit</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_f64</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">t_f64</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">)</span>
+            <span class="n">safe_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">in_unit</span><span class="p">,</span> <span class="n">t_f64</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_f64</span><span class="p">))</span>
+            <span class="n">one_minus_kt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">in_unit</span><span class="p">,</span>
+                <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">safe_t</span><span class="p">)),</span>
+                <span class="mf">1.0</span> <span class="o">-</span> <span class="n">k_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">calc_device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span>
+            <span class="p">)</span>
+            <span class="n">d_k_t_f64</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">in_unit</span><span class="p">,</span>
+                <span class="n">n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_t</span><span class="p">,</span> <span class="n">n</span> <span class="o">-</span> <span class="mi">1</span><span class="p">),</span>
+                <span class="n">d_k_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">calc_device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span>
+            <span class="p">)</span>
+            <span class="n">base_rate</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_k_t_f64</span> <span class="o">/</span> <span class="n">one_minus_kt</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+                <span class="n">device</span><span class="o">=</span><span class="n">k_t</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">k_t</span><span class="o">.</span><span class="n">dtype</span>
+            <span class="p">)</span>
+            <span class="k">return</span> <span class="n">k_t</span><span class="p">,</span> <span class="n">d_k_t</span><span class="p">,</span> <span class="n">base_rate</span>
+        <span class="k">return</span> <span class="n">k_t</span><span class="p">,</span> <span class="n">d_k_t</span><span class="p">,</span> <span class="n">d_k_t</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span>
+
 <div class="viewcode-block" id="MixtureDiscreteEulerSolver.sample">
 <a class="viewcode-back" href="../../../generated/flow_matching.solver.MixtureDiscreteEulerSolver.html#flow_matching.solver.MixtureDiscreteEulerSolver.sample">[docs]</a>
     <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
@@ -519,12 +552,36 @@
 
 <span class="sd">        Raises:</span>
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
-<span class="sd">            ValueError: Explicit integration times are not nondecreasing.</span>
+<span class="sd">            ValueError: Explicit integration times are not nondecreasing,</span>
+<span class="sd">                ``x_init`` has invalid dtype or out-of-range token IDs, or</span>
+<span class="sd">                model output shape does not match ``(*x_t.shape, vocabulary_size)``.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"x_init must have dtype torch.long, got </span><span class="si">{</span><span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">x_init</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span>
+            <span class="p">((</span><span class="n">x_init</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span> <span class="o">|</span> <span class="p">(</span><span class="n">x_init</span> <span class="o">&gt;=</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocabulary_size</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
+        <span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"x_init token IDs must lie in [0, </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">vocabulary_size</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">]."</span>
+            <span class="p">)</span>
+
         <span class="k">if</span> <span class="ow">not</span> <span class="n">div_free</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
             <span class="k">assert</span> <span class="p">(</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">source_distribution_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
             <span class="p">),</span> <span class="s2">"Source distribution p must be specified in order to add a divergence-free term to the probability velocity."</span>
+
+        <span class="n">div_free_fn</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[</span><span class="n">Any</span><span class="p">],</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">div_free</span> <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">div_free</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
+        <span class="n">div_free_const</span> <span class="o">=</span> <span class="kc">None</span> <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">div_free</span><span class="p">)</span> <span class="k">else</span> <span class="n">div_free</span>
+        <span class="n">div_free_const_positive</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="kc">False</span> <span class="k">if</span> <span class="n">div_free_const</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">bool</span><span class="p">(</span><span class="n">div_free_const</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="n">scheduler</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span>
+        <span class="n">need_singular_guard</span> <span class="o">=</span> <span class="ow">not</span> <span class="p">(</span>
+            <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span>
+            <span class="ow">or</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span> <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">n</span> <span class="o">&gt;=</span> <span class="mf">1.0</span><span class="p">)</span>
+        <span class="p">)</span>
 
         <span class="c1"># Plan integration times and snapshots once, outside the sampling loop.</span>
         <span class="n">t_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">promote_types</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
@@ -582,6 +639,12 @@
 
                 <span class="c1"># Sample x_1 ~ p_1|t( \cdot |x_t)</span>
                 <span class="n">p_1t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="o">.</span><span class="n">repeat</span><span class="p">(</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
+                <span class="n">expected_p1t_shape</span> <span class="o">=</span> <span class="p">(</span><span class="o">*</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">vocabulary_size</span><span class="p">)</span>
+                <span class="k">if</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">p_1t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_p1t_shape</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"model output shape must equal </span><span class="si">{</span><span class="n">expected_p1t_shape</span><span class="si">}</span><span class="s2">, "</span>
+                        <span class="sa">f</span><span class="s2">"got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">p_1t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                    <span class="p">)</span>
                 <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                     <span class="n">x_1</span> <span class="o">=</span> <span class="n">categorical</span><span class="p">(</span><span class="n">p_1t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dtype_categorical</span><span class="p">))</span>
                 <span class="k">else</span><span class="p">:</span>
@@ -591,15 +654,42 @@
                 <span class="k">if</span> <span class="n">i</span> <span class="o">==</span> <span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>
                     <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_1</span>
                 <span class="k">else</span><span class="p">:</span>
-                    <span class="n">scheduler_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
+                    <span class="n">k_t</span><span class="p">,</span> <span class="n">d_k_t</span><span class="p">,</span> <span class="n">base_rate</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_scheduler_rate_components</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">div_free_fn</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">div_free_t</span> <span class="o">=</span> <span class="n">div_free_fn</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+                        <span class="n">div_free_positive</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">div_free_t</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">div_free_t</span> <span class="o">=</span> <span class="n">div_free_const</span>
+                        <span class="n">div_free_positive</span> <span class="o">=</span> <span class="n">div_free_const_positive</span>
 
-                    <span class="n">k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span>
-                    <span class="n">d_k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span>
-                    <span class="n">div_free_t</span> <span class="o">=</span> <span class="n">div_free</span><span class="p">(</span><span class="n">t</span><span class="p">)</span> <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">div_free</span><span class="p">)</span> <span class="k">else</span> <span class="n">div_free</span>
-
-                    <span class="c1"># At k_t == 0 the integrated refresh rate diverges. Draw the</span>
-                    <span class="c1"># entrance marginal before evaluating the regular rates.</span>
-                    <span class="k">if</span> <span class="n">div_free_t</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">k_t</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)):</span>
+                    <span class="k">if</span> <span class="ow">not</span> <span class="n">div_free_positive</span><span class="p">:</span>
+                        <span class="c1"># O(1) fast path when div_free &lt;= 0: the only non-zero</span>
+                        <span class="c1"># off-diagonal transition rate is d_k_t / (1 - k_t) toward</span>
+                        <span class="c1"># x_1 (tokens already equal to x_1 remain unchanged).</span>
+                        <span class="n">jump_prob</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">h</span> <span class="o">*</span> <span class="n">base_rate</span><span class="p">)</span>
+                        <span class="k">if</span> <span class="n">need_singular_guard</span><span class="p">:</span>
+                            <span class="c1"># At singular initial points where d_k_t == +inf while</span>
+                            <span class="c1"># k_t &lt; 1 (e.g. PolynomialConvexScheduler(n=0.5) at t=0),</span>
+                            <span class="c1"># use the exact integrated conditional jump probability</span>
+                            <span class="c1"># (k_next - k_t) / (1 - k_t).</span>
+                            <span class="n">is_singular</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">d_k_t</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">k_t</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">)</span>
+                            <span class="n">k_next</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t_next</span><span class="p">)</span><span class="o">.</span><span class="n">alpha_t</span>
+                            <span class="n">integrated_prob</span> <span class="o">=</span> <span class="p">((</span><span class="n">k_next</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">))</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span>
+                                <span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span>
+                            <span class="p">)</span>
+                            <span class="n">jump_prob</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                <span class="n">is_singular</span><span class="p">,</span> <span class="n">integrated_prob</span><span class="p">,</span> <span class="n">jump_prob</span>
+                            <span class="p">)</span>
+                        <span class="n">mask_jump</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span>
+                                <span class="n">size</span><span class="o">=</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_t</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">jump_prob</span><span class="o">.</span><span class="n">dtype</span>
+                            <span class="p">)</span>
+                            <span class="o">&lt;</span> <span class="n">jump_prob</span>
+                        <span class="p">)</span>
+                        <span class="n">x_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask_jump</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span>
+                    <span class="k">elif</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">k_t</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)):</span>
+                        <span class="c1"># At k_t == 0 the integrated refresh rate diverges. Draw the</span>
+                        <span class="c1"># entrance marginal before evaluating the regular rates.</span>
                         <span class="n">k_next</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t_next</span><span class="p">)</span><span class="o">.</span><span class="n">alpha_t</span>
                         <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">k_next</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)):</span>
                             <span class="k">assert</span> <span class="n">source_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -612,17 +702,15 @@
                             <span class="p">)</span>
                             <span class="n">x_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">gate</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">source_token</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
+                        <span class="k">assert</span> <span class="n">div_free_t</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                         <span class="n">delta_1</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x_1</span><span class="p">,</span> <span class="n">num_classes</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">vocabulary_size</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
                             <span class="n">k_t</span><span class="o">.</span><span class="n">dtype</span>
                         <span class="p">)</span>
-                        <span class="n">u</span> <span class="o">=</span> <span class="n">d_k_t</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">delta_1</span>
-
-                        <span class="k">if</span> <span class="n">div_free_t</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                            <span class="k">assert</span> <span class="n">source_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                            <span class="n">p_0</span> <span class="o">=</span> <span class="n">source_p</span><span class="p">[(</span><span class="kc">None</span><span class="p">,)</span> <span class="o">*</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dim</span><span class="p">()]</span>
-                            <span class="n">u</span> <span class="o">=</span> <span class="n">u</span> <span class="o">+</span> <span class="n">div_free_t</span> <span class="o">*</span> <span class="n">d_k_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">k_t</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">))</span> <span class="o">*</span> <span class="p">(</span>
-                                <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">p_0</span> <span class="o">+</span> <span class="n">k_t</span> <span class="o">*</span> <span class="n">delta_1</span>
-                            <span class="p">)</span>
+                        <span class="k">assert</span> <span class="n">source_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="n">p_0</span> <span class="o">=</span> <span class="n">source_p</span><span class="p">[(</span><span class="kc">None</span><span class="p">,)</span> <span class="o">*</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dim</span><span class="p">()]</span>
+                        <span class="n">u</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">div_free_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">base_rate</span> <span class="o">*</span> <span class="n">delta_1</span> <span class="o">+</span> <span class="p">(</span>
+                            <span class="n">div_free_t</span> <span class="o">*</span> <span class="n">d_k_t</span> <span class="o">/</span> <span class="n">k_t</span>
+                        <span class="p">)</span> <span class="o">*</span> <span class="n">p_0</span>
 
                         <span class="c1"># Set u_t(x_t|x_t,x_1) = 0</span>
                         <span class="n">delta_t</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x_t</span><span class="p">,</span> <span class="n">num_classes</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">vocabulary_size</span><span class="p">)</span>

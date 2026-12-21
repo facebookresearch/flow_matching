@@ -539,6 +539,37 @@
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.geodesic_and_velocity">
+<span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.geodesic_and_velocity" title="Link to this definition">#</a></dt>
+<dd><p>Compute the scheduled geodesic point and its time derivative.</p>
+<p>Evaluates <span class="math">\(x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))\)</span> and
+<span class="math">\(\dot{x}_t = \frac{d}{dt} x_t\)</span> using <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.jvp()</span></code>
+(mapped per example with <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.vmap()</span></code> for batched inputs)
+by default. Subclasses may override this method with closed-form formulas.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on the manifold.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on the manifold.</p></li>
+<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value (0-D or trailing
+dimension 1, broadcastable to the common endpoint <code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code>
+shape without expanding point axes).</p></li>
+<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative (0-D or
+trailing dimension 1, broadcastable to the common endpoint
+<code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code> shape without expanding point axes).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> with shapes matching the
+common broadcast shape of <code class="docutils literal notranslate"><span class="pre">x_0</span></code> and <code class="docutils literal notranslate"><span class="pre">x_1</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tuple[Tensor, Tensor]</p>
+</dd>
+</dl>
+</dd></dl>
+
 </dd></dl>
 
 </section>
@@ -595,6 +626,7 @@
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.FlatTorus.logmap"><code class="docutils literal notranslate"><span class="pre">FlatTorus.logmap()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.FlatTorus.projx"><code class="docutils literal notranslate"><span class="pre">FlatTorus.projx()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.FlatTorus.proju"><code class="docutils literal notranslate"><span class="pre">FlatTorus.proju()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.FlatTorus.geodesic_and_velocity"><code class="docutils literal notranslate"><span class="pre">FlatTorus.geodesic_and_velocity()</span></code></a></li>
 </ul>
 </li>
 </ul>
