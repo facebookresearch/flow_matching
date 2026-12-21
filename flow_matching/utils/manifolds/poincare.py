@@ -371,6 +371,14 @@ class PoincareBall(Manifold):
         Uses the cancellation-free identity
         :math:`d_c(x, y) = \frac{2}{\sqrt{c}} \operatorname{asinh}\!\left(\frac{\sqrt{c}\|x - y\|_2}{\sqrt{(1 - c\|x\|_2^2)(1 - c\|y\|_2^2)}}\right)`.
 
+        Note:
+            When composed in :class:`ProductManifold`, subclass and instance
+            overrides of ``dist`` are honored automatically in eager mode and
+            under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3
+            (where ``guard_nn_modules`` defaults to ``False``), call
+            ``torch._dynamo.reset()`` before recompiling after mutating an
+            instance's ``dist`` attribute.
+
         Args:
             x (Tensor): Point in :math:`\mathbb{B}_c^d`, shape ``(..., D)``.
             y (Tensor): Point in :math:`\mathbb{B}_c^d`, shape ``(..., D)``.

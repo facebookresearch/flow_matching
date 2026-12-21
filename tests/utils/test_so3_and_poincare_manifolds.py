@@ -1104,7 +1104,8 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                             d_restored, d_base, rtol=1e-12, atol=1e-12
                         )
                     else:
-                        # PyTorch 2.1-2.3 sets guard_nn_modules=False by default; verify fresh compile.
+                        # PyTorch 2.1-2.3 sets guard_nn_modules=False by default; reset before recompiling.
+                        torch._dynamo.reset()
                         pm_recompiled = torch.compile(
                             pm_c.dist, backend="aot_eager", fullgraph=True
                         )
