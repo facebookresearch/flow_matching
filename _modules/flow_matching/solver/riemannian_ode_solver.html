@@ -374,7 +374,7 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
@@ -512,6 +512,7 @@
         <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span> <span class="n">stable</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">values</span>
 
         <span class="n">is_compiling</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="n">is_eager_concrete</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
             <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">is_compiling</span> <span class="o">=</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span>
@@ -672,10 +673,57 @@
                     <span class="n">t_discretization</span><span class="p">[:</span><span class="mi">1</span><span class="p">]</span> <span class="o">/</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">[:</span><span class="mi">1</span><span class="p">])</span>
                 <span class="p">)</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
             <span class="p">)</span>
-            <span class="k">if</span> <span class="p">(</span><span class="n">return_intermediates</span> <span class="ow">and</span> <span class="n">projx</span> <span class="ow">and</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">)</span>
-            <span class="ow">or</span> <span class="n">correct_zero_width</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">return_intermediates</span> <span class="ow">and</span> <span class="n">projx</span><span class="p">)</span> <span class="ow">or</span> <span class="n">correct_zero_width</span>
             <span class="k">else</span> <span class="kc">None</span>
         <span class="p">)</span>
+
+        <span class="c1"># Pre-plan intermediate checkpoint intervals once on CPU in plain eager</span>
+        <span class="c1"># mode so the ODE loop performs zero per-step GPU-CPU syncs and skips</span>
+        <span class="c1"># redundant geodesic interpolation when a query time lands on a step</span>
+        <span class="c1"># boundary. Under torch.compile, tracing, functorch transforms, CUDA</span>
+        <span class="c1"># graph capture, or forward-AD dual time_grid, keep use_cpu_plan = False</span>
+        <span class="c1"># so #125's transform/capture/dual paths run untouched.</span>
+        <span class="n">use_cpu_plan</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="n">step_checkpoints</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]]]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="n">last_plan_step</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span>
+        <span class="k">if</span> <span class="n">use_eager_while</span> <span class="ow">and</span> <span class="n">is_eager_concrete</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">use_cpu_plan</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">has_time_dual</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span>
+                    <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="p">)</span>
+                <span class="n">use_cpu_plan</span> <span class="o">=</span> <span class="ow">not</span> <span class="n">has_time_dual</span>
+        <span class="k">if</span> <span class="n">use_cpu_plan</span><span class="p">:</span>
+            <span class="n">tg_cpu</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
+            <span class="n">td_cpu</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
+            <span class="n">n_query</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">tg_cpu</span><span class="p">)</span>
+            <span class="n">allow_boundary_fast_path</span> <span class="o">=</span> <span class="n">projx</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
+                <span class="n">enable_grad</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">requires_grad</span>
+            <span class="p">)</span>
+            <span class="n">i_plan</span> <span class="o">=</span> <span class="mi">0</span>
+            <span class="k">for</span> <span class="n">plan_idx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">td_cpu</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">):</span>
+                <span class="n">a</span> <span class="o">=</span> <span class="n">td_cpu</span><span class="p">[</span><span class="n">plan_idx</span><span class="p">]</span>
+                <span class="n">b</span> <span class="o">=</span> <span class="n">td_cpu</span><span class="p">[</span><span class="n">plan_idx</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
+                <span class="n">entries</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+                <span class="k">while</span> <span class="n">i_plan</span> <span class="o">&lt;</span> <span class="n">n_query</span> <span class="ow">and</span> <span class="n">a</span> <span class="o">&lt;=</span> <span class="n">tg_cpu</span><span class="p">[</span><span class="n">i_plan</span><span class="p">]</span> <span class="o">&lt;=</span> <span class="n">b</span><span class="p">:</span>
+                    <span class="n">q_t</span> <span class="o">=</span> <span class="n">tg_cpu</span><span class="p">[</span><span class="n">i_plan</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="p">(</span>
+                        <span class="n">allow_boundary_fast_path</span>
+                        <span class="ow">and</span> <span class="n">q_t</span> <span class="o">==</span> <span class="n">a</span>
+                        <span class="ow">and</span> <span class="p">(</span><span class="n">q_t</span> <span class="o">!=</span> <span class="n">b</span> <span class="ow">or</span> <span class="n">i_plan</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+                    <span class="p">):</span>
+                        <span class="n">kind</span> <span class="o">=</span> <span class="mi">0</span>
+                    <span class="k">elif</span> <span class="n">allow_boundary_fast_path</span> <span class="ow">and</span> <span class="n">q_t</span> <span class="o">==</span> <span class="n">b</span><span class="p">:</span>
+                        <span class="n">kind</span> <span class="o">=</span> <span class="mi">1</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">kind</span> <span class="o">=</span> <span class="mi">2</span>
+                    <span class="n">entries</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">i_plan</span><span class="p">,</span> <span class="n">kind</span><span class="p">))</span>
+                    <span class="n">i_plan</span> <span class="o">+=</span> <span class="mi">1</span>
+                <span class="k">if</span> <span class="n">entries</span><span class="p">:</span>
+                    <span class="n">last_plan_step</span> <span class="o">=</span> <span class="n">plan_idx</span>
+                <span class="n">step_checkpoints</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">entries</span><span class="p">)</span>
 
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">xt</span> <span class="o">=</span> <span class="n">x_init</span>
@@ -685,8 +733,10 @@
                 <span class="n">xt</span> <span class="o">=</span> <span class="n">xt</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
                 <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
                     <span class="n">xts</span> <span class="o">=</span> <span class="p">[</span><span class="n">xt</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">))]</span>
-            <span class="k">for</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t1</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">t0s</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
-                <span class="k">if</span> <span class="n">use_eager_while</span> <span class="ow">and</span> <span class="n">i_ret</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">step_idx</span><span class="p">,</span> <span class="p">(</span><span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">)</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="nb">zip</span><span class="p">(</span><span class="n">t0s</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">[</span><span class="mi">1</span><span class="p">:])):</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">use_cpu_plan</span> <span class="ow">and</span> <span class="n">step_idx</span> <span class="o">&gt;</span> <span class="n">last_plan_step</span><span class="p">)</span> <span class="ow">or</span> <span class="p">(</span>
+                    <span class="n">use_eager_while</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">use_cpu_plan</span> <span class="ow">and</span> <span class="n">i_ret</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+                <span class="p">):</span>
                     <span class="c1"># Every requested timestamp is emitted; skip remaining steps</span>
                     <span class="c1"># without breaking so verbose tqdm finishes at 100%.</span>
                     <span class="k">continue</span>
@@ -745,7 +795,49 @@
                             <span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="p">(</span><span class="n">xt_next</span> <span class="o">-</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
                             <span class="n">xt_next</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero_proj</span><span class="p">,</span> <span class="n">proj_step</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
-                    <span class="k">if</span> <span class="ow">not</span> <span class="n">use_eager_while</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">use_cpu_plan</span><span class="p">:</span>
+                        <span class="k">for</span> <span class="n">q_idx</span><span class="p">,</span> <span class="n">kind</span> <span class="ow">in</span> <span class="n">step_checkpoints</span><span class="p">[</span><span class="n">step_idx</span><span class="p">]:</span>
+                            <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                                <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                                <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                                    <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                                    <span class="k">else</span> <span class="n">frac_zero</span>
+                                <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                                <span class="n">base</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">)</span>
+                                    <span class="k">if</span> <span class="n">xt</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">snap_dtype</span>
+                                    <span class="k">else</span> <span class="n">xt</span>
+                                <span class="p">)</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                                    <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">base</span><span class="p">)</span>
+                                    <span class="k">if</span> <span class="n">step_idx</span> <span class="o">==</span> <span class="mi">0</span>
+                                    <span class="k">else</span> <span class="n">base</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+                                <span class="p">)</span>
+                            <span class="k">elif</span> <span class="n">kind</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+                                <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                                <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                                    <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                                    <span class="k">else</span> <span class="n">frac_zero</span>
+                                <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                                    <span class="n">xt_next</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">)</span>
+                                    <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">snap_dtype</span>
+                                    <span class="k">else</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+                                <span class="p">)</span>
+                            <span class="k">else</span><span class="p">:</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                                    <span class="n">interp</span><span class="p">(</span>
+                                        <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span>
+                                        <span class="n">xt</span><span class="p">,</span>
+                                        <span class="n">xt_next</span><span class="p">,</span>
+                                        <span class="n">t0</span><span class="p">,</span>
+                                        <span class="n">t1</span><span class="p">,</span>
+                                        <span class="n">time_grid</span><span class="p">[</span><span class="n">q_idx</span><span class="p">],</span>
+                                    <span class="p">)</span>
+                                <span class="p">)</span>
+                    <span class="k">elif</span> <span class="ow">not</span> <span class="n">use_eager_while</span><span class="p">:</span>
                         <span class="k">if</span> <span class="n">projx</span><span class="p">:</span>
                             <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
                             <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
