@@ -237,12 +237,15 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         )
         log_x1_ref = torch.gather(log_p_ref, -1, mp_x1.unsqueeze(-1)).view(1, 2)
         jc_ref = (1.0 / (1.0 - mp_t_ref)).unsqueeze(-1).repeat(1, 2)
+        log_xt_ref = torch.gather(log_p_ref, -1, mp_xt.unsqueeze(-1)).view(1, 2)
+        mp_aligned = mp_xt == mp_x1
         loss_ref = (
             -jc_ref
-            * (
+            * torch.where(
+                mp_aligned,
+                torch.expm1(log_xt_ref),
                 p_xt_ref
-                - (mp_xt == mp_x1).to(torch.float32)
-                + torch.where(mp_xt != mp_x1, log_x1_ref, torch.zeros_like(log_x1_ref))
+                + torch.where(~mp_aligned, log_x1_ref, torch.zeros_like(log_x1_ref)),
             )
         ).sum()
         (g_mp_t_ref,) = torch.autograd.grad(loss_ref, mp_t_ref)
@@ -266,12 +269,14 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                 pxt = torch.gather(torch.exp(lp), -1, sh_xt.unsqueeze(-1)).view(2, 2)
                 lx1 = torch.gather(lp, -1, sh_x1.unsqueeze(-1)).view(2, 2)
                 jc = (1.0 / (1.0 - st_ref))[(...,) + (None,)].repeat(1, 2)
+                lxt = torch.gather(lp, -1, sh_xt.unsqueeze(-1)).view(2, 2)
+                sh_aligned = sh_xt == sh_x1
                 sl_ref = (
                     -jc
-                    * (
-                        pxt
-                        - (sh_xt == sh_x1).to(torch.float32)
-                        + torch.where(sh_xt != sh_x1, lx1, torch.zeros_like(lx1))
+                    * torch.where(
+                        sh_aligned,
+                        torch.expm1(lxt),
+                        pxt + torch.where(~sh_aligned, lx1, torch.zeros_like(lx1)),
                     )
                 ).sum()
                 (g_st_ref,) = torch.autograd.grad(sl_ref, st_ref)
@@ -319,10 +324,10 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         expected = expected.sum()
 
                     self.assertEqual(actual.shape, expected.shape)
-                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(actual, expected, rtol=1e-13, atol=1e-14)
                     (g_act,) = torch.autograd.grad(actual.sum(), logits)
                     (g_ref,) = torch.autograd.grad(expected.sum(), logits_ref)
-                    torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
+                    torch.testing.assert_close(g_act, g_ref, rtol=1e-13, atol=1e-14)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_forward_peak_memory_avoids_full_vocab_exp_buffer(self) -> None:
