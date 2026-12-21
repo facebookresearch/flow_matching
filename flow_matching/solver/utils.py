@@ -46,12 +46,6 @@ def _has_active_proxy_mode() -> bool:
         getter = getattr(pt_mod, getter_name, None)
         if getter is not None and getter() is not None:
             return True
-    proxy_cls = getattr(pt_mod, "ProxyTorchDispatchMode", None)
-    get_active = getattr(
-        torch.utils._python_dispatch, "_get_current_dispatch_mode_stack", None
-    )
-    if proxy_cls is not None and get_active is not None:
-        return any(isinstance(m, proxy_cls) for m in get_active())
     return False
 
 
@@ -105,7 +99,8 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed
     ``int64`` inputs at runtime, while transformed or compiled execution
     cannot perform data-dependent raises and assumes callers satisfy those
-    preconditions beforehand.
+    preconditions beforehand. When traced via ``make_fx(..., tracing_mode="real")``,
+    the resulting FX graph specializes on ``t_discretization.shape[0]``.
 
     Args:
         time_grid (Tensor): 1-D real tensor of requested evaluation times.
@@ -205,13 +200,15 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         s_hi = pair_scores[:, 1]
         pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
     else:
-        # At most one of |q - v_lo| and |q - v_hi| can overflow float64 (and the
-        # overflowing side is strictly farther, so s_lo != s_hi and residuals are
-        # only consulted when both distances are finite and equal).
+        # When q lies inside [min(d), max(d)], at most one of |q - v_lo| and
+        # |q - v_hi| can overflow float64 (and the overflowing side is strictly
+        # farther). When q lies outside [min(d), max(d)], v_lo == v_hi (which
+        # can overflow both distances and yield NaN residuals); counting
+        # v_lo == v_hi as an exact tie ensures orig_lo (first duplicate) wins.
         s_lo, e_lo = _exact_abs_diff_f64(q, v_lo)
         s_hi, e_hi = _exact_abs_diff_f64(q, v_hi)
         closer_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (e_lo < e_hi))
-        exact_tie = (s_lo == s_hi) & (e_lo == e_hi)
+        exact_tie = ((s_lo == s_hi) & (e_lo == e_hi)) | (v_lo == v_hi)
         pick_lo = closer_lo | (exact_tie & (orig_lo <= orig_hi))
 
     nearest_indices = torch.where(pick_lo, orig_lo, orig_hi)

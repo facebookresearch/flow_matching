@@ -437,6 +437,47 @@ class TestGetNearestTimes(unittest.TestCase):
                         atol=0.0,
                     )
 
+                    # Upper-closer two-sided rounding plateau: q=0.5 with
+                    # d=[-(2**-56), 1.0] has |0.5 - 1.0| = 0.5 < 0.5 + 2**-56,
+                    # so e_lo == e_hi is False and upper neighbor 1.0 (idx 1) wins.
+                    d_up = torch.tensor(
+                        [-(2.0**-56), 1.0],
+                        device=dev,
+                        dtype=dt_two,
+                        requires_grad=True,
+                    )
+                    out_up = get_nearest_times(
+                        torch.tensor([0.5], device=dev, dtype=dt_two), d_up
+                    )
+                    self.assertEqual(out_up.item(), 1.0)
+                    (g_up,) = torch.autograd.grad(out_up.sum(), (d_up,))
+                    torch.testing.assert_close(
+                        g_up,
+                        torch.tensor([0.0, 1.0], device=dev, dtype=dt_two),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+                # Overflowing query above a duplicated maximum (v_lo == v_hi,
+                # both distances +inf, TwoSum residuals NaN): must still pick
+                # the first duplicate (idx 0 -> grad [1, 0, 0]).
+                d_ovf = torch.tensor(
+                    [-1e308, -1e308, -1.1e308],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_ovf = get_nearest_times(
+                    torch.tensor([1e308], device=dev, dtype=torch.float64), d_ovf
+                )
+                (g_ovf,) = torch.autograd.grad(out_ovf.sum(), (d_ovf,))
+                torch.testing.assert_close(
+                    g_ovf,
+                    torch.tensor([1.0, 0.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
                 # Lower-neighbor duplicate first-index lookup (interior query
                 # strictly between duplicate lower value and higher value): must
                 # select index 0 for both autograd gradient and signed -0.0.
