@@ -64,43 +64,44 @@ class FlatTorus(Manifold):
             if out_dtype == torch.float64 or not both_float
             else torch.float32
         )
-        if type(self).logmap is FlatTorus.logmap:
-            if not x.is_floating_point() and not y.is_floating_point():
-                x_b, y_b = torch.broadcast_tensors(x, y)
-                diff = _exact_int_diff_to_float64(x_b, y_b)
-                return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
-            if not both_float:
-                x_b, y_b = torch.broadcast_tensors(x, y)
-                non_finite = (
-                    (~torch.isfinite(x_b)).any(dim=-1, keepdim=True)
-                    if x_b.is_floating_point()
-                    else (~torch.isfinite(y_b)).any(dim=-1, keepdim=True)
-                )
-                safe_x = (
-                    torch.where(non_finite, torch.zeros_like(x_b), x_b)
-                    if x_b.is_floating_point()
-                    else x_b
-                )
-                safe_y = (
-                    torch.where(non_finite, torch.zeros_like(y_b), y_b)
-                    if y_b.is_floating_point()
-                    else y_b
-                )
-                diff = _exact_mixed_diff_to_float64(safe_x, safe_y)
-                out = torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
-                return torch.where(non_finite, torch.full_like(out, float("nan")), out)
-        x_acc, y_acc = torch.broadcast_tensors(
-            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        if both_float:
+            x_acc, y_acc = torch.broadcast_tensors(
+                x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+            )
+            # Sanitize non-finite rows BEFORE sin/cos/atan2 so broadcast backward on
+            # shared inputs (e.g. x=[0.], y=[[1.], [nan]]) does not poison valid rows.
+            non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
+                ~torch.isfinite(y_acc)
+            ).any(dim=-1, keepdim=True)
+            zero = x_acc.new_zeros(())
+            safe_x = torch.where(non_finite, zero, x_acc)
+            safe_y = torch.where(non_finite, zero, y_acc)
+            out = self.logmap(safe_x, safe_y).to(dtype=acc_dtype)
+            return torch.where(non_finite, x_acc.new_full((), float("nan")), out)
+
+        # Keep integer operands intact when delegating to self.logmap so both
+        # exact integer modular arithmetic and subclass/instance logmap overrides
+        # execute cleanly without pre-casting truncation.
+        x_b, y_b = torch.broadcast_tensors(x, y)
+        if not x_b.is_floating_point() and not y_b.is_floating_point():
+            return self.logmap(x_b, y_b).to(dtype=acc_dtype)
+        non_finite = (
+            (~torch.isfinite(x_b)).any(dim=-1, keepdim=True)
+            if x_b.is_floating_point()
+            else (~torch.isfinite(y_b)).any(dim=-1, keepdim=True)
         )
-        # Sanitize non-finite rows BEFORE sin/cos/atan2 so broadcast backward on
-        # shared inputs (e.g. x=[0.], y=[[1.], [nan]]) does not poison valid rows.
-        non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
-            ~torch.isfinite(y_acc)
-        ).any(dim=-1, keepdim=True)
-        safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
-        safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
-        out = self.logmap(safe_x, safe_y)
-        return torch.where(non_finite, torch.full_like(out, float("nan")), out)
+        safe_x = (
+            torch.where(non_finite, x_b.new_zeros(()), x_b)
+            if x_b.is_floating_point()
+            else x_b
+        )
+        safe_y = (
+            torch.where(non_finite, y_b.new_zeros(()), y_b)
+            if y_b.is_floating_point()
+            else y_b
+        )
+        out = self.logmap(safe_x, safe_y).to(dtype=acc_dtype)
+        return torch.where(non_finite, out.new_full((), float("nan")), out)
 
     def geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor

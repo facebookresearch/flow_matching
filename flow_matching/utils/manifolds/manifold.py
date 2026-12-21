@@ -86,6 +86,17 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     return torch.float32
 
 
+def _promoted_geodesic_dtype(
+    x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+) -> torch.dtype:
+    """Promote endpoints and geodesic coefficients to a shared floating dtype."""
+    d_x = _promoted_float_dtype(x_0, x_1)
+    d_a = _promoted_float_dtype(alpha_t, d_alpha_t)
+    if d_x == torch.float64 or d_a == torch.float64:
+        return torch.float64
+    return d_x if d_x == d_a else torch.float32
+
+
 def _safe_l2_norm_in_dtype(
     v: Tensor, work_dtype: torch.dtype, *, keepdim: bool = False
 ) -> Tensor:
@@ -369,13 +380,6 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         return _jvp_single(x_0_b, x_1_b, alpha_b, d_alpha_b)
 
 
-_UNSIGNED_INT_DTYPES = tuple(
-    dt
-    for name in ("uint8", "uint16", "uint32", "uint64")
-    if (dt := getattr(torch, name, None)) is not None
-)
-
-
 class Euclidean(Manifold):
     """The Euclidean manifold."""
 
@@ -383,10 +387,20 @@ class Euclidean(Manifold):
         return x + u
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
-        if x.dtype in _UNSIGNED_INT_DTYPES or y.dtype in _UNSIGNED_INT_DTYPES:
+        if not x.is_floating_point() or not y.is_floating_point():
             out_dtype = _promoted_float_dtype(x, y)
             if not x.is_floating_point() and not y.is_floating_point():
-                return _exact_int_diff_to_float64(x, y).to(dtype=out_dtype)
+                is_64bit = x.dtype == torch.int64 or y.dtype == torch.int64
+                if hasattr(torch, "uint64"):
+                    is_64bit = (
+                        is_64bit or x.dtype == torch.uint64 or y.dtype == torch.uint64
+                    )
+                if not is_64bit:
+                    # Narrow signed/unsigned integer differences fit exactly in
+                    # int64 without wrap-around and retain full precision if later
+                    # combined with float64 times in geodesic().
+                    return y.to(dtype=torch.int64) - x.to(dtype=torch.int64)
+                return _exact_int_diff_to_float64(x, y)
             return _exact_mixed_diff_to_float64(x, y).to(dtype=out_dtype)
         return y - x
 
@@ -422,14 +436,8 @@ class Euclidean(Manifold):
         if type(self) is not Euclidean:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        if x_0.dtype in _UNSIGNED_INT_DTYPES or x_1.dtype in _UNSIGNED_INT_DTYPES:
-            d_x = _promoted_float_dtype(x_0, x_1)
-            d_a = _promoted_float_dtype(alpha_t, d_alpha_t)
-            acc_dtype = (
-                torch.float64
-                if (d_x == torch.float64 or d_a == torch.float64)
-                else (d_x if d_x == d_a else torch.float32)
-            )
+        if not x_0.is_floating_point() or not x_1.is_floating_point():
+            acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
             if not x_0.is_floating_point() and not x_1.is_floating_point():
                 u = _exact_int_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
             else:
