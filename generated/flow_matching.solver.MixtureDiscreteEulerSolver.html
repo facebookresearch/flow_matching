@@ -539,8 +539,9 @@ Repeated checkpoints do not cause additional model evaluations.</p>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>ImportError</strong> – To run in verbose mode, tqdm must be installed.</p></li>
 <li><p><strong>ValueError</strong> – Explicit integration times are not nondecreasing,
-    <code class="docutils literal notranslate"><span class="pre">x_init</span></code> has invalid dtype or out-of-range token IDs, or
-    model output shape does not match <code class="docutils literal notranslate"><span class="pre">(*x_t.shape,</span> <span class="pre">vocabulary_size)</span></code>.</p></li>
+    <code class="docutils literal notranslate"><span class="pre">x_init</span></code> has invalid dtype or out-of-range token IDs,
+    model output shape does not match <code class="docutils literal notranslate"><span class="pre">(*x_t.shape,</span> <span class="pre">vocabulary_size)</span></code>,
+    or <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> is invalid when <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">!=</span> <span class="pre">0</span></code>.</p></li>
 </ul>
 </dd>
 </dl>
