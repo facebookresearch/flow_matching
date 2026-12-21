@@ -65,6 +65,7 @@ class TestExamplesSecurity(unittest.TestCase):
                     "file:///etc/passwd",
                     "file:/etc/passwd",
                     "https:///missing-host.pth",
+                    "https://./ckpt.pth",
                     "https://:443/missing-host.pth",
                     "https://user@/missing-host.pth",
                     "https://huggingface.co@evil.example.com/ckpt.pth",
@@ -303,8 +304,6 @@ class TestExamplesSecurity(unittest.TestCase):
         root_logger = logging.getLogger()
         prev_handlers = list(root_logger.handlers)
         prev_level = root_logger.level
-        sys.modules["wandb"] = wandb_stub
-
         resolver_calls = []
         resolver_name = "fm-sec-test-counter"
 
@@ -312,11 +311,11 @@ class TestExamplesSecurity(unittest.TestCase):
             resolver_calls.append(arg)
             return f"leaked-{arg}"
 
-        register_fn = getattr(
-            OmegaConf, "register_resolver", OmegaConf.register_new_resolver
-        )
-        register_fn(resolver_name, _counting_resolver, replace=True)
         try:
+            sys.modules["wandb"] = wandb_stub
+            OmegaConf.register_new_resolver(
+                resolver_name, _counting_resolver, replace=True
+            )
             with (
                 _scoped_sys_path(_TEXT_DIR, ("utils",)),
                 tempfile.TemporaryDirectory() as tmpdir,

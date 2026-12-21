@@ -46,6 +46,8 @@ def _validate_checkpoint_url(url: str) -> str:
     if not hostname:
         raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
     host_lower = hostname.lower().rstrip(".")
+    if not host_lower:
+        raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
     if host_lower == "localhost" or host_lower.endswith(".localhost"):
         raise ValueError(f"Loopback checkpoint host is not allowed: {hostname!r}")
     try:
