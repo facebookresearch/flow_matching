@@ -5,7 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Callable
+import sys
+from typing import Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -20,6 +21,46 @@ try:
     TQDM_AVAILABLE = True
 except ImportError:
     TQDM_AVAILABLE = False
+
+
+def _torch_major_minor() -> Tuple[int, int]:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    return (0, 0)
+
+
+_CAN_QUERY_COMPILED_FUNCTORCH_DEPTH = _torch_major_minor() >= (2, 5)
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_abstract_or_proxy(tensor: Tensor) -> bool:
+    if tensor.is_meta:
+        return True
+    sub = getattr(torch, "_subclasses", None)
+    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
+    is_fake = getattr(ft, "is_fake", None) if ft is not None else None
+    if is_fake is not None and is_fake(tensor):
+        return True
+    fx_mod = getattr(torch, "fx", None)
+    exp = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt = getattr(exp, "proxy_tensor", None) if exp is not None else None
+    get_mode = (
+        getattr(pt, "get_proxy_mode", None)
+        or getattr(pt, "get_innermost_proxy_mode", None)
+        if pt is not None
+        else None
+    )
+    if get_mode is not None:
+        return get_mode() is not None
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = (
+        getattr(pd, "_get_current_dispatch_mode_stack", None)
+        if pd is not None
+        else None
+    )
+    modes = get_stack() if get_stack is not None else ()
+    return any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes)
 
 
 class RiemannianODESolver(Solver):
@@ -40,7 +81,7 @@ class RiemannianODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: float,
+        step_size: Optional[float],
         projx: bool = True,
         proju: bool = True,
         method: str = "euler",
@@ -54,7 +95,7 @@ class RiemannianODESolver(Solver):
 
         Args:
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).
-            step_size (float): The step size.
+            step_size (Optional[float]): The step size. If None, uses ``time_grid`` directly.
             projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.
             proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.
             method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".
@@ -69,20 +110,57 @@ class RiemannianODESolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
+            ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
+                dimensions, or contains ``NaN`` in eager intermediate mode, or if
+                ``step_size`` is not positive.
         """
         step_fns = {
             "euler": _euler_step,
             "midpoint": _midpoint_step,
             "rk4": _rk4_step,
         }
-        assert method in step_fns.keys(), f"Unknown method {method}"
+        assert method in step_fns, f"Unknown method {method}"
         step_fn = step_fns[method]
 
         def velocity_func(x, t):
             return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
-        time_grid = torch.sort(time_grid.to(device=x_init.device)).values
+        if time_grid.ndim == 0 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be non-empty with at least 1 dimension, got shape {tuple(time_grid.shape)}."
+            )
+        raw_time_grid = time_grid
+        if time_grid.ndim > 1:
+            if any(size != 1 for size in time_grid.shape[1:]):
+                raise ValueError(
+                    f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
+                )
+            time_grid = time_grid.reshape(-1)
+        time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
+
+        is_compiling = False
+        if return_intermediates:
+            if _TORCH_IS_COMPILING is not None:
+                is_compiling = _TORCH_IS_COMPILING()
+            else:
+                # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
+                is_compiling = (
+                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+                )
+            is_eager_concrete = not (
+                is_compiling
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+                or _is_abstract_or_proxy(raw_time_grid)
+                or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
+            )
+            if (
+                is_eager_concrete
+                and time_grid.dtype.is_floating_point
+                and bool(torch.isnan(time_grid).any())
+            ):
+                raise ValueError("time_grid must not contain NaN values.")
 
         if step_size is None:
             # If step_size is None then set the t discretization to time_grid.
@@ -90,6 +168,8 @@ class RiemannianODESolver(Solver):
             n_steps = len(time_grid) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
+            if not step_size > 0:
+                raise ValueError(f"step_size must be positive, got {step_size}.")
             t_init = time_grid[0].item()
             t_final = time_grid[-1].item()
             assert (
@@ -99,11 +179,13 @@ class RiemannianODESolver(Solver):
             n_steps = math.ceil((t_final - t_init) / step_size)
             t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
             time_grid = time_grid.to(dtype=t_dtype)
-            t_discretization = torch.tensor(
-                [t_init + step_size * i for i in range(n_steps)] + [t_final],
-                device=x_init.device,
-                dtype=t_dtype,
-            )
+            grid_pts = [t_init + step_size * i for i in range(n_steps)]
+            while len(grid_pts) > 1 and grid_pts[-1] >= t_final:
+                grid_pts.pop()
+            t_cpu = torch.tensor(grid_pts + [t_final], dtype=t_dtype)
+            while len(t_cpu) > 2 and t_cpu[-2].item() >= t_cpu[-1].item():
+                t_cpu = torch.cat([t_cpu[:-2], t_cpu[-1:]])
+            t_discretization = t_cpu.to(device=x_init.device)
         # ---
         t0s = t_discretization[:-1]
 
@@ -118,29 +200,228 @@ class RiemannianODESolver(Solver):
             xts = []
             i_ret = 0
 
+        # For return_intermediates=True with a fixed, non-differentiable explicit
+        # grid:
+        # - In eager mode, emit snapshots through the while loop and skip remaining steps once
+        #   all requested timestamps are emitted (matching main and skipping
+        #   trailing zero-width steps).
+        # - Under fixed-shape execution (CUDA-graph capture, torch.compile, vmap,
+        #   tracing), mask zero-width steps with the on-trajectory (x_init, t[0])
+        #   pair before calling step_fn so trailing duplicates stay finite in
+        #   forward, x-backward, and model-parameter backward without GPU-CPU syncs.
+        # Differentiable time_grid inputs (requires_grad, forward_ad dual, or
+        # functorch grad) keep all zero-width steps unmasked so one-sided
+        # finite-difference partials match exactly.
+        use_eager_while = return_intermediates and step_size is not None
+        mask_zero_width = False
+        if return_intermediates and step_size is None and len(t_discretization) > 1:
+            if is_compiling:
+                in_functorch = (
+                    not _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
+                    or torch._C._are_functorch_transforms_active()
+                )
+                time_diff_active = (
+                    in_functorch
+                    or (enable_grad and raw_time_grid.requires_grad)
+                    or (
+                        torch.autograd.forward_ad.unpack_dual(raw_time_grid).tangent
+                        is not None
+                    )
+                )
+            else:
+                probe = raw_time_grid
+                while torch._C._functorch.is_batchedtensor(probe):
+                    probe = torch._C._functorch.get_unwrapped(probe)
+                is_grad_tracking = torch._C._functorch.is_gradtrackingtensor(probe)
+                has_dual_tangent = (
+                    not is_grad_tracking
+                    and torch.autograd.forward_ad.unpack_dual(probe).tangent is not None
+                )
+                time_diff_active = (
+                    (enable_grad and probe.requires_grad)
+                    or is_grad_tracking
+                    or has_dual_tangent
+                )
+            if not time_diff_active:
+                in_transform = (
+                    is_compiling
+                    or torch.jit.is_tracing()
+                    or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+                    or (
+                        t_discretization.is_cuda
+                        and torch.cuda.is_current_stream_capturing()
+                    )
+                )
+                use_eager_while = not in_transform
+                mask_zero_width = in_transform
+
+        # Final-only calls need the zero-width carried-state correction only when
+        # the grid can repeat an entry and dtypes differ. A concrete CPU grid is
+        # checked once on the host (no device sync); device grids, compilation,
+        # tracing, and functorch transforms keep the fixed-shape correction on.
+        need_zero_width_check = (
+            projx
+            and step_size is None
+            and (
+                return_intermediates
+                or x_init.dtype != t_discretization.dtype
+                or not t_discretization.dtype.is_floating_point
+            )
+        )
+        correct_zero_width = need_zero_width_check
+        if (
+            correct_zero_width
+            and not return_intermediates
+            and raw_time_grid.device.type == "cpu"
+        ):
+            if _TORCH_IS_COMPILING is not None:
+                compiling = _TORCH_IS_COMPILING()
+            else:
+                compiling = (
+                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+                )
+            if not (
+                compiling
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+                or _is_abstract_or_proxy(raw_time_grid)
+            ):
+                sorted_grid = torch.sort(raw_time_grid.detach().reshape(-1)).values
+                correct_zero_width = bool((sorted_grid[1:] == sorted_grid[:-1]).any())
+
+        # Precompute a 1-element true-division zero tensor once so direct
+        # boundary snapshots match interp's dtype promotion without per-step
+        # allocations or torch.promote_types (PyTorch 2.1.2 Dynamo-safe).
+        frac_zero = (
+            torch.zeros(
+                (1,),
+                device=x_init.device,
+                dtype=(
+                    t_discretization[:1] / torch.ones_like(t_discretization[:1])
+                ).dtype,
+            )
+            if (return_intermediates and projx and step_size is None)
+            or correct_zero_width
+            else None
+        )
+
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
-            for t0, t1 in zip(t0s, t_discretization[1:]):
-                dt = t1 - t0
-                xt_next = step_fn(
-                    velocity_func,
-                    xt,
-                    t0,
-                    dt,
-                    manifold=self.manifold,
-                    projx=projx,
-                    proju=proju,
-                )
+            if len(t_discretization) == 1:
+                if projx:
+                    xt = self.manifold.projx(xt)
+                xt = xt.clone()
                 if return_intermediates:
-                    while (
-                        i_ret < len(time_grid)
-                        and t0 <= time_grid[i_ret]
-                        and time_grid[i_ret] <= t1
-                    ):
-                        xts.append(
-                            interp(self.manifold, xt, xt_next, t0, t1, time_grid[i_ret])
+                    xts = [xt.clone() for _ in range(len(time_grid))]
+            for t0, t1 in zip(t0s, t_discretization[1:]):
+                if use_eager_while and i_ret >= len(time_grid):
+                    # Every requested timestamp is emitted; skip remaining steps
+                    # without breaking so verbose tqdm finishes at 100%.
+                    continue
+                dt = t1 - t0
+                if mask_zero_width:
+                    is_zero = dt == 0
+                    safe_xt = torch.where(is_zero, x_init.detach(), xt)
+                    safe_t0 = torch.where(is_zero, t_discretization[0].detach(), t0)
+                    safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
+                    xt_next = step_fn(
+                        velocity_func,
+                        safe_xt,
+                        safe_t0,
+                        safe_dt,
+                        manifold=self.manifold,
+                        projx=projx,
+                        proju=proju,
+                    )
+                    if projx:
+                        assert frac_zero is not None
+                        snap_dtype = (
+                            xt_next.new_empty(1) + frac_zero
+                            if xt_next.dtype != frac_zero.dtype
+                            else frac_zero
+                        ).dtype
+                        proj_xt_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
+                            dtype=xt_next.dtype
                         )
+                    else:
+                        proj_xt_step = xt
+                    xt_next = torch.where(is_zero, proj_xt_step, xt_next)
+                else:
+                    xt_next = step_fn(
+                        velocity_func,
+                        xt,
+                        t0,
+                        dt,
+                        manifold=self.manifold,
+                        projx=projx,
+                        proju=proju,
+                    )
+                    if correct_zero_width:
+                        assert frac_zero is not None
+                        snap_dtype = (
+                            xt_next.new_empty(1) + frac_zero
+                            if xt_next.dtype != frac_zero.dtype
+                            else frac_zero
+                        ).dtype
+                        if xt_next.dtype != snap_dtype:
+                            # Project zero-width steps in promoted snapshot precision
+                            # (avoiding FP16 FlatTorus 2*pi rounding on carried state
+                            # and snapshots) while preserving exact xt_next derivatives.
+                            is_zero_proj = dt == 0
+                            proj_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
+                                dtype=xt_next.dtype
+                            ).detach() + (xt_next - xt_next.detach())
+                            xt_next = torch.where(is_zero_proj, proj_step, xt_next)
+                if return_intermediates:
+                    if not use_eager_while:
+                        if projx:
+                            assert frac_zero is not None
+                            snap_dtype = (
+                                xt_next.new_empty(1) + frac_zero
+                                if xt_next.dtype != frac_zero.dtype
+                                else frac_zero
+                            ).dtype
+                            if i_ret == 0:
+                                xts.append(self.manifold.projx(xt.to(dtype=snap_dtype)))
+                                i_ret = 1
+                            xts.append(xt_next.to(dtype=snap_dtype))
+                        else:
+                            if i_ret == 0:
+                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
+                                i_ret = 1
+                            xts.append(interp(self.manifold, xt, xt_next, t0, t1, t1))
                         i_ret += 1
+                    else:
+                        while (
+                            i_ret < len(time_grid)
+                            and t0 <= time_grid[i_ret]
+                            and time_grid[i_ret] <= t1
+                        ):
+                            if step_size is None and projx:
+                                assert frac_zero is not None
+                                snap_dtype = (
+                                    xt_next.new_empty(1) + frac_zero
+                                    if xt_next.dtype != frac_zero.dtype
+                                    else frac_zero
+                                ).dtype
+                                if i_ret == 0:
+                                    xts.append(
+                                        self.manifold.projx(xt.to(dtype=snap_dtype))
+                                    )
+                                else:
+                                    xts.append(xt_next.to(dtype=snap_dtype))
+                            else:
+                                xts.append(
+                                    interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[i_ret],
+                                    )
+                                )
+                            i_ret += 1
                 xt = xt_next
 
         if return_intermediates:
@@ -170,9 +451,12 @@ def interp(
     Returns:
         Tensor: Interpolated state on ``manifold`` with the same shape as ``xt``.
     """
-    return geodesic(manifold, xt, xt_next)(
-        (t_ret - t) / (t_next - t).reshape(1)
-    ).reshape_as(xt)
+    dt = (t_next - t).reshape(1)
+    zero = dt == 0
+    safe_dt = torch.where(zero, torch.ones_like(dt), dt)
+    ratio = (t_ret - t).reshape(1) / safe_dt
+    frac = torch.where(zero, torch.ones_like(ratio), ratio)
+    return geodesic(manifold, xt, xt_next)(frac).reshape_as(xt)
 
 
 def _euler_step(
