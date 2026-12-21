@@ -9,6 +9,7 @@
 import math
 import os
 import socket
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -219,6 +220,68 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _snapshot_protected_sections(cfg: Any) -> Optional[Dict[str, Any]]:
+    """Return resolved snapshots of protected sections (flow, data, non-compile model)."""
+    if not isinstance(cfg, DictConfig) or not hasattr(OmegaConf, "to_container"):
+        return None
+    snapshot: Dict[str, Any] = {}
+    for section in ("flow", "data", "model"):
+        if section not in cfg:
+            continue
+        raw = cfg[section]
+        if isinstance(raw, DictConfig):
+            resolved = OmegaConf.to_container(raw, resolve=True)
+            if section == "model" and isinstance(resolved, dict):
+                resolved = {k: v for k, v in resolved.items() if k != "compile"}
+                if not resolved:
+                    continue
+            snapshot[section] = resolved
+        else:
+            snapshot[section] = raw
+    return snapshot
+
+
+def _snapshot_legacy_hydra_config_from_argv(argv: Sequence[str]) -> None:
+    """Protect a pre-existing checkpoint dir's .hydra/config.yaml before @hydra.main overwrites it."""
+    run_dirs: list = []
+    sweep_dir: Optional[str] = None
+    sweep_subdir: Optional[str] = None
+    for raw_arg in argv:
+        arg = str(raw_arg)
+        key, sep, val = arg.partition("=")
+        if not sep:
+            continue
+        norm_key = key.lstrip("+~")
+        clean_val = val.strip().strip("'\"")
+        if not clean_val or "${" in clean_val:
+            continue
+        if norm_key in ("hydra.run.dir", "load_dir"):
+            run_dirs.append(Path(clean_val))
+        elif norm_key == "hydra.sweep.dir":
+            sweep_dir = clean_val
+        elif norm_key == "hydra.sweep.subdir":
+            sweep_subdir = clean_val
+    if sweep_dir and sweep_subdir:
+        run_dirs.append(Path(sweep_dir) / sweep_subdir)
+
+    for cand in run_dirs:
+        if cand.is_file() and cand.parent.name == "checkpoints":
+            root_dir = cand.parent.parent
+        elif cand.name == "checkpoints":
+            root_dir = cand.parent
+        else:
+            root_dir = cand
+        ckpt_path = root_dir / "checkpoints" / "checkpoint.pth"
+        hydra_cfg_path = root_dir / ".hydra" / "config.yaml"
+        run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+        if (
+            ckpt_path.is_file()
+            and hydra_cfg_path.is_file()
+            and not run_cfg_path.exists()
+        ):
+            _write_text_atomic(run_cfg_path, hydra_cfg_path.read_text(encoding="utf-8"))
+
+
 def _apply_resume_overrides(
     base_cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
 ) -> Tuple[DictConfig, list]:
@@ -226,6 +289,7 @@ def _apply_resume_overrides(
     loaded_cfg = base_cfg
     explicit_optim_overrides: list = []
     model_compile_overridden = False
+    before_protected = _snapshot_protected_sections(loaded_cfg)
     if task_overrides:
         struct_flags = _snapshot_struct_flags(loaded_cfg)
         _set_struct_recursive(loaded_cfg, False)
@@ -253,6 +317,14 @@ def _apply_resume_overrides(
             # Validate and freeze resolved values after all merges so OmegaConf
             # interpolations (e.g. optim.warmup=${training.snapshot}) resolve
             # against the complete merged config and stay immune to later restores.
+            if before_protected is not None:
+                after_protected = _snapshot_protected_sections(loaded_cfg)
+                if after_protected != before_protected:
+                    raise ValueError(
+                        "Cannot change resolved flow.*, data.*, or non-compile model.* "
+                        "settings when resuming a checkpoint (including via interpolated "
+                        "config keys)."
+                    )
             if model_compile_overridden:
                 compile_val = loaded_cfg.model["compile"]
                 if type(compile_val) is not bool:
@@ -383,8 +455,12 @@ def _validate_same_dir_relaunch_overrides(
                     )
 
 
-@hydra.main(version_base=None, config_path="configs", config_name="config")
-def main(cfg: DictConfig):
+@hydra.main(
+    version_base=None,
+    config_path=str(Path(__file__).resolve().parent / "configs"),
+    config_name="config",
+)
+def _hydra_main(cfg: DictConfig):
     def _extract_cli_optim_overrides(
         task_overrides: Optional[Sequence[str]],
     ) -> list:
@@ -513,6 +589,13 @@ def main(cfg: DictConfig):
             nprocs=cfg.compute.ngpus,
             join=True,
         )
+
+
+def main(cfg: Any = None):
+    if cfg is None:
+        _snapshot_legacy_hydra_config_from_argv(sys.argv[1:])
+        return _hydra_main()
+    return _hydra_main(cfg)
 
 
 if __name__ == "__main__":

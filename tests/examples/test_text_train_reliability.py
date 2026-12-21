@@ -9,6 +9,7 @@ import importlib.util
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 import tempfile
 import types
@@ -543,8 +544,127 @@ class TestTextTrainReliability(unittest.TestCase):
                 ):
                     run_mod.main(prepr_cfg)
 
+            # 6. Indirect interpolation drift (+power=2, flow.exponent=${power} ->
+            #    relaunch with +power=1 or +load_dir with +power=3) is rejected loudly!
+            with tempfile.TemporaryDirectory() as interp_dir:
+                ip = pathlib.Path(interp_dir)
+                (ip / ".hydra").mkdir(parents=True)
+                interp_dict = {**original_cfg_dict, "power": 2}
+                interp_dict["flow"] = {
+                    "scheduler_type": "polynomial",
+                    "exponent": "${power}",
+                }
+                interp_cfg = OmegaConf.create(interp_dict)
+                (ip / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(interp_cfg), encoding="utf-8"
+                )
+                hc_interp = lambda task: types.SimpleNamespace(
+                    get=lambda: types.SimpleNamespace(
+                        mode=run_mod.RunMode.RUN,
+                        run=types.SimpleNamespace(dir=interp_dir),
+                        overrides=types.SimpleNamespace(task=task),
+                    )
+                )
+                with (
+                    patch.object(
+                        run_mod,
+                        "HydraConfig",
+                        hc_interp(["+power=2", "flow.exponent=${power}"]),
+                    ),
+                    patch.object(run_mod, "run_mp_training"),
+                ):
+                    run_mod.main(interp_cfg)
+                (ip / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+
+                # Same-dir relaunch changing interpolated +power=1 fails loud!
+                with (
+                    patch.object(run_mod, "HydraConfig", hc_interp(["+power=1"])),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(OmegaConf.create(interp_dict))
+
+                # Separate +load_dir with +power=3 also fails loud!
+                load_interp = OmegaConf.create({"load_dir": interp_dir})
+                with (
+                    patch.object(
+                        run_mod,
+                        "HydraConfig",
+                        hc_interp([f"+load_dir={interp_dir}", "+power=3"]),
+                    ),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(load_interp)
+
+            # 7. Real decorated @hydra.main CLI on a legacy checkpoint dir (NO run_config.yaml):
+            #    must snapshot .hydra/config.yaml BEFORE Hydra overwrites it so BOTH
+            #    same-dir forbidden overrides (flow.exponent=4) AND +load_dir=<same_dir>
+            #    with +optim.lrr=0.01 raise ValueError AND preserve exponent=2, time_factor=1!
+            with (
+                tempfile.TemporaryDirectory() as legacy_dir,
+                tempfile.TemporaryDirectory() as cfg_dir,
+            ):
+                (pathlib.Path(cfg_dir) / "config.yaml").write_text(
+                    OmegaConf.to_yaml(OmegaConf.create(original_cfg_dict)),
+                    encoding="utf-8",
+                )
+                lp = pathlib.Path(legacy_dir)
+                (lp / ".hydra").mkdir(parents=True)
+                (lp / "checkpoints").mkdir(parents=True)
+                (lp / "checkpoints" / "checkpoint.pth").write_bytes(b"legacy-ckpt")
+                legacy_orig = OmegaConf.create(original_cfg_dict)
+                legacy_orig.flow.exponent = 2.0
+                legacy_orig.model.time_factor = 1.0
+                (lp / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(legacy_orig), encoding="utf-8"
+                )
+                self.assertFalse((lp / "checkpoints" / "run_config.yaml").exists())
+
+                runner_code = (
+                    "import sys, types; "
+                    "sys.modules['train'] = types.SimpleNamespace(run_mp_training=lambda *a, **kw: None); "
+                    "import run_train; run_train.main()"
+                )
+                env = dict(
+                    os.environ,
+                    HYDRA_FULL_ERROR="1",
+                    PYTHONPATH=f"{_TEXT_DIR}{os.pathsep}{_REPO_ROOT}",
+                )
+                for cli_args in (
+                    [
+                        f"--config-path={cfg_dir}",
+                        f"hydra.run.dir={legacy_dir}",
+                        "flow.exponent=4",
+                    ],
+                    [
+                        f"--config-path={cfg_dir}",
+                        f"+load_dir={legacy_dir}",
+                        f"hydra.run.dir={legacy_dir}",
+                        "+optim.lrr=0.01",
+                    ],
+                ):
+                    with self.subTest(legacy_cli=cli_args):
+                        res = subprocess.run(
+                            [sys.executable, "-c", runner_code, *cli_args],
+                            cwd=_TEXT_DIR,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("ValueError", res.stderr)
+                        preserved = OmegaConf.load(lp / ".hydra" / "config.yaml")
+                        self.assertEqual(float(preserved.flow.exponent), 2.0)
+                        self.assertEqual(float(preserved.model.time_factor), 1.0)
+
     def test_scoped_sys_path_helper_cleans_up_on_normal_and_error_exit(self) -> None:
-        ddp_test_mod = importlib.import_module("tests.examples.test_ddp_and_real_deps")
+        ddp_test_mod = (
+            importlib.import_module(".test_ddp_and_real_deps", __package__)
+            if __package__
+            else importlib.import_module("test_ddp_and_real_deps")
+        )
         sentinel = _make_stub_module("models")
         prev_models: Any = sys.modules.get("models", _MISSING)
         sys.modules["models"] = sentinel
