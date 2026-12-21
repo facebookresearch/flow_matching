@@ -676,6 +676,70 @@ class TestImageExampleComponents(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "split"):
                 split_ema.eval()
 
+            # load_state_dict(..., assign=True) inside torch.inference_mode() must
+            # materialize ordinary autograd-capable Parameters so subsequent training
+            # backward() succeeds in both train and eval load modes.
+            for eval_before_load in (False, True):
+                with self.subTest(
+                    case="assign_inside_inference_mode",
+                    eval_before_load=eval_before_load,
+                ):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(423)
+                        inf_ema = ema_mod.EMA(
+                            torch.nn.Linear(2, 1, bias=False), decay=0.9
+                        )
+                    if eval_before_load:
+                        inf_ema.eval()
+                    with torch.inference_mode():
+                        inf_ema.load_state_dict(
+                            {
+                                "num_updates": torch.tensor(0),
+                                "model.weight": torch.ones(1, 2),
+                                "shadow_params.0": torch.full((1, 2), 2.0),
+                            },
+                            assign=True,
+                        )
+                    inf_ema.train()
+                    self.assertFalse(inf_ema.model.weight.is_inference())
+                    self.assertTrue(inf_ema.model.weight.requires_grad)
+                    self.assertFalse(inf_ema.shadow_params[0].is_inference())
+                    self.assertFalse(inf_ema.num_updates.is_inference())
+                    inf_ema(torch.ones(1, 2)).sum().backward()
+                    torch.testing.assert_close(
+                        inf_ema.model.weight.grad,
+                        torch.ones(1, 2),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+                    # Untracked frozen params (frozen BEFORE EMA.__init__) and model
+                    # buffers (BatchNorm running stats) must also be materialized as
+                    # ordinary tensors so backward() and in-place stats updates succeed.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(424)
+                        l_train = torch.nn.Linear(2, 2, bias=False)
+                        bn = torch.nn.BatchNorm1d(2)
+                        l_frozen = torch.nn.Linear(2, 1, bias=False)
+                        l_frozen.weight.requires_grad_(False)
+                        bn_ema = ema_mod.EMA(
+                            torch.nn.Sequential(l_train, bn, l_frozen), decay=0.9
+                        )
+                    if eval_before_load:
+                        bn_ema.eval()
+                    sd_bn = {
+                        k: v.detach().clone() for k, v in bn_ema.state_dict().items()
+                    }
+                    with torch.inference_mode():
+                        sd_bn_inf = {k: v.clone() for k, v in sd_bn.items()}
+                        bn_ema.load_state_dict(sd_bn_inf, assign=True)
+                    bn_ema.train()
+                    self.assertFalse(bn_ema.model[2].weight.is_inference())
+                    self.assertFalse(bn_ema.model[2].weight.requires_grad)
+                    self.assertFalse(bn_ema.model[1].running_mean.is_inference())
+                    bn_ema(torch.tensor([[1.0, 2.0], [3.0, 4.0]])).sum().backward()
+                    self.assertIsNotNone(bn_ema.model[0].weight.grad)
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
@@ -1330,6 +1394,32 @@ class TestImageExampleComponents(unittest.TestCase):
                         finally:
                             if torch.distributed.is_initialized():
                                 torch.distributed.destroy_process_group()
+
+                # If dist.barrier() raises inside init_distributed_mode(), the newly
+                # created process group must be destroyed before the error propagates.
+                with tempfile.TemporaryDirectory() as pg_dir3:
+                    barrier_args = argparse.Namespace(
+                        device="cpu",
+                        world_size=1,
+                        dist_url=f"file://{os.path.join(pg_dir3, 'store')}",
+                        distributed=False,
+                    )
+                    try:
+                        with patch.dict(
+                            os.environ,
+                            {"RANK": "0", "WORLD_SIZE": "1"},
+                            clear=False,
+                        ), patch.object(
+                            dist_mod.dist,
+                            "barrier",
+                            side_effect=RuntimeError("barrier_boom"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "barrier_boom"):
+                                dist_mod.init_distributed_mode(barrier_args)
+                        self.assertFalse(torch.distributed.is_initialized())
+                    finally:
+                        if torch.distributed.is_initialized():
+                            torch.distributed.destroy_process_group()
             finally:
                 for key, prev_mod in (
                     ("train", saved_train),

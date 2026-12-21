@@ -505,6 +505,37 @@ class TestTextExampleFixes(unittest.TestCase):
             dl_loader.close()
             self.assertEqual(cursors, [2, 4, 2, 4])
 
+            # Shuffled mid-epoch resume after epoch 0 must persist and restore
+            # sampler.epoch so resumed batches match an uninterrupted shuffled run.
+            shuf_ds = torch.utils.data.TensorDataset(torch.arange(10))
+            full_s = data_utils.StatefulDistributedSampler(
+                shuf_ds, num_replicas=1, rank=0, shuffle=True, seed=17
+            )
+            full_it = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(shuf_ds, batch_size=2, sampler=full_s)
+            )
+            # Consume full epoch 0 (5 batches = 10 items) + 2 batches of epoch 1 (4 items).
+            full_prefix = [next(full_it)[0].tolist() for _ in range(7)]
+            shuf_ckpt = full_s.state_dict()
+            self.assertEqual(shuf_ckpt["epoch"], 1)
+            self.assertEqual(shuf_ckpt["yielded"], 4)
+            full_suffix = [next(full_it)[0].tolist() for _ in range(8)]
+            # Verify epoch 1 differs from epoch 0 (proving shuffle actually changed).
+            self.assertNotEqual(full_prefix[:5], full_prefix[5:] + full_suffix[:3])
+
+            resumed_s = data_utils.StatefulDistributedSampler(
+                shuf_ds, num_replicas=1, rank=0, shuffle=True, seed=17
+            )
+            resumed_s.load_state_dict(shuf_ckpt)
+            resumed_it = data_utils.cycle_loader(
+                torch.utils.data.DataLoader(shuf_ds, batch_size=2, sampler=resumed_s)
+            )
+            resumed_suffix = [next(resumed_it)[0].tolist() for _ in range(8)]
+            self.assertEqual(resumed_suffix, full_suffix)
+            for bad_ep in (-1, True, 1.5):
+                with self.assertRaises(ValueError):
+                    resumed_s.load_state_dict({"yielded": 0, "epoch": bad_ep})
+
             # Verify TrainState unwraps _orig_mod (compiled non-DDP), preserves scaler + RNG.
             @dataclass
             class _SplitState:
@@ -869,6 +900,74 @@ class TestTextExampleFixes(unittest.TestCase):
             with open_dict(merged_cfg):
                 merged_cfg.training.extra = 99
             self.assertEqual(merged_cfg.training.extra, 99)
+
+            # Same-dir relaunch via real run_train.main (WITHOUT load_dir) with real
+            # OmegaConf: spaced grouped optim overrides must record _resume_optim_overrides,
+            # while unspaced malformed grouped overrides and invalid values must fail loud.
+            captured_relaunch: List[Any] = []
+            relaunch_base = OmegaConf.create(
+                {
+                    "compute": {"ngpus": 1},
+                    "optim": {
+                        "lr": 0.002,
+                        "weight_decay": 0.5,
+                        "n_iters": 8,
+                        "eta_min_ratio": 0.1,
+                        "beta1": 0.9,
+                        "beta2": 0.95,
+                    },
+                }
+            )
+            with patch.object(
+                run_mod,
+                "HydraConfig",
+                types.SimpleNamespace(
+                    get=lambda: types.SimpleNamespace(
+                        mode="RUN",
+                        run=types.SimpleNamespace(dir=tmpdir),
+                        overrides=types.SimpleNamespace(
+                            task=["optim={lr: 0.002, weight_decay: 0.5}"]
+                        ),
+                    )
+                ),
+            ), patch.object(
+                run_mod, "RunMode", types.SimpleNamespace(RUN="RUN")
+            ), patch.object(
+                run_mod,
+                "run_mp_training",
+                side_effect=lambda *a, **kw: captured_relaunch.append(kw["cfg"]),
+            ):
+                run_mod.main(OmegaConf.create(relaunch_base))
+            self.assertEqual(len(captured_relaunch), 1)
+            self.assertEqual(
+                sorted(captured_relaunch[0]._resume_optim_overrides),
+                ["lr", "weight_decay"],
+            )
+
+            for bad_task, bad_field_val in (
+                (["optim={lr:0.002,weight_decay:0.5}"], None),
+                (["optim.eta_min_ratio=1.5"], ("eta_min_ratio", 1.5)),
+                (["optim.beta1=false"], ("beta1", False)),
+            ):
+                bad_cfg = OmegaConf.create(relaunch_base)
+                if bad_field_val is not None:
+                    bad_cfg.optim[bad_field_val[0]] = bad_field_val[1]
+                with self.subTest(bad_relaunch=bad_task), patch.object(
+                    run_mod,
+                    "HydraConfig",
+                    types.SimpleNamespace(
+                        get=lambda t=bad_task: types.SimpleNamespace(
+                            mode="RUN",
+                            run=types.SimpleNamespace(dir=tmpdir),
+                            overrides=types.SimpleNamespace(task=t),
+                        )
+                    ),
+                ), patch.object(
+                    run_mod, "RunMode", types.SimpleNamespace(RUN="RUN")
+                ), self.assertRaises(
+                    ValueError
+                ):
+                    run_mod.main(bad_cfg)
 
     def test_resolve_resume_config_core_override_logic_without_omegaconf(self) -> None:
         """Exercise real run_train.resolve_resume_config even in minimal CI without omegaconf."""
@@ -1557,6 +1656,121 @@ class TestTextExampleFixes(unittest.TestCase):
                     )
                     self.assertEqual(executed_steps, [1, 2, 3, 4, 5, 6, 7, 8])
                     self.assertEqual(seen_wds, [0.5, 0.5, 0.5])
+
+                    # Run 6: relaunching run_train.main() in the existing run directory
+                    # WITHOUT load_dir (e.g. `hydra.run.dir=<run> optim.n_iters=10
+                    # optim.lr=0.004 optim.weight_decay=0.25`) must record CLI optim.*
+                    # overrides so steps 9..10 execute with the new CLI values while
+                    # preserving un-overridden persisted params (beta1, beta2, eps).
+                    @contextmanager
+                    def _shim_open_dict(_node: Any) -> Iterator[None]:
+                        yield
+
+                    class _MiniDC(dict):
+                        pass
+
+                    def _mini_from_dotlist(items: List[str]) -> _MiniDC:
+                        root = _MiniDC()
+                        for it in items:
+                            k, _, _v = it.partition("=")
+                            parts = k.split(".")
+                            cur = root
+                            for p in parts[:-1]:
+                                cur = cur.setdefault(p, _MiniDC())
+                            cur[parts[-1]] = _v
+                        return root
+
+                    oc_stub.open_dict = _shim_open_dict  # type: ignore[attr-defined]
+                    oc_stub.OmegaConf = types.SimpleNamespace(  # type: ignore[attr-defined]
+                        from_dotlist=_mini_from_dotlist
+                    )
+                    oc_dc_stub.DictConfig = _MiniDC  # type: ignore[attr-defined]
+                    hydra_stub = types.ModuleType("hydra")
+                    hydra_stub.__spec__ = importlib.util.spec_from_loader("hydra", None)
+                    hydra_stub.main = lambda *a, **kw: (lambda fn: fn)  # type: ignore[attr-defined]
+                    hc_stub = types.ModuleType("hydra.core.hydra_config")
+                    hc_stub.__spec__ = importlib.util.spec_from_loader(
+                        "hydra.core.hydra_config", None
+                    )
+                    hc_stub.HydraConfig = object  # type: ignore[attr-defined]
+                    ht_stub = types.ModuleType("hydra.types")
+                    ht_stub.__spec__ = importlib.util.spec_from_loader(
+                        "hydra.types", None
+                    )
+                    ht_stub.RunMode = types.SimpleNamespace(RUN="RUN")  # type: ignore[attr-defined]
+                    hcore_stub = types.ModuleType("hydra.core")
+                    hcore_stub.__spec__ = importlib.util.spec_from_loader(
+                        "hydra.core", None
+                    )
+                    prev_h = {
+                        k: sys.modules.get(k)
+                        for k in (
+                            "hydra",
+                            "hydra.core",
+                            "hydra.core.hydra_config",
+                            "hydra.types",
+                            "run_train",
+                        )
+                    }
+                    sys.modules["hydra"] = hydra_stub
+                    sys.modules["hydra.core"] = hcore_stub
+                    sys.modules["hydra.core.hydra_config"] = hc_stub
+                    sys.modules["hydra.types"] = ht_stub
+                    sys.modules.pop("run_train", None)
+                    try:
+                        run_entry = importlib.import_module("run_train")
+
+                        class _RelaunchHydraCfg:
+                            @staticmethod
+                            def get() -> Any:
+                                return types.SimpleNamespace(
+                                    mode="RUN",
+                                    run=types.SimpleNamespace(dir=tmpdir),
+                                    overrides=types.SimpleNamespace(
+                                        task=[
+                                            "optim.n_iters=10",
+                                            "optim.lr=0.004",
+                                            "optim.weight_decay=0.25",
+                                        ]
+                                    ),
+                                )
+
+                        relaunch_cfg = _make_cfg()
+                        relaunch_cfg.optim.n_iters = 10
+                        relaunch_cfg.optim.lr = 0.004
+                        relaunch_cfg.optim.weight_decay = 0.25
+                        adamw_lrs.clear()
+                        logger_init_snapshots.clear()
+                        logger_info_cfg_snapshots.clear()
+                        with patch.object(
+                            run_entry, "HydraConfig", _RelaunchHydraCfg
+                        ), patch.object(
+                            run_entry, "RunMode", types.SimpleNamespace(RUN="RUN")
+                        ), patch.object(
+                            run_entry,
+                            "run_mp_training",
+                            side_effect=lambda rank, world_size, cfg, port: train_entry.run_train(
+                                rank=rank, cfg=cfg
+                            ),
+                        ), patch.object(
+                            train_entry.optim, "AdamW", side_effect=_recording_adamw
+                        ):
+                            run_entry.main(relaunch_cfg)
+                        self.assertEqual(adamw_lrs, [0.004])
+                        self.assertEqual(
+                            logger_init_snapshots,
+                            [(0.004, 10, 0.25, 0.85, 0.99, 1e-6)],
+                        )
+                        self.assertEqual(
+                            executed_steps, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                        )
+                        self.assertEqual(seen_wds, [0.5, 0.5, 0.5, 0.25, 0.25])
+                    finally:
+                        for k, v in prev_h.items():
+                            if v is None:
+                                sys.modules.pop(k, None)
+                            else:
+                                sys.modules[k] = v
 
     def test_get_data_loaders_preserves_global_cpu_rng(self) -> None:
         """Calling the real data.get_data_loaders(num_workers=2) must not advance global CPU RNG."""

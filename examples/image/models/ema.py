@@ -18,6 +18,12 @@ def _set_submodule_param(root: Module, dotted_name: str, param: Parameter) -> No
     setattr(parent, attr_name, param)
 
 
+def _set_submodule_buffer(root: Module, dotted_name: str, buf: torch.Tensor) -> None:
+    parent_path, _, attr_name = dotted_name.rpartition(".")
+    parent = root.get_submodule(parent_path) if parent_path else root
+    parent._buffers[attr_name] = buf
+
+
 def _ema_state_dict_hook(
     module: "EMA", destination, prefix: str, local_metadata
 ) -> None:
@@ -55,6 +61,7 @@ def _ema_pre_load_state_dict(
 ) -> None:
     module._check_tracked_aliases()
     tracked = module._tracked_params()
+    prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
     alias_groups: Dict[int, List[str]] = {idx: [] for idx in range(len(tracked))}
     loaded_live: Set[int] = set()
@@ -101,6 +108,7 @@ def _ema_pre_load_state_dict(
         loaded_live,
         loaded_live_aliases,
         alias_groups,
+        prev_requires_grad,
         loaded_shadow,
         state_dict,
         orig_entries,
@@ -117,6 +125,7 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             loaded_live,
             loaded_live_aliases,
             alias_groups,
+            prev_requires_grad,
             loaded_shadow,
             state_dict,
             orig_entries,
@@ -124,21 +133,68 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
         for key, orig_val in orig_entries.items():
             state_dict[key] = orig_val
         # Re-tie any parameters that were shared across distinct submodules
-        # before load_state_dict(..., assign=True) replaced them separately.
+        # before load_state_dict(..., assign=True) replaced them separately,
+        # and materialize ordinary autograd-capable Parameters if assign=True
+        # ran inside torch.inference_mode().
         for idx in loaded_live:
             aliases = alias_groups.get(idx, [])
-            if len(aliases) > 1:
-                canonical_name = module._tracked_param_names[idx]
-                loaded_names = loaded_live_aliases.get(idx, [])
-                winner_name = (
-                    canonical_name
-                    if canonical_name in loaded_names
-                    else loaded_names[0]
-                )
-                winner_param = module.model.get_parameter(winner_name)
+            canonical_name = module._tracked_param_names[idx]
+            loaded_names = loaded_live_aliases.get(idx, [])
+            winner_name = (
+                canonical_name
+                if canonical_name in loaded_names or not loaded_names
+                else loaded_names[0]
+            )
+            winner_param = module.model.get_parameter(winner_name)
+            if winner_param.is_inference():
+                with torch.inference_mode(False), torch.no_grad():
+                    winner_param = Parameter(
+                        winner_param.detach().clone(),
+                        requires_grad=prev_requires_grad[idx],
+                    )
+                for alias_name in aliases or [canonical_name]:
+                    _set_submodule_param(module.model, alias_name, winner_param)
+            elif len(aliases) > 1:
                 for alias_name in aliases:
                     if module.model.get_parameter(alias_name) is not winner_param:
                         _set_submodule_param(module.model, alias_name, winner_param)
+        for idx in loaded_shadow:
+            shadow = module.shadow_params[idx]
+            if shadow.is_inference():
+                with torch.inference_mode(False), torch.no_grad():
+                    module.shadow_params[idx] = Parameter(
+                        shadow.detach().clone(), requires_grad=False
+                    )
+        # Materialize any remaining inference Parameters (e.g. untracked frozen
+        # params) and buffers (e.g. BatchNorm running stats) on module.model so
+        # subsequent training forward/backward works outside inference_mode.
+        converted_untracked: Dict[int, Parameter] = {}
+        for alias_name, param in list(
+            module.model.named_parameters(remove_duplicate=False)
+        ):
+            if param.is_inference():
+                pid = id(param)
+                ordinary_p = converted_untracked.get(pid)
+                if ordinary_p is None:
+                    with torch.inference_mode(False), torch.no_grad():
+                        ordinary_p = Parameter(
+                            param.detach().clone(), requires_grad=False
+                        )
+                    converted_untracked[pid] = ordinary_p
+                _set_submodule_param(module.model, alias_name, ordinary_p)
+        converted_buffers: Dict[int, torch.Tensor] = {}
+        for buf_name, buf in list(module.model.named_buffers(remove_duplicate=False)):
+            if buf is not None and buf.is_inference():
+                bid = id(buf)
+                ordinary_b = converted_buffers.get(bid)
+                if ordinary_b is None:
+                    with torch.inference_mode(False), torch.no_grad():
+                        ordinary_b = buf.detach().clone()
+                    converted_buffers[bid] = ordinary_b
+                _set_submodule_buffer(module.model, buf_name, ordinary_b)
+        if module.num_updates.is_inference():
+            with torch.inference_mode(False), torch.no_grad():
+                module.num_updates = module.num_updates.detach().clone()
     else:
         tracked_len = len(module._tracked_param_names)
         loaded_live = set(range(tracked_len))

@@ -104,5 +104,9 @@ def init_distributed_mode(args) -> bool:
         rank=args.rank,
         timeout=timedelta(hours=1),
     )
-    dist.barrier()
+    try:
+        dist.barrier()
+    except BaseException:
+        cleanup_distributed_mode()
+        raise
     return True

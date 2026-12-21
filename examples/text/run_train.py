@@ -229,8 +229,38 @@ def resolve_resume_config(
 
 @hydra.main(version_base=None, config_path="configs", config_name="config")
 def main(cfg: DictConfig):
+    def _extract_cli_optim_overrides(
+        task_overrides: Optional[Sequence[str]],
+    ) -> list:
+        cli_optim_overrides: list = []
+        if not task_overrides:
+            return cli_optim_overrides
+        for item in task_overrides:
+            if item.startswith("~") or "=" not in item:
+                continue
+            clean_item = item.lstrip("+")
+            if not (clean_item.startswith("optim.") or clean_item.startswith("optim=")):
+                continue
+            optim_sub = OmegaConf.from_dotlist([clean_item]).get("optim")
+            if isinstance(optim_sub, DictConfig):
+                for key in optim_sub.keys():
+                    opt_field = str(key)
+                    if ":" in opt_field:
+                        raise ValueError(
+                            f"Unrecognized or malformed optim override key "
+                            f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') "
+                            "or add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
+                        )
+                    if (
+                        opt_field in _OPTIM_OVERRIDE_FIELDS
+                        and opt_field not in cli_optim_overrides
+                    ):
+                        cli_optim_overrides.append(opt_field)
+        return cli_optim_overrides
+
     hydra_cfg = HydraConfig.get()
     is_resume = "load_dir" in cfg
+    cli_optim_overrides: list = []
     if is_resume:
         cfg, work_dir = resolve_resume_config(
             cfg, task_overrides=hydra_cfg.overrides.task
@@ -242,11 +272,25 @@ def main(cfg: DictConfig):
             else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
         )
         os.makedirs(work_dir, exist_ok=True)
+        # An existing checkpoint in work_dir is resumed automatically; preserve
+        # explicit CLI optim.* values rather than overwriting them with saved state.
+        cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
+        for opt_field in cli_optim_overrides:
+            opt_val = cfg.optim[opt_field]
+            if not _is_valid_optim_override_value(opt_field, opt_val):
+                raise ValueError(
+                    f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                )
+            cfg.optim[opt_field] = (
+                float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+            )
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
         if is_resume:
             cfg.require_resume_checkpoint = True
+        elif cli_optim_overrides:
+            cfg._resume_optim_overrides = cli_optim_overrides
 
     port = 12346
 
