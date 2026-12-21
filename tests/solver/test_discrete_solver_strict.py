@@ -449,6 +449,31 @@ class TestDiscreteSolverStrict(unittest.TestCase):
             eighth_jump = (eighth_states[1] == 1).float().mean().item()
             self.assertAlmostEqual(eighth_jump, expected_p, delta=0.015)
 
+        # 5. Near-t=1 complement also preserves exact rate in dense div_free > 0.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(517)
+            u, h = 1.0 - 2.0**-23, 2.0**-24
+            k_dot = 0.125 * (u**-0.875)
+            one_minus_k = -math.expm1(0.125 * math.log(u))
+            lam = 2.0 * k_dot / one_minus_k + k_dot / (1.0 - one_minus_k) * (2.0 / 3.0)
+            pos_solver = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(0.125)
+                ),
+                vocabulary_size=3,
+                source_distribution_p=torch.full((3,), 1.0 / 3.0),
+            )
+            pos_states = pos_solver.sample(
+                x_init=torch.zeros((65536, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor([u, u + h, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            moved = (pos_states[1] != 0).float().mean().item()
+            self.assertAlmostEqual(moved, -math.expm1(-h * lam), delta=0.015)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_zero_div_free_cuda_zero_host_syncs_and_low_peak_memory(self) -> None:
         device = torch.device("cuda")
@@ -518,6 +543,35 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                     # Baseline F.one_hot allocates >= 4x p_1t_bytes; O(1) path uses
                     # only torch.multinomial's internal ~1x CDF buffer (< 1.5x).
                     self.assertLess(peak_delta, int(1.5 * p_1t_bytes))
+
+            # Positive div_free with PolynomialConvexScheduler(2.0) must keep dense
+            # vocabulary rate tensors in float32 (not promote them to float64,
+            # which would exceed 7.5x p_1t_bytes).
+            model.arm_sync_error = False
+            poly_pos_solver = MixtureDiscreteEulerSolver(
+                model=model,
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(2.0)),
+                vocabulary_size=vocab,
+                source_distribution_p=torch.full((vocab,), 1.0 / vocab),
+            )
+            torch.cuda.set_sync_debug_mode(0)
+            torch.cuda.synchronize()
+            base_pos = torch.cuda.memory_allocated(device)
+            torch.cuda.reset_peak_memory_stats(device)
+            with torch.random.fork_rng(devices=[dev_idx]):
+                torch.cuda.manual_seed(514)
+                pos_out = poly_pos_solver.sample(
+                    x_init=x_init,
+                    step_size=None,
+                    div_free=1.0,
+                    time_grid=torch.tensor([0.25, 0.75, 1.0]),
+                    return_intermediates=True,
+                    verbose=False,
+                )
+            torch.cuda.synchronize()
+            pos_peak = torch.cuda.max_memory_allocated(device) - base_pos
+            self.assertEqual(pos_out.shape, (3, batch, seq_len))
+            self.assertLess(pos_peak, int(7.5 * p_1t_bytes))
         finally:
             torch.cuda.set_sync_debug_mode(prev_sync_mode)
 
