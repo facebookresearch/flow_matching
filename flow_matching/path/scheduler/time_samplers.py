@@ -6,7 +6,6 @@
 
 import math
 import numbers
-import struct
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -82,20 +81,26 @@ def _resolve_float_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     return out_dtype
 
 
+_FLOAT_SPEC = {
+    torch.float16: (11, -14),
+    torch.bfloat16: (8, -126),
+    torch.float32: (24, -126),
+}
+
+
 def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
-    """Pure-Python IEEE rounding matching PyTorch casts on finite unit-interval floats."""
-    if dtype == torch.float64:
+    """Pure-Python IEEE round-to-nearest-even matching PyTorch casts (Dynamo-safe on PyTorch 2.1+)."""
+    if dtype == torch.float64 or value == 0.0 or not math.isfinite(value):
         return float(value)
-    if dtype == torch.float32:
-        return float(struct.unpack("f", struct.pack("f", value))[0])
-    if dtype == torch.float16:
-        return float(struct.unpack("e", struct.pack("e", value))[0])
-    if dtype == torch.bfloat16:
-        bits = struct.unpack("I", struct.pack("f", value))[0]
-        lsb = (bits >> 16) & 1
-        rounded = (bits + 0x7FFF + lsb) & 0xFFFF0000
-        return float(struct.unpack("f", struct.pack("I", rounded))[0])
-    return float(torch.tensor(value, dtype=dtype, device="cpu").item())
+    spec = _FLOAT_SPEC.get(dtype)
+    if spec is None:
+        return float(value)
+    prec, emin = spec
+    abs_val = abs(value)
+    _, exp = math.frexp(abs_val)
+    shift = (prec - exp) if (exp - 1 >= emin) else (prec - 1 - emin)
+    rounded = math.ldexp(float(round(math.ldexp(abs_val, shift))), -shift)
+    return math.copysign(rounded, value)
 
 
 _MIN_POS_FLOAT = {
@@ -116,15 +121,11 @@ def _representable_open_unit_bounds(
     eps: float, out_dtype: torch.dtype
 ) -> Tuple[float, float]:
     """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)``."""
-    lo = _round_py_float_to_dtype(eps, out_dtype)
-    if lo <= 0.0:
-        lo = _MIN_POS_FLOAT.get(out_dtype, float(torch.finfo(out_dtype).tiny))
-    hi = _round_py_float_to_dtype(1.0 - eps, out_dtype)
-    if hi >= 1.0:
-        hi = _MAX_BELOW_ONE_FLOAT.get(
-            out_dtype, 1.0 - float(torch.finfo(out_dtype).eps)
-        )
-    return lo, hi
+    min_pos = _MIN_POS_FLOAT.get(out_dtype, float(torch.finfo(out_dtype).tiny))
+    max_lt_one = _MAX_BELOW_ONE_FLOAT.get(
+        out_dtype, 1.0 - float(torch.finfo(out_dtype).eps)
+    )
+    return max(eps, min_pos), min(1.0 - eps, max_lt_one)
 
 
 def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> Tensor:
