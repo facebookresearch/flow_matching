@@ -165,15 +165,15 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                         torch.float64,
                     ):
                         with self.subTest(fixed_point_dev=dev, dtype=fp_dt):
-                            fp_m = nn.Linear(4096, 1, bias=False).to(
-                                device=dev, dtype=fp_dt
+                            fp_m = nn.ParameterList(
+                                [
+                                    nn.Parameter(
+                                        torch.linspace(
+                                            0.5, 2.0, 4096, device=dev, dtype=fp_dt
+                                        ).unsqueeze(0)
+                                    )
+                                ]
                             )
-                            with torch.no_grad():
-                                fp_m.weight.copy_(
-                                    torch.linspace(
-                                        0.5, 2.0, 4096, device=dev, dtype=fp_dt
-                                    ).unsqueeze(0)
-                                )
                             fp_ema = EMA(fp_m, decay=0.999).to(dev)
                             orig_sh = fp_ema.shadow_params[0].clone()
                             for _ in range(50):

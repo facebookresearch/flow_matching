@@ -403,7 +403,8 @@ class EMA(Module):
                         #   shadow += (param - shadow) * (1 - decay)
                         # Preserves the exact bitwise fixed point (param == shadow
                         # -> delta == 0) in every dtype (including bf16/fp16) with
-                        # zero host syncs and bounded (~64 MiB) temporary memory.
+                        # zero host syncs and temporary memory bounded by
+                        # max(64 MiB, largest individual tensor).
                         s_chunk: List[torch.Tensor] = []
                         p_chunk: List[torch.Tensor] = []
                         chunk_bytes = 0
