@@ -6,6 +6,8 @@
 
 import sys
 
+from typing import Tuple
+
 import torch
 import torch.nn.functional as F
 
@@ -15,7 +17,6 @@ from flow_matching.path.path import ProbPath
 
 from flow_matching.path.path_sample import DiscretePathSample
 from flow_matching.path.scheduler import ConvexScheduler
-from flow_matching.utils import expand_tensor_like, unsqueeze_to_match
 
 _compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 _HAS_COMPILER_IS_COMPILING = _compiler_is_compiling is not None
@@ -27,6 +28,59 @@ def _is_compiling() -> bool:
     if "torch._dynamo" not in sys.modules:
         return False
     return bool(torch._dynamo.is_compiling())
+
+
+try:
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false as _TORCH_GUARD_OR_FALSE,
+    )
+except ImportError:
+    _TORCH_GUARD_OR_FALSE = None  # type: ignore[assignment]
+
+
+def _guard_or_false(cond: bool) -> bool:
+    if _TORCH_GUARD_OR_FALSE is not None:
+        return _TORCH_GUARD_OR_FALSE(cond)
+    return bool(cond)
+
+
+def _align_sample_axes(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+    """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
+    while x.ndim < y.ndim:
+        x = x.unsqueeze(1)
+    while y.ndim < x.ndim:
+        y = y.unsqueeze(1)
+    return x, y
+
+
+def _align_logits_and_tokens(
+    posterior: Tensor, x_t: Tensor, t: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """Align batch/event axes for batched posterior_to_velocity without breaking scalar-t, vmap, or dynamic compile."""
+    p_rank = posterior.ndim - 1
+    if t.ndim == 0 or p_rank == x_t.ndim or p_rank == 0 or x_t.ndim == 0:
+        return posterior, x_t
+    if p_rank > x_t.ndim:
+        same_leading = _guard_or_false(posterior.shape[0] == x_t.shape[0])
+        singleton_wide_batched_narrow = (
+            _guard_or_false(posterior.shape[0] == 1)
+            and not _guard_or_false(x_t.shape[0] == 1)
+            and _guard_or_false(x_t.shape[0] == t.shape[0])
+        )
+        if same_leading or singleton_wide_batched_narrow:
+            while x_t.ndim < p_rank:
+                x_t = x_t.unsqueeze(1)
+    else:
+        same_leading = _guard_or_false(x_t.shape[0] == posterior.shape[0])
+        singleton_wide_batched_narrow = (
+            _guard_or_false(x_t.shape[0] == 1)
+            and not _guard_or_false(posterior.shape[0] == 1)
+            and _guard_or_false(posterior.shape[0] == t.shape[0])
+        )
+        if same_leading or singleton_wide_batched_narrow:
+            while posterior.ndim - 1 < x_t.ndim:
+                posterior = posterior.unsqueeze(1)
+    return posterior, x_t
 
 
 class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
@@ -98,17 +152,24 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
 
+        x0, x1 = _align_sample_axes(x_0, x_1)
+        sample_shape = torch.broadcast_shapes(x0.shape, x1.shape)
+
         sigma_t = self.scheduler(t).sigma_t
+        sigma_t = sigma_t.reshape(-1, *([1] * (len(sample_shape) - 1)))
 
-        sigma_t = expand_tensor_like(input_tensor=sigma_t, expand_to=x_1)
-
-        source_indices = torch.rand(size=x_1.shape, device=x_1.device) < sigma_t
-        x_t = torch.where(condition=source_indices, input=x_0, other=x_1)
+        source_indices = torch.rand(size=sample_shape, device=x_1.device) < sigma_t
+        x_t = torch.where(condition=source_indices, input=x0, other=x1)
 
         return DiscretePathSample(x_t=x_t, x_1=x_1, x_0=x_0, t=t)
 
     def _one_hot_velocity(
-        self, posterior: Tensor, x_t_long: Tensor, t: Tensor, vocabulary_size: int
+        self,
+        posterior: Tensor,
+        x_t_long: Tensor,
+        t: Tensor,
+        vocabulary_size: int,
+        target_ndim: int,
     ) -> Tensor:
         if _HAS_COMPILER_IS_COMPILING or not _is_compiling():
             one_hot = F.one_hot(x_t_long, num_classes=vocabulary_size)
@@ -117,7 +178,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             one_hot = x_t_long.new_zeros((*x_t_long.shape, vocabulary_size)).scatter(
                 -1, x_t_long.unsqueeze(-1), 1
             )
-        t_aligned = unsqueeze_to_match(source=t, target=one_hot)
+        t_aligned = t
+        for _ in range(target_ndim - t.dim()):
+            t_aligned = t_aligned.unsqueeze(-1)
         scheduler_output = self.scheduler(t_aligned)
         return (scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)) * (
             posterior - one_hot
@@ -139,6 +202,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         Raises:
             TypeError: If ``x_t`` is not an integer tensor.
 
+        Note:
+            For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
+            and ``x_t``, matching leading dimensions (or an explicit singleton batch
+            axis ``1`` paired with ``t.shape[0]``) are aligned along batch axis 0
+            without mixing examples across batch items.
+
         Returns:
             Tensor: velocity.
         """
@@ -153,15 +222,18 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
         posterior = torch.softmax(posterior_logits, dim=-1)
         vocabulary_size = posterior.shape[-1]
+        posterior, x_t = _align_logits_and_tokens(posterior, x_t, t)
+        batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
+        t_target_ndim = len(batch_shape) + 1
 
         # Under torch.compile, F.one_hot handles symbolic/unbacked shapes without
         # data-dependent guards and fuses into a single output buffer under Inductor.
         if _is_compiling():
-            return self._one_hot_velocity(posterior, x_t.long(), t, vocabulary_size)
+            return self._one_hot_velocity(
+                posterior, x_t.long(), t, vocabulary_size, t_target_ndim
+            )
 
-        t_target_ndim = x_t.ndim + 1
         if x_t.shape != posterior.shape[:-1]:
-            batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
             if x_t.numel() > 0 and 0 in batch_shape:
                 # Rare empty-broadcast path: run both a 1-element zero gather (for
                 # vmap bounds checking) and F.one_hot to match eager/vmap bounds.
@@ -176,7 +248,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 )
                 posterior = posterior.expand(*batch_shape, vocabulary_size)
                 return (
-                    self._one_hot_velocity(posterior, x_t_long, t, vocabulary_size)
+                    self._one_hot_velocity(
+                        posterior, x_t_long, t, vocabulary_size, t_target_ndim
+                    )
                     + marker
                 )
             if posterior.shape[:-1] != batch_shape:
@@ -184,7 +258,6 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             if x_t.shape != batch_shape:
                 x_t = x_t.expand(*batch_shape)
 
-        # Preserve main's exact t alignment against the (..., V) one-hot shape of x_t.
         t_aligned = t
         for _ in range(t_target_ndim - t.dim()):
             t_aligned = t_aligned.unsqueeze(-1)

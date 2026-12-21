@@ -150,20 +150,27 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
             self.assertEqual(out_b1.shape, (3, 4, 8))
             self.assertEqual(out_b2.shape, (3, 4, 8))
 
-            # Lower-rank x_t preserves main's exact t alignment (x_t.ndim + 1):
-            # (4, 4, 5) with x_t (4,) applies one time per position of x_t,
-            # and (4, 8, 5) with x_t (8,) and t (4,) raises RuntimeError as on main.
+            # Lower-rank x_t aligns t to the broadcast output rank (len(batch_shape) + 1)
+            # and keeps batch axes independent when x_t.shape[0] == posterior.shape[0].
             t_batch = torch.tensor([0.1, 0.3, 0.6, 0.9])
-            with self.assertRaises(RuntimeError):
-                path.posterior_to_velocity(
-                    torch.zeros(4, 8, 5), torch.zeros(8, dtype=torch.long), t_batch
-                )
+            out_shared = path.posterior_to_velocity(
+                torch.zeros(4, 8, 5), torch.zeros(8, dtype=torch.long), t_batch
+            )
+            expected_batch = -0.8 / (1.0 - t_batch)
+            torch.testing.assert_close(
+                out_shared[:, 0, 0], expected_batch, rtol=1e-6, atol=1e-6
+            )
             out_beq = path.posterior_to_velocity(
                 torch.zeros(4, 4, 5), torch.zeros(4, dtype=torch.long), t_batch
             )
-            expected_pos = -0.8 / (1.0 - t_batch)
             torch.testing.assert_close(
-                out_beq[0, :, 0], expected_pos, rtol=1e-6, atol=1e-6
+                out_beq[:, 0, 0], expected_batch, rtol=1e-6, atol=1e-6
+            )
+            torch.testing.assert_close(
+                out_beq[0, :, 0],
+                expected_batch[0].expand(4),
+                rtol=1e-6,
+                atol=1e-6,
             )
 
             # 5. Genuinely empty x_t vs empty broadcast over nonempty x_t.
