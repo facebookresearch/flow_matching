@@ -737,6 +737,163 @@ class TestTextTrainReliability(unittest.TestCase):
                         self.assertEqual(float(preserved_b.flow.exponent), 3.0)
                         self.assertEqual(float(preserved_b.model.time_factor), 1.0)
 
+                # 8. Fresh-run Hydra metadata parity through decorated entry point:
+                #    - default run records config.yaml, hydra.yaml, overrides.yaml + run_config.yaml,
+                #    - YAML hydra.output_subdir: null writes NO .hydra/ dir,
+                #    - YAML hydra.output_subdir: metadata writes metadata/{config,hydra,overrides}.yaml,
+                #    - CLI interpolated hydra.output_subdir=${hydra_dir} writes metadata/ (not literal ${hydra_dir}),
+                #    - 2-value --multirun records all 3 metadata files in BOTH job directories!
+                fresh_root = pathlib.Path(legacy_parent) / "fresh_checks"
+                fresh_root.mkdir()
+
+                # (a) Default single run
+                out_def = fresh_root / "default_run"
+                res_def = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        f"--config-path={cfg_dir}",
+                        f"hydra.run.dir={out_def}",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_def.returncode, 0, res_def.stderr)
+                self.assertEqual(
+                    sorted(p.name for p in (out_def / ".hydra").iterdir()),
+                    ["config.yaml", "hydra.yaml", "overrides.yaml"],
+                )
+                self.assertTrue((out_def / "checkpoints" / "run_config.yaml").is_file())
+
+                # (b) YAML hydra.output_subdir: null -> no .hydra directory created
+                cfg_null_dir = fresh_root / "cfg_null"
+                cfg_null_dir.mkdir()
+                (cfg_null_dir / "config.yaml").write_text(
+                    OmegaConf.to_yaml(
+                        OmegaConf.create(
+                            {**original_cfg_dict, "hydra": {"output_subdir": None}}
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                out_null = fresh_root / "null_run"
+                res_null = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        f"--config-path={cfg_null_dir}",
+                        f"hydra.run.dir={out_null}",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_null.returncode, 0, res_null.stderr)
+                self.assertFalse((out_null / ".hydra").exists())
+                self.assertTrue(
+                    (out_null / "checkpoints" / "run_config.yaml").is_file()
+                )
+
+                # (c) YAML hydra.output_subdir: metadata -> writes metadata/ (not .hydra/)
+                cfg_meta_dir = fresh_root / "cfg_meta"
+                cfg_meta_dir.mkdir()
+                (cfg_meta_dir / "config.yaml").write_text(
+                    OmegaConf.to_yaml(
+                        OmegaConf.create(
+                            {
+                                **original_cfg_dict,
+                                "hydra": {"output_subdir": "metadata"},
+                            }
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                out_meta = fresh_root / "meta_run"
+                res_meta = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        f"--config-path={cfg_meta_dir}",
+                        f"hydra.run.dir={out_meta}",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_meta.returncode, 0, res_meta.stderr)
+                self.assertFalse((out_meta / ".hydra").exists())
+                self.assertEqual(
+                    sorted(p.name for p in (out_meta / "metadata").iterdir()),
+                    ["config.yaml", "hydra.yaml", "overrides.yaml"],
+                )
+
+                # (d) CLI interpolated hydra.output_subdir=${hydra_dir}
+                out_interp = fresh_root / "interp_meta_run"
+                res_interp = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        f"--config-path={cfg_dir}",
+                        f"hydra.run.dir={out_interp}",
+                        "hydra_dir=metadata",
+                        "hydra.output_subdir=${hydra_dir}",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_interp.returncode, 0, res_interp.stderr)
+                self.assertFalse((out_interp / "${hydra_dir}").exists())
+                self.assertEqual(
+                    sorted(p.name for p in (out_interp / "metadata").iterdir()),
+                    ["config.yaml", "hydra.yaml", "overrides.yaml"],
+                )
+
+                # (e) Local 2-value --multirun records all 3 metadata files in both jobs
+                out_sweep = fresh_root / "sweep_run"
+                res_sweep = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        "--multirun",
+                        f"--config-path={cfg_dir}",
+                        f"hydra.sweep.dir={out_sweep}",
+                        "optim.lr=0.001,0.002",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_sweep.returncode, 0, res_sweep.stderr)
+                for job_idx in ("0", "1"):
+                    self.assertEqual(
+                        sorted(
+                            p.name for p in (out_sweep / job_idx / ".hydra").iterdir()
+                        ),
+                        ["config.yaml", "hydra.yaml", "overrides.yaml"],
+                    )
+                    self.assertTrue(
+                        (
+                            out_sweep / job_idx / "checkpoints" / "run_config.yaml"
+                        ).is_file()
+                    )
+
     def test_scoped_sys_path_helper_cleans_up_on_normal_and_error_exit(self) -> None:
         ddp_test_mod = (
             importlib.import_module(".test_ddp_and_real_deps", __package__)
