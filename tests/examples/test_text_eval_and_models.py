@@ -482,20 +482,30 @@ class TestTextEvalAndModelFixes(unittest.TestCase):
                     )
 
             # Both sampling_steps=1 (previously AssertionError with time_epsilon=1e-3)
-            # and sampling_steps=4 must emit zero mask tokens on CPU.
+            # and sampling_steps=4 (matching main's exact step_size=1/N grid for N >= 2)
+            # must emit zero mask tokens on CPU.
             gen_extra: Dict[str, Any] = (
                 {"verbose": False}
                 if "verbose" in inspect.signature(gen_mod.generate_samples).parameters
                 else {}
             )
-            for steps in (1, 4):
+            for steps, eps, expected_nfes in ((1, 1e-3, 1), (4, 1e-3, 4), (4, 0.25, 3)):
+                nfe_counter = [0]
+
+                class _CountingMaskedModel(nn.Module):
+                    def forward(
+                        self, x_t: torch.Tensor, time: torch.Tensor
+                    ) -> torch.Tensor:
+                        nfe_counter[0] += 1
+                        return model(x_t, time)
+
                 with (
-                    self.subTest(sampling_steps=steps),
+                    self.subTest(sampling_steps=steps, time_epsilon=eps),
                     torch.random.fork_rng(devices=[]),
                 ):
                     torch.default_generator.manual_seed(17)
                     samples = gen_mod.generate_samples(
-                        model=model,
+                        model=_CountingMaskedModel(),
                         step=0,
                         vocab_size=vocab_size,
                         tokenizer=_FakeTokenizer(),
@@ -506,10 +516,11 @@ class TestTextEvalAndModelFixes(unittest.TestCase):
                         sample_batch_size=8,
                         sequence_length=12,
                         sampling_steps=steps,
-                        time_epsilon=1e-3,
+                        time_epsilon=eps,
                         sample_dir=None,
                         **gen_extra,
                     )
+                    self.assertEqual(nfe_counter[0], expected_nfes)
                     self.assertEqual(tuple(samples.shape), (8, 12))
                     self.assertTrue(bool((samples >= 0).all()))
                     self.assertTrue(bool((samples < vocab_size).all()))

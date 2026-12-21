@@ -72,10 +72,15 @@ def generate_samples(
     )
 
     t_final = 1.0 - time_epsilon
-    time_grid = torch.linspace(0.0, t_final, sampling_steps + 1)
+    time_grid = torch.tensor([0.0, t_final])
+    step_size = (
+        None
+        if (sampling_steps == 1 or (1.0 / sampling_steps) >= t_final)
+        else (1.0 / sampling_steps)
+    )
     sample = solver.sample(
         x_init=x_init,
-        step_size=None,
+        step_size=step_size,
         verbose=verbose,
         dtype_categorical=dtype_categorical,
         time_grid=time_grid,
