@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Set, Tuple
 
 import torch
 from torch.nn import Module, Parameter, ParameterList
@@ -53,6 +53,7 @@ def _ema_pre_load_state_dict(
     unexpected_keys,
     error_msgs,
 ) -> None:
+    module._check_tracked_aliases()
     tracked = module._tracked_params()
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
     alias_groups: Dict[int, List[str]] = {idx: [] for idx in range(len(tracked))}
@@ -187,6 +188,19 @@ class EMA(Module):
         self._tracked_param_names: List[str] = [
             name for name, p in model.named_parameters() if p.requires_grad
         ]
+        # Record tied/shared parameter alias groups captured at init so _apply
+        # (e.g. meta -> to_empty) preserves parameter tying instead of leaving
+        # one shadow for two newly distinct Parameter objects.
+        tracked_id_to_aliases: Dict[int, List[str]] = {
+            id(p): [] for p in self._tracked_params()
+        }
+        for alias_name, param in model.named_parameters(remove_duplicate=False):
+            group = tracked_id_to_aliases.get(id(param))
+            if group is not None:
+                group.append(alias_name)
+        self._tracked_alias_groups: Tuple[Tuple[str, ...], ...] = tuple(
+            tuple(group) for group in tracked_id_to_aliases.values() if len(group) > 1
+        )
         with torch.inference_mode(False), torch.no_grad():
             # Put this in a buffer so that it gets included in the state dict.
             self.register_buffer("num_updates", torch.tensor(0))
@@ -203,8 +217,29 @@ class EMA(Module):
         )
         self.register_load_state_dict_post_hook(_ema_post_load_state_dict)
 
+    def _retie_tracked_aliases(self) -> None:
+        for group in self._tracked_alias_groups:
+            canonical = self.model.get_parameter(group[0])
+            for alias_name in group[1:]:
+                if self.model.get_parameter(alias_name) is not canonical:
+                    _set_submodule_param(self.model, alias_name, canonical)
+
+    def _check_tracked_aliases(self) -> None:
+        for group in self._tracked_alias_groups:
+            canonical = self.model.get_parameter(group[0])
+            for alias_name in group[1:]:
+                if self.model.get_parameter(alias_name) is not canonical:
+                    raise RuntimeError(
+                        f"Tracked EMA parameter alias {alias_name!r} was split from "
+                        f"{group[0]!r} (for example by calling model.to_empty(...) "
+                        "directly instead of ema.to_empty(...)). Re-tie parameters "
+                        "or convert through EMA so shadow parameters stay aligned."
+                    )
+
     def _apply(self, fn, recurse: bool = True):
         out = super()._apply(fn, recurse=recurse)
+        if recurse:
+            self._retie_tracked_aliases()
         if self.backup_params:
             with torch.inference_mode(False), torch.no_grad():
                 self.backup_params = [
@@ -219,6 +254,7 @@ class EMA(Module):
         if self.training == mode:
             return super().train(mode)
 
+        self._check_tracked_aliases()
         if not mode:
             logger.info(
                 "EMA: Switching from train to eval, backing up parameters and copying EMA params"

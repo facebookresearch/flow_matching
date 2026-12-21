@@ -43,11 +43,11 @@ def _is_valid_schedule_value(key: str, val: Any) -> bool:
 
 
 def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
-    """Resolve persisted optim_schedule/control fields BEFORE constructing AdamW.
+    """Resolve persisted schedule and optimizer fields before logging and AdamW init.
 
-    In particular, AdamW's AMP scaling flag (`_step_supports_amp_scaling`) is fixed at
-    construction time from `fused`, so the effective `fused` value must be resolved
-    before `optim.AdamW(...)` is instantiated.
+    Both TrainLogger metadata (including W&B config snapshots) and AdamW's AMP
+    scaling flag (`_step_supports_amp_scaling`, fixed at construction from `fused`)
+    must observe the effective resumed values rather than stale launch defaults.
     """
     path = Path(ckpt_path)
     if not path.is_file():
@@ -70,19 +70,36 @@ def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
                 if _is_valid_schedule_value(key, val):
                     cfg.optim[key] = val
 
-    # Fallback for earlier 3-field v2 checkpoints whose optim_schedule omitted
-    # `fused`: derive effective `fused` from the saved optimizer param_groups so
-    # AdamW is constructed with matching AMP scaling support.
-    if "fused" not in explicit_optim_overrides and (
-        not isinstance(saved_schedule, dict) or "fused" not in saved_schedule
-    ):
-        saved_opt = loaded.get("optimizer")
-        if isinstance(saved_opt, dict):
-            groups = saved_opt.get("param_groups")
-            if isinstance(groups, list) and groups and isinstance(groups[0], dict):
-                opt_fused = groups[0].get("fused")
+    # Resolve persisted optimizer hyperparameters (weight_decay, eps, beta1, beta2)
+    # and, for 3-field v2 checkpoints whose optim_schedule omitted `fused`, derive
+    # effective `fused` from the saved optimizer param_groups[0].
+    saved_opt = loaded.get("optimizer")
+    if isinstance(saved_opt, dict):
+        groups = saved_opt.get("param_groups")
+        if isinstance(groups, list) and groups and isinstance(groups[0], dict):
+            g0 = groups[0]
+            if "fused" not in explicit_optim_overrides and (
+                not isinstance(saved_schedule, dict) or "fused" not in saved_schedule
+            ):
+                opt_fused = g0.get("fused")
                 if type(opt_fused) is bool:
                     cfg.optim["fused"] = opt_fused
+            for field in ("weight_decay", "eps"):
+                if field not in explicit_optim_overrides and field in g0:
+                    val = g0[field]
+                    if type(val) in (int, float) and math.isfinite(val) and val >= 0.0:
+                        cfg.optim[field] = float(val)
+            betas = g0.get("betas")
+            if isinstance(betas, (tuple, list)) and len(betas) == 2:
+                for idx, bname in enumerate(("beta1", "beta2")):
+                    if bname not in explicit_optim_overrides:
+                        bval = betas[idx]
+                        if (
+                            type(bval) in (int, float)
+                            and math.isfinite(bval)
+                            and 0.0 <= bval < 1.0
+                        ):
+                            cfg.optim[bname] = float(bval)
 
 
 def _build_optim_schedule_snapshot(cfg: Any) -> dict:
@@ -148,6 +165,9 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
     # Logging and configuration
     work_dirs = checkpointing.get_work_dirs(work_dir=cfg.work_dir, rank=rank)
+    # Resolve persisted schedule and optimizer settings before logger init and
+    # AdamW construction so logged metadata matches the effective resumed run.
+    _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
 
     logger = logging.TrainLogger(log_dir=work_dirs.root, rank=rank, cfg=cfg)
     logger.info(work_dirs)
@@ -174,9 +194,6 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
     model = DDP(model, device_ids=[rank], static_graph=True)
     logger.info(model)
-
-    # Resolve persisted fused/schedule/horizon settings before constructing AdamW.
-    _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
 
     # Optimizer initialization
     optimizer = optim.AdamW(
@@ -215,6 +232,13 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         ),
     )
     _apply_resume_optim_state(cfg, state, optimizer, orig_opt_hparams)
+    if optimizer.param_groups:
+        g0 = optimizer.param_groups[0]
+        logger.info(
+            "Effective optimizer param_group[0]: "
+            f"lr={g0.get('lr')}, weight_decay={g0.get('weight_decay')}, "
+            f"betas={g0.get('betas')}, eps={g0.get('eps')}, fused={g0.get('fused')}"
+        )
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 

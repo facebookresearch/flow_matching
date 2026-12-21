@@ -1115,12 +1115,35 @@ class TestTextExampleFixes(unittest.TestCase):
             def from_pretrained(cls, _name: str) -> "_FakeTokenizer":
                 return cls()
 
+        logger_init_snapshots: List[tuple] = []
+        logger_info_cfg_snapshots: List[tuple] = []
+        logger_info_messages: List[str] = []
+
         class _RecordingLogger:
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                pass
+                c = kwargs.get("cfg")
+                if c is not None and hasattr(c, "optim"):
+                    logger_init_snapshots.append(
+                        (
+                            float(c.optim.lr),
+                            int(c.optim.n_iters),
+                            float(c.optim.weight_decay),
+                        )
+                    )
 
             def info(self, *args: Any, **kwargs: Any) -> None:
-                pass
+                if args:
+                    msg = args[0]
+                    if hasattr(msg, "optim"):
+                        logger_info_cfg_snapshots.append(
+                            (
+                                float(msg.optim.lr),
+                                int(msg.optim.n_iters),
+                                float(msg.optim.weight_decay),
+                            )
+                        )
+                    else:
+                        logger_info_messages.append(str(msg))
 
             def log_devices(self, *args: Any, **kwargs: Any) -> None:
                 pass
@@ -1367,11 +1390,23 @@ class TestTextExampleFixes(unittest.TestCase):
                         adamw_lrs.append(float(kwargs["lr"]))
                         return orig_adamw(*args, **kwargs)
 
+                    logger_init_snapshots.clear()
+                    logger_info_cfg_snapshots.clear()
+                    logger_info_messages.clear()
                     with patch.object(
                         train_entry.optim, "AdamW", side_effect=_recording_adamw
                     ):
                         train_entry.run_train(rank=0, cfg=_make_cfg())
                     self.assertEqual(adamw_lrs, [2e-3])
+                    self.assertEqual(logger_init_snapshots, [(2e-3, 8, 0.5)])
+                    self.assertEqual(logger_info_cfg_snapshots, [(2e-3, 8, 0.5)])
+                    self.assertTrue(
+                        any(
+                            "Effective optimizer param_group[0]" in m
+                            and "weight_decay=0.5" in m
+                            for m in logger_info_messages
+                        )
+                    )
                     self.assertEqual(executed_steps, [1, 2, 3, 4, 5, 6, 7, 8])
                     self.assertEqual(seen_wds, [0.5, 0.5, 0.5])
 

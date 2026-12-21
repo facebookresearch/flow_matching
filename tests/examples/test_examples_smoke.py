@@ -621,6 +621,61 @@ class TestImageExampleComponents(unittest.TestCase):
             finally:
                 torch.__future__.set_swap_module_params_on_conversion(prev_swap)
 
+            # meta -> to_empty(cpu/cuda) must preserve tied parameter alias groups so
+            # ordinary strict load_state_dict(..., assign=False) keeps both tied weights
+            # linked to the single EMA shadow and gradient.
+            meta_devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+            for target_dev in meta_devices:
+                with self.subTest(case="meta_to_empty_tied", device=target_dev):
+
+                    def _make_tied_ema() -> Any:
+                        la = torch.nn.Linear(1, 1, bias=False)
+                        lb = torch.nn.Linear(1, 1, bias=False)
+                        lb.weight = la.weight
+                        return ema_mod.EMA(torch.nn.Sequential(la, lb))
+
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(419)
+                        src_meta = _make_tied_ema()
+                    with torch.no_grad():
+                        src_meta.model[0].weight.fill_(10.0)
+                        src_meta.shadow_params[0].fill_(2.0)
+
+                    with torch.device("meta"):
+                        dst_meta = _make_tied_ema()
+                    dst_meta.to_empty(device=target_dev)
+                    self.assertIs(dst_meta.model[0].weight, dst_meta.model[1].weight)
+                    dst_meta.load_state_dict(
+                        src_meta.state_dict(), strict=True, assign=False
+                    )
+                    dst_meta.eval()
+                    x_one = torch.ones(1, 1, device=target_dev)
+                    torch.testing.assert_close(
+                        dst_meta(x_one),
+                        torch.tensor([[4.0]], device=target_dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                    dst_meta.train()
+                    dst_meta(x_one).sum().backward()
+                    torch.testing.assert_close(
+                        dst_meta.model[0].weight.grad,
+                        torch.tensor([[20.0]], device=target_dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+            # Directly splitting aliases on ema.model (bypassing EMA._apply) must fail
+            # loud instead of silently applying EMA to only one half of a tied pair.
+            with torch.device("meta"):
+                a_s = torch.nn.Linear(1, 1, bias=False)
+                b_s = torch.nn.Linear(1, 1, bias=False)
+                b_s.weight = a_s.weight
+                split_ema = ema_mod.EMA(torch.nn.Sequential(a_s, b_s))
+            split_ema.model.to_empty(device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "split"):
+                split_ema.eval()
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
