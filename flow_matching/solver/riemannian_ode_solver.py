@@ -148,7 +148,7 @@ class RiemannianODESolver(Solver):
 
         # For return_intermediates=True with a fixed, non-differentiable explicit
         # grid:
-        # - In eager mode, emit snapshots through the while loop and break once
+        # - In eager mode, emit snapshots through the while loop and skip remaining steps once
         #   all requested timestamps are emitted (matching main and skipping
         #   trailing zero-width steps).
         # - Under fixed-shape execution (CUDA-graph capture, torch.compile, vmap,
@@ -205,6 +205,21 @@ class RiemannianODESolver(Solver):
                 use_eager_while = not in_transform
                 mask_zero_width = in_transform
 
+        # Precompute a 1-element true-division zero tensor once so direct
+        # boundary snapshots match interp's dtype promotion without per-step
+        # allocations or torch.promote_types (PyTorch 2.1.2 Dynamo-safe).
+        frac_zero = (
+            torch.zeros(
+                (1,),
+                device=x_init.device,
+                dtype=(
+                    t_discretization[:1] / torch.ones_like(t_discretization[:1])
+                ).dtype,
+            )
+            if return_intermediates and projx and step_size is None
+            else None
+        )
+
         with torch.set_grad_enabled(enable_grad):
             xt = x_init
             if len(t_discretization) == 1:
@@ -246,10 +261,22 @@ class RiemannianODESolver(Solver):
                     )
                 if return_intermediates:
                     if not use_eager_while:
-                        if i_ret == 0:
-                            xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
-                            i_ret = 1
-                        xts.append(interp(self.manifold, xt, xt_next, t0, t1, t1))
+                        if projx:
+                            assert frac_zero is not None
+                            snap_dtype = (
+                                xt_next.new_empty(1) + frac_zero
+                                if xt_next.dtype != frac_zero.dtype
+                                else frac_zero
+                            ).dtype
+                            if i_ret == 0:
+                                xts.append(self.manifold.projx(xt.to(dtype=snap_dtype)))
+                                i_ret = 1
+                            xts.append(xt_next.to(dtype=snap_dtype))
+                        else:
+                            if i_ret == 0:
+                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
+                                i_ret = 1
+                            xts.append(interp(self.manifold, xt, xt_next, t0, t1, t1))
                         i_ret += 1
                     else:
                         while (
@@ -257,11 +284,30 @@ class RiemannianODESolver(Solver):
                             and t0 <= time_grid[i_ret]
                             and time_grid[i_ret] <= t1
                         ):
-                            xts.append(
-                                interp(
-                                    self.manifold, xt, xt_next, t0, t1, time_grid[i_ret]
+                            if step_size is None and projx:
+                                assert frac_zero is not None
+                                snap_dtype = (
+                                    xt_next.new_empty(1) + frac_zero
+                                    if xt_next.dtype != frac_zero.dtype
+                                    else frac_zero
+                                ).dtype
+                                if i_ret == 0:
+                                    xts.append(
+                                        self.manifold.projx(xt.to(dtype=snap_dtype))
+                                    )
+                                else:
+                                    xts.append(xt_next.to(dtype=snap_dtype))
+                            else:
+                                xts.append(
+                                    interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[i_ret],
+                                    )
                                 )
-                            )
                             i_ret += 1
 
                 xt = xt_next

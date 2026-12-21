@@ -870,6 +870,147 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     gx, torch.ones_like(x0), rtol=0.0, atol=1e-12
                 )
 
+    def test_sphere_antipode_boundary_snapshots_match_final_state_on_duplicate_grid(
+        self,
+    ) -> None:
+        class AntipodeField(ModelWrapper):
+            def __init__(self, device: str, dtype: torch.dtype) -> None:
+                super().__init__(torch.nn.Identity())
+                self.k = torch.tensor(
+                    [[0.0, 0.0], [0.0, 1.0], [-2.0, 2.0], [-9.0, -9.0]],
+                    device=device,
+                    dtype=dtype,
+                )
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                weights = torch.relu(
+                    1.0
+                    - (3.0 * t - torch.arange(4, device=x.device, dtype=t.dtype)).abs()
+                )
+                return (weights @ self.k).expand_as(x)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dtype in (torch.float32, torch.float64):
+                solver = RiemannianODESolver(Sphere(), AntipodeField(dev, dtype))
+                x0 = torch.tensor([[1.0, 0.0]], device=dev, dtype=dtype)
+                expected_end = torch.tensor([[-1.0, 0.0]], device=dev, dtype=dtype)
+                for req_grad in (False, True):
+                    with self.subTest(device=dev, dtype=dtype, requires_grad=req_grad):
+                        g = torch.tensor(
+                            [0.0, 1.0, 1.0],
+                            device=dev,
+                            dtype=dtype,
+                            requires_grad=req_grad,
+                        )
+                        y_final = solver.sample(
+                            x0,
+                            None,
+                            method="rk4",
+                            time_grid=g,
+                            return_intermediates=False,
+                            enable_grad=req_grad,
+                        )
+                        y_inter = solver.sample(
+                            x0,
+                            None,
+                            method="rk4",
+                            time_grid=g,
+                            return_intermediates=True,
+                            enable_grad=req_grad,
+                        )
+                        tol = 1e-5 if dtype == torch.float32 else 1e-12
+                        torch.testing.assert_close(
+                            y_final, expected_end, rtol=0.0, atol=tol
+                        )
+                        torch.testing.assert_close(y_inter[0], x0, rtol=0.0, atol=tol)
+                        torch.testing.assert_close(
+                            y_inter[1], expected_end, rtol=0.0, atol=tol
+                        )
+                        torch.testing.assert_close(
+                            y_inter[2], expected_end, rtol=0.0, atol=tol
+                        )
+                        if req_grad:
+                            (gf,) = torch.autograd.grad(
+                                y_final.sum(), (g,), retain_graph=True
+                            )
+                            (gi,) = torch.autograd.grad(y_inter[-1].sum(), (g,))
+                            torch.testing.assert_close(gi, gf, rtol=0.0, atol=tol)
+
+            # Fixed-step boundary query preserves time_grid derivative (reverse & JVP).
+            with self.subTest(device=dev, case="fixed_step_boundary_query_grad"):
+                s_euc = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
+                x_e = torch.zeros(
+                    (1, 1), device=dev, dtype=torch.float64, requires_grad=True
+                )
+                for q_val in (0.49, 0.5):
+                    g_q = torch.tensor(
+                        [0.0, q_val, 1.0],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    out_q = s_euc.sample(
+                        x_e,
+                        step_size=0.25,
+                        time_grid=g_q,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    (gq,) = torch.autograd.grad(out_q[1].sum(), (g_q,))
+                    torch.testing.assert_close(
+                        gq,
+                        torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+
+            # Initial snapshot casts to promoted snap_dtype BEFORE projx (FP16 FlatTorus & int64 Sphere).
+            with self.subTest(device=dev, case="initial_snapshot_cast_before_projx"):
+
+                class ZeroField(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.zeros_like(x)
+
+                s_ft = RiemannianODESolver(FlatTorus(), ZeroField())
+                out_ft = s_ft.sample(
+                    torch.tensor([[6.28125]], device=dev, dtype=torch.float16),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float32),
+                    return_intermediates=True,
+                )
+                self.assertEqual(out_ft.dtype, torch.float32)
+                torch.testing.assert_close(
+                    out_ft[0],
+                    torch.tensor([[6.28125]], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-5,
+                )
+
+                s_sp = RiemannianODESolver(Sphere(), ZeroField())
+                out_sp = s_sp.sample(
+                    torch.tensor([[1, 0]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float32),
+                    return_intermediates=True,
+                )
+                self.assertEqual(out_sp.dtype, torch.get_default_dtype())
+                torch.testing.assert_close(
+                    out_sp[0],
+                    torch.tensor(
+                        [[1.0, 0.0]], device=dev, dtype=torch.get_default_dtype()
+                    ),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
