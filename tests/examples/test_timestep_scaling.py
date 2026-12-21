@@ -136,10 +136,14 @@ class TestTimestepScaling(unittest.TestCase):
         TimestepEmbedder = mod.TimestepEmbedder
 
         times = torch.linspace(0.0, 1.0, 256)
+        unscaled_default = TimestepEmbedder.timestep_embedding(times, dim=256)
         unscaled = TimestepEmbedder.timestep_embedding(times, dim=256, time_factor=1.0)
-        scaled = TimestepEmbedder.timestep_embedding(times, dim=256)
+        scaled = TimestepEmbedder.timestep_embedding(times, dim=256, time_factor=1000.0)
 
-        # Scaled default (time_factor=1000.0) matches unscaled evaluated at times * 1000.0.
+        # Default TimestepEmbedder.timestep_embedding preserves backward-compatible time_factor=1.0.
+        self.assertTrue(torch.equal(unscaled_default, unscaled))
+
+        # Scaled time_factor=1000.0 matches unscaled evaluated at times * 1000.0.
         torch.testing.assert_close(
             scaled,
             TimestepEmbedder.timestep_embedding(
@@ -149,20 +153,26 @@ class TestTimestepScaling(unittest.TestCase):
             atol=1e-6,
         )
 
-        # Issue #17: unscaled [0, 1] leaves >70% of dimensions nearly constant (var < 1e-4),
-        # whereas time_factor=1000.0 activates ~95% of dimensions across [0, 1].
-        active_unscaled = (unscaled.var(dim=0) > 1e-4).float().mean().item()
-        active_scaled = (scaled.var(dim=0) > 1e-4).float().mean().item()
-        self.assertLess(active_unscaled, 0.35)
-        self.assertGreater(active_scaled, 0.90)
+        # Issue #17: unscaled [0, 1] activates 66/256 (25.8%) channels (var > 1e-4),
+        # whereas time_factor=1000.0 activates 243/256 (94.9%) channels across [0, 1].
+        active_unscaled = (unscaled.var(dim=0) > 1e-4).sum().item()
+        active_scaled = (scaled.var(dim=0) > 1e-4).sum().item()
+        self.assertEqual(active_unscaled, 66)
+        self.assertEqual(active_scaled, 243)
 
-        # Forward pass through TimestepEmbedder preserves default time_factor=1000.0 and gradients.
+        # Forward pass preserves default time_factor=1.0 and explicit time_factor=1000.0 with finite grads.
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(17)
-            embedder = TimestepEmbedder(hidden_size=32, frequency_embedding_size=64)
+            embedder_default = TimestepEmbedder(
+                hidden_size=32, frequency_embedding_size=64
+            )
+            embedder_scaled = TimestepEmbedder(
+                hidden_size=32, frequency_embedding_size=64, time_factor=1000.0
+            )
             t_req = torch.tensor([0.1, 0.5, 0.9], requires_grad=True)
-            out = embedder(t_req)
-        self.assertEqual(embedder.time_factor, 1000.0)
+            out = embedder_scaled(t_req)
+        self.assertEqual(embedder_default.time_factor, 1.0)
+        self.assertEqual(embedder_scaled.time_factor, 1000.0)
         self.assertEqual(out.shape, (3, 32))
         (grad_t,) = torch.autograd.grad(out.square().sum(), (t_req,))
         self.assertTrue(torch.isfinite(grad_t).all())
@@ -235,58 +245,63 @@ class TestTimestepScaling(unittest.TestCase):
             fresh_new_model = transformer_mod.Transformer(
                 vocab_size=32, masked=True, config=new_cfg
             )
-            with torch.no_grad():
-                for name, p in fresh_new_model.named_parameters():
-                    p.copy_(legacy_sd[name])
+            # Parameter-only strict=False copy must preserve configured time_factor=1000.0!
+            fresh_new_model.load_state_dict(
+                dict(legacy_model.named_parameters()), strict=False
+            )
 
-            # Strict load of legacy checkpoint into BOTH legacy-config and new-config models
-            # succeeds and preserves legacy time_factor=1.0 (automatic resume safety).
+            # Strict load of legacy checkpoint succeeds on legacy-config (1.0) and fails loud on 1000.0.
             explicit_legacy.load_state_dict(legacy_sd, strict=True)
-            resumed_from_new_cfg.load_state_dict(legacy_sd, strict=True)
+            with self.assertRaisesRegex(RuntimeError, "_time_factor"):
+                resumed_from_new_cfg.load_state_dict(legacy_sd, strict=True)
 
             self.assertEqual(legacy_model.time_embedding.time_factor, 1.0)
             self.assertEqual(explicit_legacy.time_embedding.time_factor, 1.0)
-            self.assertEqual(resumed_from_new_cfg.time_embedding.time_factor, 1.0)
             self.assertEqual(fresh_new_model.time_embedding.time_factor, 1000.0)
 
             with torch.no_grad():
                 emb_legacy = legacy_model.time_embedding(t)
                 emb_explicit_legacy = explicit_legacy.time_embedding(t)
-                emb_resumed = resumed_from_new_cfg.time_embedding(t)
                 emb_fresh_new = fresh_new_model.time_embedding(t)
                 emb_legacy_at_scaled_t = legacy_model.time_embedding(t * 1000.0)
 
             self.assertTrue(torch.equal(emb_legacy, emb_explicit_legacy))
-            self.assertTrue(torch.equal(emb_legacy, emb_resumed))
             torch.testing.assert_close(
                 emb_fresh_new, emb_legacy_at_scaled_t, rtol=0.0, atol=1e-5
             )
             self.assertGreater((emb_fresh_new - emb_legacy).abs().max().item(), 1e-2)
 
-            # New-run checkpoint saves _time_factor_buffer=1000.0 and restores 1000.0 on resume.
-            new_sd = {k: v.clone() for k, v in fresh_new_model.state_dict().items()}
-            resumed_new = transformer_mod.Transformer(
-                vocab_size=32, masked=True, config=base_cfg
-            )
-            resumed_new.load_state_dict(new_sd, strict=True)
-            self.assertEqual(resumed_new.time_embedding.time_factor, 1000.0)
-            with torch.no_grad():
-                self.assertTrue(
-                    torch.equal(resumed_new.time_embedding(t), emb_fresh_new)
-                )
-
-            # Partial strict=False load (including bias-only MLP load) leaves time_factor intact.
-            partial_model = transformer_mod.Transformer(
+            # Parameter-only strict=False copy between identically configured 1000.0 models stays 1000.0.
+            param_copy = transformer_mod.Transformer(
                 vocab_size=32, masked=True, config=new_cfg
             )
-            partial_model.load_state_dict(
-                {
-                    "vocab_embed.weight": legacy_sd["vocab_embed.weight"],
-                    "time_embedding.mlp.0.bias": legacy_sd["time_embedding.mlp.0.bias"],
-                },
-                strict=False,
+            param_copy.load_state_dict(
+                dict(fresh_new_model.named_parameters()), strict=False
             )
-            self.assertEqual(partial_model.time_embedding.time_factor, 1000.0)
+            self.assertEqual(param_copy.time_embedding.time_factor, 1000.0)
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(param_copy.time_embedding(t), emb_fresh_new)
+                )
+
+            # New-run checkpoint saves _time_factor=1000.0: loads cleanly into 1000.0, fails loud on 1.0.
+            new_sd = {k: v.clone() for k, v in fresh_new_model.state_dict().items()}
+            resumed_match = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=new_cfg
+            )
+            resumed_match.load_state_dict(new_sd, strict=True)
+            self.assertEqual(resumed_match.time_embedding.time_factor, 1000.0)
+            with torch.no_grad():
+                self.assertTrue(
+                    torch.equal(resumed_match.time_embedding(t), emb_fresh_new)
+                )
+
+            mismatched_legacy_cfg = transformer_mod.Transformer(
+                vocab_size=32, masked=True, config=base_cfg
+            )
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                mismatched_legacy_cfg.load_state_dict(new_sd, strict=True)
+            self.assertEqual(mismatched_legacy_cfg.time_embedding.time_factor, 1.0)
 
             # Module dtype casts (.bfloat16().float(), .half()) must never corrupt saved time_factor.
             for factor, cast_fn in (
@@ -301,15 +316,17 @@ class TestTimestepScaling(unittest.TestCase):
                     cast_fn(m_cast)
                     sd_cast = m_cast.state_dict()
                     m_reloaded = transformer_mod.TimestepEmbedder(
-                        hidden_size=16, frequency_embedding_size=32, time_factor=1.0
+                        hidden_size=16,
+                        frequency_embedding_size=32,
+                        time_factor=factor,
                     )
                     m_reloaded.load_state_dict(sd_cast, strict=True)
                     self.assertEqual(m_reloaded.time_factor, factor)
 
-            # Meta-initialized embedder + strict legacy load with assign=True moves cleanly to device.
+            # Meta-initialized embedder + strict legacy load with matching 1.0 and assign=True moves cleanly to device.
             with torch.device("meta"):
                 meta_emb = transformer_mod.TimestepEmbedder(
-                    hidden_size=16, frequency_embedding_size=256, time_factor=1000.0
+                    hidden_size=16, frequency_embedding_size=256, time_factor=1.0
                 )
             emb_legacy_sd = {
                 k.removeprefix("time_embedding."): v.clone()
@@ -364,9 +381,10 @@ class TestTimestepScaling(unittest.TestCase):
                 use_scale_shift_norm=True,
                 time_factor=1000.0,
             )
-            with torch.no_grad():
-                for name, p in unet_scaled.named_parameters():
-                    p.copy_(state[name])
+            # Parameter-only strict=False copy keeps configured time_factor=1000.0 intact!
+            unet_scaled.load_state_dict(
+                dict(unet_default.named_parameters()), strict=False
+            )
             unet_default.eval()
             unet_scaled.eval()
 
@@ -385,11 +403,41 @@ class TestTimestepScaling(unittest.TestCase):
             )
             self.assertGreater((out_scaled - out_default).abs().max().item(), 1e-3)
 
-            # Resuming a time_factor=1000.0 UNetModel (plain and EMA-wrapped) into a
-            # default time_factor=1.0 model via state_dict restores 1000.0 and gives
-            # bitwise-identical outputs without repeating --time_factor 1000.
+            # Parameter-only strict=False copy between identically configured 1000.0 UNets preserves 1000.0.
+            unet_param_copy = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+                time_factor=1000.0,
+            ).eval()
+            unet_param_copy.load_state_dict(
+                dict(unet_scaled.named_parameters()), strict=False
+            )
+            self.assertEqual(unet_param_copy.time_factor, 1000.0)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(unet_param_copy(x, t), out_scaled))
+
+            # Loading a time_factor=1000.0 checkpoint succeeds into 1000.0 and fails loud into 1.0.
             scaled_sd = {k: v.clone() for k, v in unet_scaled.state_dict().items()}
-            resumed_default = unet_mod.UNetModel(
+            resumed_match = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+                time_factor=1000.0,
+            ).eval()
+            resumed_match.load_state_dict(scaled_sd, strict=True)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(resumed_match(x, t), out_scaled))
+
+            resumed_mismatch = unet_mod.UNetModel(
                 in_channels=3,
                 model_channels=32,
                 out_channels=3,
@@ -398,17 +446,30 @@ class TestTimestepScaling(unittest.TestCase):
                 channel_mult=(1,),
                 use_scale_shift_norm=True,
             )
-            resumed_default.load_state_dict(scaled_sd, strict=True)
-            resumed_default.eval()
-            self.assertEqual(resumed_default.time_factor, 1000.0)
-            with torch.no_grad():
-                self.assertTrue(torch.equal(resumed_default(x, t), out_scaled))
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                resumed_mismatch.load_state_dict(scaled_sd, strict=True)
+            self.assertEqual(resumed_mismatch.time_factor, 1.0)
 
-            # EMA wrapper persists and restores time_factor cleanly.
+            # EMA wrapper validates time_factor on strict load (matching succeeds, mismatch fails loud).
             ema_mod = importlib.import_module("models.ema")
             ema_src = ema_mod.EMA(model=unet_scaled)
             ema_sd = {k: v.clone() for k, v in ema_src.state_dict().items()}
-            ema_dst = ema_mod.EMA(
+            ema_match = ema_mod.EMA(
+                model=unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    use_scale_shift_norm=True,
+                    time_factor=1000.0,
+                )
+            )
+            ema_match.load_state_dict(ema_sd, strict=True)
+            self.assertEqual(ema_match.model.time_factor, 1000.0)
+
+            ema_mismatch = ema_mod.EMA(
                 model=unet_mod.UNetModel(
                     in_channels=3,
                     model_channels=32,
@@ -419,11 +480,23 @@ class TestTimestepScaling(unittest.TestCase):
                     use_scale_shift_norm=True,
                 )
             )
-            ema_dst.load_state_dict(ema_sd, strict=True)
-            self.assertEqual(ema_dst.model.time_factor, 1000.0)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                ema_mismatch.load_state_dict(ema_sd, strict=True)
 
-            # Loading a legacy checkpoint (no _time_factor key) into a time_factor=1000.0
-            # model restores legacy time_factor=1.0 automatically.
+            # Strict load of a legacy checkpoint (no _time_factor) succeeds into 1.0 and fails loud into 1000.0.
+            legacy_into_default = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                use_scale_shift_norm=True,
+            ).eval()
+            legacy_into_default.load_state_dict(state, strict=True)
+            with torch.no_grad():
+                self.assertTrue(torch.equal(legacy_into_default(x, t), out_default))
+
             legacy_into_scaled = unet_mod.UNetModel(
                 in_channels=3,
                 model_channels=32,
@@ -434,11 +507,8 @@ class TestTimestepScaling(unittest.TestCase):
                 use_scale_shift_norm=True,
                 time_factor=1000.0,
             )
-            legacy_into_scaled.load_state_dict(state, strict=True)
-            legacy_into_scaled.eval()
-            self.assertEqual(legacy_into_scaled.time_factor, 1.0)
-            with torch.no_grad():
-                self.assertTrue(torch.equal(legacy_into_scaled(x, t), out_default))
+            with self.assertRaisesRegex(RuntimeError, "_time_factor"):
+                legacy_into_scaled.load_state_dict(state, strict=True)
 
             # Legacy positional arguments must preserve existing field binding (image_size=32, time_factor=1.0).
             unet_pos = unet_mod.UNetModel(

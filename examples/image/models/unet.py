@@ -536,11 +536,19 @@ class UNetModel(nn.Module):
                     max_period=10000,
                     time_factor=float(loaded_val.item()),
                 )
-                self.time_factor = validated_tf
+                if validated_tf != self.time_factor:
+                    raise ValueError(
+                        f"Checkpoint time_factor ({validated_tf}) does not match "
+                        f"configured UNetModel time_factor ({self.time_factor})."
+                    )
             return
 
-        if not self.ignore_time and has_full_legacy_time_embed:
-            self.time_factor = 1.0
+        if (
+            not self.ignore_time
+            and has_full_legacy_time_embed
+            and self.time_factor != 1.0
+        ):
+            missing_keys.append(key)
 
     def __post_init__(self):
         super().__init__()

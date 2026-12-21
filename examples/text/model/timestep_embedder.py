@@ -102,7 +102,7 @@ class TimestepEmbedder(nn.Module):
         hidden_size: int,
         frequency_embedding_size: int = 256,
         max_period: float = 10000,
-        time_factor: float = 1000.0,
+        time_factor: float = 1.0,
     ):
         super().__init__()
         self.max_period, self.time_factor = _validate_embedding_params(
@@ -164,21 +164,26 @@ class TimestepEmbedder(nn.Module):
                 max_period=self.max_period,
                 time_factor=loaded_tf,
             )
-            self.time_factor = validated_tf
+            if validated_tf != self.time_factor:
+                raise ValueError(
+                    f"Checkpoint time_factor ({validated_tf}) does not match "
+                    f"configured TimestepEmbedder time_factor ({self.time_factor})."
+                )
             return
 
-        # Legacy checkpoint with complete MLP weights and no _time_factor entry:
-        # preserve unscaled 1.0 timestep convention on automatic resume and strict
-        # loads while leaving partial (e.g. bias-only) strict=False loads untouched.
-        if has_full_legacy_mlp:
-            self.time_factor = 1.0
+        # Legacy checkpoint without _time_factor: compatible with time_factor=1.0;
+        # for configured time_factor != 1.0, record _time_factor as a missing key so
+        # strict=True loads fail loud while strict=False parameter-only copies keep
+        # the configured time_factor intact.
+        if has_full_legacy_mlp and self.time_factor != 1.0:
+            missing_keys.append(key)
 
     @staticmethod
     def timestep_embedding(
         time: Tensor,
         dim: int,
         max_period: float = 10000,
-        time_factor: float = 1000.0,
+        time_factor: float = 1.0,
     ) -> Tensor:
         """
         Create sinusoidal timestep embeddings for continuous timesteps in ``[0, 1]``.

@@ -23,7 +23,7 @@ examples/
     ├── environment.yml         # Python 3.10, torch>=2.5, hydra, datasets, transformers, wandb, einops
     ├── data/                   # data.py (HF datasets), tokenizer.py (wt_detokenizer), utils.py (StatefulDistributedSampler)
     ├── logic/                  # flow.py, training.py, evaluate.py, generate.py, state.py
-    ├── model/                  # transformer.py (Transformer, DDiTBlock, TimestepEmbedder), rotary.py
+    ├── model/                  # transformer.py (Transformer, DDiTBlock), timestep_embedder.py (TimestepEmbedder), rotary.py
     ├── scripts/                # run_eval.py, eval.py (generative perplexity & ELBO)
     └── utils/                  # checkpointing.py, logging.py
 ```
@@ -47,7 +47,7 @@ examples/
   - `zero_module` (`models/nn.py:73`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
   - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
 - **Known traps to be aware of before editing:**
-  - `models/nn.py:107`: `timestep_embedding` feeds raw $t \in [0, 1]$ into `max_period=10000` (same timestep-scale question as Issue #17).
+  - `models/nn.py` / `UNetModel`: `timestep_embedding` and `UNetModel` accept optional `time_factor` (default `1.0` for released image checkpoints; pass `--time_factor 1000.0` for scaled continuous `[0, 1]` runs). Strict checkpoint loads raise `ValueError` if checkpoint `_time_factor` disagrees with the configured `time_factor`.
 
 ## Text Example (`examples/text/`)
 
@@ -57,4 +57,4 @@ examples/
   - `scripts/eval.py:149` prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
 - **Known traps to be aware of before editing:**
   - `scripts/run_eval.py:75`: `--elbo_data` defaults to `wikitext103` regardless of `cfg.data.valid`.
-  - `model/transformer.py:66`: `TimestepEmbedder` passes unscaled $t \in [0, 1]$ with `max_period=10000` (Issue #17).
+  - `model/timestep_embedder.py`: `TimestepEmbedder` defaults to `time_factor=1.0` for direct callers and saved configs without `model.time_factor`, while `configs/config.yaml` sets `model.time_factor: 1000.0` (Issue #17). Strict checkpoint loads raise `ValueError` on `time_factor` mismatches.
