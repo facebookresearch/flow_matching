@@ -413,9 +413,10 @@ class EMA(Module):
                         w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
                         # tensor's working scratch): 1x tensor bytes for fp32/fp64
-                        # diffs, or 2x fp32 copies (8 bytes/elem) for fp16/bf16 so
-                        # wide-range differences (e.g. -40000 to +40000 in fp16)
-                        # never overflow to inf while preserving bitwise fixed points.
+                        # diffs, or 3x fp32 copies (12 bytes/elem for s_f32, p_f32,
+                        # diffs) for fp16/bf16 so wide-range differences (e.g.
+                        # -40000 to +40000 in fp16) never overflow to inf while
+                        # preserving bitwise fixed points.
                         bytes_per_elem = (
                             12 if is_low_prec else shadows_grp[0].element_size()
                         )
