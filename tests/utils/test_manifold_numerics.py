@@ -305,6 +305,24 @@ class TestManifoldNumerics(unittest.TestCase):
             torch.isfinite(jvp_out[0]).all() and torch.isfinite(jvp_out[1]).all()
         )
         self.assertTrue(torch.isfinite(torch.vmap(sphere.expmap)(x0, u0)).all())
+
+        # Subclass without EPS override must also compile with fullgraph=True on all
+        # PyTorch versions (2.1 through 2.16) via _eps_is_default.
+        class _DefaultSubSphere(Sphere):
+            pass
+
+        sub_s = _DefaultSubSphere()
+        try:
+            c_sub = torch.compile(
+                lambda a, b: sub_s.expmap(a, sub_s.logmap(a, b)),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            y0 = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+            torch.testing.assert_close(c_sub(x0, y0), y0, rtol=0.0, atol=1e-12)
+        finally:
+            torch._dynamo.reset()
+
         try:
             compiled = torch.compile(
                 lambda a, b: geodesic(sphere, a, b)(
@@ -421,6 +439,64 @@ class TestManifoldNumerics(unittest.TestCase):
         )
         delattr(m_euc_ov, "logmap")
         self.assertNotIn("_has_instance_logmap", m_euc_ov.__dict__)
+
+        # Compiled Euclidean geodesic/dist must respect instance logmap overrides
+        # (pre-warmup on all PyTorch versions; post-warmup guard invalidation on 2.5+).
+        m_euc_c = Euclidean()
+        x_ec = torch.tensor([[0, 0]], dtype=torch.int32)
+        y_ec = torch.tensor([[3.0, 4.0]], dtype=torch.float64)
+        t_ec = torch.tensor(0.5, dtype=torch.float64)
+        _torch_ver = tuple(
+            int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
+        )
+        try:
+            f_geo = torch.compile(
+                lambda a, b: geodesic(m_euc_c, a, b)(t_ec),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            f_dist = torch.compile(m_euc_c.dist, backend="aot_eager", fullgraph=True)
+            torch.testing.assert_close(
+                f_geo(x_ec, y_ec),
+                torch.tensor([[1.5, 2.0]], dtype=torch.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                f_dist(x_ec, y_ec),
+                torch.tensor([5.0], dtype=torch.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            old_euc_log = m_euc_c.logmap
+            setattr(m_euc_c, "logmap", lambda a, b: 2.0 * old_euc_log(a, b))
+            if _torch_ver >= (2, 5):
+                torch.testing.assert_close(
+                    f_geo(x_ec, y_ec),
+                    torch.tensor([[3.0, 4.0]], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    f_dist(x_ec, y_ec),
+                    torch.tensor([10.0], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+            else:
+                f_geo_pre = torch.compile(
+                    lambda a, b: geodesic(m_euc_c, a, b)(t_ec),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                torch.testing.assert_close(
+                    f_geo_pre(x_ec, y_ec),
+                    torch.tensor([[3.0, 4.0]], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+        finally:
+            torch._dynamo.reset()
 
         # Integer endpoints with fp16 t preserve fp16 dtype; complex raises TypeError eagerly.
         g_fp16 = geodesic(
@@ -542,6 +618,22 @@ class TestManifoldNumerics(unittest.TestCase):
             torch.testing.assert_close(d_sub, torch.tensor([2.0]), rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(
                 g_sub, torch.tensor([[2.0]]), rtol=1e-5, atol=1e-6
+            )
+
+        # Mixed integer + float with a NaN row in FlatTorus.dist must return NaN
+        # on the bad row and keep valid sibling gradients finite in both operand orders.
+        for swap_nan in (False, True):
+            xi_m = torch.tensor([[1], [1]], dtype=torch.int64)
+            yf_m = torch.tensor(
+                [[2.0], [float("nan")]], dtype=torch.float32, requires_grad=True
+            )
+            a_m, b_m = (yf_m, xi_m) if swap_nan else (xi_m, yf_m)
+            d_m = torus.dist(a_m, b_m)
+            torch.testing.assert_close(d_m[0], torch.tensor(1.0), rtol=1e-5, atol=1e-6)
+            self.assertTrue(torch.isnan(d_m[1]))
+            (g_m,) = torch.autograd.grad(d_m[0], (yf_m,))
+            torch.testing.assert_close(
+                g_m[0], torch.tensor([1.0]), rtol=1e-5, atol=1e-6
             )
 
         # Small negative integer vs close fp64 value (-1 vs -1 + 2^-48) must preserve

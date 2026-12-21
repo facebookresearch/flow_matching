@@ -14,11 +14,17 @@ from flow_matching.utils.manifolds.manifold import (
     _is_compiling,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
+    _TrackedOverrideMixin,
 )
 
 
-class Sphere(Manifold):
-    r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`."""
+class Sphere(_TrackedOverrideMixin, Manifold):
+    r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`.
+
+    Note:
+        On PyTorch 2.1–2.3, instantiate ``Sphere()`` outside a ``torch.compile``
+        region rather than constructing it inside the compiled function.
+    """
 
     EPS = {
         torch.float16: 1e-2,
@@ -31,24 +37,21 @@ class Sphere(Manifold):
     _DYNAMO_CANNOT_INDEX_EPS: bool = tuple(
         int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
     ) < (2, 5)
+    _TRACKED_ATTR = "EPS"
+    _TRACKED_FLAG = "_has_instance_eps"
+    _eps_is_default: bool = True
     _has_instance_eps: bool = False
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        super().__setattr__(name, value)
-        if name == "EPS":
-            object.__setattr__(self, "_has_instance_eps", True)
-
-    def __delattr__(self, name: str) -> None:
-        super().__delattr__(name)
-        if name == "EPS" and "_has_instance_eps" in self.__dict__:
-            object.__delattr__(self, "_has_instance_eps")
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._eps_is_default = cls.EPS is Sphere.EPS
 
     def _get_eps(self, dtype: torch.dtype) -> float:
         if (
             self._DYNAMO_CANNOT_INDEX_EPS
             and _is_compiling()
             and not self._has_instance_eps
-            and type(self).EPS is Sphere.EPS
+            and self._eps_is_default
         ):
             return self._eps_for_dtype(dtype)
         return self.EPS[dtype]
@@ -146,7 +149,7 @@ class Sphere(Manifold):
         safe_u_norm = torch.sqrt(
             torch.where(scale_mask, u_norm_sq, u_norm_sq.new_ones(()))
         )
-        scaled = u * (dist / safe_u_norm)
+        scaled = u * dist / safe_u_norm
         # Coincident points use u (~ y - x tangent, exact Jacobian proju(x, I));
         # exact antipodes (has_dir == False) have non-unique log and return 0;
         # non-finite or overflowing inputs return NaN instead of silent zeros.

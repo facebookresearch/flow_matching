@@ -12,8 +12,7 @@ from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
-    _exact_int_diff_to_float64,
-    _exact_mixed_diff_to_float64,
+    _exact_diff_to_float64,
     _promoted_float_dtype,
 )
 
@@ -40,13 +39,9 @@ class FlatTorus(Manifold):
         return self._wrap_to_half_open(x + u)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
-        if not x.is_floating_point() and not y.is_floating_point():
-            out_dtype = _promoted_float_dtype(x, y)
-            diff = _exact_int_diff_to_float64(x, y)
-            return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=out_dtype)
         if not x.is_floating_point() or not y.is_floating_point():
             out_dtype = _promoted_float_dtype(x, y)
-            diff = _exact_mixed_diff_to_float64(x, y)
+            diff = _exact_diff_to_float64(x, y)
             return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=out_dtype)
         return torch.atan2(torch.sin(y - x), torch.cos(y - x))
 

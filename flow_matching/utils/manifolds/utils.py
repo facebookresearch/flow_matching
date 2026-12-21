@@ -9,10 +9,8 @@ from typing import Callable
 import torch
 from torch import Tensor
 
-from flow_matching.utils.manifolds import Euclidean, Manifold
+from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
-    _exact_int_diff_to_float64,
-    _exact_mixed_diff_to_float64,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
 )
@@ -32,23 +30,13 @@ def geodesic(
         Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.
     """
 
+    deferred_disp = manifold._build_geodesic_endpoints(start_point, end_point)
     both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
-    defer_euclidean_int = (
-        type(manifold) is Euclidean
-        and not manifold._has_instance_logmap
-        and (not start_point.is_floating_point() or not end_point.is_floating_point())
+    shooting_tangent_vec = (
+        deferred_disp
+        if deferred_disp is not None
+        else manifold.logmap(start_point, end_point)
     )
-    if defer_euclidean_int:
-        # Reject complex endpoints immediately (matching Euclidean.logmap) and
-        # defer narrowing mixed/integer displacements until t's dtype is known.
-        _promoted_float_dtype(start_point, end_point)
-        shooting_tangent_vec = (
-            _exact_int_diff_to_float64(start_point, end_point)
-            if both_int
-            else _exact_mixed_diff_to_float64(start_point, end_point)
-        )
-    else:
-        shooting_tangent_vec = manifold.logmap(start_point, end_point)
 
     def path(t: Tensor) -> Tensor:
         """Generate parameterized function for geodesic curve.
@@ -62,7 +50,7 @@ def geodesic(
         Returns:
             Tensor: geodesic path evaluated at time t.
         """
-        if defer_euclidean_int:
+        if deferred_disp is not None:
             acc_dtype = (
                 _promoted_float_dtype(t, t)
                 if both_int
