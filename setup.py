@@ -3,6 +3,7 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
+import ast
 import os
 
 import setuptools
@@ -28,17 +29,48 @@ AUTHOR = ",".join(
 )
 REQUIRES_PYTHON = ">=3.10.0"
 
-for line in open("flow_matching/__init__.py"):
-    line = line.strip()
-    if "__version__" in line:
-        context = {}
-        exec(line, context)
-        VERSION = context["__version__"]
+_ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
 
-readme_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "README.md")
+
+def _read_version(init_path: str) -> str:
+    """Parse __version__ safely from AST without executing package source."""
+    with open(init_path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=init_path)
+    version = None
+    for node in tree.body:
+        value_node = None
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == "__version__"
+                for target in node.targets
+            ):
+                value_node = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__version__"
+            and node.value is not None
+        ):
+            value_node = node.value
+        if value_node is not None:
+            parsed = ast.literal_eval(value_node)
+            if not isinstance(parsed, str) or not parsed.strip():
+                raise ValueError(
+                    "__version__ must be a non-empty string literal, "
+                    f"got {parsed!r}."
+                )
+            version = parsed
+    if version is None:
+        raise RuntimeError(f"Could not find __version__ assignment in {init_path}.")
+    return version
+
+
+VERSION = _read_version(os.path.join(_ROOT_DIR, "flow_matching", "__init__.py"))
+
+readme_path = os.path.join(_ROOT_DIR, "README.md")
 
 try:
-    with open(readme_path) as f:
+    with open(readme_path, encoding="utf-8") as f:
         long_description = "\n" + f.read()
 except FileNotFoundError:
     long_description = DESCRIPTION

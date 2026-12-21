@@ -1,0 +1,279 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import ast
+import importlib
+import importlib.util
+import io
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_SETUP_PATH = _REPO_ROOT / "setup.py"
+_DIRECTIVES_PATH = _REPO_ROOT / "docs" / "custom_directives.py"
+_NOTEBOOKS_RST_PATH = _REPO_ROOT / "docs" / "source" / "notebooks.rst"
+
+_HAS_SETUPTOOLS = importlib.util.find_spec("setuptools") is not None
+_HAS_DOCS_DEPS = (
+    importlib.util.find_spec("docutils") is not None
+    and importlib.util.find_spec("requests") is not None
+    and importlib.util.find_spec("sphinx") is not None
+)
+_HAS_DOCS_FILES = _DIRECTIVES_PATH.is_file() and _NOTEBOOKS_RST_PATH.is_file()
+
+
+def _load_module(path: pathlib.Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSetupAndDocsSecurity(unittest.TestCase):
+    @unittest.skipUnless(_SETUP_PATH.is_file(), "setup.py is not present")
+    def test_setup_py_has_no_exec_or_eval_and_reads_version_safely(self) -> None:
+        source = _SETUP_PATH.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(_SETUP_PATH))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                self.assertNotIn(
+                    node.func.id,
+                    {"exec", "eval"},
+                    f"setup.py must not call {node.func.id}()",
+                )
+
+        if not _HAS_SETUPTOOLS:
+            return
+
+        with patch("setuptools.setup") as mock_setup:
+            setup_mod = _load_module(_SETUP_PATH, "_test_setup_module")
+        mock_setup.assert_called_once()
+        self.assertRegex(setup_mod.VERSION, r"^\d+\.\d+\.\d+")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_init = pathlib.Path(tmpdir) / "__init__.py"
+            bad_init.write_text(
+                '__version__ = __import__("os").getcwd()\n', encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                setup_mod._read_version(str(bad_init))
+
+            non_str_init = pathlib.Path(tmpdir) / "non_str.py"
+            non_str_init.write_text("__version__ = 123\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                setup_mod._read_version(str(non_str_init))
+
+            empty_init = pathlib.Path(tmpdir) / "empty.py"
+            empty_init.write_text('__version__ = ""\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                setup_mod._read_version(str(empty_init))
+
+            missing_init = pathlib.Path(tmpdir) / "missing.py"
+            missing_init.write_text("x = 1\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                setup_mod._read_version(str(missing_init))
+
+            # Annotated assignment and final-assignment semantics match Python.
+            final_init = pathlib.Path(tmpdir) / "final.py"
+            final_init.write_text(
+                '__version__ = "0.0.1"\n__version__: str = "2.3.4"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(setup_mod._read_version(str(final_init)), "2.3.4")
+
+    @unittest.skipUnless(
+        _HAS_DOCS_DEPS and _HAS_DOCS_FILES,
+        "Requires optional docutils/requests/sphinx and repository docs files",
+    )
+    def test_custom_card_escapes_html_blocks_rst_breakout_and_unsafe_urls(
+        self,
+    ) -> None:
+        docutils_core = importlib.import_module("docutils.core")
+        html5_writer_mod = importlib.import_module("docutils.writers.html5_polyglot")
+        rst = importlib.import_module("docutils.parsers.rst")
+
+        mod = _load_module(_DIRECTIVES_PATH, "_test_custom_directives")
+        rst.directives.register_directive("customcardstart", mod.CustomCardStart)
+        rst.directives.register_directive("customcarditem", mod.CustomCardItem)
+        rst.directives.register_directive("customcardend", mod.CustomCardEnd)
+
+        def _render(rst_src: str):
+            warnings_stream = io.StringIO()
+            parts = docutils_core.publish_parts(
+                source=rst_src,
+                writer=html5_writer_mod.Writer(),
+                settings_overrides={"warning_stream": warnings_stream},
+            )
+            return parts["html_body"], warnings_stream.getvalue()
+
+        # 1. HTML-escaping check via real docutils rendering (fails on unescaped parent).
+        xss_rst = (
+            ".. customcardstart::\n\n"
+            ".. customcarditem::\n"
+            '   :header: <script>alert("x")</script>\n'
+            '   :card_description: a & b <img src="x" onerror="y">\n'
+            "   :link: notebooks/demo.html?a=1&b=2\n"
+            "   :image: _static/demo.png\n"
+            '   :tags: tag" onclick="alert(1)\n\n'
+            ".. customcardend::\n"
+        )
+        rendered, warn_out = _render(xss_rst)
+        self.assertEqual(warn_out, "")
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;", rendered)
+        self.assertIn('data-tags="tag&quot; onclick=&quot;alert(1)"', rendered)
+        self.assertIn('href="notebooks/demo.html?a=1&amp;b=2"', rendered)
+        self.assertIn('<img src="_static/demo.png">', rendered)
+
+        # 2. Multiline RST directive breakout check (bare `..` absorbs tail on parent).
+        multiline_rst = (
+            ".. customcardstart::\n\n"
+            ".. customcarditem::\n"
+            "   :header: Safe Card\n"
+            "   :card_description: First line\n"
+            "      .. image:: https://evil.example.com/pwn.png\n"
+            "         :target: javascript:alert(1)\n"
+            "      ..\n"
+            "   :image: _static/ok.png\n"
+            "   :link: notebooks/ok.html\n\n"
+            ".. customcardend::\n"
+        )
+        body_ml, warn_ml = _render(multiline_rst)
+        self.assertEqual(warn_ml, "")
+        self.assertNotIn('href="javascript:', body_ml)
+        self.assertNotIn('<img alt="https://evil.example.com/pwn.png"', body_ml)
+
+        # 3. Every card in docs/source/notebooks.rst renders cleanly with 0 warnings.
+        real_rst = _NOTEBOOKS_RST_PATH.read_text(encoding="utf-8")
+        expected_cards = real_rst.count(".. customcarditem::")
+        self.assertGreater(expected_cards, 0)
+        real_body, real_warn = _render(real_rst)
+        self.assertEqual(real_warn, "")
+        self.assertEqual(real_body.count("tutorials-card-container"), expected_cards)
+
+        # 4. Unsafe URL schemes, backslashes, credentials, and invalid ports must fail.
+        for field_name in ("link", "image"):
+            for bad_url in (
+                "javascript:alert(1)",
+                "  JaVaScRiPt:alert(1)",
+                "data:text/html,<script>alert(1)</script>",
+                "http://example.com/x",
+                "//evil.example.com/x",
+                r"/\evil.example.com/x",
+                r"\\evil.example.com/x",
+                "https://trusted.com@evil.example.com/x",
+                "https://:443/foo",
+                "https://user@/foo",
+                "https://evil.example.com:notaport/foo",
+                "https://evil.example.com:99999/foo",
+                "file:///etc/passwd",
+                "notebooks/demo.html\n<script>",
+            ):
+                with self.subTest(field_name=field_name, bad_url=bad_url):
+                    with self.assertRaises(ValueError):
+                        mod._validate_safe_url(
+                            bad_url, field_name=field_name, allow_relative=True
+                        )
+
+    @unittest.skipUnless(
+        _HAS_DOCS_DEPS and _HAS_DOCS_FILES,
+        "Requires optional docutils/requests/sphinx and repository docs files",
+    )
+    def test_shield_download_enforces_https_host_status_content_timeout_and_size(
+        self,
+    ) -> None:
+        mod = _load_module(_DIRECTIVES_PATH, "_test_custom_directives_dl")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = pathlib.Path(tmpdir) / "badge.svg"
+
+            for bad_url in (
+                "http://img.shields.io/static/v1?label=a",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://evil.example.com/badge.svg",
+                "https://img.shields.io@evil.example.com/badge.svg",
+                "https://:443/static/v1",
+                "https://user@/static/v1",
+                "https://img.shields.io:99999/static/v1",
+                "https://img.shields.io:badport/static/v1",
+                "file:///etc/passwd",
+            ):
+                with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                    mod._download(bad_url, dest)
+
+            # 3xx redirect responses must be rejected and never cached as an SVG file.
+            redirect_resp = MagicMock()
+            redirect_resp.__enter__.return_value = redirect_resp
+            redirect_resp.status_code = 302
+            redirect_resp.headers = {"Content-Type": "text/html"}
+            redirect_resp.iter_content.return_value = [b"<html>302 Found</html>"]
+            with (
+                patch.object(mod.requests, "get", return_value=redirect_resp),
+                self.assertRaises(ValueError),
+            ):
+                mod._download("https://img.shields.io/static/v1?label=redir", dest)
+            self.assertFalse(dest.exists())
+
+            # Wrong Content-Type (e.g. text/html) or SVG containing <script> must fail.
+            html_resp = MagicMock()
+            html_resp.__enter__.return_value = html_resp
+            html_resp.status_code = 200
+            html_resp.headers = {"Content-Type": "text/html; charset=utf-8"}
+            html_resp.iter_content.return_value = [b"<html><body>oops</body></html>"]
+            with (
+                patch.object(mod.requests, "get", return_value=html_resp),
+                self.assertRaises(ValueError),
+            ):
+                mod._download("https://img.shields.io/static/v1?label=html", dest)
+            self.assertFalse(dest.exists())
+
+            script_svg_resp = MagicMock()
+            script_svg_resp.__enter__.return_value = script_svg_resp
+            script_svg_resp.status_code = 200
+            script_svg_resp.headers = {"Content-Type": "image/svg+xml"}
+            script_svg_resp.iter_content.return_value = [
+                b"<svg><script>alert(1)</script></svg>"
+            ]
+            with (
+                patch.object(mod.requests, "get", return_value=script_svg_resp),
+                self.assertRaises(ValueError),
+            ):
+                mod._download("https://img.shields.io/static/v1?label=xss", dest)
+            self.assertFalse(dest.exists())
+
+            # Oversized payload must be rejected before creating destination file.
+            oversized_resp = MagicMock()
+            oversized_resp.__enter__.return_value = oversized_resp
+            oversized_resp.status_code = 200
+            oversized_resp.headers = {"Content-Type": "image/svg+xml"}
+            oversized_resp.iter_content.return_value = [b"x" * (600 * 1024)] * 2
+            with (
+                patch.object(mod.requests, "get", return_value=oversized_resp) as mget,
+                self.assertRaises(ValueError),
+            ):
+                mod._download("https://img.shields.io/static/v1?label=ok", dest)
+            self.assertFalse(dest.exists())
+            _, kwargs = mget.call_args
+            self.assertEqual(kwargs["timeout"], mod._DOWNLOAD_TIMEOUT_SECONDS)
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertTrue(kwargs["stream"])
+
+            # Valid small HTTP 200 SVG writes atomically.
+            ok_resp = MagicMock()
+            ok_resp.__enter__.return_value = ok_resp
+            ok_resp.status_code = 200
+            ok_resp.headers = {"Content-Type": "image/svg+xml; charset=utf-8"}
+            ok_resp.iter_content.return_value = [b"<svg></svg>"]
+            with patch.object(mod.requests, "get", return_value=ok_resp):
+                mod._download("https://img.shields.io/static/v1?label=ok", dest)
+            self.assertEqual(dest.read_bytes(), b"<svg></svg>")
+
+
+if __name__ == "__main__":
+    unittest.main()
