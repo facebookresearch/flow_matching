@@ -56,6 +56,7 @@ jobs:
         run: |
           cat <<'EOF' > /tmp/run_gpu_zero_skip.py
           import unittest
+          import torch
 
 
           def main() -> None:
@@ -64,13 +65,29 @@ jobs:
               if not result.wasSuccessful():
                   raise SystemExit("CUDA unittest suite failed.")
               if result.skipped:
-                  reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
-                  raise SystemExit(
-                      f"Expected 0 skipped tests on CUDA GPU, got {len(result.skipped)}: {reasons}"
+                  torch_ver = tuple(
+                      int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
                   )
+                  bad_skips = [
+                      f"{t.id()}: {reason}"
+                      for t, reason in result.skipped
+                      if not (
+                          torch_ver < (2, 7)
+                          and "torch.softmax does not support unbacked u0" in reason
+                      )
+                  ]
+                  if bad_skips:
+                      raise SystemExit(
+                          f"Expected 0 unexpected skipped tests on CUDA GPU, "
+                          f"got {len(bad_skips)}: {bad_skips}"
+                      )
               if result.testsRun == 0:
                   raise SystemExit("No tests were discovered.")
-              print(f"All {result.testsRun} tests passed on CUDA GPU with 0 skips.")
+              executed = result.testsRun - len(result.skipped)
+              print(
+                  f"Executed {executed} tests on CUDA GPU "
+                  f"({len(result.skipped)} PyTorch < 2.7 unbacked-u0 skip(s), 0 unexpected skips)."
+              )
 
 
           if __name__ == "__main__":
