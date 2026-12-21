@@ -14,9 +14,14 @@ import tempfile
 import unittest
 import urllib.request
 from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
@@ -46,6 +51,84 @@ def _scoped_image_path():
         sys.modules.update(saved)
         if added and _IMAGE_DIR in sys.path:
             sys.path.remove(_IMAGE_DIR)
+
+
+def _ddp_load_checkpoint_worker(
+    rank: int,
+    world_size: int,
+    init_file: str,
+    cache_dir: str,
+    mode: str,
+    result_queue: Any,
+) -> None:
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=5),
+    )
+    try:
+        with _scoped_image_path():
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            buf = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([3.0, 4.0])}}, buf)
+            payload = buf.getvalue()
+            url = "https://example.org/ddp/checkpoint.pth"
+
+            class _MemResp(io.BytesIO):
+                def geturl(self) -> str:
+                    return url
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self.close()
+
+            class _OkOpener:
+                def open(self, request, timeout=None):
+                    return _MemResp(payload)
+
+            class _ErrOpener:
+                def open(self, request, timeout=None):
+                    raise OSError("simulated network failure")
+
+            opener = _OkOpener() if mode == "ok" else _ErrOpener()
+            orig_dl = cd_mod.download_https_checkpoint
+
+            def _wrapped_dl(u: str, *, url_validator, model_dir=None, opener=opener):
+                return orig_dl(
+                    u,
+                    url_validator=url_validator,
+                    model_dir=cache_dir,
+                    opener=opener,
+                )
+
+            with patch.object(
+                cd_mod, "download_https_checkpoint", side_effect=_wrapped_dl
+            ):
+                if mode == "ok":
+                    loaded = ls_mod._load_checkpoint(url)
+                    w = loaded["model"]["w"].tolist()
+                    err = None
+                else:
+                    w = None
+                    try:
+                        ls_mod._load_checkpoint(url)
+                        err = "unexpected_success"
+                    except Exception as exc:
+                        err = f"{type(exc).__name__}: {exc}"
+
+            # Verify process group remains healthy for subsequent collectives on both ranks.
+            probe = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(probe)
+            result_queue.put((rank, w, err, int(probe.item())))
+    finally:
+        dist.destroy_process_group()
 
 
 class TestCheckpointDownloadSecurity(unittest.TestCase):
@@ -326,6 +409,44 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             )
             self.assertEqual(live_opt.param_groups[0]["lr"], 0.1)
             self.assertEqual(live_args.start_epoch, 3)
+
+    @unittest.skipUnless(
+        dist.is_available() and dist.is_gloo_available(),
+        "Requires PyTorch Gloo distributed backend",
+    )
+    def test_ddp_checkpoint_download_synchronizes_success_and_failure_cleanly(
+        self,
+    ) -> None:
+        ctx = mp.get_context("spawn")
+        for mode in ("ok", "error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
+                init_file = str(pathlib.Path(tmpdir) / "ddp_init")
+                cache_dir = str(pathlib.Path(tmpdir) / "cache")
+                q: Any = ctx.Queue()
+                procs = [
+                    ctx.Process(
+                        target=_ddp_load_checkpoint_worker,
+                        args=(rank, 2, init_file, cache_dir, mode, q),
+                    )
+                    for rank in range(2)
+                ]
+                for p in procs:
+                    p.start()
+                for p in procs:
+                    p.join(timeout=20)
+                    self.assertEqual(p.exitcode, 0)
+                results = sorted([q.get(timeout=5), q.get(timeout=5)])
+                self.assertEqual([r[0] for r in results], [0, 1])
+                # Both ranks completed the subsequent dist.all_reduce(1 + 2 == 3).
+                self.assertEqual([r[3] for r in results], [3, 3])
+                if mode == "ok":
+                    self.assertEqual(results[0][1], [3.0, 4.0])
+                    self.assertEqual(results[1][1], [3.0, 4.0])
+                    self.assertEqual([r[2] for r in results], [None, None])
+                else:
+                    self.assertIn("OSError", str(results[0][2]))
+                    self.assertIn("RuntimeError", str(results[1][2]))
+                    self.assertIn("simulated network failure", str(results[1][2]))
 
 
 if __name__ == "__main__":

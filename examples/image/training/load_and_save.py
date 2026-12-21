@@ -147,16 +147,40 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
         if is_url:
             from training.checkpoint_download import download_https_checkpoint
 
+            _validate_checkpoint_url(resume_str)
             dist_ready = (
                 torch.distributed.is_available() and torch.distributed.is_initialized()
             )
-            if dist_ready and not is_main_process():
-                torch.distributed.barrier()
-            cached_path = download_https_checkpoint(
-                resume_str, url_validator=_validate_checkpoint_url
-            )
-            if dist_ready and is_main_process():
-                torch.distributed.barrier()
+            if not dist_ready:
+                cached_path = download_https_checkpoint(
+                    resume_str, url_validator=_validate_checkpoint_url
+                )
+            else:
+                status: List[Optional[str]] = [None, None]
+                rank0_exc: Optional[BaseException] = None
+                if is_main_process():
+                    try:
+                        status[0] = str(
+                            download_https_checkpoint(
+                                resume_str, url_validator=_validate_checkpoint_url
+                            )
+                        )
+                    except Exception as exc:
+                        rank0_exc = exc
+                        status[1] = f"{type(exc).__name__}: {exc}"
+                torch.distributed.broadcast_object_list(status, src=0)
+                if status[1] is not None:
+                    if rank0_exc is not None:
+                        raise rank0_exc
+                    raise RuntimeError(
+                        f"Rank 0 failed to download checkpoint {resume_str!r}: {status[1]}"
+                    )
+                if status[0] is not None and os.path.isfile(status[0]):
+                    cached_path = Path(status[0])
+                else:
+                    cached_path = download_https_checkpoint(
+                        resume_str, url_validator=_validate_checkpoint_url
+                    )
             return torch.load(cached_path, map_location="cpu", weights_only=True)
         return torch.load(resume_str, map_location="cpu", weights_only=True)
 
