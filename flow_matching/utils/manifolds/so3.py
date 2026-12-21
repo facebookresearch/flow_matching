@@ -118,7 +118,8 @@ def _rot_rel_log_vec(r0: Tensor, r1: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     safe_r0 = torch.where(nf_mat, eye, r0)
     safe_r1 = torch.where(nf_mat, eye, r1)
 
-    rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
+    with torch.autocast(device_type=r0.device.type, enabled=False):
+        rel = torch.matmul(safe_r0.transpose(-2, -1), safe_r1)
     skew = 0.5 * (rel - rel.transpose(-2, -1))
     v = _vee(skew)  # v = sin(theta) * axis
     v_sq = (v * v).sum(dim=-1, keepdim=True)
@@ -297,10 +298,11 @@ class SO3(Manifold):
         safe_r = torch.where(nf_mat, eye, r_mat)
         safe_u = torch.where(nf_mat, torch.zeros_like(u_mat), u_mat)
 
-        body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
-        skew = 0.5 * (body - body.transpose(-2, -1))
-        out = torch.matmul(safe_r, skew)
-        out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
+        with torch.autocast(device_type=r_mat.device.type, enabled=False):
+            body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
+            skew = 0.5 * (body - body.transpose(-2, -1))
+            out = torch.matmul(safe_r, skew)
+            out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
@@ -327,12 +329,13 @@ class SO3(Manifold):
         safe_r = torch.where(nf_mat, eye, r_mat)
         safe_u = torch.where(nf_mat, torch.zeros_like(u_mat), u_mat)
 
-        body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
-        skew = 0.5 * (body - body.transpose(-2, -1))
-        omega = _vee(skew)
-        theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
-        out = torch.matmul(safe_r, _rodrigues_exp(skew, theta_sq))
-        out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
+        with torch.autocast(device_type=r_mat.device.type, enabled=False):
+            body = torch.matmul(safe_r.transpose(-2, -1), safe_u)
+            skew = 0.5 * (body - body.transpose(-2, -1))
+            omega = _vee(skew)
+            theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
+            out = torch.matmul(safe_r, _rodrigues_exp(skew, theta_sq))
+            out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
@@ -352,10 +355,11 @@ class SO3(Manifold):
             _as_flat_so3(x.to(dtype=acc_dtype), "x"),
             _as_flat_so3(y.to(dtype=acc_dtype), "y"),
         )
-        omega, safe_r0, non_finite = _rot_rel_log_vec(r0, r1)
-        out = torch.matmul(safe_r0, _hat(omega))
-        nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
-        out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
+        with torch.autocast(device_type=r0.device.type, enabled=False):
+            omega, safe_r0, non_finite = _rot_rel_log_vec(r0, r1)
+            out = torch.matmul(safe_r0, _hat(omega))
+            nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
+            out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:

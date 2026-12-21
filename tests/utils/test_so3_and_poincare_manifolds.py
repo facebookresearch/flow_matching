@@ -754,11 +754,48 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
         ball = PoincareBall(c=1.0)
         for dev in self._devices():
             with self.subTest(device=dev):
-                # 1. Outer bfloat16 autocast does not break SO3.projx SVD/det!
+                # 1. Outer bfloat16 autocast preserves full FP32 accuracy across ALL SO3 ops
+                # (projx, logmap, dist, ProductManifold.dist, and GeodesicProbPath on Rz(0.3) -> Rz(0.3001))!
                 x_ac = torch.eye(3, device=dev, dtype=torch.float32).flatten()
+                rz_axis = torch.tensor(
+                    [[0.0, 0.0, 1.0]], dtype=torch.float64, device=dev
+                )
+                rz_a = SO3.from_matrix(
+                    _axis_angle_to_rot(
+                        rz_axis, torch.tensor([0.3], dtype=torch.float64, device=dev)
+                    )
+                ).float()
+                rz_b = SO3.from_matrix(
+                    _axis_angle_to_rot(
+                        rz_axis, torch.tensor([0.3001], dtype=torch.float64, device=dev)
+                    )
+                ).float()
+                prod_so3 = ProductManifold((so3, 9))
+                ref_log = so3.logmap(rz_a, rz_b)
+                ref_dist = so3.dist(rz_a, rz_b)
+                ref_xt, ref_dxt = so3.geodesic_and_velocity(
+                    rz_a,
+                    rz_b,
+                    torch.ones((1, 1), dtype=torch.float32, device=dev),
+                    torch.ones((1, 1), dtype=torch.float32, device=dev),
+                )
                 with torch.autocast(device_type=dev, dtype=torch.bfloat16):
                     y_ac = so3.projx(x_ac)
+                    ac_log = so3.logmap(rz_a, rz_b)
+                    ac_dist = so3.dist(rz_a, rz_b)
+                    ac_pdist = prod_so3.dist(rz_a, rz_b)
+                    ac_xt, ac_dxt = so3.geodesic_and_velocity(
+                        rz_a,
+                        rz_b,
+                        torch.ones((1, 1), dtype=torch.float32, device=dev),
+                        torch.ones((1, 1), dtype=torch.float32, device=dev),
+                    )
                 torch.testing.assert_close(y_ac, x_ac, rtol=1e-6, atol=1e-6)
+                torch.testing.assert_close(ac_log, ref_log, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(ac_dist, ref_dist, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(ac_pdist, ref_dist, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(ac_xt, ref_xt, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(ac_dxt, ref_dxt, rtol=1e-5, atol=1e-6)
 
                 # 2. Exact 2nd-order Hessian of SO3.projx at w=0.5 via 2-step Sylvester-Newton!
                 I3 = torch.eye(3, dtype=torch.float64, device=dev)
