@@ -453,6 +453,34 @@ class TestOdeBatchedDivergence(unittest.TestCase):
             ll_u, log_p0(torch.full((2, 16), 0.5)), rtol=1e-6, atol=1e-6
         )
 
+        # 4. Flattened (B, D) model output for higher-rank (B, 2, 2) state must
+        # work in Hutchinson divergence for both compute_likelihood and sample(log_p0=...).
+        flat_solver = ODESolver(
+            velocity_model=lambda x, t, **extras: 0.25 * x.flatten(start_dim=1)
+        )
+        x_3d = torch.zeros(3, 2, 2, dtype=torch.float64)
+        expected_ll_flat = torch.full((3,), -1.0, dtype=torch.float64)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(744)
+            _, ll_cl_flat = flat_solver.compute_likelihood(
+                x_1=x_3d,
+                log_p0=log_p0,
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+                exact_divergence=False,
+            )
+            _, ll_sp_flat = flat_solver.sample(
+                x_init=x_3d,
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+                log_p0=log_p0,
+                exact_divergence=False,
+            )
+        torch.testing.assert_close(ll_cl_flat, expected_ll_flat, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(ll_sp_flat, expected_ll_flat, rtol=1e-12, atol=1e-12)
+
 
 if __name__ == "__main__":
     unittest.main()

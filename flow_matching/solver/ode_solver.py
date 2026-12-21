@@ -134,10 +134,12 @@ class ODESolver(Solver):
                 else:
                     # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
                     # via a direct VJP with grad_outputs=z (skipping forward/backward einsum).
+                    # Flatten non-batch axes first so velocity models that return flattened
+                    # (B, D) tensors for higher-rank states match z's shape.
                     grad_ut_dot_z = gradient(
-                        ut,
+                        ut.flatten(start_dim=1),
                         xt,
-                        grad_outputs=z,
+                        grad_outputs=z.flatten(start_dim=1),
                         create_graph=enable_grad,
                         allow_unused=allow_unused_x,
                     )
