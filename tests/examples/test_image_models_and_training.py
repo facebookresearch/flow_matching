@@ -1344,6 +1344,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
 
                 args_json_path = pathlib.Path(tmpdir) / "args.json"
                 args_json_path.write_text('{"sentinel": "keep_me"}', encoding="utf-8")
+                logged_messages: List[str] = []
                 with (
                     torch.random.fork_rng(devices=cuda_devs),
                     patch.object(train_mod, "_build_dataset", return_value=tiny_ds),
@@ -1354,8 +1355,30 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                     ),
                     patch.object(train_mod, "load_model"),
                     patch.object(train_mod, "eval_model", side_effect=_fake_eval),
+                    patch.object(
+                        train_mod,
+                        "_serialized_args",
+                        side_effect=lambda a: {
+                            **vars(a),
+                            "resume": "<redacted-url>",
+                        },
+                    ),
+                    patch.object(
+                        train_mod.logger,
+                        "info",
+                        side_effect=lambda fmt, *a: logged_messages.append(
+                            fmt % a if a else fmt
+                        ),
+                    ),
                 ):
-                    train_mod._run(_make_args(eval_only=True))
+                    train_mod._run(
+                        _make_args(
+                            eval_only=True,
+                            resume="https://host/ckpt.pth?X-Amz-Signature=SECRET",
+                        )
+                    )
+                self.assertTrue(any("<redacted-url>" in m for m in logged_messages))
+                self.assertFalse(any("SECRET" in m for m in logged_messages))
                 self.assertEqual(
                     json.loads(args_json_path.read_text(encoding="utf-8")),
                     {"sentinel": "keep_me"},

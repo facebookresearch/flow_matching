@@ -25,7 +25,7 @@ from training.data_transform import get_train_transform
 from training.edm_time_discretization import validate_edm_options
 from training.eval_loop import eval_model
 from training.grad_scaler import NativeScalerWithGradNormCount as NativeScaler
-from training.load_and_save import load_model, save_model
+from training.load_and_save import _serialized_args, load_model, save_model
 from training.train_loop import train_one_epoch
 
 logger = logging.getLogger(__name__)
@@ -120,7 +120,9 @@ def _run(args: argparse.Namespace) -> None:
             f"accum_iter must be a positive integer, got {args.accum_iter!r}."
         )
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
-    logger.info("%s", str(args).replace(", ", ",\n"))
+    logger.info(
+        "%s", str(argparse.Namespace(**_serialized_args(args))).replace(", ", ",\n")
+    )
 
     device = torch.device(args.device)
 
