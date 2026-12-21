@@ -18,9 +18,14 @@ _HAS_PYYAML = importlib.util.find_spec("yaml") is not None
 _PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 _TRAILING_VERSION_COMMENT_RE = re.compile(r"#\s*(\S+)")
 _EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+# Untrusted in run: steps: github.event/head_ref/base_ref, any whole-github or
+# bracket access, and any env context access (env values can come from
+# $GITHUB_ENV writes; read them as shell variables like $VAR instead). The
+# lookbehind skips names that are not these contexts (steps.env,
+# inputs.github-token, 'github').
 _UNTRUSTED_CTX_RE = re.compile(
-    r"""\bgithub\b(?:\s*(?:\.\s*|\[\s*['"])(?:event|head_ref|base_ref)\b|(?!\s*\.))"""
-    r"""|\benv\s*[.\[]""",
+    r"""(?<![\w.'-])(?:github\s*\.\s*(?:event|head_ref|base_ref)\b"""
+    r"""|github\b(?!\s*\.)|env\b)""",
     re.IGNORECASE,
 )
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
@@ -689,6 +694,17 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f'      - run: echo "${{{{ github.event_name }}}} ${{{{ github.event_path }}}} '
                 f'${{{{ github.ref }}}} ${{{{ github.sha }}}} ${{{{ matrix.python-version }}}}"\n'
             ),
+            "non_context_names_containing_env_or_github": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - id: env\n"
+                f'        run: echo "name=x" >> "$GITHUB_OUTPUT"\n'
+                f'      - run: echo "${{{{ steps.env.outputs.name }}}} ${{{{ matrix.env.name }}}} '
+                f"${{{{ inputs.github-token }}}} ${{{{ github.repository_owner == 'github' }}}}\"\n"
+            ),
         }
 
         invalid_cases = {
@@ -813,6 +829,22 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - run: echo "${{{{ github.base_ref }}}}"\n'
+            ),
+            "untrusted_github_head_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.head_ref }}}}"\n'
+            ),
+            "untrusted_tojson_env": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(env) }}}}"\n'
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
