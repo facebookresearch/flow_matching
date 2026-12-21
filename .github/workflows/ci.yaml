@@ -232,9 +232,9 @@ jobs:
             coverage-badge \
             "setuptools<81"
 
-      - name: Build Sphinx documentation
+      - name: Build Sphinx documentation (warnings as errors)
         working-directory: docs
-        run: PYTHONPATH=../:. make html
+        run: SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
       - name: Generate HTML coverage report and badge
         run: |
