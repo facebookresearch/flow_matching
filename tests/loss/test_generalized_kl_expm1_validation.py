@@ -643,3 +643,78 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                             torch._dynamo.reset()
                         self.assertTrue(torch.isnan(out_c).all())
                         self.assertTrue(torch.isnan(g_c).all())
+
+    def test_batched_vjp_and_poly_near_zero_time_derivative(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev, case="batched_vjp"):
+                loss_fn = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+                )
+                z = torch.zeros(2, 1, 2, dtype=torch.float64, device=dev)
+                x = torch.zeros(2, 1, dtype=torch.long, device=dev)
+                t_b = torch.tensor([0.25, 0.5], dtype=torch.float64, device=dev)
+                j_vec = torch.autograd.functional.jacobian(
+                    lambda zz: loss_fn(zz, x, x, t_b), z, vectorize=True
+                )
+                j_ref = torch.autograd.functional.jacobian(
+                    lambda zz: loss_fn(zz, x, x, t_b), z, vectorize=False
+                )
+                torch.testing.assert_close(j_vec, j_ref, rtol=0.0, atol=1e-12)
+
+                z_req = z.clone().requires_grad_(True)
+                out_b = loss_fn(z_req, x, x, t_b)
+                eye = torch.eye(2, dtype=torch.float64, device=dev).view(2, 2, 1)
+                (g_batched,) = torch.autograd.grad(
+                    out_b, (z_req,), grad_outputs=eye, is_grads_batched=True
+                )
+                torch.testing.assert_close(
+                    g_batched, j_ref.squeeze(1), rtol=0.0, atol=1e-12
+                )
+
+            for dt in (torch.float32, torch.float64):
+                with self.subTest(device=dev, dtype=dt, case="poly1_near_zero_dt"):
+                    loss_p1 = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(PolynomialConvexScheduler(1.0)),
+                        reduction="none",
+                    )
+                    z3 = torch.zeros(3, 1, 2, dtype=dt, device=dev)
+                    x3 = torch.zeros(3, 1, dtype=torch.long, device=dev)
+                    t3 = torch.tensor(
+                        [0.0, 2.0**-56, 0.5],
+                        dtype=dt,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    out3 = loss_p1(z3, x3, x3, t3)
+                    (gt3,) = torch.autograd.grad(out3.sum(), (t3,))
+                    expected_gt = torch.tensor([0.5, 0.5, 2.0], dtype=dt, device=dev)
+                    torch.testing.assert_close(gt3, expected_gt, rtol=1e-6, atol=1e-6)
+
+                    jt3 = torch.func.jvp(
+                        lambda tt: loss_p1(z3, x3, x3, tt).squeeze(-1),
+                        (t3.detach(),),
+                        (torch.ones_like(t3),),
+                    )[1]
+                    torch.testing.assert_close(jt3, expected_gt, rtol=1e-6, atol=1e-6)
+
+            # 3. Tiny exponent n=1e-8 at t=[0.25, 0.5] in FP32 must use -expm1
+            #    (since t^n ~ 1 even though t < 0.5), matching the FP64 oracle.
+            with self.subTest(device=dev, case="poly_tiny_n_at_quarter"):
+                n_tiny = 1e-8
+                loss_tiny = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(PolynomialConvexScheduler(n_tiny)),
+                    reduction="none",
+                )
+                z2 = torch.zeros(2, 1, 2, dtype=torch.float32, device=dev)
+                x2 = torch.zeros(2, 1, dtype=torch.long, device=dev)
+                t2 = torch.tensor([0.25, 0.5], dtype=torch.float32, device=dev)
+                out_tiny = loss_tiny(z2, x2, x2, t2).squeeze(-1)
+                t2_64 = t2.to(torch.float64)
+                oracle = (
+                    0.5
+                    * n_tiny
+                    * (t2_64 ** (n_tiny - 1.0))
+                    / (-torch.expm1(n_tiny * torch.log(t2_64)))
+                ).to(torch.float32)
+                torch.testing.assert_close(out_tiny, oracle, rtol=1e-6, atol=1e-6)

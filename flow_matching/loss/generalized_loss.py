@@ -285,7 +285,11 @@ class _GeneralizedKLBracketFn(torch.autograd.Function):
         diag_x1 = torch.where(aligned, diag_aligned, diag_u_x1)
         diag_x1 = torch.where(invalid, torch.full_like(diag_x1, float("nan")), diag_x1)
 
-        if higher_order:
+        if (
+            higher_order
+            or torch._C._are_functorch_transforms_active()
+            or torch._C._dispatch_keys(grad_bracket).has("Batched")
+        ):
             grad_z = p * (g * scale).unsqueeze(-1)
             grad_z = grad_z.scatter(-1, x_1_idx, diag_x1.unsqueeze(-1))
             cur_at_xt = torch.gather(grad_z, dim=-1, index=x_t_idx).squeeze(-1)
@@ -347,18 +351,36 @@ class MixturePathGeneralizedKL(_Loss):
             calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
             t_f64 = t.to(device=calc_device, dtype=torch.float64)
             n = float(scheduler.n)
-            in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
-            safe_t = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
-            one_minus_kt = torch.where(
-                in_unit,
-                -torch.expm1(n * torch.log(safe_t)),
-                1.0 - k_t.to(device=calc_device, dtype=torch.float64),
-            )
-            d_k_t_f64 = torch.where(
-                in_unit,
-                n * torch.pow(safe_t, n - 1.0),
-                d_k_t.to(device=calc_device, dtype=torch.float64),
-            )
+            if n == 1.0:
+                one_minus_kt = 1.0 - t_f64
+                d_k_t_f64 = torch.ones_like(t_f64)
+            else:
+                in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
+                safe_in = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
+                log_k = n * torch.log(safe_in)
+                # Switch on the power size k_t = t^n >= ~0.5 (not on t itself) so
+                # tiny exponents (e.g. n = 1e-8 at t = 0.25, where t^n ~ 1) still
+                # use -expm1 while small powers (where expm1(log_k) rounds to -1)
+                # use direct 1 - t^n in float64 to preserve time derivatives near 0.
+                near_one = in_unit & (log_k >= -0.7)
+                safe_expm1_arg = torch.where(near_one, log_k, torch.zeros_like(log_k))
+                safe_pow_base = torch.where(
+                    in_unit & (~near_one), t_f64, torch.ones_like(t_f64)
+                )
+                one_minus_kt = torch.where(
+                    near_one,
+                    -torch.expm1(safe_expm1_arg),
+                    torch.where(
+                        in_unit,
+                        1.0 - torch.pow(safe_pow_base, n),
+                        1.0 - k_t.to(device=calc_device, dtype=torch.float64),
+                    ),
+                )
+                d_k_t_f64 = torch.where(
+                    in_unit,
+                    n * torch.pow(safe_in, n - 1.0),
+                    d_k_t.to(device=calc_device, dtype=torch.float64),
+                )
             return (
                 d_k_t_f64.to(device=k_t.device, dtype=acc_dtype),
                 one_minus_kt.to(device=k_t.device, dtype=acc_dtype),
