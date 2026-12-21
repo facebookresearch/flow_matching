@@ -204,9 +204,36 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             torch.testing.assert_close(emp_u, exp_u, rtol=0.0, atol=0.02)
 
             if _cpu_multinomial_supports(torch.float16):
-                for p_ext in (
-                    torch.tensor([70000.0, 70000.0, 0.0], dtype=torch.float32),
-                    torch.tensor([1e-8, 2e-8, 0.0], dtype=torch.float32),
+                # 1) Interior step [0.5, 0.75, 1.0] with fp16-overflowing weights.
+                fp16_large_solver = MixtureDiscreteEulerSolver(
+                    model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                    path=path,
+                    vocabulary_size=3,
+                    source_distribution_p=torch.tensor(
+                        [40000.0, 40000.0, 0.0], dtype=torch.float32
+                    ),
+                )
+                out_fp16 = fp16_large_solver.sample(
+                    x_init=torch.zeros((16, 1), dtype=torch.long),
+                    step_size=None,
+                    div_free=1.0,
+                    dtype_categorical=torch.float16,
+                    time_grid=torch.tensor([0.5, 0.75, 1.0]),
+                    return_intermediates=True,
+                )
+                self.assertEqual(int((out_fp16[1] == 2).sum().item()), 0)
+
+                # 2) t=0 entrance marginal with weights that overflow/underflow fp16:
+                # verify empirical out_ent[1] matches 0.5 * normalized_p0 + 0.5 * delta_2.
+                for p_ext, exp_mid in (
+                    (
+                        torch.tensor([70000.0, 70000.0, 0.0], dtype=torch.float32),
+                        torch.tensor([0.25, 0.25, 0.5], dtype=torch.float64),
+                    ),
+                    (
+                        torch.tensor([1e-8, 2e-8, 0.0], dtype=torch.float32),
+                        torch.tensor([1.0 / 6.0, 1.0 / 3.0, 0.5], dtype=torch.float64),
+                    ),
                 ):
                     with self.subTest(entrance_fp16_p=p_ext.tolist()):
                         fp16_ext_solver = MixtureDiscreteEulerSolver(
@@ -215,16 +242,21 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                             vocabulary_size=3,
                             source_distribution_p=p_ext,
                         )
-                        # Test both t=0 entrance marginal and interior t=0.5 step.
                         out_ent = fp16_ext_solver.sample(
-                            x_init=torch.zeros((16, 1), dtype=torch.long),
+                            x_init=torch.zeros((16384, 1), dtype=torch.long),
                             step_size=0.5,
                             div_free=1.0,
                             dtype_categorical=torch.float16,
                             time_grid=torch.tensor([0.0, 0.5, 1.0]),
                             return_intermediates=True,
                         )
-                        self.assertEqual(out_ent.shape, (3, 16, 1))
+                        emp_mid = (
+                            torch.bincount(out_ent[1].squeeze(-1), minlength=3).double()
+                            / 16384
+                        )
+                        torch.testing.assert_close(
+                            emp_mid, exp_mid, rtol=0.0, atol=0.02
+                        )
                         self.assertTrue((out_ent[-1] == 2).all())
 
         # Trailing-zero gap at x_t == p0_last_nonzero and uniform_1000 across all
