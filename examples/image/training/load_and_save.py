@@ -33,8 +33,6 @@ def _redact_checkpoint_url(value: Any) -> Any:
     if not isinstance(value, str) or "://" not in value:
         return value
     parsed = urlparse(value)
-    if parsed.scheme.lower() not in ("http", "https"):
-        return value
     netloc = parsed.hostname or ""
     if ":" in netloc:
         netloc = f"[{netloc}]"
@@ -98,7 +96,7 @@ def _is_disallowed_ip(
     return False
 
 
-def _validate_checkpoint_url(url: str) -> str:
+def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
     redacted = _redact_checkpoint_url(url)
     if any(unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url):
         raise ValueError(
@@ -113,7 +111,7 @@ def _validate_checkpoint_url(url: str) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"Checkpoint URL must not contain credentials: {redacted!r}")
-    if parsed.query or parsed.fragment:
+    if not allow_query and (parsed.query or parsed.fragment):
         raise ValueError(
             "Checkpoint URL must not contain query parameters or fragments "
             f"(to prevent credential leakage): {redacted!r}"
@@ -162,6 +160,13 @@ def _validate_checkpoint_url(url: str) -> str:
     return url
 
 
+def _validate_download_hop(url: str) -> str:
+    # Server-issued redirect targets (such as Hugging Face and GitHub release asset
+    # signed CDN URLs) legitimately carry query parameters and are never persisted or
+    # logged; only the user-supplied URL must be query-free.
+    return _validate_checkpoint_url(url, allow_query=True)
+
+
 def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
     resume_str = os.fspath(resume)
     # Allow argparse.Namespace so checkpoints saved by earlier versions still load
@@ -183,7 +188,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
             if not dist_ready:
                 cached_path = download_https_checkpoint(
                     resume_str,
-                    url_validator=_validate_checkpoint_url,
+                    url_validator=_validate_download_hop,
                     ip_checker=_is_disallowed_ip,
                 )
             else:
@@ -194,7 +199,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                         status[0] = str(
                             download_https_checkpoint(
                                 resume_str,
-                                url_validator=_validate_checkpoint_url,
+                                url_validator=_validate_download_hop,
                                 ip_checker=_is_disallowed_ip,
                             )
                         )
@@ -218,7 +223,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     else:
                         cached_path = download_https_checkpoint(
                             resume_str,
-                            url_validator=_validate_checkpoint_url,
+                            url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         )
                     loaded = torch.load(

@@ -48,8 +48,11 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
                         f"Checkpoint host {address[0]!r} resolved to disallowed IP {peer}."
                     )
             else:
-                # Behind an HTTPS proxy the TCP peer is the proxy itself; check the
-                # tunnel target's own resolved addresses before establishing CONNECT.
+                # Behind an HTTPS proxy the TCP peer is the proxy itself. This client-side
+                # check is best-effort: names the client cannot resolve are skipped so
+                # proxy-only DNS environments still work, and a remote proxy may resolve
+                # DNS independently (TOCTOU), so the proxy's own egress policy must still
+                # block internal addresses.
                 try:
                     for info in socket.getaddrinfo(
                         self._tunnel_host, self._tunnel_port
@@ -64,7 +67,6 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
                 except ValueError:
                     raise
                 except OSError:
-                    # Proxy host may resolve internal/external DNS independently.
                     pass
         return sock
 

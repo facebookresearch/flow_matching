@@ -131,14 +131,16 @@ class TestExamplesSecurity(unittest.TestCase):
                 self.assertEqual(res, {"model": {}})
                 mock_dl.assert_called_once_with(
                     "https://example.com/ckpt-12345678.pth",
-                    url_validator=ls_mod._validate_checkpoint_url,
+                    url_validator=ls_mod._validate_download_hop,
                     ip_checker=ls_mod._is_disallowed_ip,
                 )
 
             # End-to-end HTTPS -> HTTP downgrade redirect through the real urllib handler
-            # chain must raise ValueError before HTTPHandler.http_open is ever invoked.
+            # chain must raise ValueError before HTTPHandler.http_open is ever invoked,
+            # while HTTPS -> HTTPS redirects to server-issued signed CDN URLs (e.g.
+            # Hugging Face resolve/main or GitHub release assets) must succeed.
             buf = io.BytesIO()
-            torch.save({"model": {}}, buf)
+            torch.save({"model": {}, "epoch": 3}, buf)
             payload = buf.getvalue()
 
             def _make_resp(
@@ -174,6 +176,33 @@ class TestExamplesSecurity(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     ls_mod._load_checkpoint("https://example.org/run/checkpoint.pth")
+
+            signed_cdn = (
+                "https://cdn.example.org/obj/123?Expires=1&Signature=SIG&Key-Pair-Id=K"
+            )
+
+            def _signed_https_open(_self, req):
+                if req.full_url.startswith("https://hub.example.org/"):
+                    return _make_resp(req.full_url, 302, "Found", location=signed_cdn)
+                return _make_resp(req.full_url, 200, "OK", body=payload)
+
+            with (
+                tempfile.TemporaryDirectory() as torch_home,
+                patch.dict(os.environ, {"TORCH_HOME": torch_home}),
+                patch.object(
+                    urllib.request.HTTPSHandler, "https_open", _signed_https_open
+                ),
+            ):
+                try:
+                    ckpt = ls_mod._load_checkpoint(
+                        "https://hub.example.org/org/model/resolve/main/checkpoint.pth"
+                    )
+                except ValueError as exc:
+                    self.fail(f"redirect to a signed URL was rejected: {exc}")
+                self.assertEqual(ckpt["epoch"], 3)
+                # Direct user-supplied URLs with query parameters remain rejected.
+                with self.assertRaises(ValueError):
+                    ls_mod._load_checkpoint(signed_cdn)
 
             # Local pathlib.Path and colon-containing relative paths must load cleanly.
             with tempfile.TemporaryDirectory() as tmpdir:

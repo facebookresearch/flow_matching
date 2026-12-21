@@ -441,11 +441,15 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             self.assertNotIn("SECRET123", str(saved_ckpt["args"]))
 
             # Validation errors from _validate_checkpoint_url must never leak query tokens
-            # or userinfo passwords in exception messages (EX-10).
+            # or userinfo passwords in exception messages across any scheme or failure mode (EX-10).
             for leaky_url in (
                 "http://example.org/run/checkpoint.pth?X-Amz-Signature=SECRET123",
+                "ftp://user:SECRETPW@example.org/run/checkpoint.pth",
+                "s3://bucket/run/checkpoint.pth?X-Amz-Signature=SECRET123",
                 "https://user:SECRETPW@example.org/run/checkpoint.pth?X-Amz-Signature=SECRET123",
                 "https://example.org/run/check point.pth?X-Amz-Signature=SECRET123",
+                "https://example.org:notaport/run/checkpoint.pth?X-Amz-Signature=SECRET123",
+                "https:///run/checkpoint.pth?X-Amz-Signature=SECRET123",
             ):
                 with self.subTest(leaky_url=leaky_url):
                     with self.assertRaises(ValueError) as err_ctx:
@@ -516,8 +520,6 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
 
             # load_model must validate schema & epoch BEFORE mutating model weights,
             # optimizer state, or args.start_epoch.
-            bad_schema_path = pathlib.Path(tmpdir) / "not_a_dict.pth"
-            torch.save([1, 2, 3], bad_schema_path)
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(166)
                 live_model = torch.nn.Linear(2, 1, bias=False)
@@ -525,17 +527,22 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             with torch.no_grad():
                 live_model.weight.fill_(1.0)
                 src_model.weight.fill_(4.0)
-            with self.assertRaises(ValueError):
-                ls_mod.load_model(
-                    SimpleNamespace(resume=str(bad_schema_path), eval_only=True),
-                    live_model,
+            for idx, bad_payload in enumerate(([1, 2, 3], {"other": 1})):
+                bad_schema_path = pathlib.Path(tmpdir) / f"bad_schema_{idx}.pth"
+                torch.save(bad_payload, bad_schema_path)
+                with self.subTest(
+                    bad_schema=type(bad_payload).__name__
+                ), self.assertRaises(ValueError):
+                    ls_mod.load_model(
+                        SimpleNamespace(resume=str(bad_schema_path), eval_only=True),
+                        live_model,
+                    )
+                torch.testing.assert_close(
+                    live_model.weight.detach(),
+                    torch.ones(1, 2),
+                    rtol=0.0,
+                    atol=0.0,
                 )
-            torch.testing.assert_close(
-                live_model.weight.detach(),
-                torch.ones(1, 2),
-                rtol=0.0,
-                atol=0.0,
-            )
 
             src_opt = torch.optim.SGD(src_model.parameters(), lr=0.5, momentum=0.9)
             for bad_epoch in ("7", 7.0, True):
