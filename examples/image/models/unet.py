@@ -84,15 +84,24 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
             return tuple(next(req_grads) if need else None for need in req)
 
 
+def _has_forward_ad_or_functorch(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> bool:
+    for tensor in (q, k, v):
+        if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+            return True
+        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    if (
-        not torch.is_grad_enabled()
-        or _is_compiling()
-        or torch.jit.is_tracing()
-        or torch._C._functorch.is_functorch_wrapped_tensor(q)
-        or torch._C._functorch.is_functorch_wrapped_tensor(k)
-        or torch._C._functorch.is_functorch_wrapped_tensor(v)
-    ):
+    if _is_compiling() or torch.jit.is_tracing():
+        return F.scaled_dot_product_attention(q, k, v)
+    if _has_forward_ad_or_functorch(q, k, v):
+        with _math_sdp_context():
+            return F.scaled_dot_product_attention(q, k, v)
+    if not torch.is_grad_enabled():
         return F.scaled_dot_product_attention(q, k, v)
     return _DoubleBackwardSafeSDPA.apply(q, k, v)
 

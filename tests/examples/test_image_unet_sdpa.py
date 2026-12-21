@@ -287,6 +287,68 @@ class TestImageUNetSDPA(unittest.TestCase):
             )
             self.assertEqual(dummy_model.total_ops.item(), float(2 * 2 * 16 * 16 * 32))
 
+            # 4. torch.func.jvp and native forward_ad dual tensors (under both grad
+            # and no_grad) must match the reference attention JVP across CPU/CUDA
+            # and both layouts.
+            for dev in devices:
+                for legacy, cls in (
+                    (True, unet_mod.QKVAttentionLegacy),
+                    (False, unet_mod.QKVAttention),
+                ):
+                    for dt, tol in (
+                        (torch.float32, 1e-4),
+                        (torch.float16, 2e-2),
+                    ):
+                        with self.subTest(jvp_dev=dev, legacy=legacy, dtype=dt):
+                            attn_j = cls(n_heads=2).to(dev)
+                            x_base = (
+                                torch.linspace(
+                                    -0.5, 0.5, 2 * 192 * 32, device=dev, dtype=dt
+                                )
+                                .reshape(2, 192, 32)
+                                .requires_grad_(True)
+                            )
+                            tangent = torch.ones_like(x_base)
+                            ref_jvp = torch.func.jvp(
+                                lambda z: _reference_qkv_attention(
+                                    z, n_heads=2, legacy=legacy
+                                ),
+                                (x_base.detach().double(),),
+                                (tangent.double(),),
+                            )
+                            y_ref, dy_ref = ref_jvp[0], ref_jvp[1]
+
+                            # torch.func.jvp
+                            act_jvp = torch.func.jvp(attn_j, (x_base,), (tangent,))
+                            y_j, dy_j = act_jvp[0], act_jvp[1]
+                            torch.testing.assert_close(
+                                y_j.double(), y_ref, rtol=tol, atol=tol
+                            )
+                            torch.testing.assert_close(
+                                dy_j.double(), dy_ref, rtol=tol, atol=tol
+                            )
+
+                            # Native forward_ad dual tensors (including under no_grad)
+                            for grad_on in (True, False):
+                                with torch.set_grad_enabled(
+                                    grad_on
+                                ), torch.autograd.forward_ad.dual_level():
+                                    dual_x = torch.autograd.forward_ad.make_dual(
+                                        x_base.detach(), tangent
+                                    )
+                                    dual_y = attn_j(dual_x)
+                                    primal_y, tangent_y = (
+                                        torch.autograd.forward_ad.unpack_dual(dual_y)
+                                    )
+                                    self.assertIsNotNone(tangent_y)
+                                    assert tangent_y is not None
+                                    torch.testing.assert_close(
+                                        primal_y.double(), y_ref, rtol=tol, atol=tol
+                                    )
+                                    torch.testing.assert_close(
+                                        tangent_y.double(), dy_ref, rtol=tol, atol=tol
+                                    )
+
 
 if __name__ == "__main__":
     unittest.main()
