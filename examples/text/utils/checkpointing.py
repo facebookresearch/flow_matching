@@ -16,6 +16,8 @@ from omegaconf import OmegaConf
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from .config_validation import validate_no_unsafe_resolvers
+
 
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
     work_dir = Path(work_dir)
@@ -24,7 +26,9 @@ def load_cfg_from_path(work_dir: str) -> OmegaConf:
 
     cfg_path = root_dir / ".hydra/config.yaml"
 
-    return OmegaConf.load(cfg_path)
+    cfg = OmegaConf.load(cfg_path)
+    validate_no_unsafe_resolvers(cfg, omegaconf_module=OmegaConf)
+    return cfg
 
 
 def load_model_from_path(

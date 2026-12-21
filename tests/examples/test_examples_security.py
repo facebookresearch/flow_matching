@@ -21,19 +21,20 @@ import torch
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
-_TEXT_LOGGING_PATH = _REPO_ROOT / "examples" / "text" / "utils" / "logging.py"
+_TEXT_DIR = str(_REPO_ROOT / "examples" / "text")
+_HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
 
 
 @contextmanager
-def _scoped_image_path():
-    added = _IMAGE_DIR not in sys.path
+def _scoped_sys_path(directory: str, top_names):
+    added = directory not in sys.path
     if added:
-        sys.path.insert(0, _IMAGE_DIR)
+        sys.path.insert(0, directory)
+    prefixes = tuple(f"{name}." for name in top_names)
     saved = {
         k: sys.modules[k]
         for k in list(sys.modules)
-        if k in ("training", "models", "submitit_train")
-        or k.startswith(("training.", "models."))
+        if k in top_names or k.startswith(prefixes)
     }
     try:
         for k in list(saved):
@@ -41,22 +42,17 @@ def _scoped_image_path():
         yield
     finally:
         for k in [
-            k
-            for k in list(sys.modules)
-            if k in ("training", "models", "submitit_train")
-            or k.startswith(("training.", "models."))
+            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
         ]:
             sys.modules.pop(k, None)
         sys.modules.update(saved)
-        if added and _IMAGE_DIR in sys.path:
-            sys.path.remove(_IMAGE_DIR)
+        if added and directory in sys.path:
+            sys.path.remove(directory)
 
 
 class TestExamplesSecurity(unittest.TestCase):
-    def test_load_checkpoint_rejects_insecure_url_schemes_and_allows_https(
-        self,
-    ) -> None:
-        with _scoped_image_path():
+    def test_load_checkpoint_url_validation_and_local_path_compatibility(self) -> None:
+        with _scoped_sys_path(_IMAGE_DIR, ("training", "models", "submitit_train")):
             ls_mod = importlib.import_module("training.load_and_save")
 
             with patch.object(
@@ -67,9 +63,21 @@ class TestExamplesSecurity(unittest.TestCase):
                     "HTTP://example.com/checkpoint.pth",
                     "ftp://example.com/checkpoint.pth",
                     "file:///etc/passwd",
+                    "file:/etc/passwd",
                     "https:///missing-host.pth",
                     "https://:443/missing-host.pth",
                     "https://user@/missing-host.pth",
+                    "https://huggingface.co@evil.example.com/ckpt.pth",
+                    "https://example.com:notaport/ckpt.pth",
+                    "https://example.com:99999/ckpt.pth",
+                    "https://127.0.0.1/ckpt.pth",
+                    "https://169.254.169.254/latest/meta-data/",
+                    "https://[::ffff:169.254.169.254]/latest/meta-data/",
+                    "https://[::ffff:127.0.0.1]/ckpt.pth",
+                    "https://localhost/ckpt.pth",
+                    "https://localhost./ckpt.pth",
+                    "https://sub.localhost./ckpt.pth",
+                    "https://example.com/ckpt.pth\nX-Injected: 1",
                 ):
                     with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
                         ls_mod._load_checkpoint(bad_url)
@@ -87,7 +95,28 @@ class TestExamplesSecurity(unittest.TestCase):
                 weights_only=True,
             )
 
-    def test_submitit_get_shared_folder_blocks_user_path_traversal(self) -> None:
+            # Local pathlib.Path and colon-containing relative paths must load cleanly.
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ckpt_path = pathlib.Path(tmpdir) / "ckpt.pth"
+                torch.save({"epoch": 1}, ckpt_path)
+                self.assertEqual(ls_mod._load_checkpoint(ckpt_path), {"epoch": 1})
+
+                colon_dir = pathlib.Path(tmpdir) / "http:run1"
+                colon_dir.mkdir()
+                colon_ckpt = colon_dir / "ckpt.pth"
+                torch.save({"epoch": 2}, colon_ckpt)
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(tmpdir)
+                    self.assertEqual(
+                        ls_mod._load_checkpoint("http:run1/ckpt.pth"), {"epoch": 2}
+                    )
+                finally:
+                    os.chdir(old_cwd)
+
+    def test_submitit_get_shared_folder_blocks_traversal_and_allows_cluster_layouts(
+        self,
+    ) -> None:
         submitit_stub = types.ModuleType("submitit")
         helpers_stub = types.ModuleType("submitit.helpers")
         train_stub = types.ModuleType("train")
@@ -98,7 +127,14 @@ class TestExamplesSecurity(unittest.TestCase):
         sys.modules["submitit.helpers"] = helpers_stub
         sys.modules["train"] = train_stub
         try:
-            with _scoped_image_path(), tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                _scoped_sys_path(_IMAGE_DIR, ("training", "models", "submitit_train")),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                # Keep shared_dir inside tmpdir so even a regressed guard never writes outside.
+                shared_dir = pathlib.Path(tmpdir) / "shared"
+                shared_dir.mkdir()
+                abs_escape = str(pathlib.Path(tmpdir) / "abs_escape")
                 sub_mod = importlib.import_module("submitit_train")
 
                 for bad_user in (
@@ -106,48 +142,38 @@ class TestExamplesSecurity(unittest.TestCase):
                     ".",
                     "../escape",
                     "a/b",
-                    r"a\b",
-                    "/tmp/escape",
+                    abs_escape,
                 ):
                     with (
                         self.subTest(bad_user=bad_user),
                         patch.dict(os.environ, {"USER": bad_user}),
                         self.assertRaises(ValueError),
                     ):
-                        sub_mod.get_shared_folder(tmpdir)
+                        sub_mod.get_shared_folder(str(shared_dir))
 
                 with (
                     patch.object(sub_mod.os, "getenv", return_value="user\x00evil"),
                     self.assertRaises(ValueError),
                 ):
-                    sub_mod.get_shared_folder(tmpdir)
+                    sub_mod.get_shared_folder(str(shared_dir))
 
-                # Symlink escape outside shared_dir or pointing back to base must fail.
-                outside = pathlib.Path(tmpdir).parent / "outside_submitit_target"
-                sym_user = pathlib.Path(tmpdir) / "symuser"
-                sym_user.symlink_to(outside)
-                with (
-                    patch.dict(os.environ, {"USER": "symuser"}),
-                    self.assertRaises(ValueError),
-                ):
-                    sub_mod.get_shared_folder(tmpdir)
-                sym_user.unlink()
-
-                base_loop_user = pathlib.Path(tmpdir) / "loopuser"
-                base_loop_user.mkdir()
-                (base_loop_user / "experiments").symlink_to(pathlib.Path(tmpdir))
-                with (
-                    patch.dict(os.environ, {"USER": "loopuser"}),
-                    self.assertRaises(ValueError),
-                ):
-                    sub_mod.get_shared_folder(tmpdir)
-
+                # Legitimate cluster layout: per-user symlink pointing to scratch disk works.
+                scratch_alice = pathlib.Path(tmpdir) / "scratch" / "alice"
+                scratch_alice.mkdir(parents=True)
+                (shared_dir / "alice").symlink_to(scratch_alice)
                 with patch.dict(os.environ, {"USER": "alice"}):
-                    out = sub_mod.get_shared_folder(tmpdir)
-                self.assertEqual(
-                    out, (pathlib.Path(tmpdir).resolve() / "alice" / "experiments")
-                )
-                self.assertTrue(out.is_dir())
+                    out = sub_mod.get_shared_folder(str(shared_dir))
+                self.assertEqual(out, shared_dir.resolve() / "alice" / "experiments")
+                self.assertTrue((scratch_alice / "experiments").is_dir())
+
+                # On POSIX (os.altsep is None), winbind domain usernames like CORP\alice work.
+                if os.altsep is None:
+                    with patch.dict(os.environ, {"USER": r"CORP\bob"}):
+                        out_dom = sub_mod.get_shared_folder(str(shared_dir))
+                    self.assertEqual(
+                        out_dom, shared_dir.resolve() / r"CORP\bob" / "experiments"
+                    )
+                    self.assertTrue(out_dom.is_dir())
         finally:
             for k, old in prev.items():
                 if old is None:
@@ -155,10 +181,7 @@ class TestExamplesSecurity(unittest.TestCase):
                 else:
                     sys.modules[k] = old
 
-    def test_text_train_logger_blocks_log_path_traversal_and_disables_wandb_resolve(
-        self,
-    ) -> None:
-        recorded_resolve = []
+    def test_text_train_logger_blocks_path_traversal_and_unsafe_resolvers(self) -> None:
         recorded_wandb_init = []
 
         wandb_stub = types.ModuleType("wandb")
@@ -166,35 +189,37 @@ class TestExamplesSecurity(unittest.TestCase):
         wandb_stub.init = lambda **kwargs: recorded_wandb_init.append(kwargs)  # type: ignore[attr-defined]
         wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
 
-        oc_stub = types.ModuleType("omegaconf")
-
-        class _OmegaConfStub:
-            @staticmethod
-            def to_container(cfg, resolve=False):
-                recorded_resolve.append(resolve)
-                return {"logging": {"log_file_name": cfg.logging.log_file_name}}
-
-        oc_stub.OmegaConf = _OmegaConfStub  # type: ignore[attr-defined]
-
-        prev = {k: sys.modules.get(k) for k in ("wandb", "omegaconf")}
+        prev_wandb = sys.modules.get("wandb")
+        prev_oc = sys.modules.get("omegaconf")
         root_logger = logging.getLogger()
         prev_handlers = list(root_logger.handlers)
         prev_level = root_logger.level
         sys.modules["wandb"] = wandb_stub
-        sys.modules["omegaconf"] = oc_stub
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "_test_text_logging", _TEXT_LOGGING_PATH
-            )
-            assert spec is not None and spec.loader is not None
-            log_mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(log_mod)
+        if not _HAS_OMEGACONF:
+            oc_stub = types.ModuleType("omegaconf")
 
-            with tempfile.TemporaryDirectory() as tmpdir:
+            class _OmegaConfStub:
+                @staticmethod
+                def is_config(obj):
+                    return False
+
+                @staticmethod
+                def to_container(cfg, resolve=False, enum_to_str=False):
+                    return {}
+
+            oc_stub.OmegaConf = _OmegaConfStub  # type: ignore[attr-defined]
+            sys.modules["omegaconf"] = oc_stub
+
+        try:
+            with (
+                _scoped_sys_path(_TEXT_DIR, ("utils",)),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                log_mod = importlib.import_module("utils.logging")
                 log_dir = pathlib.Path(tmpdir) / "run"
                 log_dir.mkdir()
-
                 outside_abs = str(pathlib.Path(tmpdir) / "outside.log")
+
                 for bad_name in (
                     "",
                     "..",
@@ -215,46 +240,154 @@ class TestExamplesSecurity(unittest.TestCase):
                     with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
                         log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=cfg)
 
-                # Symlink inside log_dir pointing outside log_dir must fail loud.
-                sym_log = log_dir / "escape.log"
-                sym_log.symlink_to(pathlib.Path(tmpdir) / "outside.log")
-                sym_cfg = SimpleNamespace(
+                # Unsafe resolver strings in plain config objects are also rejected before W&B.
+                bad_resolver_cfg = SimpleNamespace(
                     logging=SimpleNamespace(
-                        log_file_name="escape.log",
-                        enable_wandb=False,
+                        log_file_name="stdout.log",
+                        enable_wandb=True,
                         project="p",
-                        group=None,
+                        group="${oc.env:SECRET_TOKEN}",
                         entity="e",
                     )
                 )
                 with self.assertRaises(ValueError):
-                    log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=sym_cfg)
+                    log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=bad_resolver_cfg)
+                self.assertEqual(recorded_wandb_init, [])
 
+                # Plain str log_dir + non-DictConfig cfg + legitimate symlink log file all work.
+                ext_log = pathlib.Path(tmpdir) / "external_stdout.log"
+                (log_dir / "stdout.log").symlink_to(ext_log)
                 good_cfg = SimpleNamespace(
                     logging=SimpleNamespace(
                         log_file_name="stdout.log",
                         enable_wandb=True,
                         project="p",
-                        group=None,
+                        group="g",
                         entity="e",
                     )
                 )
-                tl = log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=good_cfg)
+                tl = log_mod.TrainLogger(log_dir=str(log_dir), rank=0, cfg=good_cfg)
                 tl.finish()
-                self.assertEqual(recorded_resolve, [False])
                 self.assertEqual(len(recorded_wandb_init), 1)
-                self.assertTrue((log_dir / "stdout.log").is_file())
+                self.assertTrue(ext_log.is_file())
         finally:
             for handler in list(root_logger.handlers):
                 if handler not in prev_handlers:
                     handler.close()
             root_logger.handlers[:] = prev_handlers
             root_logger.setLevel(prev_level)
-            for k, old in prev.items():
-                if old is None:
-                    sys.modules.pop(k, None)
+            if prev_wandb is None:
+                sys.modules.pop("wandb", None)
+            else:
+                sys.modules["wandb"] = prev_wandb
+            if not _HAS_OMEGACONF:
+                if prev_oc is None:
+                    sys.modules.pop("omegaconf", None)
                 else:
-                    sys.modules[k] = old
+                    sys.modules["omegaconf"] = prev_oc
+
+    @unittest.skipUnless(_HAS_OMEGACONF, "Requires optional omegaconf")
+    def test_real_omegaconf_resolves_safe_refs_and_blocks_resolvers_before_execution(
+        self,
+    ) -> None:
+        oc_mod = importlib.import_module("omegaconf")
+        OmegaConf = oc_mod.OmegaConf
+
+        recorded = {}
+        wandb_stub = types.ModuleType("wandb")
+        wandb_stub.util = SimpleNamespace(generate_id=lambda: "run456")  # type: ignore[attr-defined]
+        wandb_stub.init = lambda **kwargs: recorded.update(kwargs)  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+
+        prev_wandb = sys.modules.get("wandb")
+        root_logger = logging.getLogger()
+        prev_handlers = list(root_logger.handlers)
+        prev_level = root_logger.level
+        sys.modules["wandb"] = wandb_stub
+
+        resolver_calls = []
+        resolver_name = "fm-sec-test-counter"
+
+        def _counting_resolver(arg: str) -> str:
+            resolver_calls.append(arg)
+            return f"leaked-{arg}"
+
+        register_fn = getattr(
+            OmegaConf, "register_resolver", OmegaConf.register_new_resolver
+        )
+        register_fn(resolver_name, _counting_resolver, replace=True)
+        try:
+            with (
+                _scoped_sys_path(_TEXT_DIR, ("utils",)),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                log_mod = importlib.import_module("utils.logging")
+                cfg_val_mod = importlib.import_module("utils.config_validation")
+
+                # 1. Shipped config.yaml resolves normal key references (${logging.log_freq} -> 100).
+                cfg = OmegaConf.load(
+                    _REPO_ROOT / "examples" / "text" / "configs" / "config.yaml"
+                )
+                del cfg["hydra"], cfg["defaults"]
+                cfg.logging.enable_wandb = True
+                log_dir = pathlib.Path(tmpdir) / "ok_run"
+                log_dir.mkdir()
+                tl = log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=cfg)
+                tl.finish()
+                self.assertEqual(recorded["config"]["optim"]["log_lr_every"], 100)
+                self.assertEqual(recorded["config"]["logging"]["log_lr_every"], 100)
+
+                # 2. Custom (including hyphenated), dynamic (${${r}:...}), or ${oc.env:...}
+                #    resolvers in logging.group must fail BEFORE any resolver executes.
+                for payload, extra_key in (
+                    (f"${{{resolver_name}:probe}}", None),
+                    ("${oc.env:FM_TEST_SECRET_TOKEN}", None),
+                    ("${${r}:FM_TEST_SECRET_TOKEN}", "oc.env"),
+                ):
+                    recorded.clear()
+                    resolver_calls.clear()
+                    bad_cfg = OmegaConf.load(
+                        _REPO_ROOT / "examples" / "text" / "configs" / "config.yaml"
+                    )
+                    del bad_cfg["hydra"], bad_cfg["defaults"]
+                    if extra_key is not None:
+                        bad_cfg["r"] = extra_key
+                    bad_cfg.logging.enable_wandb = True
+                    bad_cfg.logging.group = payload
+                    with (
+                        self.subTest(payload=payload),
+                        patch.dict(os.environ, {"FM_TEST_SECRET_TOKEN": "s3cr3t"}),
+                        self.assertRaises(ValueError),
+                    ):
+                        log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=bad_cfg)
+                    self.assertEqual(resolver_calls, [])
+                    self.assertEqual(recorded, {})
+
+                # 3. Direct config_validation rejects oc.env in saved checkpoint YAML,
+                #    while allowing hydra's shipped ${now:...} timestamp pattern.
+                full_cfg = OmegaConf.load(
+                    _REPO_ROOT / "examples" / "text" / "configs" / "config.yaml"
+                )
+                cfg_val_mod.validate_no_unsafe_resolvers(
+                    full_cfg, omegaconf_module=OmegaConf
+                )
+                full_cfg.optim.lr = "${oc.env:FM_TEST_SECRET_TOKEN}"
+                with self.assertRaises(ValueError):
+                    cfg_val_mod.validate_no_unsafe_resolvers(
+                        full_cfg, omegaconf_module=OmegaConf
+                    )
+        finally:
+            if OmegaConf.has_resolver(resolver_name):
+                OmegaConf.clear_resolver(resolver_name)
+            for handler in list(root_logger.handlers):
+                if handler not in prev_handlers:
+                    handler.close()
+            root_logger.handlers[:] = prev_handlers
+            root_logger.setLevel(prev_level)
+            if prev_wandb is None:
+                sys.modules.pop("wandb", None)
+            else:
+                sys.modules["wandb"] = prev_wandb
 
 
 if __name__ == "__main__":
