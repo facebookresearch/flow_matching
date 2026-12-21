@@ -27,12 +27,12 @@ def _validate_step_size(
         return None
     if isinstance(step_size, Tensor):
         if (
-            step_size.ndim != 0
+            step_size.numel() != 1
             or step_size.dtype == torch.bool
             or step_size.dtype.is_complex
         ):
             raise TypeError(
-                f"step_size tensor must be a 0-D real tensor, got shape {tuple(step_size.shape)} and dtype {step_size.dtype}."
+                f"step_size tensor must be a single-element real tensor, got shape {tuple(step_size.shape)} and dtype {step_size.dtype}."
             )
         if not _is_in_transform(step_size):
             val = float(step_size.detach().item())
@@ -40,9 +40,9 @@ def _validate_step_size(
                 raise ValueError(f"step_size must be positive and finite, got {val}.")
         return step_size
     if isinstance(step_size, np.ndarray):
-        if step_size.ndim != 0 or step_size.dtype.kind not in ("i", "u", "f"):
+        if step_size.size != 1 or step_size.dtype.kind not in ("i", "u", "f"):
             raise TypeError(
-                f"step_size array must be a 0-D real array, got shape {step_size.shape} and dtype {step_size.dtype}."
+                f"step_size array must be a single-element real array, got shape {step_size.shape} and dtype {step_size.dtype}."
             )
         val = float(step_size.item())
         if not math.isfinite(val) or val <= 0.0:
