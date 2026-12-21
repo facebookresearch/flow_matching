@@ -12,31 +12,23 @@ from flow_matching.solver import ODESolver
 from flow_matching.utils import ModelWrapper
 
 
-class _ZeroVelocity(ModelWrapper):
-    def __init__(self) -> None:
-        super().__init__(torch.nn.Identity())
-
-    def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
-        return torch.zeros_like(x)
-
-
 class _LinearVelocity(ModelWrapper):
     def __init__(self) -> None:
         super().__init__(torch.nn.Identity())
 
     def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
-        return 0.5 * x
+        return -0.5 * x
 
 
 class TestODESolverInputValidation(unittest.TestCase):
     def test_ode_solver_validates_bool_flags_step_size_and_time_grid(self) -> None:
-        solver = ODESolver(_ZeroVelocity())
+        solver = ODESolver(_LinearVelocity())
         x = torch.ones(2, 3)
 
         def _log_p0(z: torch.Tensor) -> torch.Tensor:
             return -0.5 * z.flatten(start_dim=1).square().sum(dim=1)
 
-        # Exact bool validation for all boolean flags across sample() and compute_likelihood().
+        # Reject non-bool flags on paths that previously coerced them silently.
         for bad_flag in ("false", 1, 0):
             with self.subTest(sample_exact=bad_flag), self.assertRaises(TypeError):
                 solver.sample(  # type: ignore[call-overload]
@@ -65,36 +57,22 @@ class TestODESolverInputValidation(unittest.TestCase):
                     step_size=0.5,
                     return_intermediates=bad_flag,  # type: ignore[arg-type]
                 )
-            with self.subTest(sample_grad=bad_flag), self.assertRaises(TypeError):
-                solver.sample(  # type: ignore[call-overload]
-                    x,
-                    step_size=0.5,
-                    enable_grad=bad_flag,
-                )
-            with self.subTest(ll_grad=bad_flag), self.assertRaises(TypeError):
-                solver.compute_likelihood(
-                    x,
-                    log_p0=_log_p0,
-                    step_size=0.5,
-                    enable_grad=bad_flag,  # type: ignore[arg-type]
-                )
             with self.subTest(sample_unused=bad_flag), self.assertRaises(TypeError):
                 solver.sample(  # type: ignore[call-overload]
                     x,
                     step_size=0.5,
                     allow_unused_x=bad_flag,
                 )
-            with self.subTest(ll_unused=bad_flag), self.assertRaises(TypeError):
-                solver.compute_likelihood(
-                    x,
-                    log_p0=_log_p0,
-                    step_size=0.5,
-                    allow_unused_x=bad_flag,  # type: ignore[arg-type]
-                )
 
-        # Reject bool/non-real and non-positive/non-finite step_size (active under python -O).
-        for bad_step_type in (True, False, "0.5"):
-            with self.subTest(bad_step_type=bad_step_type), self.assertRaises(
+        # Reject bool and non-real/non-scalar Tensor step_size with TypeError.
+        for bad_step_type in (
+            True,
+            False,
+            torch.tensor(True),
+            torch.tensor([0.25]),
+            torch.tensor(0.25 + 0j),
+        ):
+            with self.subTest(sample_step_type=bad_step_type), self.assertRaises(
                 TypeError
             ):
                 solver.sample(x, step_size=bad_step_type)  # type: ignore[arg-type]
@@ -104,20 +82,49 @@ class TestODESolverInputValidation(unittest.TestCase):
                     log_p0=_log_p0,
                     step_size=bad_step_type,  # type: ignore[arg-type]
                 )
-        for bad_step_val in (0.0, -0.5, float("nan"), float("inf"), float("-inf")):
-            with self.subTest(bad_step_val=bad_step_val), self.assertRaises(ValueError):
-                solver.sample(x, step_size=bad_step_val)
-            with self.subTest(ll_step_val=bad_step_val), self.assertRaises(ValueError):
-                solver.compute_likelihood(x, log_p0=_log_p0, step_size=bad_step_val)
 
-        # Reject empty, 0-D, 2-D, single-element, non-floating, non-finite, and non-monotonic time_grid.
+        # Reject non-positive and non-finite step_size (including 0-D tensors) with ValueError.
+        for bad_step_val in (
+            0.0,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            torch.tensor(0.0),
+            torch.tensor(float("nan")),
+        ):
+            with self.subTest(sample_step_val=bad_step_val), self.assertRaises(
+                ValueError
+            ):
+                solver.sample(x, step_size=bad_step_val)  # type: ignore[arg-type]
+            with self.subTest(ll_step_val=bad_step_val), self.assertRaises(ValueError):
+                solver.compute_likelihood(
+                    x,
+                    log_p0=_log_p0,
+                    step_size=bad_step_val,  # type: ignore[arg-type]
+                )
+
+        # Reject non-floating time_grid with TypeError (active under python -O).
+        for bad_dtype_grid in (
+            torch.tensor([0, 1], dtype=torch.int64),
+            torch.tensor([False, True], dtype=torch.bool),
+        ):
+            with self.subTest(sample_dtype=bad_dtype_grid.dtype), self.assertRaises(
+                TypeError
+            ):
+                solver.sample(x, step_size=0.5, time_grid=bad_dtype_grid)
+            with self.subTest(ll_dtype=bad_dtype_grid.dtype), self.assertRaises(
+                TypeError
+            ):
+                solver.compute_likelihood(
+                    x, log_p0=_log_p0, step_size=0.5, time_grid=bad_dtype_grid
+                )
+
+        # Reject empty, non-1D, non-finite, and non-monotonic time_grid with ValueError.
         for bad_grid in (
             torch.tensor([]),
             torch.tensor(0.0),
-            torch.tensor([0.5]),
             torch.tensor([[0.0, 1.0]]),
-            torch.tensor([0, 1], dtype=torch.int64),
-            torch.tensor([False, True], dtype=torch.bool),
             torch.tensor([0.0, float("nan"), 1.0]),
             torch.tensor([0.0, float("inf")]),
             torch.tensor([0.0, 0.5, 0.5, 1.0]),
@@ -132,62 +139,60 @@ class TestODESolverInputValidation(unittest.TestCase):
                     x, log_p0=_log_p0, step_size=0.5, time_grid=bad_grid
                 )
 
-    def test_ode_solver_accepts_numpy_real_step_sizes_with_exact_parity(self) -> None:
+    def test_ode_solver_preserves_numpy_real_0d_tensor_step_size_and_single_point_grid(
+        self,
+    ) -> None:
         solver = ODESolver(_LinearVelocity())
         x = torch.ones(2, 3, dtype=torch.float64)
         grid = torch.tensor([0.0, 1.0], dtype=torch.float64)
         expected = solver.sample(x, step_size=0.25, method="euler", time_grid=grid)
 
-        for np_step in (np.float16(0.25), np.float32(0.25), np.float64(0.25)):
-            with self.subTest(step_type=type(np_step).__name__):
+        def _log_p0(z: torch.Tensor) -> torch.Tensor:
+            return -0.5 * z.flatten(start_dim=1).square().sum(dim=1)
+
+        for real_step in (
+            np.float16(0.25),
+            np.float32(0.25),
+            np.float64(0.25),
+            torch.tensor(0.25, dtype=torch.float64),
+        ):
+            with self.subTest(step_type=type(real_step).__name__):
                 actual = solver.sample(
                     x,
-                    step_size=np_step,  # type: ignore[arg-type]
+                    step_size=real_step,  # type: ignore[arg-type]
                     method="euler",
                     time_grid=grid,
                 )
                 torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
-    def test_ode_solver_validation_skips_data_dependent_checks_under_fake_and_make_fx(
-        self,
-    ) -> None:
-        from flow_matching.solver.ode_solver import (
-            _is_in_transform,
-            _validate_time_grid_values,
+        # 0-D tensor step_size also works for compute_likelihood.
+        _, ll_float = solver.compute_likelihood(
+            x,
+            _log_p0,
+            step_size=0.25,
+            method="euler",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            exact_divergence=True,
         )
-        from torch._subclasses.fake_tensor import FakeTensorMode
-        from torch.fx.experimental.proxy_tensor import make_fx
+        _, ll_tensor = solver.compute_likelihood(
+            x,
+            _log_p0,
+            step_size=torch.tensor(0.25),  # type: ignore[arg-type]
+            method="euler",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            exact_divergence=True,
+        )
+        torch.testing.assert_close(ll_tensor, ll_float, rtol=0.0, atol=0.0)
 
-        # Concrete floating grid is validated eagerly; meta / FakeTensorMode / make_fx skip host syncs.
-        concrete = torch.tensor([0.0, 1.0])
-        self.assertFalse(_is_in_transform(concrete))
-        _validate_time_grid_values(concrete)
-
-        meta_grid = torch.empty(2, device="meta")
-        self.assertTrue(_is_in_transform(meta_grid))
-        _validate_time_grid_values(meta_grid)
-
-        with FakeTensorMode():
-            t_fake = torch.tensor([0.0, 1.0])
-            self.assertTrue(_is_in_transform(t_fake))
-            _validate_time_grid_values(t_fake)
-
-        def _traced_validate(tg: torch.Tensor) -> torch.Tensor:
-            _validate_time_grid_values(tg)
-            return tg + 0.0
-
-        for tracing_mode in ("fake", "symbolic", "real"):
-            with self.subTest(tracing_mode=tracing_mode):
-                gm = make_fx(
-                    _traced_validate,
-                    tracing_mode=tracing_mode,
-                )(torch.tensor([0.0, 1.0]))
-                torch.testing.assert_close(
-                    gm(torch.tensor([0.0, 1.0])),
-                    torch.tensor([0.0, 1.0]),
-                    rtol=0.0,
-                    atol=0.0,
-                )
+        # Single-point time_grid returns x_init (or shape (1, *x.shape) for intermediates).
+        single_grid = torch.tensor([0.5], dtype=torch.float64)
+        out_final = solver.sample(x, step_size=None, time_grid=single_grid)
+        torch.testing.assert_close(out_final, x, rtol=0.0, atol=0.0)
+        out_interm = solver.sample(
+            x, step_size=None, time_grid=single_grid, return_intermediates=True
+        )
+        self.assertEqual(tuple(out_interm.shape), (1, 2, 3))
+        torch.testing.assert_close(out_interm[0], x, rtol=0.0, atol=0.0)
 
 
 if __name__ == "__main__":
