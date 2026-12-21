@@ -5,7 +5,6 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
-import math
 import os
 
 import torch
@@ -147,10 +146,12 @@ def run_eval(
         dist.all_reduce(num_elements, dist.ReduceOp.SUM)
 
         if rank == 0:
-            mean_kl = (elbo / num_elements).item()
+            mean_kl_tensor = elbo / num_elements
+            mean_kl = mean_kl_tensor.item()
+            ppl_estimate = torch.exp(mean_kl_tensor.double()).item()
             print(
                 f"Generalized KL (nats/token): {mean_kl:.4f}, "
-                f"exp(KL) (perplexity estimate): {math.exp(mean_kl):.2f}"
+                f"exp(KL) (perplexity estimate): {ppl_estimate:.2f}"
             )
 
 

@@ -89,15 +89,15 @@ def main(args: argparse.Namespace) -> None:
         format="%(asctime)s %(levelname)-8s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    distributed_mode.init_distributed_mode(args)
+    created_pg = distributed_mode.init_distributed_mode(args)
     try:
         _run(args)
     finally:
-        distributed_mode.cleanup_distributed_mode()
+        if created_pg:
+            distributed_mode.cleanup_distributed_mode()
 
 
 def _run(args: argparse.Namespace) -> None:
-
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info("%s", str(args).replace(", ", ",\n"))
 
@@ -133,7 +133,12 @@ def _run(args: argparse.Namespace) -> None:
     ).to(device)
     model_without_ddp = model
     if args.distributed:
-        ddp_kwargs = {"device_ids": [args.gpu]} if device.type == "cuda" else {}
+        model_device = next(model.parameters()).device
+        ddp_kwargs = (
+            {"device_ids": [model_device.index]}
+            if model_device.type == "cuda" and model_device.index is not None
+            else {}
+        )
         model = torch.nn.parallel.DistributedDataParallel(
             model, find_unused_parameters=True, **ddp_kwargs
         )

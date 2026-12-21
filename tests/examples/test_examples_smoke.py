@@ -198,6 +198,575 @@ class TestImageExampleComponents(unittest.TestCase):
                 trainable_layer.weight, torch.full_like(trainable_layer.weight, 5.0)
             )
 
+            # Freezing an equal-shaped layer between eval() and train() must not
+            # misalign restored parameters, and eval() inside inference_mode()
+            # must not cache inference-mode backups that fail outside inference_mode().
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(408)
+                layer_a = torch.nn.Linear(4, 4, bias=False)
+                layer_b = torch.nn.Linear(4, 4, bias=False)
+                pair = torch.nn.Sequential(layer_a, layer_b)
+            with torch.no_grad():
+                layer_a.weight.fill_(1.0)
+                layer_b.weight.fill_(2.0)
+            pair_ema = ema_mod.EMA(pair, decay=0.9)
+            with torch.no_grad():
+                layer_a.weight.fill_(10.0)
+                layer_b.weight.fill_(20.0)
+            with torch.inference_mode():
+                pair_ema.eval()
+                torch.testing.assert_close(
+                    layer_a.weight, torch.full_like(layer_a.weight, 1.0)
+                )
+                torch.testing.assert_close(
+                    layer_b.weight, torch.full_like(layer_b.weight, 2.0)
+                )
+            layer_a.weight.requires_grad_(False)
+            pair_ema.train()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 10.0)
+            )
+            torch.testing.assert_close(
+                layer_b.weight, torch.full_like(layer_b.weight, 20.0)
+            )
+            # Re-entering eval() outside inference_mode() must reuse/update backups cleanly.
+            pair_ema.eval()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 1.0)
+            )
+            pair_ema.train()
+            torch.testing.assert_close(
+                layer_a.weight, torch.full_like(layer_a.weight, 10.0)
+            )
+
+            # load_state_dict(..., assign=True) combined with freezing an equal-shaped
+            # layer between eval() and train() must resolve replaced Parameters by name
+            # and keep shadow/backup alignment intact (fails on main where requires_grad
+            # is re-enumerated dynamically).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(409)
+                asgn_a = torch.nn.Linear(2, 2, bias=False)
+                asgn_b = torch.nn.Linear(2, 2, bias=False)
+                assigned_ema = ema_mod.EMA(
+                    torch.nn.Sequential(asgn_a, asgn_b), decay=0.9
+                )
+            new_state = {
+                "num_updates": torch.tensor(0),
+                "model.0.weight": torch.full((2, 2), 10.0),
+                "model.1.weight": torch.full((2, 2), 20.0),
+                "shadow_params.0": torch.full((2, 2), 1.0),
+                "shadow_params.1": torch.full((2, 2), 2.0),
+            }
+            assigned_ema.load_state_dict(new_state, assign=True)
+            assigned_ema.eval()
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("0.weight"),
+                torch.full((2, 2), 1.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            assigned_ema.model.get_parameter("0.weight").requires_grad_(False)
+            assigned_ema.train()
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("0.weight"),
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            torch.testing.assert_close(
+                assigned_ema.model.get_parameter("1.weight"),
+                torch.full((2, 2), 20.0),
+                rtol=0.0,
+                atol=1e-6,
+            )
+            assigned_ema.update_ema()
+            # num_updates=1 -> decay = 2/11 -> shadow[1] = 2/11 * 2 + 9/11 * 20 = 184/11
+            torch.testing.assert_close(
+                assigned_ema.shadow_params[1],
+                torch.full((2, 2), 184.0 / 11.0),
+                rtol=1e-5,
+                atol=1e-5,
+            )
+
+            # Eval inside torch.inference_mode() after assign=True followed by
+            # train() and eval() outside inference_mode() must allocate ordinary backups
+            # (fails on main where backups become inference tensors).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(410)
+                inf_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            inf_state = {
+                "num_updates": torch.tensor(0),
+                "model.weight": torch.zeros(1, 2),
+                "model.bias": torch.tensor([10.0]),
+                "shadow_params.0": torch.zeros(1, 2),
+                "shadow_params.1": torch.tensor([2.0]),
+            }
+            inf_ema.load_state_dict(inf_state, assign=True)
+            with torch.inference_mode():
+                inf_ema.eval()
+            inf_ema.train()
+            inf_ema.eval()
+            inf_ema.train()
+            torch.testing.assert_close(
+                inf_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
+            # Backup reuse must reallocate on dtype change (fp16 -> fp32 must not truncate).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(411)
+                dtype_ema = ema_mod.EMA(torch.nn.Linear(2, 1, bias=False), decay=0.9)
+            dtype_ema.half()
+            dtype_ema.eval()
+            dtype_ema.train()
+            dtype_ema.float()
+            exact_val = torch.tensor(
+                [[1.0003000498, 2.0007000000]], dtype=torch.float32
+            )
+            with torch.no_grad():
+                dtype_ema.model.weight.copy_(exact_val)
+            dtype_ema.eval()
+            dtype_ema.train()
+            torch.testing.assert_close(
+                dtype_ema.model.weight, exact_val, rtol=0.0, atol=0.0
+            )
+
+            # load_state_dict during eval() must refresh backups from incoming live
+            # weights (10.0) and activate incoming shadow weights (2.0), not stale (3.0).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(412)
+                eval_load_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                eval_load_ema.model.bias.fill_(3.0)
+            eval_load_ema.eval()
+            eval_load_state = {
+                "num_updates": torch.tensor(0),
+                "model.weight": torch.zeros(1, 2),
+                "model.bias": torch.tensor([10.0]),
+                "shadow_params.0": torch.zeros(1, 2),
+                "shadow_params.1": torch.tensor([2.0]),
+            }
+            eval_load_ema.load_state_dict(eval_load_state)
+            torch.testing.assert_close(
+                eval_load_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            eval_load_ema.train()
+            torch.testing.assert_close(
+                eval_load_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
+            # Partial eval-mode load (direct and via parent module) must preserve
+            # backups for omitted live keys rather than overwriting them with shadows.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(413)
+                p_la = torch.nn.Linear(2, 2, bias=False)
+                p_lb = torch.nn.Linear(2, 2, bias=False)
+                p_seq = torch.nn.Sequential(p_la, p_lb)
+            with torch.no_grad():
+                p_la.weight.fill_(1.0)
+                p_lb.weight.fill_(2.0)
+            partial_ema = ema_mod.EMA(p_seq, decay=0.9)
+            with torch.no_grad():
+                p_la.weight.fill_(10.0)
+                p_lb.weight.fill_(20.0)
+            parent_wrap = torch.nn.Sequential(partial_ema)
+            parent_wrap.eval()
+            # Unrelated partial load via parent must preserve both live backups (10, 20).
+            parent_wrap.load_state_dict(
+                {"0.num_updates": torch.tensor(1)}, strict=False
+            )
+            parent_wrap.train()
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 10.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                p_lb.weight, torch.full_like(p_lb.weight, 20.0), rtol=0.0, atol=0.0
+            )
+            # Loading ONLY layer 0 live weight=30 during eval() must restore (30, 20).
+            partial_ema.eval()
+            partial_ema.load_state_dict(
+                {"model.0.weight": torch.full_like(p_la.weight, 30.0)}, strict=False
+            )
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 1.0), rtol=0.0, atol=0.0
+            )
+            partial_ema.train()
+            torch.testing.assert_close(
+                p_la.weight, torch.full_like(p_la.weight, 30.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                p_lb.weight, torch.full_like(p_lb.weight, 20.0), rtol=0.0, atol=0.0
+            )
+
+            # Eval-mode assign=True load must never mutate source live weights or
+            # increment source autograd version counters (pending backward must pass).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(414)
+                src_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                dst_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                src_ema.shadow_params[0].zero_()
+                src_ema.shadow_params[1].fill_(2.0)
+                src_ema.model.weight.zero_()
+                src_ema.model.bias.fill_(10.0)
+            pending_loss = src_ema(torch.ones(1, 2)).sum()
+            dst_ema.eval()
+            dst_ema.load_state_dict(src_ema.state_dict(), assign=True)
+            # Source live bias must still be 10.0 and pending backward must succeed.
+            torch.testing.assert_close(
+                src_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            pending_loss.backward()
+            self.assertIsNotNone(src_ema.model.bias.grad)
+            # Destination eval outputs shadow 2.0 and train() restores live 10.0.
+            torch.testing.assert_close(
+                dst_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            dst_ema.train()
+            torch.testing.assert_close(
+                dst_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
+            # Saving while in eval() mode must still serialize live weights (10.0) under
+            # model.* so reloading into either the same or a fresh EMA restores 10.0.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(415)
+                save_eval_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                fresh_eval_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+                fresh_train_ema = ema_mod.EMA(torch.nn.Linear(2, 1), decay=0.9)
+            with torch.no_grad():
+                save_eval_ema.shadow_params[0].zero_()
+                save_eval_ema.shadow_params[1].fill_(2.0)
+                save_eval_ema.model.weight.zero_()
+                save_eval_ema.model.bias.fill_(10.0)
+            save_eval_ema.eval()
+            eval_ckpt_sd = save_eval_ema.state_dict()
+            torch.testing.assert_close(
+                eval_ckpt_sd["model.bias"], torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                eval_ckpt_sd["shadow_params.1"], torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            # Same instance reload during eval -> train() restores live 10.0.
+            save_eval_ema.load_state_dict(eval_ckpt_sd)
+            save_eval_ema.train()
+            torch.testing.assert_close(
+                save_eval_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            # Fresh instance reload during eval -> eval uses 2.0, train() restores 10.0.
+            fresh_eval_ema.eval()
+            fresh_eval_ema.load_state_dict(eval_ckpt_sd)
+            torch.testing.assert_close(
+                fresh_eval_ema.model.bias, torch.tensor([2.0]), rtol=0.0, atol=0.0
+            )
+            fresh_eval_ema.train()
+            torch.testing.assert_close(
+                fresh_eval_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+            # Fresh train-mode instance reload gets live 10.0 directly.
+            fresh_train_ema.load_state_dict(eval_ckpt_sd)
+            torch.testing.assert_close(
+                fresh_train_ema.model.bias, torch.tensor([10.0]), rtol=0.0, atol=0.0
+            )
+
+            # Tied/shared parameters (Sequential(layer, layer)): eval state_dict must
+            # serialize live 10.0 under BOTH aliases (model.0.weight and model.1.weight),
+            # and partial alias load (model.1.weight=30) must update backup to 30.0.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(416)
+                shared_layer = torch.nn.Linear(2, 2, bias=False)
+                tied_ema = ema_mod.EMA(
+                    torch.nn.Sequential(shared_layer, shared_layer), decay=0.9
+                )
+                fresh_tied_layer = torch.nn.Linear(2, 2, bias=False)
+                fresh_tied_ema = ema_mod.EMA(
+                    torch.nn.Sequential(fresh_tied_layer, fresh_tied_layer), decay=0.9
+                )
+            with torch.no_grad():
+                tied_ema.shadow_params[0].fill_(2.0)
+                shared_layer.weight.fill_(10.0)
+            tied_ema.eval()
+            with torch.inference_mode():
+                tied_sd = tied_ema.state_dict()
+            self.assertFalse(tied_sd["model.0.weight"].is_inference())
+            torch.testing.assert_close(
+                tied_sd["model.0.weight"],
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                tied_sd["model.1.weight"],
+                torch.full((2, 2), 10.0),
+                rtol=0.0,
+                atol=0.0,
+            )
+            # Load outside inference_mode with assign=True into fresh tied model.
+            fresh_tied_ema.load_state_dict(tied_sd, assign=True)
+            torch.testing.assert_close(
+                fresh_tied_layer.weight, torch.full((2, 2), 10.0), rtol=0.0, atol=0.0
+            )
+            # Partial load via alias key model.1.weight=30 during eval restores 30.0.
+            tied_ema.load_state_dict(
+                {"model.1.weight": torch.full((2, 2), 30.0)}, strict=False
+            )
+            torch.testing.assert_close(
+                shared_layer.weight, torch.full((2, 2), 2.0), rtol=0.0, atol=0.0
+            )
+            tied_ema.train()
+            torch.testing.assert_close(
+                shared_layer.weight, torch.full((2, 2), 30.0), rtol=0.0, atol=0.0
+            )
+
+            # Distinct layers sharing one Parameter (b.weight = a.weight): eval
+            # load_state_dict(..., assign=True) must preserve parameter identity,
+            # apply shadow to both layers (output 2*2=4), and keep one shared weight for SGD.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(419)
+
+                def _make_distinct_tied():
+                    la = torch.nn.Linear(1, 1, bias=False)
+                    lb = torch.nn.Linear(1, 1, bias=False)
+                    lb.weight = la.weight
+                    em = ema_mod.EMA(torch.nn.Sequential(la, lb), decay=0.9)
+                    with torch.no_grad():
+                        la.weight.fill_(10.0)
+                        em.shadow_params[0].fill_(2.0)
+                    return em.eval(), la, lb
+
+                src_dt, _, _ = _make_distinct_tied()
+                dst_dt, dst_a, dst_b = _make_distinct_tied()
+            # Also test with independent (deserialized) tensors for both alias keys.
+            dt_sd = {k: v.clone() for k, v in src_dt.state_dict().items()}
+            dst_dt.load_state_dict(dt_sd, assign=True)
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_dt(torch.ones(1, 1)), torch.tensor([[4.0]]), rtol=0.0, atol=1e-6
+            )
+            dst_dt.train()
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_a.weight, torch.tensor([[10.0]]), rtol=0.0, atol=0.0
+            )
+            dt_opt = torch.optim.SGD(dst_dt.model.parameters(), lr=0.1)
+            dst_dt(torch.ones(1, 1)).sum().backward()
+            dt_opt.step()
+            # y = w^2 at w=10 -> dy/dw = 20 -> w_new = 10 - 0.1 * 20 = 8.0 on shared weight
+            self.assertIs(dst_a.weight, dst_b.weight)
+            torch.testing.assert_close(
+                dst_a.weight, torch.tensor([[8.0]]), rtol=0.0, atol=1e-5
+            )
+
+            # Views sharing a data_ptr (base vs base.t()) and shared source tensors
+            # loaded into untied layers with assign=True must stay independent.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(420)
+                va = torch.nn.Linear(2, 2, bias=False)
+                vb = torch.nn.Linear(2, 2, bias=False)
+                view_ema = ema_mod.EMA(torch.nn.Sequential(va, vb), decay=0.9)
+            base_mat = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+            view_ema.eval()
+            view_ema.load_state_dict(
+                {
+                    "num_updates": torch.tensor(0),
+                    "model.0.weight": base_mat,
+                    "model.1.weight": base_mat.t(),
+                    "shadow_params.0": torch.full((2, 2), 2.0),
+                    "shadow_params.1": torch.full((2, 2), 5.0),
+                },
+                assign=True,
+            )
+            torch.testing.assert_close(
+                va.weight, torch.full((2, 2), 2.0), rtol=0.0, atol=0.0
+            )
+            torch.testing.assert_close(
+                vb.weight, torch.full((2, 2), 5.0), rtol=0.0, atol=0.0
+            )
+            view_ema.train()
+            torch.testing.assert_close(va.weight, base_mat, rtol=0.0, atol=0.0)
+            torch.testing.assert_close(vb.weight, base_mat.t(), rtol=0.0, atol=0.0)
+
+            # half().eval().float() must convert backup_params dtype so eval state_dict
+            # emits float32 live weights matching float32 shadows.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(417)
+                cast_ema = ema_mod.EMA(torch.nn.Linear(2, 2, bias=False), decay=0.9)
+            cast_ema = cast_ema.half().eval().float()
+            cast_sd = cast_ema.state_dict()
+            self.assertEqual(cast_sd["model.weight"].dtype, torch.float32)
+            self.assertEqual(cast_sd["shadow_params.0"].dtype, torch.float32)
+
+            # swap_tensors + eval assign=True must keep attached SGD optimizer synced.
+            prev_swap = torch.__future__.get_swap_module_params_on_conversion()
+            torch.__future__.set_swap_module_params_on_conversion(True)
+            try:
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(418)
+                    swap_ema = ema_mod.EMA(torch.nn.Linear(1, 1, bias=False), decay=0.9)
+                swap_opt = torch.optim.SGD(swap_ema.model.parameters(), lr=1.0)
+                swap_ema.eval()
+                swap_ema.load_state_dict(
+                    {
+                        "num_updates": torch.tensor(0),
+                        "model.weight": torch.tensor([[10.0]]),
+                        "shadow_params.0": torch.tensor([[2.0]]),
+                    },
+                    assign=True,
+                )
+                swap_ema.train()
+                swap_ema(torch.ones(1, 1)).sum().backward()
+                swap_opt.step()
+                torch.testing.assert_close(
+                    swap_ema.model.weight, torch.tensor([[9.0]]), rtol=0.0, atol=1e-6
+                )
+            finally:
+                torch.__future__.set_swap_module_params_on_conversion(prev_swap)
+
+            # meta -> to_empty(cpu/cuda) must preserve tied parameter alias groups so
+            # ordinary strict load_state_dict(..., assign=False) keeps both tied weights
+            # linked to the single EMA shadow and gradient.
+            meta_devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+            for target_dev in meta_devices:
+                with self.subTest(case="meta_to_empty_tied", device=target_dev):
+
+                    def _make_tied_ema() -> Any:
+                        la = torch.nn.Linear(1, 1, bias=False)
+                        lb = torch.nn.Linear(1, 1, bias=False)
+                        lb.weight = la.weight
+                        return ema_mod.EMA(torch.nn.Sequential(la, lb))
+
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(419)
+                        src_meta = _make_tied_ema()
+                    with torch.no_grad():
+                        src_meta.model[0].weight.fill_(10.0)
+                        src_meta.shadow_params[0].fill_(2.0)
+
+                    with torch.device("meta"):
+                        dst_meta = _make_tied_ema()
+                    dst_meta.to_empty(device=target_dev)
+                    self.assertIs(dst_meta.model[0].weight, dst_meta.model[1].weight)
+                    dst_meta.load_state_dict(
+                        src_meta.state_dict(), strict=True, assign=False
+                    )
+                    dst_meta.eval()
+                    x_one = torch.ones(1, 1, device=target_dev)
+                    torch.testing.assert_close(
+                        dst_meta(x_one),
+                        torch.tensor([[4.0]], device=target_dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+                    dst_meta.train()
+                    dst_meta(x_one).sum().backward()
+                    torch.testing.assert_close(
+                        dst_meta.model[0].weight.grad,
+                        torch.tensor([[20.0]], device=target_dev),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+            # Directly splitting aliases on ema.model (bypassing EMA._apply) must fail
+            # loud instead of silently applying EMA to only one half of a tied pair.
+            with torch.device("meta"):
+                a_s = torch.nn.Linear(1, 1, bias=False)
+                b_s = torch.nn.Linear(1, 1, bias=False)
+                b_s.weight = a_s.weight
+                split_ema = ema_mod.EMA(torch.nn.Sequential(a_s, b_s))
+            split_ema.model.to_empty(device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "split"):
+                split_ema.eval()
+
+            # load_state_dict(..., assign=True) inside torch.inference_mode() must
+            # materialize ordinary autograd-capable Parameters so subsequent training
+            # backward() succeeds in both train and eval load modes.
+            for eval_before_load in (False, True):
+                with self.subTest(
+                    case="assign_inside_inference_mode",
+                    eval_before_load=eval_before_load,
+                ):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(423)
+                        inf_ema = ema_mod.EMA(
+                            torch.nn.Linear(2, 1, bias=False), decay=0.9
+                        )
+                    if eval_before_load:
+                        inf_ema.eval()
+                    with torch.inference_mode():
+                        inf_ema.load_state_dict(
+                            {
+                                "num_updates": torch.tensor(0),
+                                "model.weight": torch.ones(1, 2),
+                                "shadow_params.0": torch.full((1, 2), 2.0),
+                            },
+                            assign=True,
+                        )
+                    inf_ema.train()
+                    self.assertFalse(inf_ema.model.weight.is_inference())
+                    self.assertTrue(inf_ema.model.weight.requires_grad)
+                    self.assertFalse(inf_ema.shadow_params[0].is_inference())
+                    self.assertFalse(inf_ema.num_updates.is_inference())
+                    inf_ema(torch.ones(1, 2)).sum().backward()
+                    torch.testing.assert_close(
+                        inf_ema.model.weight.grad,
+                        torch.ones(1, 2),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+                    # Untracked frozen params (frozen BEFORE EMA.__init__) and model
+                    # buffers (BatchNorm running stats) must also be materialized as
+                    # ordinary tensors so backward() and in-place stats updates succeed.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(424)
+                        l_train = torch.nn.Linear(2, 2, bias=False)
+                        bn = torch.nn.BatchNorm1d(2)
+                        l_frozen = torch.nn.Linear(2, 1, bias=False)
+                        l_frozen.weight.requires_grad_(False)
+                        bn_ema = ema_mod.EMA(
+                            torch.nn.Sequential(l_train, bn, l_frozen), decay=0.9
+                        )
+                    if eval_before_load:
+                        bn_ema.eval()
+                    sd_bn = {
+                        k: v.detach().clone() for k, v in bn_ema.state_dict().items()
+                    }
+                    with torch.inference_mode():
+                        sd_bn_inf = {k: v.clone() for k, v in sd_bn.items()}
+                        bn_ema.load_state_dict(sd_bn_inf, assign=True)
+                    bn_ema.train()
+                    self.assertFalse(bn_ema.model[2].weight.is_inference())
+                    self.assertFalse(bn_ema.model[2].weight.requires_grad)
+                    self.assertFalse(bn_ema.model[1].running_mean.is_inference())
+                    bn_ema(torch.tensor([[1.0, 2.0], [3.0, 4.0]])).sum().backward()
+                    self.assertIsNotNone(bn_ema.model[0].weight.grad)
+
+                    # Untracked parameter frozen at EMA.__init__ and unfrozen BEFORE
+                    # inference-mode assign=True load must keep requires_grad=True.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(425)
+                        unfrozen_layer = torch.nn.Linear(2, 1)
+                        unfrozen_layer.bias.requires_grad_(False)
+                        unfrozen_ema = ema_mod.EMA(unfrozen_layer, decay=0.9)
+                    unfrozen_ema.model.bias.requires_grad_(True)
+                    if eval_before_load:
+                        unfrozen_ema.eval()
+                    with torch.inference_mode():
+                        sd_unfr = {
+                            k: v.detach().clone()
+                            for k, v in unfrozen_ema.state_dict().items()
+                        }
+                        unfrozen_ema.load_state_dict(sd_unfr, assign=True)
+                    unfrozen_ema.train()
+                    self.assertFalse(unfrozen_ema.model.bias.is_inference())
+                    self.assertTrue(unfrozen_ema.model.bias.requires_grad)
+                    unfrozen_ema(torch.ones(3, 2)).sum().backward()
+                    torch.testing.assert_close(
+                        unfrozen_ema.model.bias.grad,
+                        torch.tensor([3.0]),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
@@ -411,6 +980,107 @@ class TestImageExampleComponents(unittest.TestCase):
                     self.assertEqual(no_scaler_ckpt["epoch"], 3)
                     self.assertNotIn("scaler", no_scaler_ckpt)
 
+                    # Weights-only checkpoint (no optimizer/scheduler/scaler) must NOT
+                    # advance start_epoch, keeping fresh training enabled.
+                    weights_only_dir = os.path.join(tmpdir, "weights_only")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=weights_only_dir),
+                        epoch=7,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=None,
+                        lr_schedule=None,
+                        loss_scaler=None,
+                    )
+                    wo_target = torch.nn.Linear(4, 2)
+                    wo_opt = torch.optim.SGD(wo_target.parameters(), lr=0.01)
+                    wo_sched = torch.optim.lr_scheduler.StepLR(wo_opt, step_size=1)
+                    wo_args = argparse.Namespace(
+                        resume=os.path.join(weights_only_dir, "checkpoint-7.pth"),
+                        start_epoch=0,
+                        eval_only=False,
+                    )
+                    ls_mod.load_model(
+                        args=wo_args,
+                        model_without_ddp=wo_target,
+                        optimizer=wo_opt,
+                        loss_scaler=_DummyScaler(1.0),
+                        lr_schedule=wo_sched,
+                    )
+                    self.assertEqual(wo_args.start_epoch, 0)
+                    torch.testing.assert_close(
+                        wo_target.weight, model.weight, rtol=0.0, atol=0.0
+                    )
+
+                    # Scheduler-only / scaler-only checkpoint without optimizer must NOT
+                    # advance start_epoch either.
+                    sched_only_dir = os.path.join(tmpdir, "sched_only")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=sched_only_dir),
+                        epoch=5,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=None,
+                        lr_schedule=sched,
+                        loss_scaler=_DummyScaler(2.0),
+                    )
+                    so_args = argparse.Namespace(
+                        resume=os.path.join(sched_only_dir, "checkpoint-5.pth"),
+                        start_epoch=0,
+                        eval_only=False,
+                    )
+                    so_scaler = _DummyScaler(1.0)
+                    ls_mod.load_model(
+                        args=so_args,
+                        model_without_ddp=wo_target,
+                        optimizer=wo_opt,
+                        loss_scaler=so_scaler,
+                        lr_schedule=wo_sched,
+                    )
+                    self.assertEqual(so_args.start_epoch, 0)
+                    self.assertEqual(wo_sched.last_epoch, 0)
+                    self.assertEqual(so_scaler.scale, 1.0)
+
+                    # Disabled CPU scaler's empty {} state_dict must not crash when
+                    # loaded into an enabled GradScaler.
+                    class _StrictScaler:
+                        def __init__(self) -> None:
+                            self.loaded = False
+
+                        def state_dict(self):
+                            return {}
+
+                        def load_state_dict(self, state):
+                            if not state:
+                                raise AssertionError(
+                                    "Empty scaler state must be skipped"
+                                )
+                            self.loaded = True
+
+                    empty_scaler_dir = os.path.join(tmpdir, "empty_scaler")
+                    ls_mod.save_model(
+                        args=argparse.Namespace(output_dir=empty_scaler_dir),
+                        epoch=1,
+                        model=model,
+                        model_without_ddp=model,
+                        optimizer=optimizer,
+                        lr_schedule=sched,
+                        loss_scaler=_StrictScaler(),
+                    )
+                    strict_scaler = _StrictScaler()
+                    ls_mod.load_model(
+                        args=argparse.Namespace(
+                            resume=os.path.join(empty_scaler_dir, "checkpoint-1.pth"),
+                            start_epoch=0,
+                            eval_only=False,
+                        ),
+                        model_without_ddp=torch.nn.Linear(4, 2),
+                        optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+                        loss_scaler=strict_scaler,
+                        lr_schedule=torch.optim.lr_scheduler.StepLR(optimizer, 1),
+                    )
+                    self.assertFalse(strict_scaler.loaded)
+
                     # Legacy checkpoint containing argparse.Namespace still loads safely.
                     legacy_path = os.path.join(tmpdir, "legacy.pth")
                     torch.save(
@@ -516,6 +1186,281 @@ class TestImageExampleComponents(unittest.TestCase):
                     sys.modules.pop(key, None)
                 else:
                     sys.modules[key] = prev
+
+    def test_distributed_cleanup_preserves_caller_owned_process_group(self) -> None:
+        with _scoped_sys_path(_IMAGE_DIR):
+            dist_mod = importlib.import_module("training.distributed_mode")
+            args = argparse.Namespace(
+                device="cpu", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(os.environ, {}, clear=False), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(dist_mod.dist, "get_rank", return_value=1), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                dist_mod.dist, "destroy_process_group"
+            ) as mock_destroy:
+                os.environ.pop("RANK", None)
+                os.environ.pop("WORLD_SIZE", None)
+                os.environ.pop("SLURM_PROCID", None)
+                created = dist_mod.init_distributed_mode(args)
+                self.assertFalse(created)
+                self.assertTrue(args.distributed)
+                self.assertEqual(args.rank, 1)
+                self.assertEqual(args.world_size, 2)
+                if created:
+                    dist_mod.cleanup_distributed_mode()
+                mock_destroy.assert_not_called()
+
+            # Explicit --device cuda:0 with LOCAL_RANK=3 on a caller-owned group must
+            # respect explicit device index 0 (runs on both CPU-only and CUDA CI hosts).
+            cuda_args = argparse.Namespace(
+                device="cuda:0", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(os.environ, {"LOCAL_RANK": "3"}, clear=False), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(dist_mod.dist, "get_rank", return_value=0), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                torch.cuda, "is_available", return_value=True
+            ), patch.object(
+                torch.cuda, "current_device", return_value=0
+            ), patch.object(
+                torch.cuda, "device_count", return_value=4
+            ), patch.object(
+                torch.cuda, "set_device"
+            ) as mock_set_dev0:
+                os.environ.pop("RANK", None)
+                os.environ.pop("WORLD_SIZE", None)
+                os.environ.pop("SLURM_PROCID", None)
+                created_cuda = dist_mod.init_distributed_mode(cuda_args)
+                self.assertFalse(created_cuda)
+                self.assertTrue(cuda_args.distributed)
+                self.assertEqual(cuda_args.gpu, 0)
+                mock_set_dev0.assert_called_once_with(0)
+
+            # Without explicit device index on a 2-GPU host, valid LOCAL_RANK=1
+            # must be respected so ranks do not all collide on cuda:0.
+            cuda_args2 = argparse.Namespace(
+                device="cuda", world_size=1, dist_url="env://", distributed=False
+            )
+            with patch.dict(
+                os.environ, {"RANK": "1", "LOCAL_RANK": "1"}, clear=False
+            ), patch.object(
+                dist_mod.dist, "is_initialized", return_value=True
+            ), patch.object(
+                dist_mod.dist, "get_rank", return_value=1
+            ), patch.object(
+                dist_mod.dist, "get_world_size", return_value=2
+            ), patch.object(
+                torch.cuda, "is_available", return_value=True
+            ), patch.object(
+                torch.cuda, "current_device", return_value=0
+            ), patch.object(
+                torch.cuda, "device_count", return_value=2
+            ), patch.object(
+                torch.cuda, "set_device"
+            ) as mock_set_dev1:
+                created_cuda2 = dist_mod.init_distributed_mode(cuda_args2)
+                self.assertFalse(created_cuda2)
+                self.assertTrue(cuda_args2.distributed)
+                self.assertEqual(cuda_args2.gpu, 1)
+                mock_set_dev1.assert_called_once_with(1)
+
+            # eval_model must unwrap DistributedDataParallel before CFGScaledModel
+            # so uneven per-rank sample counts do not hang DDP (stub optional image
+            # extras cleanly so this runs on minimal CPU CI without PIL/torchvision/torchmetrics).
+            import types
+
+            def _mk_stub(mod_name: str) -> types.ModuleType:
+                m = types.ModuleType(mod_name)
+                m.__spec__ = importlib.util.spec_from_loader(mod_name, None)
+                return m
+
+            pil_stub = _mk_stub("PIL")
+            pil_img_stub = _mk_stub("PIL.Image")
+            pil_stub.Image = pil_img_stub  # type: ignore[attr-defined]
+            tv_stub = _mk_stub("torchvision")
+            tv_utils = _mk_stub("torchvision.utils")
+            tv_utils.save_image = lambda *a, **kw: None  # type: ignore[attr-defined]
+            tv_datasets = _mk_stub("torchvision.datasets")
+            tv_transforms = _mk_stub("torchvision.transforms")
+            tv_stub.utils = tv_utils  # type: ignore[attr-defined]
+            tv_stub.datasets = tv_datasets  # type: ignore[attr-defined]
+            tv_stub.transforms = tv_transforms  # type: ignore[attr-defined]
+            tl_stub = _mk_stub("training.train_loop")
+            tl_stub.MASK_TOKEN = 256  # type: ignore[attr-defined]
+            tl_stub.VOCAB_SIZE = 257  # type: ignore[attr-defined]
+            tl_stub.train_one_epoch = lambda *a, **kw: {}  # type: ignore[attr-defined]
+            dt_stub = _mk_stub("training.data_transform")
+            dt_stub.get_train_transform = lambda *a, **kw: None  # type: ignore[attr-defined]
+
+            _missing = object()
+            stubs = {
+                "PIL": pil_stub,
+                "PIL.Image": pil_img_stub,
+                "torchvision": tv_stub,
+                "torchvision.utils": tv_utils,
+                "torchvision.datasets": tv_datasets,
+                "torchvision.transforms": tv_transforms,
+                "training.train_loop": tl_stub,
+                "training.data_transform": dt_stub,
+            }
+            saved_mods = {k: sys.modules.get(k, _missing) for k in stubs}
+            saved_eval = sys.modules.get("training.eval_loop", _missing)
+            saved_train = sys.modules.get("train", _missing)
+            sys.modules.update(stubs)
+            sys.modules.pop("training.eval_loop", None)
+            sys.modules.pop("train", None)
+            try:
+                eval_mod = importlib.import_module("training.eval_loop")
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(421)
+                    inner = torch.nn.Linear(2, 2)
+
+                class _FakeDDP(torch.nn.parallel.DistributedDataParallel):
+                    def __init__(self, mod: torch.nn.Module) -> None:
+                        torch.nn.Module.__init__(self)
+                        self.module = mod
+
+                wrapped = _FakeDDP(inner)
+                seen_models: List[Any] = []
+
+                class _ProbeCFG(torch.nn.Module):
+                    def __init__(self, model: torch.nn.Module) -> None:
+                        super().__init__()
+                        seen_models.append(model)
+
+                with patch.object(eval_mod, "CFGScaledModel", _ProbeCFG):
+                    res = eval_mod.eval_model(
+                        model=wrapped,
+                        data_loader=[],
+                        device=torch.device("cpu"),
+                        epoch=0,
+                        fid_samples=0,
+                        args=argparse.Namespace(
+                            compute_fid=False,
+                            save_fid_samples=False,
+                            output_dir="",
+                            discrete_flow_matching=False,
+                            sampling_dtype="float32",
+                            ode_method="euler",
+                            ode_options={"step_size": 1.0},
+                            edm_schedule=False,
+                            cfg_scale=0.0,
+                            sym=0.0,
+                            sym_func=False,
+                            test_run=True,
+                        ),
+                    )
+                self.assertEqual(res, {})
+                self.assertEqual(len(seen_models), 1)
+                self.assertIs(seen_models[0], inner)
+
+                # Calling the real examples/image/train.py:main() with a caller-created
+                # process group must leave the process group initialized on return,
+                # while a process group created by main() itself must be destroyed on
+                # both normal return and raised exceptions.
+                train_img_mod = importlib.import_module("train")
+                self.assertFalse(torch.distributed.is_initialized())
+                with tempfile.TemporaryDirectory() as pg_dir:
+                    torch.distributed.init_process_group(
+                        "gloo",
+                        init_method=f"file://{os.path.join(pg_dir, 'store')}",
+                        rank=0,
+                        world_size=1,
+                    )
+                    try:
+                        caller_args = argparse.Namespace(
+                            device="cpu",
+                            world_size=1,
+                            dist_url="env://",
+                            distributed=False,
+                        )
+                        with patch.object(
+                            train_img_mod, "_run", lambda a: None
+                        ), patch.object(train_img_mod.logging, "basicConfig"):
+                            train_img_mod.main(caller_args)
+                        self.assertTrue(torch.distributed.is_initialized())
+                    finally:
+                        if torch.distributed.is_initialized():
+                            torch.distributed.destroy_process_group()
+
+                for should_raise in (False, True):
+                    with tempfile.TemporaryDirectory() as pg_dir2:
+                        seen_init: List[bool] = []
+
+                        def _owned_run(_a: Any, _raise: bool = should_raise) -> None:
+                            seen_init.append(torch.distributed.is_initialized())
+                            if _raise:
+                                raise RuntimeError("boom")
+
+                        owned_args = argparse.Namespace(
+                            device="cpu",
+                            world_size=1,
+                            dist_url=f"file://{os.path.join(pg_dir2, 'store')}",
+                            distributed=False,
+                        )
+                        try:
+                            with patch.dict(
+                                os.environ,
+                                {"RANK": "0", "WORLD_SIZE": "1"},
+                                clear=False,
+                            ), patch.object(
+                                train_img_mod, "_run", side_effect=_owned_run
+                            ), patch.object(
+                                train_img_mod.logging, "basicConfig"
+                            ):
+                                if should_raise:
+                                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                                        train_img_mod.main(owned_args)
+                                else:
+                                    train_img_mod.main(owned_args)
+                            self.assertEqual(seen_init, [True])
+                            self.assertFalse(torch.distributed.is_initialized())
+                        finally:
+                            if torch.distributed.is_initialized():
+                                torch.distributed.destroy_process_group()
+
+                # If dist.barrier() raises inside init_distributed_mode(), the newly
+                # created process group must be destroyed before the error propagates.
+                with tempfile.TemporaryDirectory() as pg_dir3:
+                    barrier_args = argparse.Namespace(
+                        device="cpu",
+                        world_size=1,
+                        dist_url=f"file://{os.path.join(pg_dir3, 'store')}",
+                        distributed=False,
+                    )
+                    try:
+                        with patch.dict(
+                            os.environ,
+                            {"RANK": "0", "WORLD_SIZE": "1"},
+                            clear=False,
+                        ), patch.object(
+                            dist_mod.dist,
+                            "barrier",
+                            side_effect=RuntimeError("barrier_boom"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "barrier_boom"):
+                                dist_mod.init_distributed_mode(barrier_args)
+                        self.assertFalse(torch.distributed.is_initialized())
+                    finally:
+                        if torch.distributed.is_initialized():
+                            torch.distributed.destroy_process_group()
+            finally:
+                for key, prev_mod in (
+                    ("train", saved_train),
+                    ("training.eval_loop", saved_eval),
+                ):
+                    if prev_mod is _missing:
+                        sys.modules.pop(key, None)
+                    else:
+                        sys.modules[key] = prev_mod  # type: ignore[assignment]
+                for k, prev_v in saved_mods.items():
+                    if prev_v is _missing:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = prev_v  # type: ignore[assignment]
 
     @unittest.skipUnless(
         _HAS_IMAGE_EXTRAS, "Requires optional torchvision, torchmetrics, and PIL"

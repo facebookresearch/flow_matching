@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import Dict, Iterable, Tuple
 
+import torch
 from datasets import DatasetDict, load_dataset
 from omegaconf import OmegaConf
 
@@ -171,6 +172,12 @@ def get_data_loaders(
     config: OmegaConf,
     data_state: DataState,
 ) -> Tuple[Iterable, Iterable]:
+    # Use dedicated local generators so creating DataLoader iterators after
+    # restore_checkpoint does not consume the global CPU RNG stream.
+    seed = int(config.training.seed)
+    train_gen = torch.Generator().manual_seed(seed)
+    valid_gen = torch.Generator().manual_seed(seed + 1)
+
     train_loader = cycle_loader(
         DataLoader(
             data_state.train.dataset,
@@ -180,6 +187,7 @@ def get_data_loaders(
             pin_memory=True,
             shuffle=(data_state.train.sampler is None),
             persistent_workers=True,
+            generator=train_gen,
         )
     )
 
@@ -191,6 +199,7 @@ def get_data_loaders(
             num_workers=config.data.num_workers,
             pin_memory=True,
             shuffle=(data_state.test.sampler is None),
+            generator=valid_gen,
         )
     )
 

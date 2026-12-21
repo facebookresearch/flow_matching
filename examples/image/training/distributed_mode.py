@@ -34,7 +34,38 @@ def cleanup_distributed_mode() -> None:
         dist.destroy_process_group()
 
 
-def init_distributed_mode(args) -> None:
+def init_distributed_mode(args) -> bool:
+    if is_dist_avail_and_initialized():
+        args.distributed = True
+        args.rank = dist.get_rank()
+        args.world_size = dist.get_world_size()
+        req_dev = torch.device(args.device)
+        if torch.cuda.is_available() and req_dev.type == "cuda":
+            if req_dev.index is not None:
+                args.gpu = req_dev.index
+            else:
+                local_rank_env = os.environ.get("LOCAL_RANK")
+                num_gpus = torch.cuda.device_count()
+                if local_rank_env is not None and local_rank_env.isdigit():
+                    candidate = int(local_rank_env)
+                    args.gpu = (
+                        candidate
+                        if 0 <= candidate < num_gpus
+                        else torch.cuda.current_device()
+                    )
+                else:
+                    args.gpu = torch.cuda.current_device()
+            torch.cuda.set_device(args.gpu)
+        else:
+            args.gpu = 0
+        logger.info(
+            "Using caller-initialized process group (rank %d/%d, gpu=%d)",
+            args.rank,
+            args.world_size,
+            args.gpu,
+        )
+        return False
+
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
@@ -48,7 +79,7 @@ def init_distributed_mode(args) -> None:
     else:
         logger.info("Not using distributed mode")
         args.distributed = False
-        return
+        return False
 
     args.distributed = True
     use_cuda = torch.cuda.is_available() and torch.device(args.device).type == "cuda"
@@ -73,4 +104,9 @@ def init_distributed_mode(args) -> None:
         rank=args.rank,
         timeout=timedelta(hours=1),
     )
-    dist.barrier()
+    try:
+        dist.barrier()
+    except BaseException:
+        cleanup_distributed_mode()
+        raise
+    return True

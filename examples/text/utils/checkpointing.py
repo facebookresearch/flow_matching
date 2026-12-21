@@ -17,13 +17,21 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+def _resolve_root_and_checkpoint(work_dir: str) -> tuple:
+    work_path = Path(work_dir)
+    if work_path.is_file() or (not work_path.is_dir() and work_path.suffix == ".pth"):
+        root_dir = (
+            work_path.parents[1]
+            if work_path.parent.name == "checkpoints"
+            else work_path.parent
+        )
+        return root_dir, work_path
+    return work_path, work_path / "checkpoints" / "checkpoint.pth"
+
+
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
-    work_dir = Path(work_dir)
-
-    root_dir = work_dir if work_dir.is_dir() else work_dir.parents[1]
-
+    root_dir, _ = _resolve_root_and_checkpoint(work_dir)
     cfg_path = root_dir / ".hydra/config.yaml"
-
     return OmegaConf.load(cfg_path)
 
 
@@ -34,12 +42,7 @@ def load_model_from_path(
     vocab_size: int,
     cfg: OmegaConf,
 ) -> nn.Module:
-    work_path = Path(work_dir)
-
-    if work_path.is_dir():
-        ckpt_path = work_path / "checkpoints" / "checkpoint.pth"
-    else:
-        ckpt_path = work_path
+    _, ckpt_path = _resolve_root_and_checkpoint(work_dir)
 
     model = Transformer(
         config=cfg, vocab_size=vocab_size, masked=source_distribution.masked
@@ -63,13 +66,11 @@ class WorkDirectory:
 
 
 def get_work_dirs(work_dir: str, rank: int) -> WorkDirectory:
-    work_dir = Path(work_dir)
-
-    sample_dir = work_dir / "samples"
-    checkpoint_dir = work_dir / "checkpoints" / "checkpoint.pth"
+    root_dir, checkpoint_path = _resolve_root_and_checkpoint(work_dir)
+    sample_dir = root_dir / "samples"
 
     if rank == 0:
-        sample_dir.mkdir(exist_ok=True)
-        checkpoint_dir.parents[0].mkdir(exist_ok=True)
+        sample_dir.mkdir(exist_ok=True, parents=True)
+        checkpoint_path.parent.mkdir(exist_ok=True, parents=True)
 
-    return WorkDirectory(root=work_dir, checkpoint=checkpoint_dir, samples=sample_dir)
+    return WorkDirectory(root=root_dir, checkpoint=checkpoint_path, samples=sample_dir)

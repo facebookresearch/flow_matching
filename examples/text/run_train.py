@@ -6,36 +6,298 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import math
 import os
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import hydra
 import torch.multiprocessing as mp
-
 from hydra.core.hydra_config import HydraConfig
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.types import RunMode
-from omegaconf import open_dict
+from omegaconf import OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 from train import run_mp_training
-
 from utils import checkpointing
+
+
+def _snapshot_struct_flags(
+    cfg: Any, prefix: Tuple[str, ...] = ()
+) -> Dict[Tuple[str, ...], Optional[bool]]:
+    flags: Dict[Tuple[str, ...], Optional[bool]] = {}
+    if isinstance(cfg, DictConfig):
+        flags[prefix] = cfg._get_node_flag("struct")
+        for key in cfg.keys():
+            child = cfg._get_node(key)
+            if isinstance(child, DictConfig):
+                flags.update(_snapshot_struct_flags(child, prefix + (str(key),)))
+    return flags
+
+
+def _set_struct_recursive(cfg: Any, value: Optional[bool]) -> None:
+    if isinstance(cfg, DictConfig):
+        OmegaConf.set_struct(cfg, value)
+        for key in cfg.keys():
+            child = cfg._get_node(key)
+            if isinstance(child, DictConfig):
+                _set_struct_recursive(child, value)
+
+
+def _restore_struct_flags(
+    cfg: Any, flags: Dict[Tuple[str, ...], Optional[bool]]
+) -> None:
+    for path, flag in flags.items():
+        node: Any = cfg
+        for key in path:
+            if not isinstance(node, DictConfig) or key not in node:
+                node = None
+                break
+            node = node._get_node(key)
+        if isinstance(node, DictConfig):
+            OmegaConf.set_struct(node, flag)
+
+
+def _delete_dotted_key(cfg: DictConfig, spec: str) -> None:
+    key_path, has_val, expected_raw = spec.partition("=")
+    parts = key_path.split(".")
+    node: Any = cfg
+    for part in parts[:-1]:
+        if not isinstance(node, DictConfig) or part not in node:
+            return
+        node = node[part]
+    leaf = parts[-1]
+    if not isinstance(node, DictConfig) or leaf not in node:
+        return
+    if has_val:
+        expected = OmegaConf.from_dotlist([f"v={expected_raw}"]).v
+        if node[leaf] != expected:
+            return
+    del node[leaf]
+
+
+_OPTIM_OVERRIDE_FIELDS = (
+    "lr",
+    "beta1",
+    "beta2",
+    "eps",
+    "weight_decay",
+    "fused",
+    "warmup",
+    "eta_min_ratio",
+    "n_iters",
+    "grad_clip",
+)
+
+
+def _is_valid_optim_override_value(field: str, val: Any) -> bool:
+    if field == "fused":
+        return type(val) is bool
+    if field in ("warmup", "n_iters"):
+        return type(val) is int and val >= (1 if field == "n_iters" else 0)
+    if field in ("lr", "eta_min_ratio", "grad_clip", "weight_decay", "eps"):
+        if type(val) not in (int, float) or not math.isfinite(val):
+            return False
+        if field in ("lr", "weight_decay", "eps"):
+            return val >= 0.0
+        if field == "eta_min_ratio":
+            return 0.0 <= val <= 1.0
+        return True
+    if field in ("beta1", "beta2"):
+        return type(val) in (int, float) and math.isfinite(val) and 0.0 <= val < 1.0
+    return True
+
+
+def _validate_and_record_resume_override(
+    override_cfg: DictConfig,
+    loaded_cfg: DictConfig,
+    explicit_optim_overrides: list,
+) -> bool:
+    """Validate override structure/keys before merge; return whether model.compile was set."""
+    model_compile_overridden = False
+    if "flow" in override_cfg:
+        raise ValueError(
+            "Cannot override flow.* settings when resuming a checkpoint; "
+            "evaluation reads flow settings from .hydra/config.yaml. Start a new run."
+        )
+    if "model" in override_cfg:
+        model_sub = override_cfg["model"]
+        if not isinstance(model_sub, DictConfig) or any(
+            str(k) != "compile" for k in model_sub.keys()
+        ):
+            raise ValueError(
+                "Cannot override model architecture or sequence length when resuming "
+                "a checkpoint (only model.compile may change on resume)."
+            )
+        if "compile" in model_sub:
+            model_compile_overridden = True
+    if "data" in override_cfg:
+        raise ValueError(
+            "Cannot override data.* settings (including data.num_workers, which "
+            "changes preprocessing shard count and block layout) when resuming a "
+            "checkpoint."
+        )
+    if "optim" in override_cfg:
+        optim_sub = override_cfg["optim"]
+        if not isinstance(optim_sub, DictConfig):
+            raise ValueError(
+                "optim override on resume must be a mapping or dotted key."
+            )
+        existing_optim_keys = (
+            set(str(k) for k in loaded_cfg["optim"].keys())
+            if "optim" in loaded_cfg and isinstance(loaded_cfg["optim"], DictConfig)
+            else set()
+        )
+        allowed_optim_keys = existing_optim_keys | set(_OPTIM_OVERRIDE_FIELDS)
+        for opt_key in optim_sub.keys():
+            opt_field = str(opt_key)
+            if ":" in opt_field or opt_field not in allowed_optim_keys:
+                raise ValueError(
+                    f"Unrecognized or malformed optim resume override key "
+                    f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
+                    "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
+                )
+            if (
+                opt_field in _OPTIM_OVERRIDE_FIELDS
+                and opt_field not in explicit_optim_overrides
+            ):
+                explicit_optim_overrides.append(opt_field)
+    return model_compile_overridden
+
+
+def _parse_resume_override_cfg(item: str) -> DictConfig:
+    """Parse a single non-delete Hydra override into a DictConfig, supporting compact dicts."""
+    parsed = OverridesParser.create().parse_overrides([str(item)])[0]
+    val = parsed.value()
+    if isinstance(val, dict):
+        nested: Any = val
+        for part in reversed(parsed.key_or_group.split(".")):
+            nested = {part: nested}
+        return OmegaConf.create(nested)
+    return OmegaConf.from_dotlist([item.lstrip("+")])
+
+
+def resolve_resume_config(
+    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
+) -> Tuple[DictConfig, str]:
+    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
+    work_dir = cfg.load_dir
+    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Explicit resume checkpoint does not exist: {ckpt_path}"
+        )
+    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    explicit_optim_overrides: list = []
+    model_compile_overridden = False
+    if task_overrides:
+        struct_flags = _snapshot_struct_flags(loaded_cfg)
+        _set_struct_recursive(loaded_cfg, False)
+        try:
+            for item in task_overrides:
+                stripped = item.lstrip("+~")
+                if stripped == "load_dir" or stripped.startswith("load_dir="):
+                    continue
+                if item.startswith("~"):
+                    del_root = item[1:].split("=", 1)[0].split(".", 1)[0]
+                    if del_root in ("flow", "model", "data", "optim"):
+                        raise ValueError(
+                            f"Cannot delete {del_root}.* settings when resuming a checkpoint."
+                        )
+                    _delete_dotted_key(loaded_cfg, item[1:])
+                elif "=" in item:
+                    override_cfg = _parse_resume_override_cfg(item)
+                    model_compile_overridden = (
+                        _validate_and_record_resume_override(
+                            override_cfg, loaded_cfg, explicit_optim_overrides
+                        )
+                        or model_compile_overridden
+                    )
+                    loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
+            # Validate and freeze resolved values after all merges so OmegaConf
+            # interpolations (e.g. optim.warmup=${training.snapshot}) resolve
+            # against the complete merged config and stay immune to later restores.
+            if model_compile_overridden:
+                compile_val = loaded_cfg.model["compile"]
+                if type(compile_val) is not bool:
+                    raise ValueError(
+                        f"model.compile resume override must be a bool, got {compile_val!r}."
+                    )
+                loaded_cfg.model["compile"] = compile_val
+            for opt_field in explicit_optim_overrides:
+                opt_val = loaded_cfg.optim[opt_field]
+                if not _is_valid_optim_override_value(opt_field, opt_val):
+                    raise ValueError(
+                        f"Invalid value {opt_val!r} for optim.{opt_field} resume override."
+                    )
+                loaded_cfg.optim[opt_field] = (
+                    float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                )
+            if explicit_optim_overrides:
+                loaded_cfg._resume_optim_overrides = explicit_optim_overrides
+        finally:
+            _restore_struct_flags(loaded_cfg, struct_flags)
+    return loaded_cfg, work_dir
 
 
 @hydra.main(version_base=None, config_path="configs", config_name="config")
 def main(cfg: DictConfig):
-    if "load_dir" in cfg:
-        work_dir = cfg.load_dir
-        cfg = checkpointing.load_cfg_from_path(cfg.load_dir)
+    def _extract_cli_optim_overrides(
+        task_overrides: Optional[Sequence[str]],
+    ) -> list:
+        cli_optim_overrides: list = []
+        parser = OverridesParser.create()
+        for override in parser.parse_overrides([str(o) for o in task_overrides or []]):
+            if override.is_delete():
+                continue
+            key = override.key_or_group
+            if key == "optim":
+                value = override.value()
+                fields = [str(k) for k in value] if isinstance(value, dict) else []
+            elif key.startswith("optim."):
+                fields = [key.split(".")[1]]
+            else:
+                continue
+            for opt_field in fields:
+                if (
+                    opt_field in _OPTIM_OVERRIDE_FIELDS
+                    and opt_field not in cli_optim_overrides
+                ):
+                    cli_optim_overrides.append(opt_field)
+        return cli_optim_overrides
+
+    hydra_cfg = HydraConfig.get()
+    is_resume = "load_dir" in cfg
+    cli_optim_overrides: list = []
+    if is_resume:
+        cfg, work_dir = resolve_resume_config(
+            cfg, task_overrides=hydra_cfg.overrides.task
+        )
     else:
-        hydra_cfg = HydraConfig.get()
         work_dir = (
             hydra_cfg.run.dir
             if hydra_cfg.mode == RunMode.RUN
             else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
         )
         os.makedirs(work_dir, exist_ok=True)
+        # An existing checkpoint in work_dir is resumed automatically; preserve
+        # explicit CLI optim.* values rather than overwriting them with saved state.
+        cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
+        for opt_field in cli_optim_overrides:
+            opt_val = cfg.optim[opt_field]
+            if not _is_valid_optim_override_value(opt_field, opt_val):
+                raise ValueError(
+                    f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                )
+            cfg.optim[opt_field] = (
+                float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+            )
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
+        if is_resume:
+            cfg.require_resume_checkpoint = True
+        elif cli_optim_overrides:
+            cfg._resume_optim_overrides = cli_optim_overrides
 
     port = 12346
 
