@@ -6,7 +6,7 @@
 
 import math
 import sys
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, cast, List, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -109,6 +109,8 @@ class RiemannianODESolver(Solver):
             Tensor: The sampled sequence. Defaults to returning samples at :math:`t=1`.
 
         Raises:
+            AssertionError: If ``method`` is unknown or if ``step_size`` is not smaller
+                than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
             ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
                 dimensions, or contains ``NaN`` in eager intermediate mode, or if
@@ -119,7 +121,8 @@ class RiemannianODESolver(Solver):
             "midpoint": _midpoint_step,
             "rk4": _rk4_step,
         }
-        assert method in step_fns, f"Unknown method {method}"
+        if method not in step_fns:
+            raise AssertionError(f"Unknown method {method}")
         step_fn = step_fns[method]
 
         def velocity_func(x, t):
@@ -173,9 +176,10 @@ class RiemannianODESolver(Solver):
                 raise ValueError(f"step_size must be positive, got {step_size}.")
             t_init = time_grid[0].item()
             t_final = time_grid[-1].item()
-            assert (
-                t_final - t_init
-            ) > step_size, f"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
+            if not (t_final - t_init) > step_size:
+                raise AssertionError(
+                    f"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
+                )
 
             n_steps = math.ceil((t_final - t_init) / step_size)
             t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
@@ -384,11 +388,11 @@ class RiemannianODESolver(Solver):
                         proju=proju,
                     )
                     if projx:
-                        assert frac_zero is not None
+                        frac_zero_t = cast(Tensor, frac_zero)
                         snap_dtype = (
-                            xt_next.new_empty(1) + frac_zero
-                            if xt_next.dtype != frac_zero.dtype
-                            else frac_zero
+                            xt_next.new_empty(1) + frac_zero_t
+                            if xt_next.dtype != frac_zero_t.dtype
+                            else frac_zero_t
                         ).dtype
                         proj_xt_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
                             dtype=xt_next.dtype
@@ -407,11 +411,11 @@ class RiemannianODESolver(Solver):
                         proju=proju,
                     )
                     if correct_zero_width:
-                        assert frac_zero is not None
+                        frac_zero_t = cast(Tensor, frac_zero)
                         snap_dtype = (
-                            xt_next.new_empty(1) + frac_zero
-                            if xt_next.dtype != frac_zero.dtype
-                            else frac_zero
+                            xt_next.new_empty(1) + frac_zero_t
+                            if xt_next.dtype != frac_zero_t.dtype
+                            else frac_zero_t
                         ).dtype
                         if xt_next.dtype != snap_dtype:
                             # Project zero-width steps in promoted snapshot precision
@@ -426,11 +430,11 @@ class RiemannianODESolver(Solver):
                     if use_cpu_plan:
                         for q_idx, kind in step_checkpoints[step_idx]:
                             if kind == 0:
-                                assert frac_zero is not None
+                                frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
-                                    xt_next.new_empty(1) + frac_zero
-                                    if xt_next.dtype != frac_zero.dtype
-                                    else frac_zero
+                                    xt_next.new_empty(1) + frac_zero_t
+                                    if xt_next.dtype != frac_zero_t.dtype
+                                    else frac_zero_t
                                 ).dtype
                                 base = (
                                     xt.to(dtype=snap_dtype)
@@ -443,11 +447,11 @@ class RiemannianODESolver(Solver):
                                     else base.clone()
                                 )
                             elif kind == 1:
-                                assert frac_zero is not None
+                                frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
-                                    xt_next.new_empty(1) + frac_zero
-                                    if xt_next.dtype != frac_zero.dtype
-                                    else frac_zero
+                                    xt_next.new_empty(1) + frac_zero_t
+                                    if xt_next.dtype != frac_zero_t.dtype
+                                    else frac_zero_t
                                 ).dtype
                                 xts.append(
                                     xt_next.to(dtype=snap_dtype)
@@ -467,11 +471,11 @@ class RiemannianODESolver(Solver):
                                 )
                     elif not use_eager_while:
                         if projx:
-                            assert frac_zero is not None
+                            frac_zero_t = cast(Tensor, frac_zero)
                             snap_dtype = (
-                                xt_next.new_empty(1) + frac_zero
-                                if xt_next.dtype != frac_zero.dtype
-                                else frac_zero
+                                xt_next.new_empty(1) + frac_zero_t
+                                if xt_next.dtype != frac_zero_t.dtype
+                                else frac_zero_t
                             ).dtype
                             if i_ret == 0:
                                 xts.append(self.manifold.projx(xt.to(dtype=snap_dtype)))
@@ -490,11 +494,11 @@ class RiemannianODESolver(Solver):
                             and time_grid[i_ret] <= t1
                         ):
                             if step_size is None and projx:
-                                assert frac_zero is not None
+                                frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
-                                    xt_next.new_empty(1) + frac_zero
-                                    if xt_next.dtype != frac_zero.dtype
-                                    else frac_zero
+                                    xt_next.new_empty(1) + frac_zero_t
+                                    if xt_next.dtype != frac_zero_t.dtype
+                                    else frac_zero_t
                                 ).dtype
                                 if i_ret == 0:
                                     xts.append(

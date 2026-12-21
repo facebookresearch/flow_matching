@@ -56,9 +56,11 @@ class ProbPath(ABC, Generic[PathSampleT]):
         """
 
     def assert_sample_shape(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> None:
-        assert (
-            t.ndim == 1
-        ), f"The time vector t must have shape [batch_size]. Got {t.shape}."
-        assert (
-            t.shape[0] == x_0.shape[0] == x_1.shape[0]
-        ), f"Time t dimension must match the batch size [{x_1.shape[0]}]. Got {t.shape}"
+        if t.ndim != 1:
+            raise AssertionError(
+                f"The time vector t must have shape [batch_size]. Got {t.shape}."
+            )
+        if not (t.shape[0] == x_0.shape[0] == x_1.shape[0]):
+            raise AssertionError(
+                f"Time t dimension must match the batch size [{x_1.shape[0]}]. Got {t.shape}"
+            )

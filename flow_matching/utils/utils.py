@@ -20,12 +20,16 @@ def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> T
         how (str, optional): Whether to unsqueeze the source tensor at the beginning
             ("prefix") or end ("suffix"). Defaults to "suffix".
 
+    Raises:
+        AssertionError: If ``how`` is neither ``"prefix"`` nor ``"suffix"``.
+
     Returns:
         Tensor: The unsqueezed source tensor.
     """
-    assert (
-        how == "prefix" or how == "suffix"
-    ), f"{how} is not supported, only 'prefix' and 'suffix' are supported."
+    if how != "prefix" and how != "suffix":
+        raise AssertionError(
+            f"{how} is not supported, only 'prefix' and 'suffix' are supported."
+        )
 
     dim_diff = target.dim() - source.dim()
 
@@ -48,13 +52,19 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         input_tensor (Tensor): 1-D tensor of shape ``(batch_size,)``.
         expand_to (Tensor): Target tensor of shape ``(batch_size, ...)``.
 
+    Raises:
+        AssertionError: If ``input_tensor`` is not 1-D or its leading dimension does not
+            match ``expand_to.shape[0]``.
+
     Returns:
         Tensor: Broadcast view with shape matching ``expand_to``.
     """
-    assert input_tensor.ndim == 1, "Input tensor must be a 1d vector."
-    assert (
-        input_tensor.shape[0] == expand_to.shape[0]
-    ), f"The first (batch_size) dimension must match. Got shape {input_tensor.shape} and {expand_to.shape}."
+    if input_tensor.ndim != 1:
+        raise AssertionError("Input tensor must be a 1d vector.")
+    if input_tensor.shape[0] != expand_to.shape[0]:
+        raise AssertionError(
+            f"The first (batch_size) dimension must match. Got shape {input_tensor.shape} and {expand_to.shape}."
+        )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
 

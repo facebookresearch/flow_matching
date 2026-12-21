@@ -38,7 +38,8 @@ class ExtraModel(ModelWrapper):
     def forward(
         self, x: torch.Tensor, t: torch.Tensor, must_be_true: bool = False, **extras
     ) -> torch.Tensor:
-        assert must_be_true
+        if not must_be_true:
+            raise AssertionError("must_be_true must be True")
         return torch.zeros_like(x)
 
 

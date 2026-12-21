@@ -6,7 +6,7 @@
 
 from contextlib import nullcontext
 from math import ceil
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, cast, List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -66,6 +66,9 @@ class MixtureDiscreteEulerSolver(Solver):
         path (MixtureDiscreteProbPath): Probability path used for x-prediction training.
         vocabulary_size (int): size of the discrete vocabulary.
         source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.
+
+    Raises:
+        AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
     """
 
     def __init__(
@@ -81,9 +84,10 @@ class MixtureDiscreteEulerSolver(Solver):
         self.vocabulary_size = vocabulary_size
 
         if source_distribution_p is not None:
-            assert source_distribution_p.shape == torch.Size(
-                [vocabulary_size]
-            ), f"Source distribution p dimension must match the vocabulary size {vocabulary_size}. Got {source_distribution_p.shape}."
+            if source_distribution_p.shape != torch.Size([vocabulary_size]):
+                raise AssertionError(
+                    f"Source distribution p dimension must match the vocabulary size {vocabulary_size}. Got {source_distribution_p.shape}."
+                )
 
         self.source_distribution_p = source_distribution_p
 
@@ -177,6 +181,8 @@ class MixtureDiscreteEulerSolver(Solver):
             Tensor: The sampled sequence of discrete values.
 
         Raises:
+            AssertionError: If ``div_free`` is non-zero without ``source_distribution_p``
+                or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
             ValueError: Explicit integration times are not nondecreasing,
                 ``x_init`` has invalid dtype or out-of-range token IDs,
@@ -193,9 +199,10 @@ class MixtureDiscreteEulerSolver(Solver):
             )
 
         if not div_free == 0.0:
-            assert (
-                self.source_distribution_p is not None
-            ), "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+            if self.source_distribution_p is None:
+                raise AssertionError(
+                    "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+                )
 
         div_free_fn: Optional[Callable[[Any], Any]] = (
             div_free if callable(div_free) else None
@@ -265,9 +272,10 @@ class MixtureDiscreteEulerSolver(Solver):
             t_discretization = time_grid
         else:
             t_init = time_grid[0].item()
-            assert (
-                t_final - t_init
-            ) > step_size, f"Time interval [time_grid[0], time_grid[-1]] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
+            if not (t_final - t_init) > step_size:
+                raise AssertionError(
+                    f"Time interval [time_grid[0], time_grid[-1]] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
+                )
             n_steps = ceil((t_final - t_init) / step_size)
             t_discretization = torch.tensor(
                 [t_init + step_size * i for i in range(n_steps)] + [t_final],
@@ -360,41 +368,41 @@ class MixtureDiscreteEulerSolver(Solver):
                         # extreme weights never underflow/overflow dtype_categorical.
                         k_next = self.path.scheduler(t_next).alpha_t
                         if x_t.numel() > 0 and bool(torch.any(k_next > 0)):
-                            assert p0_prefix_inc is not None
-                            total = p0_prefix_inc[-1]
+                            p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
+                            total = p0_prefix_inc_t[-1]
                             u_ent = torch.minimum(
                                 torch.rand(
                                     size=x_t.shape,
                                     device=x_t.device,
-                                    dtype=p0_prefix_inc.dtype,
+                                    dtype=p0_prefix_inc_t.dtype,
                                 )
                                 * total,
                                 torch.nextafter(total, torch.zeros_like(total)),
                             )
                             source_token = torch.searchsorted(
-                                p0_prefix_inc, u_ent, right=True
+                                p0_prefix_inc_t, u_ent, right=True
                             )
                             gate = (
                                 torch.rand(size=x_t.shape, device=x_t.device) < k_next
                             )
                             x_t = torch.where(gate, x_1, source_token)
                     else:
-                        assert div_free_t is not None
-                        assert (
-                            p0_prefix_inc is not None
-                            and p0_suffix_rev is not None
-                            and p0_left_excl is not None
-                            and p0_right_excl is not None
-                        )
+                        div_free_val = cast("Union[float, Tensor]", div_free_t)
+                        p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
+                        p0_suffix_rev_t = cast(Tensor, p0_suffix_rev)
+                        p0_left_excl_t = cast(Tensor, p0_left_excl)
+                        p0_right_excl_t = cast(Tensor, p0_right_excl)
                         # Exact O(B * L + V) transition for div_free > 0:
                         #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
                         # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
                         # b = div_free_t * d_k_t / k_t.
-                        rate_dtype = torch.promote_types(k_t.dtype, p0_left_excl.dtype)
+                        rate_dtype = torch.promote_types(
+                            k_t.dtype, p0_left_excl_t.dtype
+                        )
                         div_free_scalar = (
-                            div_free_t.reshape(())
-                            if isinstance(div_free_t, Tensor)
-                            else div_free_t
+                            div_free_val.reshape(())
+                            if isinstance(div_free_val, Tensor)
+                            else div_free_val
                         )
                         a_coef = (
                             (base_rate * (1 + div_free_scalar))
@@ -406,8 +414,8 @@ class MixtureDiscreteEulerSolver(Solver):
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
-                        left_mass = p0_left_excl[x_t]
-                        right_mass = p0_right_excl[x_t]
+                        left_mass = p0_left_excl_t[x_t]
+                        right_mass = p0_right_excl_t[x_t]
                         other_mass = left_mass + right_mass
                         zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
                         lam_1 = torch.where(x_1 != x_t, a_coef, zero_rate)
@@ -442,28 +450,28 @@ class MixtureDiscreteEulerSolver(Solver):
                             torch.rand(
                                 size=x_t.shape,
                                 device=x_t.device,
-                                dtype=p0_left_excl.dtype,
+                                dtype=p0_left_excl_t.dtype,
                             )
                             < left_mass / safe_other
                         )
                         u_side = torch.rand(
                             size=x_t.shape,
                             device=x_t.device,
-                            dtype=p0_left_excl.dtype,
+                            dtype=p0_left_excl_t.dtype,
                         )
                         u_left = torch.minimum(
                             u_side * left_mass,
                             torch.nextafter(left_mass, torch.zeros_like(left_mass)),
                         )
                         left_sample = torch.searchsorted(
-                            p0_prefix_inc, u_left, right=True
+                            p0_prefix_inc_t, u_left, right=True
                         )
                         u_right = torch.minimum(
                             u_side * right_mass,
                             torch.nextafter(right_mass, torch.zeros_like(right_mass)),
                         )
                         right_sample = (self.vocabulary_size - 1) - torch.searchsorted(
-                            p0_suffix_rev, u_right, right=True
+                            p0_suffix_rev_t, u_right, right=True
                         )
                         p0_sample = torch.where(pick_left, left_sample, right_sample)
                         jump_target = torch.where(choose_x1, x_1, p0_sample)
