@@ -466,7 +466,10 @@ def _edm_logsnrs_py(
     denom = float(n_steps - 1)
     logsnrs: List[float] = []
     for i in range(n_steps):
-        base = s_max_inv + (float(i) / denom) * (s_min_inv - s_max_inv)
+        frac = float(i) / denom
+        # Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling
+        # s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).
+        base = (1.0 - frac) * s_max_inv + frac * s_min_inv
         if not (math.isfinite(base) and base > 0.0):
             raise ValueError(
                 f"edm_time_grid produced invalid noise scale at step {i} (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
@@ -489,8 +492,10 @@ def _edm_logsnrs_tensor(
     inv_rho = 1.0 / rho_f
     s_max_inv = s_max**inv_rho
     s_min_inv = s_min**inv_rho
-    ramp = torch.linspace(0.0, 1.0, n_steps, device=device, dtype=torch.float64)
-    base = s_max_inv + ramp * (s_min_inv - s_max_inv)
+    ramp = torch.arange(n_steps, device=device, dtype=torch.float64) / float(
+        n_steps - 1
+    )
+    base = (1.0 - ramp) * s_max_inv + ramp * s_min_inv
     return -2.0 * rho_f * torch.log(base)
 
 

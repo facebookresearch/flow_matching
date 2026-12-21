@@ -199,6 +199,23 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     atol=1e-12,
                 )
 
+                # Low rho (0.25, 0.3) preserves exact sigma_min=0.002 without endpoint cancellation!
+                for low_rho in (0.25, 0.3):
+                    g_low = edm_time_grid(
+                        32,
+                        rho=low_rho,
+                        sigma_min=0.002,
+                        sigma_max=80.0,
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    out_low = CondOTScheduler()(g_low[-2:-1])
+                    self.assertAlmostEqual(
+                        float((out_low.sigma_t / out_low.alpha_t).item()),
+                        0.002,
+                        delta=1e-12,
+                    )
+
                 # Larger rho concentrates strictly more points near t = 1.0.
                 g_low_rho = edm_time_grid(20, rho=1.0, device=dev, dtype=torch.float64)
                 g_high_rho = edm_time_grid(20, rho=7.0, device=dev, dtype=torch.float64)
