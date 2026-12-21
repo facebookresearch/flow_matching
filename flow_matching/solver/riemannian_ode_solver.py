@@ -112,9 +112,11 @@ class RiemannianODESolver(Solver):
             AssertionError: If ``method`` is unknown or if ``step_size`` is not smaller
                 than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
+            TypeError: If ``time_grid`` has a boolean or complex dtype, or if
+                ``step_size`` is a boolean or not a real number.
             ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
-                dimensions, or contains ``NaN`` in eager intermediate mode, or if
-                ``step_size`` is not positive.
+                dimensions, or contains non-finite values where finite bounds are
+                required, or if ``step_size`` is not finite and positive.
         """
         step_fns = {
             "euler": _euler_step,
@@ -129,18 +131,25 @@ class RiemannianODESolver(Solver):
             return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
+        if time_grid.dtype == torch.bool or time_grid.dtype.is_complex:
+            raise TypeError(
+                f"time_grid must have a real numeric dtype, got {time_grid.dtype}."
+            )
         if time_grid.ndim == 0 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be non-empty with at least 1 dimension, got shape {tuple(time_grid.shape)}."
             )
         raw_time_grid = time_grid
-        if time_grid.ndim > 1:
-            if any(size != 1 for size in time_grid.shape[1:]):
-                raise ValueError(
-                    f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
-                )
-            time_grid = time_grid.reshape(-1)
-        time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
+        if time_grid.ndim > 1 and any(size != 1 for size in time_grid.shape[1:]):
+            raise ValueError(
+                f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
+            )
+        with torch.set_grad_enabled(enable_grad):
+            if time_grid.ndim > 1:
+                time_grid = time_grid.reshape(-1)
+            time_grid = torch.sort(
+                time_grid.to(device=x_init.device), stable=True
+            ).values
 
         is_compiling = False
         is_eager_concrete = False
@@ -172,10 +181,20 @@ class RiemannianODESolver(Solver):
             n_steps = len(time_grid) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
-            if not step_size > 0:
-                raise ValueError(f"step_size must be positive, got {step_size}.")
+            if isinstance(step_size, bool) or not isinstance(step_size, (int, float)):
+                raise TypeError(
+                    f"step_size must be a real number or None, got {type(step_size).__name__}."
+                )
+            if not math.isfinite(step_size) or not step_size > 0:
+                raise ValueError(
+                    f"step_size must be finite and positive, got {step_size}."
+                )
             t_init = time_grid[0].item()
             t_final = time_grid[-1].item()
+            if not (math.isfinite(t_init) and math.isfinite(t_final)):
+                raise ValueError(
+                    f"time_grid must contain finite values when step_size is provided, got [{t_init}, {t_final}]."
+                )
             if not (t_final - t_init) > step_size:
                 raise AssertionError(
                     f"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
@@ -183,16 +202,24 @@ class RiemannianODESolver(Solver):
 
             n_steps = math.ceil((t_final - t_init) / step_size)
             t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
-            time_grid = time_grid.to(dtype=t_dtype)
             grid_pts = [t_init + step_size * i for i in range(n_steps)]
             while len(grid_pts) > 1 and grid_pts[-1] >= t_final:
                 grid_pts.pop()
             t_cpu = torch.tensor(grid_pts + [t_final], dtype=t_dtype)
             while len(t_cpu) > 2 and t_cpu[-2].item() >= t_cpu[-1].item():
                 t_cpu = torch.cat([t_cpu[:-2], t_cpu[-1:]])
-            t_discretization = t_cpu.to(device=x_init.device)
+            # Keep the trimmed float64-derived t_cpu values bitwise intact so
+            # t_discretization[-2] < t_discretization[-1] always holds, while
+            # attaching live derivatives w.r.t. time_grid[0] and time_grid[-1].
+            with torch.set_grad_enabled(enable_grad):
+                time_grid = time_grid.to(dtype=t_dtype)
+                t_prefix = t_cpu[:-1].to(device=x_init.device) + (
+                    time_grid[:1] - time_grid[:1].detach()
+                )
+                t_discretization = torch.cat([t_prefix, time_grid[-1:]], dim=0)
         # ---
-        t0s = t_discretization[:-1]
+        with torch.set_grad_enabled(enable_grad):
+            t0s = t_discretization[:-1]
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -520,9 +547,8 @@ class RiemannianODESolver(Solver):
                             i_ret += 1
                 xt = xt_next
 
-        if return_intermediates:
-            return torch.stack(xts, dim=0)
-        else:
+            if return_intermediates:
+                return torch.stack(xts, dim=0)
             return xt
 
 

@@ -135,7 +135,7 @@ class TestRiemannianSolverCPUCheckpoints(unittest.TestCase):
         (g_t,) = torch.autograd.grad(euc_traj[1].sum(), t_req)
         torch.testing.assert_close(
             g_t,
-            torch.tensor([0.0, 6.0, 0.0], dtype=torch.float64),
+            torch.tensor([-6.0, 6.0, 0.0], dtype=torch.float64),
             rtol=1e-12,
             atol=1e-12,
         )
