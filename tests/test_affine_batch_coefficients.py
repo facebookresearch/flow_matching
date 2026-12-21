@@ -299,6 +299,18 @@ class TestAffineBatchCoefficients(unittest.TestCase):
                     torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64, device=dev),
                 )
                 self.assertEqual(out_t1.shape, (3, 3, 1))
+                # Reverse orientation: shared event (3, 2) + singleton (1, 3, 2) + t=(4,) -> (4, 3, 2).
+                a_ev = torch.arange(6.0, dtype=torch.float64, device=dev).reshape(3, 2)
+                b_s1 = torch.zeros((1, 3, 2), dtype=torch.float64, device=dev)
+                t_4 = torch.tensor(
+                    [0.1, 0.2, 0.3, 0.4], dtype=torch.float64, device=dev
+                )
+                out_rev = path.target_to_velocity(a_ev, b_s1, t_4)
+                expected_rev = torch.cat(
+                    [path.target_to_velocity(a_ev, b_s1, r) for r in t_4], dim=0
+                )
+                self.assertEqual(out_rev.shape, (4, 3, 2))
+                torch.testing.assert_close(out_rev, expected_rev, rtol=0.0, atol=1e-12)
                 torch.testing.assert_close(out_t1, out_tb, rtol=0.0, atol=1e-12)
 
                 # 4. Dynamic backed-SymInt fullgraph compile (PyTorch 2.1+ compatible, no helper needed).

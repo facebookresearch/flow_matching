@@ -7,6 +7,7 @@
 
 from typing import Any, Callable, Optional
 
+import torch
 from torch import Tensor
 
 from flow_matching.path.path import ProbPath
@@ -14,24 +15,38 @@ from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler.scheduler import CondOTScheduler, Scheduler
 from flow_matching.utils import expand_tensor_like
 
-try:
-    import torch.fx.experimental.symbolic_shapes as _sym_shapes
 
-    _STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = getattr(
-        _sym_shapes, "statically_known_true", None
-    )
-except ImportError:
-    _STATICALLY_KNOWN_TRUE = None
+def _torch_major_minor() -> tuple[int, int]:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    return (0, 0)
 
 
-def _should_align_batch(wide_b: Any, narrow_b: Any) -> bool:
+# Only call statically_known_true on PyTorch >= 2.7; on 2.5.x the helper exists
+# but TorchDynamo skips it under fullgraph=True.
+_STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = None
+if _torch_major_minor() >= (2, 7):
+    try:
+        import torch.fx.experimental.symbolic_shapes as _sym_shapes
+
+        _STATICALLY_KNOWN_TRUE = getattr(_sym_shapes, "statically_known_true", None)
+    except ImportError:
+        _STATICALLY_KNOWN_TRUE = None
+
+
+def _should_align_batch(wide_b: Any, narrow_b: Any, t_b: Any) -> bool:
     """Return True when narrow's leading axis aligns with wide's batch axis 0."""
-    if _STATICALLY_KNOWN_TRUE is not None and (
-        _STATICALLY_KNOWN_TRUE(wide_b == 1)
-        or _STATICALLY_KNOWN_TRUE(narrow_b == wide_b)
-    ):
+    if _STATICALLY_KNOWN_TRUE is not None:
+        if _STATICALLY_KNOWN_TRUE(narrow_b == wide_b):
+            return True
+        if _STATICALLY_KNOWN_TRUE(wide_b == 1) and (
+            _STATICALLY_KNOWN_TRUE(t_b == 1) or _STATICALLY_KNOWN_TRUE(narrow_b == t_b)
+        ):
+            return True
+    if narrow_b == wide_b:
         return True
-    if wide_b == 1 or narrow_b == wide_b:
+    if wide_b == 1 and (t_b == 1 or narrow_b == t_b):
         return True
     return False
 
@@ -50,7 +65,7 @@ def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Ten
     if t.ndim == 0 or x.ndim == y.ndim or x.ndim == 0 or y.ndim == 0:
         return x, y
     wide, narrow = (x, y) if x.ndim > y.ndim else (y, x)
-    if _should_align_batch(wide.shape[0], narrow.shape[0]):
+    if _should_align_batch(wide.shape[0], narrow.shape[0], t.shape[0]):
         while narrow.ndim < wide.ndim:
             narrow = narrow.unsqueeze(1)
     return (wide, narrow) if x.ndim > y.ndim else (narrow, wide)
@@ -87,7 +102,7 @@ class AffineProbPath(ProbPath[PathSample]):
     or always in ``sample``), missing event axes are inserted after the batch axis.
     For example, ``(B, D)`` and ``(B, L, D)`` combine independently for each
     example, even when ``B == L``. Batched conversions treat equal leading sizes
-    (or an explicit singleton batch axis ``1`` paired with ``t.shape[0]``) as
+    (or an explicit singleton batch axis ``1`` paired with shared or matching ``t``) as
     batches. With a 0-D scalar ``t`` (such as unbatched calls or inside
     ``torch.vmap``), conversions keep standard right-aligned broadcasting; pass
     ``t.reshape(1)`` or insert singleton event axes explicitly (e.g.
