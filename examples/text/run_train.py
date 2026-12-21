@@ -8,6 +8,7 @@
 
 import math
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -241,9 +242,51 @@ def _snapshot_protected_sections(cfg: Any) -> Optional[Dict[str, Any]]:
     return snapshot
 
 
+def _freeze_protected_sections_for_snapshot(cfg: DictConfig) -> DictConfig:
+    """Return a copy of cfg with protected sections (flow, data, non-compile model) resolved."""
+    if not hasattr(OmegaConf, "to_container") or not hasattr(OmegaConf, "create"):
+        return cfg
+    raw_container = OmegaConf.to_container(cfg, resolve=False)
+    if not isinstance(raw_container, dict):
+        return cfg
+    for section in ("flow", "data", "model"):
+        if section not in cfg:
+            continue
+        sec_node = cfg[section]
+        if isinstance(sec_node, DictConfig):
+            resolved = OmegaConf.to_container(sec_node, resolve=True)
+            if (
+                section == "model"
+                and isinstance(resolved, dict)
+                and isinstance(raw_container.get("model"), dict)
+                and "compile" in raw_container["model"]
+            ):
+                resolved["compile"] = raw_container["model"]["compile"]
+            raw_container[section] = resolved
+    return OmegaConf.create(raw_container)
+
+
+def _expand_cli_interpolations(val: str, cli_vars: Dict[str, str]) -> str:
+    """Resolve simple ${key} references from CLI args (for pre-Hydra dir detection)."""
+
+    def _sub(match: re.Match) -> str:
+        ref = match.group(1)
+        return cli_vars.get(ref, match.group(0))
+
+    prev = None
+    cur = val
+    for _ in range(4):
+        if cur == prev or "${" not in cur:
+            break
+        prev = cur
+        cur = re.sub(r"\$\{([A-Za-z0-9_.]+)\}", _sub, cur)
+    return cur
+
+
 def _snapshot_legacy_hydra_config_from_argv(argv: Sequence[str]) -> None:
     """Protect a pre-existing checkpoint dir's .hydra/config.yaml before @hydra.main overwrites it."""
-    run_dirs: list = []
+    cli_vars: Dict[str, str] = {}
+    raw_run_dirs: list = []
     sweep_dir: Optional[str] = None
     sweep_subdir: Optional[str] = None
     for raw_arg in argv:
@@ -253,16 +296,26 @@ def _snapshot_legacy_hydra_config_from_argv(argv: Sequence[str]) -> None:
             continue
         norm_key = key.lstrip("+~")
         clean_val = val.strip().strip("'\"")
-        if not clean_val or "${" in clean_val:
+        if not clean_val:
             continue
+        cli_vars[norm_key] = clean_val
         if norm_key in ("hydra.run.dir", "load_dir"):
-            run_dirs.append(Path(clean_val))
+            raw_run_dirs.append(clean_val)
         elif norm_key == "hydra.sweep.dir":
             sweep_dir = clean_val
         elif norm_key == "hydra.sweep.subdir":
             sweep_subdir = clean_val
+
+    run_dirs: list = []
+    for raw_dir in raw_run_dirs:
+        resolved = _expand_cli_interpolations(raw_dir, cli_vars)
+        if resolved and "${" not in resolved:
+            run_dirs.append(Path(resolved))
     if sweep_dir and sweep_subdir:
-        run_dirs.append(Path(sweep_dir) / sweep_subdir)
+        r_sd = _expand_cli_interpolations(sweep_dir, cli_vars)
+        r_sub = _expand_cli_interpolations(sweep_subdir, cli_vars)
+        if r_sd and r_sub and "${" not in r_sd and "${" not in r_sub:
+            run_dirs.append(Path(r_sd) / r_sub)
 
     for cand in run_dirs:
         if cand.is_file() and cand.parent.name == "checkpoints":
@@ -568,7 +621,10 @@ def _hydra_main(cfg: DictConfig):
                     float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
                 )
             if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
-                _write_text_atomic(saved_run_cfg_path, OmegaConf.to_yaml(cfg))
+                frozen_snapshot = _freeze_protected_sections_for_snapshot(cfg)
+                _write_text_atomic(
+                    saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
+                )
 
     with open_dict(cfg):
         cfg.work_dir = work_dir

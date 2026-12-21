@@ -544,20 +544,22 @@ class TestTextTrainReliability(unittest.TestCase):
                 ):
                     run_mod.main(prepr_cfg)
 
-            # 6. Indirect interpolation drift (+power=2, flow.exponent=${power} ->
-            #    relaunch with +power=1 or +load_dir with +power=3) is rejected loudly!
+            # 6. Indirect interpolation drift:
+            #    (a) Fresh run with env-var interpolation (flow.exponent=${oc.decode:${oc.env:...}})
+            #        freezes concrete resolved exponent=2 in run_config.yaml so relaunching with
+            #        a different env value (1) still resumes with exponent=2.0!
+            #    (b) Legacy unresolved .hydra/config.yaml with flow.exponent=${power} rejects
+            #        relaunch overrides (+power=1 or +load_dir with +power=3) loudly!
             with tempfile.TemporaryDirectory() as interp_dir:
                 ip = pathlib.Path(interp_dir)
                 (ip / ".hydra").mkdir(parents=True)
-                interp_dict = {**original_cfg_dict, "power": 2}
-                interp_dict["flow"] = {
-                    "scheduler_type": "polynomial",
-                    "exponent": "${power}",
+                env_dict = {
+                    **original_cfg_dict,
+                    "flow": {
+                        "scheduler_type": "polynomial",
+                        "exponent": "${oc.decode:${oc.env:FM_TEST_DEMO_EXP}}",
+                    },
                 }
-                interp_cfg = OmegaConf.create(interp_dict)
-                (ip / ".hydra" / "config.yaml").write_text(
-                    OmegaConf.to_yaml(interp_cfg), encoding="utf-8"
-                )
                 hc_interp = lambda task: types.SimpleNamespace(
                     get=lambda: types.SimpleNamespace(
                         mode=run_mod.RunMode.RUN,
@@ -566,26 +568,39 @@ class TestTextTrainReliability(unittest.TestCase):
                     )
                 )
                 with (
-                    patch.object(
-                        run_mod,
-                        "HydraConfig",
-                        hc_interp(["+power=2", "flow.exponent=${power}"]),
-                    ),
+                    patch.dict(os.environ, {"FM_TEST_DEMO_EXP": "2"}, clear=False),
+                    patch.object(run_mod, "HydraConfig", hc_interp([])),
                     patch.object(run_mod, "run_mp_training"),
                 ):
-                    run_mod.main(interp_cfg)
+                    run_mod.main(OmegaConf.create(env_dict))
                 (ip / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
 
-                # Same-dir relaunch changing interpolated +power=1 fails loud!
+                env_launched: List[Any] = []
                 with (
-                    patch.object(run_mod, "HydraConfig", hc_interp(["+power=1"])),
-                    patch.object(run_mod, "run_mp_training"),
-                    self.assertRaises(ValueError),
+                    patch.dict(os.environ, {"FM_TEST_DEMO_EXP": "1"}, clear=False),
+                    patch.object(run_mod, "HydraConfig", hc_interp([])),
+                    patch.object(
+                        run_mod,
+                        "run_mp_training",
+                        side_effect=lambda rank, world_size, cfg, port: env_launched.append(
+                            cfg
+                        ),
+                    ),
                 ):
-                    run_mod.main(OmegaConf.create(interp_dict))
+                    run_mod.main(OmegaConf.create(env_dict))
+                self.assertEqual(float(env_launched[0].flow.exponent), 2.0)
 
-                # Separate +load_dir with +power=3 also fails loud!
-                load_interp = OmegaConf.create({"load_dir": interp_dir})
+                # Legacy unresolved .hydra/config.yaml (no run_config.yaml) with ${power}:
+                # +load_dir with +power=3 must raise ValueError!
+                (ip / "checkpoints" / "run_config.yaml").unlink()
+                power_dict = {
+                    **original_cfg_dict,
+                    "power": 2,
+                    "flow": {"scheduler_type": "polynomial", "exponent": "${power}"},
+                }
+                (ip / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(OmegaConf.create(power_dict)), encoding="utf-8"
+                )
                 with (
                     patch.object(
                         run_mod,
@@ -595,21 +610,24 @@ class TestTextTrainReliability(unittest.TestCase):
                     patch.object(run_mod, "run_mp_training"),
                     self.assertRaises(ValueError),
                 ):
-                    run_mod.main(load_interp)
+                    run_mod.main(OmegaConf.create({"load_dir": interp_dir}))
 
             # 7. Real decorated @hydra.main CLI on a legacy checkpoint dir (NO run_config.yaml):
-            #    must snapshot .hydra/config.yaml BEFORE Hydra overwrites it so BOTH
-            #    same-dir forbidden overrides (flow.exponent=4) AND +load_dir=<same_dir>
-            #    with +optim.lrr=0.01 raise ValueError AND preserve exponent=2, time_factor=1!
+            #    must snapshot .hydra/config.yaml BEFORE Hydra overwrites it (including
+            #    interpolated hydra.run.dir=${hydra_dir}/sub!) so BOTH same-dir forbidden
+            #    overrides (flow.exponent=4) AND +load_dir=<same_dir> with +optim.lrr=0.01
+            #    raise ValueError AND preserve exponent=2, time_factor=1!
             with (
-                tempfile.TemporaryDirectory() as legacy_dir,
+                tempfile.TemporaryDirectory() as legacy_parent,
                 tempfile.TemporaryDirectory() as cfg_dir,
             ):
                 (pathlib.Path(cfg_dir) / "config.yaml").write_text(
-                    OmegaConf.to_yaml(OmegaConf.create(original_cfg_dict)),
+                    OmegaConf.to_yaml(
+                        OmegaConf.create({**original_cfg_dict, "hydra_dir": "/tmp"})
+                    ),
                     encoding="utf-8",
                 )
-                lp = pathlib.Path(legacy_dir)
+                lp = pathlib.Path(legacy_parent) / "interpolated"
                 (lp / ".hydra").mkdir(parents=True)
                 (lp / "checkpoints").mkdir(parents=True)
                 (lp / "checkpoints" / "checkpoint.pth").write_bytes(b"legacy-ckpt")
@@ -626,24 +644,33 @@ class TestTextTrainReliability(unittest.TestCase):
                     "sys.modules['train'] = types.SimpleNamespace(run_mp_training=lambda *a, **kw: None); "
                     "import run_train; run_train.main()"
                 )
+                prior_pypath = os.environ.get("PYTHONPATH", "")
+                pypath_parts = [_TEXT_DIR, str(_REPO_ROOT)]
+                if prior_pypath:
+                    pypath_parts.append(prior_pypath)
                 env = dict(
                     os.environ,
                     HYDRA_FULL_ERROR="1",
-                    PYTHONPATH=f"{_TEXT_DIR}{os.pathsep}{_REPO_ROOT}",
+                    PYTHONPATH=os.pathsep.join(pypath_parts),
                 )
                 for cli_args in (
                     [
                         f"--config-path={cfg_dir}",
-                        f"hydra.run.dir={legacy_dir}",
+                        f"hydra_dir={legacy_parent}",
+                        "hydra.run.dir=${hydra_dir}/interpolated",
                         "flow.exponent=4",
                     ],
                     [
                         f"--config-path={cfg_dir}",
-                        f"+load_dir={legacy_dir}",
-                        f"hydra.run.dir={legacy_dir}",
+                        f"+load_dir={str(lp)}",
+                        f"hydra.run.dir={str(lp)}",
                         "+optim.lrr=0.01",
                     ],
                 ):
+                    # Reset run_config.yaml absent for each independent legacy case
+                    rc = lp / "checkpoints" / "run_config.yaml"
+                    if rc.exists():
+                        rc.unlink()
                     with self.subTest(legacy_cli=cli_args):
                         res = subprocess.run(
                             [sys.executable, "-c", runner_code, *cli_args],
