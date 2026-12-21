@@ -109,19 +109,29 @@ def _kl_bracket_pure(
     p_xt = e_xt * inv_z
     al_val = torch.where(xt_is_max, -s_other * inv_z, p_xt - 1.0)
 
-    # For unaligned x_1 == argmax & x_t != argmax:
-    # p_xt + log(p_max) = -s_rest / (e_max + s_other) + [u / (1 + u) - log1p(u)] <= 0.
+    # For any unaligned pair with x_t != argmax, write Z = R + e_xt where
+    # R = e_max + s_rest >= 1 excludes x_t and r = e_xt / R:
+    #   p_xt + log(p_x1) = (dz_x1 - log(R)) + [r / (1 + r) - log1p(r)].
+    # Expanding r / (1 + r) - log1p(r) for small r preserves d/dz[x_t] = -p_xt^2
+    # without first-order cancellation even for 3+ classes where neither token is max.
+    r_denom = e_max + s_rest
+    r_ratio = e_xt / r_denom
     tail_thresh = 1e-3 if acc_dtype == torch.float64 else 1e-2
-    small_u = u < tail_thresh
-    u_t = torch.where(small_u, u, 0.0)
-    u_term = torch.where(
-        small_u,
-        -(u_t * u_t) * (0.5 - u_t * (2.0 / 3.0 - u_t * (0.75 - 0.8 * u_t))),
-        u / (1.0 + u) - log1p_u,
+    small_r = r_ratio < tail_thresh
+    r_t = torch.where(small_r, r_ratio, 0.0)
+    r_term = torch.where(
+        small_r,
+        -(r_t * r_t) * (0.5 - r_t * (2.0 / 3.0 - r_t * (0.75 - 0.8 * r_t))),
+        r_ratio / (1.0 + r_ratio) - torch.log1p(r_ratio),
     )
-    un_x1_max = -s_rest * inv_z + u_term
-    un_other = p_xt + (dz_x1 - log_z)
-    un_val = torch.where(x1_is_max & (~xt_is_max), un_x1_max, un_other)
+    log1p_v = torch.log1p(s_rest / e_max)
+    dom_rest = s_rest < 0.5
+    log_r = torch.where(dom_rest, dz_max + log1p_v, torch.log(r_denom))
+    lead_x1_max = torch.where(dom_rest, -log1p_v, dz_max - torch.log(r_denom))
+    lead_xt_nonmax = torch.where(x1_is_max, lead_x1_max, dz_x1 - log_r)
+    un_xt_nonmax = lead_xt_nonmax + r_term
+    un_xt_max = p_xt + (dz_x1 - log_z)
+    un_val = torch.where(xt_is_max, un_xt_max, un_xt_nonmax)
     bracket = torch.where(aligned, al_val, un_val)
 
     nan_scale = torch.where(

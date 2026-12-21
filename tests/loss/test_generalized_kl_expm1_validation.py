@@ -1231,3 +1231,94 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 rtol=1e-6,
                 atol=1e-6,
             )
+
+    def test_three_class_tiny_xt_pure_grad(self) -> None:
+        """Three-class tiny-p_xt pure-path gradients avoid first-order cancellation."""
+        poly_path = MixtureDiscreteProbPath(PolynomialConvexScheduler(0.25))
+        poly_loss = MixturePathGeneralizedKL(path=poly_path, reduction="none")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            t_tiny = torch.tensor([2.0**-64], device=dev, dtype=torch.float32)
+            for x1_val in (1, 0):
+                with self.subTest(device=dev, x1=x1_val):
+                    z3 = torch.tensor(
+                        [[0.0, -1.0, -17.0]],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    x1_3 = torch.tensor([x1_val], device=dev, dtype=torch.long)
+                    xt_3 = torch.tensor([2], device=dev, dtype=torch.long)
+                    p_z = math.exp(-17.0) / (1.0 + math.exp(-1.0) + math.exp(-17.0))
+                    rate_tiny = (0.25 * (2.0**-64) ** -0.75) / (
+                        1.0 - (2.0**-64) ** 0.25
+                    )
+                    expected_g2 = rate_tiny * (p_z * p_z)
+                    (g3_e,) = torch.autograd.grad(
+                        poly_loss(z3, x1_3, xt_3, t_tiny).sum(), (z3,)
+                    )
+                    (g3_cg,) = torch.autograd.grad(
+                        poly_loss(z3, x1_3, xt_3, t_tiny).sum(),
+                        (z3,),
+                        create_graph=True,
+                    )
+                    dz3 = torch.tensor(
+                        [[0.0, 0.0, 1.0]], device=dev, dtype=torch.float32
+                    )
+                    jv3 = torch.func.jvp(
+                        lambda zz: poly_loss(zz, x1_3, xt_3, t_tiny).sum(),
+                        (z3.detach(),),
+                        (dz3,),
+                    )[1]
+                    try:
+                        fn3 = torch.compile(
+                            lambda zz: poly_loss(zz, x1_3, xt_3, t_tiny).sum(),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        z3_c = z3.detach().clone().requires_grad_(True)
+                        (g3_ae,) = torch.autograd.grad(fn3(z3_c), (z3_c,))
+                    finally:
+                        torch._dynamo.reset()
+                    for got in (
+                        g3_e[0, 2].item(),
+                        g3_cg[0, 2].item(),
+                        jv3.item(),
+                        g3_ae[0, 2].item(),
+                    ):
+                        torch.testing.assert_close(
+                            got, expected_g2, rtol=1e-4, atol=0.0
+                        )
+                    if dev == "cuda":
+                        try:
+                            fn3_in = torch.compile(
+                                lambda zz: poly_loss(zz, x1_3, xt_3, t_tiny).sum(),
+                                fullgraph=True,
+                            )
+                            z3_in = z3.detach().clone().requires_grad_(True)
+                            (g3_in,) = torch.autograd.grad(fn3_in(z3_in), (z3_in,))
+                            torch.testing.assert_close(
+                                g3_in[0, 2].item(), expected_g2, rtol=1e-4, atol=0.0
+                            )
+                        finally:
+                            torch._dynamo.reset()
+            # Masked -inf at x_t stays finite with zero gradient at masked class.
+            with self.subTest(device=dev, case="masked_neg_inf_xt"):
+                z_m = torch.tensor(
+                    [[0.0, -1.0, float("-inf")]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                (g_m,) = torch.autograd.grad(
+                    poly_loss(
+                        z_m,
+                        torch.tensor([1], device=dev),
+                        torch.tensor([2], device=dev),
+                        t_tiny,
+                    ).sum(),
+                    (z_m,),
+                    create_graph=True,
+                )
+                self.assertTrue(torch.isfinite(g_m).all())
+                self.assertEqual(g_m[0, 2].item(), 0.0)
