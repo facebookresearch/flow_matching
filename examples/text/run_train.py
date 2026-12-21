@@ -8,6 +8,9 @@
 
 import math
 import os
+import socket
+import tempfile
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import hydra
@@ -176,17 +179,51 @@ def _parse_resume_override_cfg(item: str) -> DictConfig:
     return OmegaConf.from_dotlist([item.lstrip("+")])
 
 
-def resolve_resume_config(
-    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
-) -> Tuple[DictConfig, str]:
-    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
-    work_dir = cfg.load_dir
-    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(
-            f"Explicit resume checkpoint does not exist: {ckpt_path}"
-        )
-    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(exist_ok=True, parents=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(text)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _find_free_port() -> int:
+    env_port = os.environ.get("MASTER_PORT", "").strip()
+    if env_port:
+        if not (env_port.isascii() and env_port.isdigit()):
+            raise ValueError(f"Invalid MASTER_PORT environment variable: {env_port!r}.")
+        port = int(env_port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"MASTER_PORT must be in [1, 65535], got {port}.")
+        return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _apply_resume_overrides(
+    base_cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
+) -> Tuple[DictConfig, list]:
+    """Validate and merge resume CLI overrides onto base_cfg."""
+    loaded_cfg = base_cfg
     explicit_optim_overrides: list = []
     model_compile_overridden = False
     if task_overrides:
@@ -236,7 +273,114 @@ def resolve_resume_config(
                 loaded_cfg._resume_optim_overrides = explicit_optim_overrides
         finally:
             _restore_struct_flags(loaded_cfg, struct_flags)
+    return loaded_cfg, explicit_optim_overrides
+
+
+def resolve_resume_config(
+    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
+) -> Tuple[DictConfig, str]:
+    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
+    work_dir = cfg.load_dir
+    root_dir, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Explicit resume checkpoint does not exist: {ckpt_path}"
+        )
+    saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+    if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
+        loaded_cfg = OmegaConf.load(saved_run_cfg_path)
+    else:
+        loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    loaded_cfg, _ = _apply_resume_overrides(loaded_cfg, task_overrides=task_overrides)
     return loaded_cfg, work_dir
+
+
+_KNOWN_OPTIM_KEYS = frozenset(_OPTIM_OVERRIDE_FIELDS) | {"optimizer", "log_lr_every"}
+
+
+def _validate_same_dir_relaunch_overrides(
+    task_overrides: Optional[Sequence[str]],
+) -> None:
+    """Enforce resume-safe override restrictions on a pre-existing checkpoint dir."""
+    if not task_overrides:
+        return
+    parser = OverridesParser.create()
+    schema_cfg = (
+        OmegaConf.create({"optim": {k: None for k in _KNOWN_OPTIM_KEYS}})
+        if hasattr(OmegaConf, "create")
+        else None
+    )
+    for raw in task_overrides:
+        item = str(raw)
+        stripped = item.lstrip("+~")
+        if stripped == "load_dir" or stripped.startswith("load_dir="):
+            continue
+        if item.startswith("~"):
+            del_root = item[1:].split("=", 1)[0].split(".", 1)[0]
+            if del_root in ("flow", "model", "data", "optim"):
+                raise ValueError(
+                    f"Cannot delete {del_root}.* settings when resuming a checkpoint."
+                )
+            continue
+        try:
+            parsed = parser.parse_overrides([item])[0]
+            key = parsed.key_or_group
+            val = parsed.value()
+        except Exception:
+            # Fall back to OmegaConf dotlist parsing for YAML-spaced dict syntax
+            # (e.g. "+optim={typo: 1}") that Hydra 1.3's ANTLR grammar rejects.
+            override_cfg = OmegaConf.from_dotlist([item.lstrip("+")])
+            _validate_and_record_resume_override(
+                override_cfg,
+                (
+                    schema_cfg
+                    if isinstance(schema_cfg, DictConfig)
+                    else OmegaConf.create({})
+                ),
+                [],
+            )
+            continue
+        root = key.split(".", 1)[0]
+        if root == "flow":
+            raise ValueError(
+                "Cannot override flow.* settings when resuming a checkpoint; "
+                "evaluation reads flow settings from .hydra/config.yaml. Start a new run."
+            )
+        if root == "data":
+            raise ValueError(
+                "Cannot override data.* settings (including data.num_workers, which "
+                "changes preprocessing shard count and block layout) when resuming a "
+                "checkpoint."
+            )
+        if root == "model":
+            if key == "model.compile":
+                continue
+            if (
+                key == "model"
+                and isinstance(val, dict)
+                and set(val.keys()) <= {"compile"}
+            ):
+                continue
+            raise ValueError(
+                "Cannot override model architecture or sequence length when resuming "
+                "a checkpoint (only model.compile may change on resume)."
+            )
+        if root == "optim":
+            if key == "optim":
+                if not isinstance(val, dict):
+                    raise ValueError(
+                        "optim override on resume must be a mapping or dotted key."
+                    )
+                opt_keys = [str(k) for k in val.keys()]
+            else:
+                opt_keys = [key.split(".", 1)[1].split(".", 1)[0]]
+            for opt_field in opt_keys:
+                if ":" in opt_field or opt_field not in _KNOWN_OPTIM_KEYS:
+                    raise ValueError(
+                        f"Unrecognized or malformed optim resume override key "
+                        f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
+                        "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
+                    )
 
 
 @hydra.main(version_base=None, config_path="configs", config_name="config")
@@ -269,6 +413,24 @@ def main(cfg: DictConfig):
     is_resume = "load_dir" in cfg
     cli_optim_overrides: list = []
     if is_resume:
+        if hasattr(RunMode, "RUN") and hasattr(hydra_cfg, "mode"):
+            hydra_output_dir = (
+                hydra_cfg.run.dir
+                if hydra_cfg.mode == RunMode.RUN
+                else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
+            )
+            root_dir, _ = checkpointing._resolve_root_and_checkpoint(cfg.load_dir)
+            saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+            if (
+                saved_run_cfg_path.is_file()
+                and Path(hydra_output_dir).resolve() == root_dir.resolve()
+            ):
+                hydra_config_path = root_dir / ".hydra" / "config.yaml"
+                if hydra_config_path.parent.is_dir():
+                    _write_text_atomic(
+                        hydra_config_path,
+                        saved_run_cfg_path.read_text(encoding="utf-8"),
+                    )
         cfg, work_dir = resolve_resume_config(
             cfg, task_overrides=hydra_cfg.overrides.task
         )
@@ -279,18 +441,58 @@ def main(cfg: DictConfig):
             else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
         )
         os.makedirs(work_dir, exist_ok=True)
-        # An existing checkpoint in work_dir is resumed automatically; preserve
-        # explicit CLI optim.* values rather than overwriting them with saved state.
-        cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
-        for opt_field in cli_optim_overrides:
-            opt_val = cfg.optim[opt_field]
-            if not _is_valid_optim_override_value(opt_field, opt_val):
-                raise ValueError(
-                    f"Invalid value {opt_val!r} for optim.{opt_field} override."
+        work_path = Path(work_dir)
+        existing_ckpt = work_path / "checkpoints" / "checkpoint.pth"
+        saved_run_cfg_path = work_path / "checkpoints" / "run_config.yaml"
+        if existing_ckpt.is_file():
+            # Same-dir relaunch with an existing checkpoint: restore the original
+            # .hydra/config.yaml immediately (even if a forbidden override later
+            # raises ValueError), enforce the same resume guards as +load_dir,
+            # and keep downstream evaluation and model.time_factor intact.
+            if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
+                original_yaml = saved_run_cfg_path.read_text(encoding="utf-8")
+                hydra_config_path = work_path / ".hydra" / "config.yaml"
+                if hydra_config_path.parent.is_dir():
+                    _write_text_atomic(hydra_config_path, original_yaml)
+                base_cfg = OmegaConf.load(saved_run_cfg_path)
+                cfg, cli_optim_overrides = _apply_resume_overrides(
+                    base_cfg, task_overrides=hydra_cfg.overrides.task
                 )
-            cfg.optim[opt_field] = (
-                float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
-            )
+            else:
+                _validate_same_dir_relaunch_overrides(hydra_cfg.overrides.task)
+                if "model" in cfg and "compile" in cfg.model:
+                    if type(cfg.model["compile"]) is not bool:
+                        raise ValueError(
+                            f"model.compile resume override must be a bool, got {cfg.model['compile']!r}."
+                        )
+                cli_optim_overrides = _extract_cli_optim_overrides(
+                    hydra_cfg.overrides.task
+                )
+                for opt_field in cli_optim_overrides:
+                    opt_val = cfg.optim[opt_field]
+                    if not _is_valid_optim_override_value(opt_field, opt_val):
+                        raise ValueError(
+                            f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                        )
+                    cfg.optim[opt_field] = (
+                        float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                    )
+        else:
+            # Fresh run (no checkpoint yet): validate/normalize CLI optim.* overrides
+            # BEFORE persisting run_config.yaml, and overwrite any stale snapshot left
+            # by a prior failed attempt before the first checkpoint was saved.
+            cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
+            for opt_field in cli_optim_overrides:
+                opt_val = cfg.optim[opt_field]
+                if not _is_valid_optim_override_value(opt_field, opt_val):
+                    raise ValueError(
+                        f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                    )
+                cfg.optim[opt_field] = (
+                    float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                )
+            if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
+                _write_text_atomic(saved_run_cfg_path, OmegaConf.to_yaml(cfg))
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
@@ -299,7 +501,7 @@ def main(cfg: DictConfig):
         elif cli_optim_overrides:
             cfg._resume_optim_overrides = cli_optim_overrides
 
-    port = 12346
+    port = _find_free_port()
 
     if cfg.compute.ngpus == 1:
         run_mp_training(rank=0, world_size=1, cfg=cfg, port=port)

@@ -5,6 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -214,7 +216,26 @@ class TrainState:
             saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
-        torch.save(saved_state, ckpt_path)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=ckpt_path.parent,
+                prefix=f".{ckpt_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                torch.save(saved_state, tmp_file)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, ckpt_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def eval(self) -> None:
         self.train(training=False)

@@ -1,0 +1,580 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import importlib
+import importlib.util
+import os
+import pathlib
+import socket
+import sys
+import tempfile
+import types
+import unittest
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
+from unittest.mock import patch
+
+import torch
+import torch.nn as nn
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_TEXT_DIR = str(_REPO_ROOT / "examples" / "text")
+_HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
+_HAS_HYDRA = importlib.util.find_spec("hydra") is not None
+_MISSING = object()
+
+
+def _make_stub_module(
+    name: str, attrs: Optional[Dict[str, Any]] = None
+) -> types.ModuleType:
+    mod = types.ModuleType(name)
+    mod.__spec__ = importlib.util.spec_from_loader(name, None)
+    if attrs:
+        for k, v in attrs.items():
+            setattr(mod, k, v)
+    return mod
+
+
+@contextmanager
+def _scoped_text_modules(
+    extra_stubs: Optional[Dict[str, types.ModuleType]] = None,
+) -> Iterator[None]:
+    added = _TEXT_DIR not in sys.path
+    if added:
+        sys.path.insert(0, _TEXT_DIR)
+    top_names = ("data", "logic", "model", "utils", "train", "run_train")
+    prefixes = tuple(f"{name}." for name in top_names)
+    saved_local = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k in top_names or k.startswith(prefixes)
+    }
+    stubs: Dict[str, types.ModuleType] = {}
+    if extra_stubs:
+        stubs.update(extra_stubs)
+    saved_stubs: Dict[str, Any] = {k: sys.modules.get(k, _MISSING) for k in stubs}
+    try:
+        for k in list(saved_local):
+            sys.modules.pop(k, None)
+        sys.modules.update(stubs)
+        yield
+    finally:
+        for k in [
+            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
+        ]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_local)
+        for k, old in saved_stubs.items():
+            if old is _MISSING:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old
+        if added and _TEXT_DIR in sys.path:
+            sys.path.remove(_TEXT_DIR)
+
+
+class _DummySampler:
+    def __init__(self, num_replicas: int = 1) -> None:
+        self.num_replicas = num_replicas
+        self.state: Dict[str, int] = {"epoch": 0, "yielded": 0}
+
+    def state_dict(self) -> Dict[str, int]:
+        return dict(self.state)
+
+    def load_state_dict(self, sd: Dict[str, int]) -> None:
+        self.state = dict(sd)
+
+
+class TestTextTrainReliability(unittest.TestCase):
+    def test_atomic_checkpoint_save_preserves_existing_file_on_write_failure(
+        self,
+    ) -> None:
+        stubs = {
+            "data": _make_stub_module("data", {"DataState": object}),
+        }
+        with (
+            _scoped_text_modules(extra_stubs=stubs),
+            tempfile.TemporaryDirectory() as tmpdir,
+            torch.random.fork_rng(devices=[]),
+        ):
+            torch.default_generator.manual_seed(42)
+            state_mod = importlib.import_module("logic.state")
+            model = nn.Linear(4, 4)
+            opt = torch.optim.SGD(model.parameters(), lr=0.1)
+            ds = types.SimpleNamespace(
+                train=types.SimpleNamespace(sampler=_DummySampler()),
+                test=types.SimpleNamespace(sampler=_DummySampler()),
+            )
+            ts = state_mod.TrainState(model=model, optimizer=opt, step=3, data_state=ds)
+            ckpt_path = pathlib.Path(tmpdir) / "checkpoints" / "checkpoint.pth"
+
+            # Initial atomic save succeeds and leaves zero temp files.
+            ts.save_checkpoint(ckpt_path, rank=0)
+            self.assertTrue(ckpt_path.is_file())
+            self.assertEqual(
+                [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
+            )
+            original_bytes = ckpt_path.read_bytes()
+
+            # Simulated mid-write disk error must preserve original checkpoint byte-for-byte
+            # and clean up any temporary file (supports both path-like and file-like targets
+            # so parent commits writing directly to ckpt_path fail behaviorally).
+            def _failing_torch_save(
+                _obj: Any, target: Any, *_a: Any, **_kw: Any
+            ) -> None:
+                if isinstance(target, (str, os.PathLike)):
+                    pathlib.Path(target).write_bytes(b"partial-corrupt-bytes")
+                else:
+                    target.write(b"partial-corrupt-bytes")
+                    target.flush()
+                raise OSError("Simulated disk full during checkpoint save")
+
+            ts.step = 4
+            with (
+                patch.object(state_mod.torch, "save", side_effect=_failing_torch_save),
+                self.assertRaisesRegex(OSError, "Simulated disk full"),
+            ):
+                ts.save_checkpoint(ckpt_path, rank=0)
+
+            self.assertEqual(ckpt_path.read_bytes(), original_bytes)
+            self.assertEqual(
+                [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
+            )
+            loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            self.assertEqual(loaded["step"], 3)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_train_state_cuda_rng_restore_exact_and_rotary_device_transition(
+        self,
+    ) -> None:
+        stubs = {
+            "data": _make_stub_module("data", {"DataState": object}),
+        }
+        cuda_devs = list(range(torch.cuda.device_count()))
+        with (
+            _scoped_text_modules(extra_stubs=stubs),
+            tempfile.TemporaryDirectory() as tmpdir,
+            torch.random.fork_rng(devices=cuda_devs),
+        ):
+            torch.default_generator.manual_seed(77)
+            torch.cuda.manual_seed_all(77)
+            state_mod = importlib.import_module("logic.state")
+
+            dev = torch.device("cuda:0")
+            model = nn.Linear(4, 4).to(dev)
+            opt = torch.optim.SGD(model.parameters(), lr=0.1)
+            ds = types.SimpleNamespace(
+                train=types.SimpleNamespace(sampler=_DummySampler()),
+                test=types.SimpleNamespace(sampler=_DummySampler()),
+            )
+            ts = state_mod.TrainState(model=model, optimizer=opt, step=5, data_state=ds)
+            ckpt_path = pathlib.Path(tmpdir) / "checkpoints" / "checkpoint.pth"
+
+            # Save checkpoint, draw reference CUDA tensor, advance RNG, then restore.
+            ts.save_checkpoint(ckpt_path, rank=0)
+            ref_cuda_draw = torch.randn(4, 4, device=dev)
+            _ = torch.randn(32, 32, device=dev)
+
+            model2 = nn.Linear(4, 4).to(dev)
+            ts2 = state_mod.TrainState(
+                model=model2,
+                optimizer=torch.optim.SGD(model2.parameters(), lr=0.1),
+                step=0,
+                data_state=types.SimpleNamespace(
+                    train=types.SimpleNamespace(sampler=_DummySampler()),
+                    test=types.SimpleNamespace(sampler=_DummySampler()),
+                ),
+            )
+            ts2.restore_checkpoint(ckpt_path, device=dev, rank=0, require_exists=True)
+            restored_cuda_draw = torch.randn(4, 4, device=dev)
+            self.assertTrue(bool(torch.equal(ref_cuda_draw, restored_cuda_draw)))
+
+            # Load examples/text/model/rotary.py directly (without requiring optional
+            # einops/omegaconf on CUDA runners) and verify CPU -> CUDA cache transition.
+            rotary_path = _REPO_ROOT / "examples" / "text" / "model" / "rotary.py"
+            need_einops_stub = importlib.util.find_spec("einops") is None
+            prev_einops: Any = sys.modules.get("einops", _MISSING)
+            try:
+                if need_einops_stub:
+                    sys.modules["einops"] = _make_stub_module(
+                        "einops", {"repeat": lambda tensor, *_a, **_kw: tensor}
+                    )
+                spec = importlib.util.spec_from_file_location(
+                    "_test_text_rotary_isolated", rotary_path
+                )
+                assert spec is not None and spec.loader is not None
+                rot_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(rot_mod)
+            finally:
+                if need_einops_stub:
+                    if prev_einops is _MISSING:
+                        sys.modules.pop("einops", None)
+                    else:
+                        sys.modules["einops"] = prev_einops
+
+            rot = rot_mod.Rotary(dim=8)
+            x_cpu = torch.randn(2, 6, 8)
+            cos_cpu, sin_cpu = rot(x_cpu)
+            self.assertEqual(cos_cpu.device.type, "cpu")
+            rot = rot.to(dev)
+            x_cuda = x_cpu.to(dev)
+            cos_cuda, sin_cuda = rot(x_cuda)
+            self.assertEqual(cos_cuda.device, dev)
+            self.assertEqual(sin_cuda.device, dev)
+            torch.testing.assert_close(cos_cuda.cpu(), cos_cpu, rtol=1e-6, atol=1e-6)
+            torch.testing.assert_close(sin_cuda.cpu(), sin_cpu, rtol=1e-6, atol=1e-6)
+
+    def test_find_free_port_avoids_busy_12346_and_validates_master_port(self) -> None:
+        @contextmanager
+        def _noop_open_dict(_c: Any) -> Iterator[None]:
+            yield
+
+        class _FakeParser:
+            @staticmethod
+            def create() -> "_FakeParser":
+                return _FakeParser()
+
+            def parse_overrides(self, _items: Any) -> List[Any]:
+                return []
+
+        stubs: Dict[str, types.ModuleType] = {
+            "train": _make_stub_module(
+                "train", {"run_mp_training": lambda *a, **kw: None}
+            ),
+            "utils": _make_stub_module("utils", {"checkpointing": object()}),
+            "hydra": _make_stub_module(
+                "hydra", {"main": lambda **_kw: (lambda fn: fn)}
+            ),
+            "hydra.core": _make_stub_module("hydra.core"),
+            "hydra.core.hydra_config": _make_stub_module(
+                "hydra.core.hydra_config", {"HydraConfig": object}
+            ),
+            "hydra.core.override_parser": _make_stub_module(
+                "hydra.core.override_parser"
+            ),
+            "hydra.core.override_parser.overrides_parser": _make_stub_module(
+                "hydra.core.override_parser.overrides_parser",
+                {"OverridesParser": _FakeParser},
+            ),
+            "hydra.types": _make_stub_module(
+                "hydra.types", {"RunMode": types.SimpleNamespace(RUN="RUN")}
+            ),
+            "omegaconf": _make_stub_module(
+                "omegaconf", {"OmegaConf": object, "open_dict": _noop_open_dict}
+            ),
+            "omegaconf.dictconfig": _make_stub_module(
+                "omegaconf.dictconfig", {"DictConfig": dict}
+            ),
+        }
+        with (
+            _scoped_text_modules(extra_stubs=stubs),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            run_mod = importlib.import_module("run_train")
+
+            class _MinCfg(dict):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.compute = types.SimpleNamespace(ngpus=1)
+                    self.work_dir = tmpdir
+
+            captured_ports: List[int] = []
+            hc = types.SimpleNamespace(
+                get=lambda: types.SimpleNamespace(
+                    mode="RUN",
+                    run=types.SimpleNamespace(dir=tmpdir),
+                    overrides=types.SimpleNamespace(task=[]),
+                )
+            )
+
+            # 1. Explicit MASTER_PORT flows through run_train.main() into run_mp_training.
+            with (
+                patch.dict(os.environ, {"MASTER_PORT": "29517"}, clear=False),
+                patch.object(run_mod, "HydraConfig", hc),
+                patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda rank, world_size, cfg, port: captured_ports.append(
+                        port
+                    ),
+                ),
+            ):
+                run_mod.main(_MinCfg())
+            self.assertEqual(captured_ports, [29517])
+
+            # 2. Without MASTER_PORT, run_train.main() avoids occupied port 12346.
+            captured_ports.clear()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("MASTER_PORT", None)
+                sock_12346 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    try:
+                        sock_12346.bind(("127.0.0.1", 12346))
+                    except OSError:
+                        pass  # Port 12346 is already occupied by another process!
+                    with (
+                        patch.object(run_mod, "HydraConfig", hc),
+                        patch.object(
+                            run_mod,
+                            "run_mp_training",
+                            side_effect=lambda rank, world_size, cfg, port: captured_ports.append(
+                                port
+                            ),
+                        ),
+                    ):
+                        run_mod.main(_MinCfg())
+                finally:
+                    sock_12346.close()
+            self.assertEqual(len(captured_ports), 1)
+            self.assertTrue(1 <= captured_ports[0] <= 65535)
+            self.assertNotEqual(captured_ports[0], 12346)
+
+            for bad_port in ("0", "65536", "-1", "abc", "\u00b2"):
+                with (
+                    self.subTest(bad_port=bad_port),
+                    patch.dict(os.environ, {"MASTER_PORT": bad_port}, clear=False),
+                    patch.object(run_mod, "HydraConfig", hc),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(_MinCfg())
+
+    @unittest.skipUnless(
+        _HAS_OMEGACONF and _HAS_HYDRA, "Requires optional omegaconf and hydra"
+    )
+    def test_same_dir_relaunch_enforces_resume_guards_and_preserves_hydra_config(
+        self,
+    ) -> None:
+        OmegaConf = importlib.import_module("omegaconf").OmegaConf
+        stubs = {
+            "train": _make_stub_module(
+                "train", {"run_mp_training": lambda *a, **kw: None}
+            ),
+        }
+        with (
+            _scoped_text_modules(extra_stubs=stubs),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            run_mod = importlib.import_module("run_train")
+            work_path = pathlib.Path(tmpdir)
+            (work_path / ".hydra").mkdir(parents=True)
+
+            original_cfg_dict = {
+                "compute": {"ngpus": 1},
+                "flow": {"scheduler_type": "polynomial", "exponent": 1.0},
+                "model": {"hidden_size": 32, "time_factor": 1.0, "compile": False},
+                "data": {"num_workers": 2},
+                "optim": {
+                    "lr": 1e-3,
+                    "beta1": 0.9,
+                    "beta2": 0.999,
+                    "eps": 1e-8,
+                    "weight_decay": 0.0,
+                    "fused": False,
+                    "warmup": 10,
+                    "eta_min_ratio": 0.1,
+                    "n_iters": 100,
+                    "grad_clip": 1.0,
+                },
+            }
+            orig_cfg = OmegaConf.create(original_cfg_dict)
+            (work_path / ".hydra" / "config.yaml").write_text(
+                OmegaConf.to_yaml(orig_cfg), encoding="utf-8"
+            )
+
+            launched: List[tuple] = []
+
+            def _make_hydra(task: List[str]) -> Any:
+                return types.SimpleNamespace(
+                    get=lambda: types.SimpleNamespace(
+                        mode=run_mod.RunMode.RUN,
+                        run=types.SimpleNamespace(dir=tmpdir),
+                        overrides=types.SimpleNamespace(task=task),
+                    )
+                )
+
+            # 1a. Failed fresh attempt (invalid optim.lr=-1.0) must NOT write a stale
+            #     checkpoints/run_config.yaml; corrected attempt 2 writes clean run_config.yaml.
+            bad_fresh = OmegaConf.create(original_cfg_dict)
+            bad_fresh.optim.lr = -1.0
+            with (
+                patch.object(run_mod, "HydraConfig", _make_hydra(["optim.lr=-1.0"])),
+                patch.object(run_mod, "run_mp_training"),
+                self.assertRaises(ValueError),
+            ):
+                run_mod.main(bad_fresh)
+            run_cfg_file = work_path / "checkpoints" / "run_config.yaml"
+            self.assertFalse(run_cfg_file.exists())
+
+            # 1b. Fresh launch writes checkpoints/run_config.yaml and uses a dynamic port.
+            with (
+                patch.object(run_mod, "HydraConfig", _make_hydra([])),
+                patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda rank, world_size, cfg, port: launched.append(
+                        (cfg, port)
+                    ),
+                ),
+            ):
+                run_mod.main(orig_cfg)
+            self.assertTrue(run_cfg_file.is_file())
+            self.assertEqual(len(launched), 1)
+
+            # Simulate an existing checkpoint and Hydra overwriting .hydra/config.yaml
+            # on same-dir relaunch with a drifted default (time_factor=1000.0).
+            (work_path / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+            drifted_cfg = OmegaConf.create(original_cfg_dict)
+            drifted_cfg.model.time_factor = 1000.0
+            (work_path / ".hydra" / "config.yaml").write_text(
+                OmegaConf.to_yaml(drifted_cfg), encoding="utf-8"
+            )
+
+            # 2. Forbidden same-dir relaunch overrides fail loud AND restore .hydra/config.yaml!
+            for bad_task in (
+                ["flow.exponent=2.0"],
+                ["model.hidden_size=64"],
+                ["model.time_factor=1000.0"],
+                ["data.num_workers=4"],
+                ["~flow.exponent"],
+                ["~optim.lr"],
+            ):
+                (work_path / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(drifted_cfg), encoding="utf-8"
+                )
+                with (
+                    self.subTest(forbidden_relaunch=bad_task),
+                    patch.object(run_mod, "HydraConfig", _make_hydra(bad_task)),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(OmegaConf.create(original_cfg_dict))
+                restored_hydra = OmegaConf.load(work_path / ".hydra" / "config.yaml")
+                self.assertEqual(float(restored_hydra.model.time_factor), 1.0)
+
+            # 3. Explicit +load_dir=<same_dir> with drifted .hydra/config.yaml ALSO loads
+            #    original run_config.yaml (time_factor=1.0) and restores .hydra/config.yaml!
+            launched.clear()
+            drifted_load = OmegaConf.create(original_cfg_dict)
+            drifted_load.model.time_factor = 1000.0
+            OmegaConf.set_struct(drifted_load, False)
+            drifted_load.load_dir = tmpdir
+            (work_path / ".hydra" / "config.yaml").write_text(
+                OmegaConf.to_yaml(drifted_load), encoding="utf-8"
+            )
+            with (
+                patch.object(
+                    run_mod, "HydraConfig", _make_hydra([f"+load_dir={tmpdir}"])
+                ),
+                patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda rank, world_size, cfg, port: launched.append(
+                        (cfg, port)
+                    ),
+                ),
+            ):
+                run_mod.main(drifted_load)
+            self.assertEqual(float(launched[0][0].model.time_factor), 1.0)
+            self.assertEqual(
+                float(
+                    OmegaConf.load(
+                        work_path / ".hydra" / "config.yaml"
+                    ).model.time_factor
+                ),
+                1.0,
+            )
+
+            # 4. Safe same-dir relaunch preserves original model.time_factor=1.0,
+            #    applies optim.lr + model.compile overrides, and restores .hydra/config.yaml!
+            launched.clear()
+            (work_path / ".hydra" / "config.yaml").write_text(
+                OmegaConf.to_yaml(drifted_cfg), encoding="utf-8"
+            )
+            with (
+                patch.object(
+                    run_mod,
+                    "HydraConfig",
+                    _make_hydra(["optim.lr=0.002", "model.compile=true"]),
+                ),
+                patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda rank, world_size, cfg, port: launched.append(
+                        (cfg, port)
+                    ),
+                ),
+            ):
+                run_mod.main(drifted_cfg)
+            self.assertEqual(len(launched), 1)
+            relaunch_cfg = launched[0][0]
+            self.assertEqual(float(relaunch_cfg.model.time_factor), 1.0)
+            self.assertTrue(bool(relaunch_cfg.model.compile))
+            self.assertAlmostEqual(float(relaunch_cfg.optim.lr), 0.002, places=8)
+            restored_hydra = OmegaConf.load(work_path / ".hydra" / "config.yaml")
+            self.assertEqual(float(restored_hydra.model.time_factor), 1.0)
+
+            # 5. Pre-PR checkpoint directory (no run_config.yaml) blocks forbidden flow/model/data
+            #    AND Hydra-composed unknown optim overrides even when Hydra already added the
+            #    unknown key onto cfg.optim before main(cfg) ran!
+            run_cfg_file.unlink()
+            for bad_prepr, extra_key in (
+                (["flow.exponent=2.0"], None),
+                (["optim=null"], "null"),
+                (["+optim.lrr=0.01"], "lrr"),
+                (["++optim.lrr=0.01"], "lrr"),
+                (["+optim={typo: 1}"], "typo"),
+                (["++optim={lr: 0.002, typo: 1}"], "typo"),
+            ):
+                prepr_cfg = OmegaConf.create(original_cfg_dict)
+                OmegaConf.set_struct(prepr_cfg, False)
+                if extra_key == "null":
+                    prepr_cfg.optim = None
+                elif extra_key is not None:
+                    prepr_cfg.optim[extra_key] = 0.01
+                with (
+                    self.subTest(bad_prepr=bad_prepr),
+                    patch.object(run_mod, "HydraConfig", _make_hydra(bad_prepr)),
+                    patch.object(run_mod, "run_mp_training"),
+                    self.assertRaises(ValueError),
+                ):
+                    run_mod.main(prepr_cfg)
+
+    def test_scoped_sys_path_helper_cleans_up_on_normal_and_error_exit(self) -> None:
+        ddp_test_mod = importlib.import_module("tests.examples.test_ddp_and_real_deps")
+        sentinel = _make_stub_module("models")
+        prev_models: Any = sys.modules.get("models", _MISSING)
+        sys.modules["models"] = sentinel
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pkg = pathlib.Path(tmpdir) / "models"
+                pkg.mkdir()
+                (pkg / "helper_probe.py").write_text("VALUE = 123\n", encoding="utf-8")
+
+                with ddp_test_mod._scoped_sys_path(tmpdir, ("models",)):
+                    probe = importlib.import_module("models.helper_probe")
+                    self.assertEqual(probe.VALUE, 123)
+                    self.assertIn(tmpdir, sys.path)
+                self.assertNotIn(tmpdir, sys.path)
+                self.assertNotIn("models.helper_probe", sys.modules)
+                self.assertIs(sys.modules.get("models"), sentinel)
+
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with ddp_test_mod._scoped_sys_path(tmpdir, ("models",)):
+                        importlib.import_module("models.helper_probe")
+                        raise RuntimeError("boom")
+                self.assertNotIn(tmpdir, sys.path)
+                self.assertNotIn("models.helper_probe", sys.modules)
+                self.assertIs(sys.modules.get("models"), sentinel)
+        finally:
+            if prev_models is _MISSING:
+                sys.modules.pop("models", None)
+            else:
+                sys.modules["models"] = prev_models
+
+
+if __name__ == "__main__":
+    unittest.main()
