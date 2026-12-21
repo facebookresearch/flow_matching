@@ -239,6 +239,35 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         torch.testing.assert_close(mp_loss, loss_ref, rtol=0.0, atol=0.0)
         torch.testing.assert_close(g_mp_t, g_mp_t_ref, rtol=0.0, atol=0.0)
 
+        # Shared 0-D and (1,) mixed-precision t.grad must also match repeat-based parent.
+        sh_logits = torch.tensor([0.0, 1.0], dtype=torch.float32).expand(2, 2, 2)
+        sh_x1 = torch.zeros(2, 2, dtype=torch.long)
+        sh_xt = torch.tensor([[1, 1], [0, 0]], dtype=torch.long)
+        for sh_shape in ((), (1,)):
+            with self.subTest(shared_mp_t_shape=sh_shape):
+                st = torch.full(sh_shape, 0.5, dtype=torch.float16, requires_grad=True)
+                sl = sum_loss_fn(logits=sh_logits, x_1=sh_x1, x_t=sh_xt, t=st)
+                (g_st,) = torch.autograd.grad(sl, st)
+
+                st_ref = torch.full(
+                    sh_shape, 0.5, dtype=torch.float16, requires_grad=True
+                )
+                lp = torch.log_softmax(sh_logits, dim=-1)
+                pxt = torch.gather(torch.exp(lp), -1, sh_xt.unsqueeze(-1)).view(2, 2)
+                lx1 = torch.gather(lp, -1, sh_x1.unsqueeze(-1)).view(2, 2)
+                jc = (1.0 / (1.0 - st_ref))[(...,) + (None,)].repeat(1, 2)
+                sl_ref = (
+                    -jc
+                    * (
+                        pxt
+                        - (sh_xt == sh_x1).to(torch.float32)
+                        + torch.where(sh_xt != sh_x1, lx1, torch.zeros_like(lx1))
+                    )
+                ).sum()
+                (g_st_ref,) = torch.autograd.grad(sl_ref, st_ref)
+                torch.testing.assert_close(sl, sl_ref, rtol=0.0, atol=0.0)
+                torch.testing.assert_close(g_st, g_st_ref, rtol=0.0, atol=0.0)
+
     def test_avoids_full_vocab_exp_and_supports_1d_through_3d_shapes(self) -> None:
         path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
         vocab = 64

@@ -38,7 +38,8 @@ class MixturePathGeneralizedKL(_Loss):
             logits (Tensor): posterior model output (i.e., softmax(``logits``) :math:`=p_{1|t}(x|x_t)`), shape (batch, d, K).
             x_1 (Tensor): target data point :math:`x_1 \sim q`, shape (batch, d).
             x_t (Tensor): conditional sample at :math:`x_t \sim p_t(\cdot|x_1)`, shape (batch, d).
-            t (Tensor): times in :math:`[0,1]`, shape (batch).
+            t (Tensor): times in :math:`[0,1]`, shape ``(batch,)`` or shared
+                ``()`` / ``(1,)``.
 
         Raises:
             ValueError: If ``x_1`` is 0-D, if ``t`` is not 0-D or 1-D with length
@@ -72,7 +73,9 @@ class MixturePathGeneralizedKL(_Loss):
 
         jump_coefficient = (
             scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
-        )[(...,) + (None,) * (x_1.dim() - 1)].expand_as(x_1)
+        )[(...,) + (None,) * (x_1.dim() - 1)].expand(
+            1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:]
+        )
         delta_x1_xt = (x_t == x_1).to(log_p_1t.dtype)
 
         # An aligned target has no log-probability jump contribution.
