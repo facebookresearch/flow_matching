@@ -107,9 +107,15 @@ class ConvexScheduler(Scheduler):
         """
         is_pos_inf = torch.isposinf(snr)
         safe_snr = torch.where(is_pos_inf, torch.zeros_like(snr), snr)
-        kappa_t = torch.where(
-            is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
-        )
+        # Promote float16/bfloat16 to float32 before computing snr / (1 + snr) so
+        # interior large SNRs (e.g. fp16 4092, bf16 508) avoid premature 1 + snr
+        # rounding to snr before division.
+        if snr.dtype in (torch.float16, torch.bfloat16):
+            safe_snr_f32 = safe_snr.to(dtype=torch.float32)
+            ratio = (safe_snr_f32 / (1.0 + safe_snr_f32)).to(dtype=snr.dtype)
+        else:
+            ratio = safe_snr / (1.0 + safe_snr)
+        kappa_t = torch.where(is_pos_inf, torch.ones_like(ratio), ratio)
 
         return self.kappa_inverse(kappa=kappa_t)
 
@@ -135,21 +141,55 @@ class PolynomialConvexScheduler(ConvexScheduler):
     def __init__(self, n: Union[float, int]) -> None:
         if isinstance(n, bool) or not isinstance(n, (float, int)):
             raise AssertionError(f"`n` must be a float or int. Got {type(n)=}.")
-        if not n > 0:
-            raise AssertionError(f"`n` must be positive. Got {n=}.")
+        try:
+            n_finite = math.isfinite(n)
+        except OverflowError as exc:
+            raise AssertionError(f"`n` must be finite and positive. Got {n=}.") from exc
+        if not n_finite or not n > 0:
+            raise AssertionError(f"`n` must be finite and positive. Got {n=}.")
 
         self.n = n
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
+        n = self.n
+        if n == 1:
+            alpha_t = t
+            d_alpha_t = torch.ones_like(t)
+        else:
+            t_zero = t == 0
+            if 0.0 < n < 1.0:
+                safe_t = torch.where(t_zero, torch.ones_like(t), t)
+                alpha_t = torch.where(t_zero, torch.zeros_like(t), safe_t**n)
+                d_alpha_t = torch.where(
+                    t_zero,
+                    torch.full_like(alpha_t, float("inf")),
+                    n * (safe_t ** (n - 1)),
+                )
+            elif 1.0 < n < 2.0:
+                alpha_t = t**n
+                safe_t = torch.where(t_zero, torch.ones_like(t), t)
+                d_alpha_t = torch.where(
+                    t_zero, torch.zeros_like(alpha_t), n * (safe_t ** (n - 1))
+                )
+            else:
+                alpha_t = t**n
+                d_alpha_t = n * (t ** (n - 1))
         return SchedulerOutput(
-            alpha_t=t**self.n,
-            sigma_t=1 - t**self.n,
-            d_alpha_t=self.n * (t ** (self.n - 1)),
-            d_sigma_t=-self.n * (t ** (self.n - 1)),
+            alpha_t=alpha_t,
+            sigma_t=1 - alpha_t,
+            d_alpha_t=d_alpha_t,
+            d_sigma_t=-d_alpha_t,
         )
 
     def kappa_inverse(self, kappa: Tensor) -> Tensor:
-        return torch.pow(kappa, 1.0 / self.n)
+        inv_n = 1.0 / self.n
+        if 0.0 < inv_n < 1.0:
+            k_zero = kappa == 0
+            safe_k = torch.where(k_zero, torch.ones_like(kappa), kappa)
+            return torch.where(
+                k_zero, torch.zeros_like(kappa), torch.pow(safe_k, inv_n)
+            )
+        return torch.pow(kappa, inv_n)
 
 
 class VPScheduler(Scheduler):
@@ -284,24 +324,58 @@ class VPScheduler(Scheduler):
             T = 0.5 * one_minus_t * (b * (1 + t_acc) + B * one_minus_t)
             dT = -one_minus_t * (B - b) - b
             variance = -torch.expm1(-T)
+            var_zero = variance == 0
+            safe_var = torch.where(var_zero, torch.ones_like(variance), variance)
+            sqrt_var = torch.sqrt(safe_var)
+            sigma_t = torch.where(var_zero, torch.zeros_like(sqrt_var), sqrt_var)
+            d_sigma_fin = 0.5 * dT * torch.exp(-T) / sqrt_var
+            d_sigma_t = torch.where(
+                var_zero,
+                torch.where(
+                    dT == 0,
+                    torch.full_like(d_sigma_fin, float("nan")),
+                    torch.copysign(torch.full_like(d_sigma_fin, float("inf")), dT),
+                ),
+                d_sigma_fin,
+            )
             alpha_t = torch.exp(-0.5 * T)
-            sigma_t = torch.sqrt(variance)
             return SchedulerOutput(
                 alpha_t=alpha_t.to(dtype=out_dtype),
                 sigma_t=sigma_t.to(dtype=out_dtype),
                 d_alpha_t=(-0.5 * dT * alpha_t).to(dtype=out_dtype),
-                d_sigma_t=(0.5 * dT * torch.exp(-T) / sigma_t).to(dtype=out_dtype),
+                d_sigma_t=d_sigma_t.to(dtype=out_dtype),
             )
 
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
         dT = -(1 - t) * (B - b) - b
         variance = -torch.expm1(-T)
+        if not t.dtype.is_complex:
+            var_zero = variance == 0
+            safe_var = torch.where(var_zero, torch.ones_like(variance), variance)
+            sqrt_var = torch.sqrt(safe_var)
+            sigma_t = torch.where(var_zero, torch.zeros_like(sqrt_var), sqrt_var)
+            d_sigma_fin = 0.5 * dT * torch.exp(-T) / sqrt_var
+            d_sigma_t = torch.where(
+                var_zero,
+                torch.where(
+                    dT == 0,
+                    torch.full_like(d_sigma_fin, float("nan")),
+                    torch.copysign(torch.full_like(d_sigma_fin, float("inf")), dT),
+                ),
+                d_sigma_fin,
+            )
+        else:
+            sigma_t = torch.sqrt(variance)
+            d_sigma_t = 0.5 * dT * torch.exp(-T) / sigma_t
 
+        # Keep separate exp(-0.5 * T) nodes for alpha_t and d_alpha_t so scaled
+        # fp16 backward passes (e.g. 6000 * (alpha_t + d_alpha_t)) do not sum
+        # both upstream gradients onto one exp node before exp backward and overflow.
         return SchedulerOutput(
             alpha_t=torch.exp(-0.5 * T),
-            sigma_t=torch.sqrt(variance),
+            sigma_t=sigma_t,
             d_alpha_t=-0.5 * dT * torch.exp(-0.5 * T),
-            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(variance),
+            d_sigma_t=d_sigma_t,
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
@@ -360,11 +434,26 @@ class LinearVPScheduler(Scheduler):
     """Linear Variance Preserving Scheduler."""
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
+        one_minus_t2 = (1 - t) * (1 + t)
+        if not t.dtype.is_complex:
+            at_end = one_minus_t2 == 0
+            safe_omt2 = torch.where(at_end, torch.ones_like(one_minus_t2), one_minus_t2)
+            sqrt_omt2 = torch.sqrt(safe_omt2)
+            sigma_t = torch.where(at_end, torch.zeros_like(sqrt_omt2), sqrt_omt2)
+            d_sigma_fin = -t / sqrt_omt2
+            d_sigma_t = torch.where(
+                at_end,
+                torch.copysign(torch.full_like(d_sigma_fin, float("inf")), -t),
+                d_sigma_fin,
+            )
+        else:
+            sigma_t = one_minus_t2**0.5
+            d_sigma_t = -t / sigma_t
         return SchedulerOutput(
             alpha_t=t,
-            sigma_t=(1 - t**2) ** 0.5,
+            sigma_t=sigma_t,
             d_alpha_t=torch.ones_like(t),
-            d_sigma_t=-t / (1 - t**2) ** 0.5,
+            d_sigma_t=d_sigma_t,
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
@@ -393,4 +482,8 @@ class CosineScheduler(Scheduler):
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
+        if snr.dtype in (torch.float16, torch.bfloat16):
+            return (2.0 * torch.atan(snr.to(dtype=torch.float32)) / torch.pi).to(
+                dtype=snr.dtype
+            )
         return 2.0 * torch.atan(snr) / torch.pi
