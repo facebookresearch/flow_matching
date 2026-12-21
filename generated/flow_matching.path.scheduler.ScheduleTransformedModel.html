@@ -478,10 +478,10 @@ the original model’s behavior.</p>
 <span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">([</span><span class="mi">10</span><span class="p">,</span> <span class="mi">2</span><span class="p">])</span>  <span class="c1"># Example initial condition</span>
 
 <span class="n">x_1</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span>
-    <span class="n">time_steps</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
+    <span class="n">time_grid</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">]),</span>
     <span class="n">x_init</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span>
-    <span class="n">step_size</span><span class="o">=</span><span class="mi">1</span><span class="o">/</span><span class="mi">1000</span>
-    <span class="p">)[</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">step_size</span><span class="o">=</span><span class="mi">1</span> <span class="o">/</span> <span class="mi">1000</span><span class="p">,</span>
+<span class="p">)</span>
 </pre></div>
 </div>
 <dl class="field-list simple">
@@ -517,6 +517,14 @@ The ST transformation is computed as:</p>
 The marginal velocity for the new scheduler is then given by:</p>
 <div class="math">
 \[\bar{u}_r(x) = \left(\frac{\dot{s}_r}{s_r}\right) x + s_r \dot{t}_r u_{t_r}\left(\frac{x}{s_r}\right).\]</div>
+<p>Scale and time transformation coefficients are computed in at least
+<code class="docutils literal notranslate"><span class="pre">float32</span></code> to avoid reduced-precision cancellation and overflow during
+backward reductions. Floating-point <code class="docutils literal notranslate"><span class="pre">t</span></code> is passed to the wrapped model in
+<code class="docutils literal notranslate"><span class="pre">t.dtype</span></code> (integer <code class="docutils literal notranslate"><span class="pre">t</span></code> is promoted to <code class="docutils literal notranslate"><span class="pre">float32</span></code> or <code class="docutils literal notranslate"><span class="pre">float64</span></code> per
+<code class="docutils literal notranslate"><span class="pre">torch.get_default_dtype()</span></code>)
+for compatibility with half-precision model weights; when a model’s own
+internal gradient w.r.t. <code class="docutils literal notranslate"><span class="pre">t</span></code> exceeds <code class="docutils literal notranslate"><span class="pre">float16</span></code> range (for example,
+an unscaled sum over large spatial tensors), pass <code class="docutils literal notranslate"><span class="pre">t</span></code> in <code class="docutils literal notranslate"><span class="pre">float32</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
