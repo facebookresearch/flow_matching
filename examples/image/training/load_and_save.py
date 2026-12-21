@@ -147,9 +147,16 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
         if is_url:
             from training.checkpoint_download import download_https_checkpoint
 
+            dist_ready = (
+                torch.distributed.is_available() and torch.distributed.is_initialized()
+            )
+            if dist_ready and not is_main_process():
+                torch.distributed.barrier()
             cached_path = download_https_checkpoint(
                 resume_str, url_validator=_validate_checkpoint_url
             )
+            if dist_ready and is_main_process():
+                torch.distributed.barrier()
             return torch.load(cached_path, map_location="cpu", weights_only=True)
         return torch.load(resume_str, map_location="cpu", weights_only=True)
 
@@ -207,25 +214,31 @@ def load_model(
         raise ValueError(
             f"Checkpoint {args.resume!r} must be a dict containing a 'model' key."
         )
-    model_without_ddp.load_state_dict(checkpoint["model"])
-    logger.info("Resumed checkpoint %s", args.resume)
 
     eval_only = bool(getattr(args, "eval_only", False))
-    if eval_only or "epoch" not in checkpoint:
-        return
-
-    if optimizer is not None and "optimizer" in checkpoint:
+    restore_training_state = (
+        not eval_only
+        and "epoch" in checkpoint
+        and optimizer is not None
+        and "optimizer" in checkpoint
+    )
+    if restore_training_state:
         epoch_val = checkpoint["epoch"]
         if type(epoch_val) is not int:
             raise ValueError(
                 f"Checkpoint 'epoch' must be an int, got {type(epoch_val).__name__}."
             )
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        if lr_schedule is not None and "lr_schedule" in checkpoint:
-            lr_schedule.load_state_dict(checkpoint["lr_schedule"])
-        if loss_scaler is not None and checkpoint.get("scaler"):
-            loss_scaler.load_state_dict(checkpoint["scaler"])
-        args.start_epoch = epoch_val + 1
-        logger.info(
-            "Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch
-        )
+
+    model_without_ddp.load_state_dict(checkpoint["model"])
+    logger.info("Resumed checkpoint %s", args.resume)
+
+    if not restore_training_state or optimizer is None:
+        return
+
+    optimizer.load_state_dict(checkpoint["optimizer"])
+    if lr_schedule is not None and "lr_schedule" in checkpoint:
+        lr_schedule.load_state_dict(checkpoint["lr_schedule"])
+    if loss_scaler is not None and checkpoint.get("scaler"):
+        loss_scaler.load_state_dict(checkpoint["scaler"])
+    args.start_epoch = checkpoint["epoch"] + 1
+    logger.info("Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch)

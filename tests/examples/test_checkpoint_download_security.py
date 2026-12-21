@@ -200,37 +200,132 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             if fds_before is not None:
                 self.assertEqual(len(list(fd_dir.iterdir())), fds_before)
 
-            # load_model rejects non-dict checkpoints and non-int epoch values.
+            # Distinct URLs sharing a basename (e.g. .../A/checkpoint.pth vs .../B/checkpoint.pth)
+            # must cache separately: A -> B -> A triggers 2 downloads and returns weights A -> B -> A.
+            buf_a = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([1.0, 2.0])}}, buf_a)
+            buf_b = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([9.0, 8.0])}}, buf_b)
+            url_a = "https://example.org/A/checkpoint.pth"
+            url_b = "https://example.org/B/checkpoint.pth"
+            payloads = {url_a: buf_a.getvalue(), url_b: buf_b.getvalue()}
+
+            class _RoutingOpener:
+                def __init__(self) -> None:
+                    self.requested: list[str] = []
+
+                def open(self, request, timeout=None):
+                    self.requested.append(request.full_url)
+                    return _FakeResp(payloads[request.full_url], request.full_url)
+
+            routing_opener = _RoutingOpener()
+            path_a1 = cd_mod.download_https_checkpoint(
+                url_a,
+                url_validator=ls_mod._validate_checkpoint_url,
+                model_dir=tmpdir,
+                opener=routing_opener,
+            )
+            path_b = cd_mod.download_https_checkpoint(
+                url_b,
+                url_validator=ls_mod._validate_checkpoint_url,
+                model_dir=tmpdir,
+                opener=routing_opener,
+            )
+            path_a2 = cd_mod.download_https_checkpoint(
+                url_a,
+                url_validator=ls_mod._validate_checkpoint_url,
+                model_dir=tmpdir,
+                opener=routing_opener,
+            )
+            self.assertEqual(routing_opener.requested, [url_a, url_b])
+            self.assertNotEqual(path_a1, path_b)
+            self.assertEqual(path_a1, path_a2)
+            torch.testing.assert_close(
+                torch.load(path_a1, map_location="cpu", weights_only=True)["model"][
+                    "w"
+                ],
+                torch.tensor([1.0, 2.0]),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                torch.load(path_b, map_location="cpu", weights_only=True)["model"]["w"],
+                torch.tensor([9.0, 8.0]),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                torch.load(path_a2, map_location="cpu", weights_only=True)["model"][
+                    "w"
+                ],
+                torch.tensor([1.0, 2.0]),
+                rtol=0.0,
+                atol=0.0,
+            )
+
+            # Percent-encoded path traversal in filename must be rejected cleanly.
+            for traversal_url in (
+                "https://example.com/a/%2e%2e/evil.pth",
+                "https://example.com/a/..%5cevil.pth",
+                "https://example.com/a/ckpt%00.pth",
+            ):
+                with self.subTest(traversal_url=traversal_url), self.assertRaises(
+                    ValueError
+                ):
+                    cd_mod.download_https_checkpoint(
+                        traversal_url,
+                        url_validator=ls_mod._validate_checkpoint_url,
+                        model_dir=tmpdir,
+                        opener=_FailingOpener(),
+                    )
+
+            # load_model must validate schema & epoch BEFORE mutating model weights,
+            # optimizer state, or args.start_epoch.
             bad_schema_path = pathlib.Path(tmpdir) / "not_a_dict.pth"
             torch.save([1, 2, 3], bad_schema_path)
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(166)
-                dummy_model = torch.nn.Linear(2, 2)
+                live_model = torch.nn.Linear(2, 1, bias=False)
+                src_model = torch.nn.Linear(2, 1, bias=False)
+            with torch.no_grad():
+                live_model.weight.fill_(1.0)
+                src_model.weight.fill_(4.0)
             with self.assertRaises(ValueError):
                 ls_mod.load_model(
                     SimpleNamespace(resume=str(bad_schema_path), eval_only=True),
-                    dummy_model,
+                    live_model,
                 )
+            torch.testing.assert_close(
+                live_model.weight.detach(),
+                torch.ones(1, 2),
+                rtol=0.0,
+                atol=0.0,
+            )
 
+            src_opt = torch.optim.SGD(src_model.parameters(), lr=0.5, momentum=0.9)
             bad_epoch_path = pathlib.Path(tmpdir) / "bad_epoch.pth"
             torch.save(
                 {
-                    "model": dummy_model.state_dict(),
-                    "optimizer": torch.optim.SGD(
-                        dummy_model.parameters(), lr=0.1
-                    ).state_dict(),
+                    "model": src_model.state_dict(),
+                    "optimizer": src_opt.state_dict(),
                     "epoch": "7",
                 },
                 bad_epoch_path,
             )
+            live_opt = torch.optim.SGD(live_model.parameters(), lr=0.1, momentum=0.5)
+            live_args = SimpleNamespace(
+                resume=str(bad_epoch_path), eval_only=False, start_epoch=3
+            )
             with self.assertRaises(ValueError):
-                ls_mod.load_model(
-                    SimpleNamespace(
-                        resume=str(bad_epoch_path), eval_only=False, start_epoch=0
-                    ),
-                    dummy_model,
-                    optimizer=torch.optim.SGD(dummy_model.parameters(), lr=0.1),
-                )
+                ls_mod.load_model(live_args, live_model, optimizer=live_opt)
+            torch.testing.assert_close(
+                live_model.weight.detach(),
+                torch.ones(1, 2),
+                rtol=0.0,
+                atol=0.0,
+            )
+            self.assertEqual(live_opt.param_groups[0]["lr"], 0.1)
+            self.assertEqual(live_args.start_epoch, 3)
 
 
 if __name__ == "__main__":

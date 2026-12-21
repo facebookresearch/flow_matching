@@ -11,7 +11,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Union
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import torch
 
@@ -63,6 +63,28 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _extract_safe_filename(url: str) -> str:
+    raw_path = urlparse(url).path
+    decoded_path = unquote(raw_path)
+    if "\x00" in decoded_path or "\\" in decoded_path:
+        raise ValueError(f"Checkpoint URL path contains disallowed characters: {url!r}")
+    parts = [part for part in decoded_path.split("/") if part]
+    if any(part in (".", "..") for part in parts):
+        raise ValueError(
+            f"Checkpoint URL path must not contain traversal segments: {url!r}"
+        )
+    filename = os.path.basename(decoded_path)
+    if (
+        not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+    ):
+        raise ValueError(f"Checkpoint URL must end with a valid filename: {url!r}")
+    return filename
+
+
 def download_https_checkpoint(
     url: str,
     *,
@@ -72,15 +94,17 @@ def download_https_checkpoint(
 ) -> Path:
     """Download an HTTPS checkpoint with per-hop redirect validation and SHA256 checks."""
     validated = url_validator(url)
-    filename = os.path.basename(urlparse(validated).path)
-    if not filename or filename in (".", ".."):
-        raise ValueError(f"Checkpoint URL must end with a valid filename: {url!r}")
+    filename = _extract_safe_filename(validated)
 
-    cache_dir = (
+    base_cache_dir = (
         Path(model_dir)
         if model_dir is not None
         else Path(torch.hub.get_dir()) / "checkpoints"
     )
+    # Key cached files by the validated source URL so distinct URLs sharing a basename
+    # (e.g. .../A/checkpoint.pth vs .../B/checkpoint.pth) never collide in the cache.
+    url_digest = hashlib.sha256(validated.encode("utf-8")).hexdigest()[:16]
+    cache_dir = base_cache_dir / url_digest
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached_file = cache_dir / filename
 
@@ -139,7 +163,8 @@ def download_https_checkpoint(
                     f"Downloaded checkpoint from {validated!r} failed SHA256 check "
                     f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
                 )
-        assert tmp_name is not None
+        if tmp_name is None:
+            raise RuntimeError("Checkpoint download failed to create temporary file.")
         os.replace(tmp_name, cached_file)
     except BaseException:
         if tmp_name is not None and os.path.exists(tmp_name):
