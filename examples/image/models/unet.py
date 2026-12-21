@@ -157,11 +157,17 @@ def _has_forward_ad_or_functorch(
 
 def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
-    scale = 1.0 / math.sqrt(q.shape[-1])
-    scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-    softmax_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
-    weights = torch.softmax(scores, dim=-1, dtype=softmax_dtype).to(dtype=q.dtype)
-    return torch.matmul(weights, v)
+    orig_dtype = q.dtype
+    acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
+    with torch.amp.autocast(device_type=q.device.type, enabled=False):
+        q_f = q.to(dtype=acc_dtype) * s_half
+        k_f = k.to(dtype=acc_dtype) * s_half
+        v_f = v.to(dtype=acc_dtype)
+        scores = torch.matmul(q_f, k_f.transpose(-2, -1))
+        weights = torch.softmax(scores, dim=-1)
+        out = torch.matmul(weights, v_f)
+    return out.to(dtype=orig_dtype)
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

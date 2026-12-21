@@ -378,6 +378,33 @@ class TestImageUNetSDPA(unittest.TestCase):
                             torch.testing.assert_close(
                                 comp_res[1], eager_res[1], rtol=1e-5, atol=1e-5
                             )
+
+                            # Large-magnitude fp16 compiled JVP (unscaled Q@K^T = 80,000 > fp16 max)
+                            # must accumulate in fp32 without NaN, even under enclosing autocast.
+                            x_f16 = torch.full(
+                                (2, 192, 32), 50.0, device=dev, dtype=torch.float16
+                            )
+                            v_f16 = torch.ones_like(x_f16)
+                            with torch.amp.autocast(
+                                device_type=dev, dtype=torch.float16
+                            ):
+                                f16_res = compiled_jvp(x_f16, v_f16)
+                            torch.testing.assert_close(
+                                f16_res[0],
+                                torch.full(
+                                    (2, 64, 32), 50.0, device=dev, dtype=torch.float16
+                                ),
+                                rtol=1e-2,
+                                atol=1e-2,
+                            )
+                            torch.testing.assert_close(
+                                f16_res[1],
+                                torch.ones(
+                                    (2, 64, 32), device=dev, dtype=torch.float16
+                                ),
+                                rtol=1e-2,
+                                atol=1e-2,
+                            )
                         finally:
                             torch._dynamo.reset()
 
