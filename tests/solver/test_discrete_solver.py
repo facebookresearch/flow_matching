@@ -3,6 +3,11 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import flow_matching.solver.discrete_solver as discrete_solver_mod
@@ -240,6 +245,49 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
                 )
             self.assertEqual(out_cuda.device.type, "cuda")
             self.assertEqual(out_cuda.shape, (3, 2, 2))
+
+    def test_solver_tests_pass_without_optional_tqdm_installed(self):
+        # Verify in an isolated subprocess with tqdm hidden that non-verbose solver
+        # tests pass and all three verbose tqdm tests skip cleanly rather than failing.
+        repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (pathlib.Path(tmpdir) / "sitecustomize.py").write_text(
+                'import sys\nsys.modules["tqdm"] = None\n',
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            prev_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{tmpdir}{os.pathsep}{repo_root}" + (
+                f"{os.pathsep}{prev_pp}" if prev_pp else ""
+            )
+            targets = [
+                "tests.solver.test_discrete_solver.TestMixtureDiscreteEulerSolver.test_sample_with_sym_term",
+                "tests.solver.test_discrete_solver.TestMixtureDiscreteEulerSolver.test_sample_with_sym_term_verbose",
+                "tests.solver.test_riemannian_ode_solver.TestRiemannianODESolver.test_sample_euler_verbose",
+                "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_nontrainable_repeated_terminal_time_avoids_singular_endpoint_call",
+                "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_verbose_tqdm_bar_reaches_total_with_return_intermediates",
+            ]
+            probe = (
+                "import unittest; "
+                f"s = unittest.defaultTestLoader.loadTestsFromNames({targets!r}); "
+                "r = unittest.TextTestRunner(verbosity=2).run(s); "
+                "assert r.wasSuccessful(), (r.failures, r.errors); "
+                "assert len(r.skipped) == 3, r.skipped; "
+                "assert r.testsRun == 5, r.testsRun"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"No-tqdm subprocess check failed:\n{proc.stdout}\n{proc.stderr}",
+            )
 
 
 if __name__ == "__main__":
