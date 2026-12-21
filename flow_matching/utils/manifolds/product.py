@@ -32,6 +32,7 @@ def _is_compiling() -> bool:
 
 
 _BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere)
+_MAX_SPHERE_RUN_COUNT = 8
 _MANIFOLD_ATTRS = frozenset(
     name
     for cls in (*_BATCHABLE_BUILTINS, Manifold)
@@ -140,7 +141,7 @@ class ProductManifold(Manifold):
                     and self._is_batchable_builtin(m)
                 ):
                     if type(m) is Sphere:
-                        if prev_dim == d:
+                        if prev_dim == d and prev_count < _MAX_SPHERE_RUN_COUNT:
                             runs[-1] = (prev_m, prev_width + d, prev_count + 1, d)
                             continue
                     else:
@@ -168,14 +169,8 @@ class ProductManifold(Manifold):
     def _split_pair(
         self, a: Tensor, b: Tensor
     ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
-        self._validate_last_dim(a)
-        self._validate_last_dim(b)
-        a_b, b_b = torch.broadcast_tensors(a, b)
-        split_sizes = list(self.dims)
-        return (
-            torch.split(a_b, split_sizes, dim=-1),
-            torch.split(b_b, split_sizes, dim=-1),
-        )
+        per_factor = [(m, d, 1, d) for m, d in zip(self._iter_manifolds(), self.dims)]
+        return self._split_pair_for_runs(a, b, per_factor)
 
     def _split_pair_for_runs(
         self, a: Tensor, b: Tensor, runs: List[Tuple[Manifold, int, int, int]]
@@ -191,6 +186,22 @@ class ProductManifold(Manifold):
             torch.split(b_b, split_sizes, dim=-1),
         )
 
+    def _apply_binary_runs(self, a: Tensor, b: Tensor, method: str) -> Tensor:
+        runs = self._factor_runs()
+        xs, ys = self._split_pair_for_runs(a, b, runs)
+        outs = []
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+            fn = getattr(m, method)
+            if count > 1:
+                out = fn(
+                    xi.unflatten(-1, (count, factor_dim)),
+                    yi.unflatten(-1, (count, factor_dim)),
+                ).flatten(-2)
+            else:
+                out = fn(xi, yi)
+            outs.append(out)
+        return torch.cat(outs, dim=-1)
+
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         r"""Compute the product exponential map component-wise.
 
@@ -201,19 +212,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Transported point on the product manifold.
         """
-        runs = self._factor_runs()
-        xs, us = self._split_pair_for_runs(x, u, runs)
-        outs = []
-        for (m, _, count, factor_dim), xi, ui in zip(runs, xs, us):
-            if count > 1:
-                out = m.expmap(
-                    xi.unflatten(-1, (count, factor_dim)),
-                    ui.unflatten(-1, (count, factor_dim)),
-                ).flatten(-2)
-            else:
-                out = m.expmap(xi, ui)
-            outs.append(out)
-        return torch.cat(outs, dim=-1)
+        return self._apply_binary_runs(x, u, "expmap")
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
         r"""Compute the product logarithmic map component-wise.
@@ -225,19 +224,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Tangent vector at ``x`` pointing toward ``y``.
         """
-        runs = self._factor_runs()
-        xs, ys = self._split_pair_for_runs(x, y, runs)
-        outs = []
-        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
-            if count > 1:
-                out = m.logmap(
-                    xi.unflatten(-1, (count, factor_dim)),
-                    yi.unflatten(-1, (count, factor_dim)),
-                ).flatten(-2)
-            else:
-                out = m.logmap(xi, yi)
-            outs.append(out)
-        return torch.cat(outs, dim=-1)
+        return self._apply_binary_runs(x, y, "logmap")
 
     def projx(self, x: Tensor) -> Tensor:
         """Project a point onto the product manifold component-wise.
@@ -269,19 +256,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Projected tangent vector at ``x``.
         """
-        runs = self._factor_runs()
-        xs, us = self._split_pair_for_runs(x, u, runs)
-        outs = []
-        for (m, _, count, factor_dim), xi, ui in zip(runs, xs, us):
-            if count > 1:
-                out = m.proju(
-                    xi.unflatten(-1, (count, factor_dim)),
-                    ui.unflatten(-1, (count, factor_dim)),
-                ).flatten(-2)
-            else:
-                out = m.proju(xi, ui)
-            outs.append(out)
-        return torch.cat(outs, dim=-1)
+        return self._apply_binary_runs(x, u, "proju")
 
     @staticmethod
     def _uses_custom_dist(manifold: Manifold) -> bool:

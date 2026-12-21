@@ -127,6 +127,13 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
                     assert isinstance(expected, torch.Tensor)
                     torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-12)
 
+        # 1b. Sphere runs cap chunk width at 8 factors to bound eager peak memory.
+        pm_spheres_10 = ProductManifold(*[(Sphere(), 3)] * 10)
+        x10 = pm_spheres_10.projx(torch.ones(2, 30, dtype=torch.float64))
+        with _count_method_calls(Sphere, "projx") as calls_10:
+            pm_spheres_10.projx(x10)
+        self.assertEqual(calls_10[0], 2)
+
         # 2. Mixed runs: [Sphere(3), Sphere(3), Sphere(4), FlatTorus(2), FlatTorus(3),
         #    Euclidean(1), Euclidean(2)] -> 2 Sphere calls (batched 2x3 + single 4),
         #    1 FlatTorus call (fused 5), 1 Euclidean call (fused 3).
@@ -357,6 +364,20 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
             torch.testing.assert_close(xt_c, sample_ref.x_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(dxt_c, sample_ref.dx_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(d_c, pm.dist(x0, x1), rtol=1e-5, atol=1e-6)
+
+            # Mutating a factor's EPS after warmup on the same compiled callable
+            # must stay in sync with eager dispatch.
+            pm_mut_c = ProductManifold((Sphere(), 3), (Sphere(), 3))
+            xc_m = torch.tensor([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+            uc_m = torch.tensor([[0.0, 0.2, 0.0, 0.0, 0.2, 0.0]])
+            comp_exp = torch.compile(
+                pm_mut_c.expmap, backend="aot_eager", fullgraph=True, dynamic=True
+            )
+            _ = comp_exp(xc_m, uc_m)
+            setattr(pm_mut_c.manifolds[1], "EPS", {torch.float32: 0.5})
+            torch.testing.assert_close(
+                comp_exp(xc_m, uc_m), pm_mut_c.expmap(xc_m, uc_m), rtol=1e-5, atol=1e-6
+            )
         finally:
             torch._dynamo.reset()
 
