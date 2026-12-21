@@ -540,7 +540,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
-            # LinearVPScheduler exact oracle on extreme negative log-SNR (covers tensor branch directly)!
+            # LinearVPScheduler independent analytic oracle:
+            # For lam <= -900, 1 + exp(-lam) == exp(-lam) in float64, so t == exp(0.5 * lam)!
             g_lvp = logsnr_time_grid(
                 4,
                 scheduler=LinearVPScheduler(),
@@ -550,16 +551,35 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 dtype=torch.float64,
                 device=dev,
             )
-            lvp_oracle = torch.exp(
-                -0.5
-                * torch.logaddexp(
-                    torch.zeros(5, dtype=torch.float64, device=dev),
-                    -torch.linspace(
-                        -1000.0, -900.0, 5, dtype=torch.float64, device=dev
-                    ),
-                )
+            lvp_oracle = torch.tensor(
+                [math.exp(0.5 * (-1000.0 + 25.0 * i)) for i in range(5)],
+                dtype=torch.float64,
+                device=dev,
             )
             torch.testing.assert_close(g_lvp, lvp_oracle, rtol=1e-12, atol=1e-320)
+            # Custom scheduler branch of edm_time_grid (eager parity with CondOTScheduler)!
+            g_edm_c = edm_time_grid(
+                4, scheduler=_CustomLinear(), device=dev, dtype=torch.float64
+            )
+            g_edm_ref = edm_time_grid(
+                4, scheduler=CondOTScheduler(), device=dev, dtype=torch.float64
+            )
+            torch.testing.assert_close(g_edm_c, g_edm_ref, rtol=1e-12, atol=1e-12)
+            # Zero CUDA syncs for sample_u_shaped even with explicit CUDA generator!
+            if dev == "cuda":
+                gen_cuda = torch.Generator(device="cuda").manual_seed(33)
+                _ = sample_u_shaped((8,), alpha=0.3, device="cuda", generator=gen_cuda)
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    _ = sample_u_shaped(
+                        (8,), alpha=0.3, device="cuda", generator=gen_cuda
+                    )
+                    _ = sample_u_shaped(
+                        (8,), alpha=2.5, device="cuda", generator=gen_cuda
+                    )
+                finally:
+                    torch.cuda.set_sync_debug_mode(0)
             # Default CondOT stays strictly positive and increasing even in float64 subnormal range!
             g_cot_ext = logsnr_time_grid(
                 4,
