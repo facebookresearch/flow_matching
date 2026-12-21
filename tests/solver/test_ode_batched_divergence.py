@@ -11,7 +11,7 @@ from unittest.mock import patch
 import torch
 
 from flow_matching.solver import ODESolver
-from flow_matching.utils import ModelWrapper
+from flow_matching.utils import gradient, ModelWrapper
 
 
 class _NonlinearField(ModelWrapper):
@@ -291,7 +291,7 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                         batched_divergence=bad,
                     )
 
-    def test_hutchinson_direct_vjp_precomputed_basis_and_unbatched_early_exit(
+    def test_hutchinson_direct_vjp_bounded_basis_and_unbatched_early_exit(
         self,
     ) -> None:
         log_p0 = lambda x: -0.5 * x.flatten(start_dim=1).square().sum(dim=1)
@@ -350,7 +350,7 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                     method="euler",
                     time_grid=torch.tensor([1.0, 0.0], dtype=dtype),
                     exact_divergence=False,
-                    enable_grad=(dtype in (torch.float32, torch.float64)),
+                    enable_grad=True,
                 )
                 # 1 backward Euler step: x_0 = x_1 - u(x_1) = (1 - d) * x_1,
                 # log_det = -sum(d).
@@ -363,11 +363,36 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                 torch.testing.assert_close(
                     ll_dt.to(torch.float64), exp_ll, rtol=tol, atol=tol
                 )
+                (gw_lin,) = torch.autograd.grad(ll_dt.sum(), (w_dt,))
+                # d/dw [-0.5 * sum((1-w)^2 * x^2) - sum(w)] = (1 - w) * x^2 - 1
+                exp_gw = (1.0 - diag_vals) * x_lin.flatten().square() - 1.0
+                gtol = 5e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
                 if dtype == torch.float64:
-                    (gw_lin,) = torch.autograd.grad(ll_dt.sum(), (w_dt,))
-                    # d/dw [-0.5 * sum((1-w)^2 * x^2) - sum(w)] = (1 - w) * x^2 - 1
-                    exp_gw = (1.0 - diag_vals) * x_lin.flatten().square() - 1.0
-                    torch.testing.assert_close(gw_lin, exp_gw, rtol=1e-12, atol=1e-12)
+                    gtol = 1e-12
+                torch.testing.assert_close(
+                    gw_lin.to(torch.float64), exp_gw, rtol=gtol, atol=gtol
+                )
+
+        # Numerical precision regression under CPU bfloat16 autocast: with
+        # u(x, t) = x at D=3001, main's einsum rounds the trace to -3008 whereas
+        # direct VJP + fp32 sum recovers the exact trace -3001.
+        id_solver = ODESolver(velocity_model=lambda x, t, **extras: x)
+        x_3001 = torch.zeros(1, 3001, dtype=torch.float32)
+        with torch.random.fork_rng(devices=[]), torch.autocast(
+            "cpu", dtype=torch.bfloat16
+        ):
+            torch.default_generator.manual_seed(745)
+            _, ll_3001 = id_solver.compute_likelihood(
+                x_1=x_3001,
+                log_p0=log_p0,
+                step_size=1.0,
+                method="euler",
+                time_grid=torch.tensor([1.0, 0.0], dtype=torch.float32),
+                exact_divergence=False,
+            )
+        torch.testing.assert_close(
+            ll_3001, torch.tensor([-3001.0], dtype=torch.float32), rtol=0.0, atol=0.0
+        )
 
         # 2. Batched exact divergence uses O(64 * D) per-chunk bases (zero upfront
         # O(D^2) storage and zero torch.arange allocations inside the chunk loop),
@@ -438,7 +463,9 @@ class TestOdeBatchedDivergence(unittest.TestCase):
         trans_solver = ODESolver(
             velocity_model=lambda x, t, **extras: torch.ones_like(x) * 0.5
         )
-        with patch("flow_matching.solver.ode_solver.gradient") as mock_grad:
+        with patch(
+            "flow_matching.solver.ode_solver.gradient", wraps=gradient
+        ) as mock_grad:
             _, ll_u = trans_solver.compute_likelihood(
                 x_1=torch.ones(2, 16),
                 log_p0=log_p0,
@@ -448,7 +475,7 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                 allow_unused_x=True,
                 batched_divergence=False,
             )
-        mock_grad.assert_not_called()
+        self.assertEqual(mock_grad.call_count, 0)
         torch.testing.assert_close(
             ll_u, log_p0(torch.full((2, 16), 0.5)), rtol=1e-6, atol=1e-6
         )
