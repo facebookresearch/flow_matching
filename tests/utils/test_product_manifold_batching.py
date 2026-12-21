@@ -353,9 +353,7 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
             compiled = torch.compile(
                 _compiled_ops, backend="aot_eager", fullgraph=True, dynamic=True
             )
-            with _count_method_calls(Sphere, "geodesic_and_velocity") as comp_calls:
-                xt_c, dxt_c, d_c = compiled(x0, x1, t)
-            self.assertEqual(comp_calls[0], 1)
+            xt_c, dxt_c, d_c = compiled(x0, x1, t)
             torch.testing.assert_close(xt_c, sample_ref.x_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(dxt_c, sample_ref.dx_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(d_c, pm.dist(x0, x1), rtol=1e-5, atol=1e-6)

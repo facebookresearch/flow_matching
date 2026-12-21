@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
 from typing import cast, Iterator, List, Tuple
 
 import torch
@@ -18,6 +19,17 @@ from flow_matching.utils.manifolds.manifold import (
 )
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
+
+_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
+
 
 _BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere)
 _MANIFOLD_ATTRS = frozenset(
@@ -100,6 +112,11 @@ class ProductManifold(Manifold):
 
     @staticmethod
     def _is_batchable_builtin(manifold: Manifold) -> bool:
+        if _is_compiling():
+            # Avoid inspecting nn.Module.__dict__ inside torch.compile (unsupported
+            # by Dynamo on PyTorch 2.1 and guard emission on PyTorch 2.6) while
+            # preserving exact dispatch semantics for overrides and subclasses.
+            return False
         return type(manifold) in _BATCHABLE_BUILTINS and _MANIFOLD_ATTRS.isdisjoint(
             manifold.__dict__
         )
