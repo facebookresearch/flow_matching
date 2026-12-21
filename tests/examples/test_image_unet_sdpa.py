@@ -606,6 +606,19 @@ class TestImageUNetSDPA(unittest.TestCase):
                         grads.append(g)
                     torch.testing.assert_close(grads[1], grads[0], rtol=0.0, atol=0.0)
 
+                    # Forward and 1st-order backward must emit zero DeprecationWarnings.
+                    import warnings
+
+                    x_w = qkv.to(dev).requires_grad_(True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always", DeprecationWarning)
+                        y_w = unet_mod.QKVAttention(n_heads=2)(x_w)
+                        y_w.sum().backward()
+                    dep_warns = [
+                        w for w in caught if issubclass(w.category, DeprecationWarning)
+                    ]
+                    self.assertEqual(dep_warns, [])
+
 
 if __name__ == "__main__":
     unittest.main()
