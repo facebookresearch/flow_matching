@@ -67,7 +67,7 @@ class MixturePathGeneralizedKL(_Loss):
 
         jump_coefficient = (
             scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
-        )[(...,) + (None,) * (x_1.dim() - 1)]
+        )[(...,) + (None,) * (x_1.dim() - 1)].expand_as(x_1)
         delta_x1_xt = (x_t == x_1).to(log_p_1t.dtype)
 
         # An aligned target has no log-probability jump contribution.
