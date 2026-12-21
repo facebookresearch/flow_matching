@@ -308,6 +308,65 @@ class TestCFGModelWrapper(unittest.TestCase):
                 self.assertEqual(sol_w3.shape, x.shape)
                 self.assertGreater((sol_w3 - sol_w1).abs().max().item(), 0.1)
 
+                # Non-tensor replaced kwargs (True vs 1 and list of tensors) fall back to sequential cleanly
+                # without unsafe Python equality comparisons!
+                class _MetaModel(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, meta: object = None
+                    ) -> Tensor:
+                        return x + (1.0 if meta is True else 3.0)
+
+                x_m = torch.zeros(2, 2, device=dev)
+                t_m = torch.tensor(0.5, device=dev)
+                for meta_c, meta_u in (
+                    (True, 1),
+                    ([torch.ones(2, device=dev)], [torch.zeros(2, device=dev)]),
+                ):
+                    w_b = CFGModelWrapper(
+                        _MetaModel(),
+                        guidance_scale=2.0,
+                        uncond_kwargs={"meta": meta_u},
+                        batched=True,
+                    )
+                    w_s = CFGModelWrapper(
+                        _MetaModel(),
+                        guidance_scale=2.0,
+                        uncond_kwargs={"meta": meta_u},
+                        batched=False,
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            w_b(x_m, t_m, meta=meta_c), w_s(x_m, t_m, meta=meta_c)
+                        )
+                    )
+
+                # Batch-coupled BatchNorm1d(track_running_stats=False) matches direct conditional
+                # output outside guidance_interval when batched=False!
+                class _BatchCoupledModel(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.bn = nn.BatchNorm1d(
+                            1, affine=False, track_running_stats=False
+                        )
+
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return self.bn(x + y)
+
+                bn_model = _BatchCoupledModel().to(dev).eval()
+                x_bn = torch.tensor([[-1.0], [1.0]], device=dev)
+                y_bn = torch.full_like(x_bn, 2.0)
+                t_bn = torch.tensor([0.0, 1.0], device=dev)
+                cfg_bn = CFGModelWrapper(
+                    bn_model,
+                    guidance_scale=2.0,
+                    uncond_kwargs={"y": torch.zeros_like(x_bn)},
+                    guidance_interval=(0.1, 0.9),
+                    batched=False,
+                )
+                torch.testing.assert_close(
+                    cfg_bn(x_bn, t_bn, y=y_bn), bn_model(x_bn, t_bn, y=y_bn)
+                )
+
     def test_compile_fullgraph_and_zero_cuda_syncs(self) -> None:
         all_cuda = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []

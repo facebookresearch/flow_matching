@@ -296,6 +296,28 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                                 torch.zeros(33, device=dev, dtype=torch.bfloat16)
                             )
 
+                    # Custom Scheduler subclasses must fail loud under torch.compile instead of
+                    # returning unvalidated collapsed grids!
+                    class _ZeroCustomSched(CondOTScheduler):
+                        def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                            return torch.zeros_like(snr)
+
+                    bad_custom = torch.compile(
+                        lambda x: x
+                        + logsnr_time_grid(
+                            4,
+                            scheduler=_ZeroCustomSched(),
+                            device=x.device,
+                            dtype=x.dtype,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with self.assertRaises(
+                        (NotImplementedError, torch._dynamo.exc.Unsupported)
+                    ):
+                        bad_custom(torch.zeros(5, device=dev))
+
                     if dev == "cuda":
                         with torch.random.fork_rng(devices=all_cuda):
                             torch.manual_seed(42)
