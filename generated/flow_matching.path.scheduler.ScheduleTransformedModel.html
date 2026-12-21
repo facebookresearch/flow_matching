@@ -492,6 +492,9 @@ the original model’s behavior.</p>
 <li><p><strong>new_scheduler</strong> (<a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler" title="flow_matching.path.scheduler.Scheduler"><em>Scheduler</em></a>) – The new scheduler to be applied to the model.</p></li>
 </ul>
 </dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">original_scheduler</span></code> lacks a callable <code class="docutils literal notranslate"><span class="pre">snr_inverse</span></code> method.</p>
+</dd>
 </dl>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.ScheduleTransformedModel.forward">

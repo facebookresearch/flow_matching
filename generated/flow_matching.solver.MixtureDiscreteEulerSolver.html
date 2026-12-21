@@ -482,6 +482,9 @@ Given <span class="math">\(X_t \sim p_t\)</span>, the algorithm of solver step f
 <li><p><strong>source_distribution_p</strong> (<em>Optional</em><em>[</em><em>Tensor</em><em>]</em><em>, </em><em>optional</em>) – Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.</p></li>
 </ul>
 </dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> shape does not match <code class="docutils literal notranslate"><span class="pre">(vocabulary_size,)</span></code>.</p>
+</dd>
 </dl>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.solver.MixtureDiscreteEulerSolver.sample">
@@ -537,6 +540,8 @@ Repeated checkpoints do not cause additional model evaluations.</p>
 </dd>
 <dt class="field-odd">Raises<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
+<li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">div_free</span></code> is non-zero without <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code>
+    or if <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not smaller than the integration interval.</p></li>
 <li><p><strong>ImportError</strong> – To run in verbose mode, tqdm must be installed.</p></li>
 <li><p><strong>ValueError</strong> – Explicit integration times are not nondecreasing,
     <code class="docutils literal notranslate"><span class="pre">x_init</span></code> has invalid dtype or out-of-range token IDs,

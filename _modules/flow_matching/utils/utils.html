@@ -390,12 +390,16 @@
 <span class="sd">        how (str, optional): Whether to unsqueeze the source tensor at the beginning</span>
 <span class="sd">            ("prefix") or end ("suffix"). Defaults to "suffix".</span>
 
+<span class="sd">    Raises:</span>
+<span class="sd">        AssertionError: If ``how`` is neither ``"prefix"`` nor ``"suffix"``.</span>
+
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: The unsqueezed source tensor.</span>
 <span class="sd">    """</span>
-    <span class="k">assert</span> <span class="p">(</span>
-        <span class="n">how</span> <span class="o">==</span> <span class="s2">"prefix"</span> <span class="ow">or</span> <span class="n">how</span> <span class="o">==</span> <span class="s2">"suffix"</span>
-    <span class="p">),</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">how</span><span class="si">}</span><span class="s2"> is not supported, only 'prefix' and 'suffix' are supported."</span>
+    <span class="k">if</span> <span class="n">how</span> <span class="o">!=</span> <span class="s2">"prefix"</span> <span class="ow">and</span> <span class="n">how</span> <span class="o">!=</span> <span class="s2">"suffix"</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">how</span><span class="si">}</span><span class="s2"> is not supported, only 'prefix' and 'suffix' are supported."</span>
+        <span class="p">)</span>
 
     <span class="n">dim_diff</span> <span class="o">=</span> <span class="n">target</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">-</span> <span class="n">source</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span>
 
@@ -421,13 +425,19 @@
 <span class="sd">        input_tensor (Tensor): 1-D tensor of shape ``(batch_size,)``.</span>
 <span class="sd">        expand_to (Tensor): Target tensor of shape ``(batch_size, ...)``.</span>
 
+<span class="sd">    Raises:</span>
+<span class="sd">        AssertionError: If ``input_tensor`` is not 1-D or its leading dimension does not</span>
+<span class="sd">            match ``expand_to.shape[0]``.</span>
+
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: Broadcast view with shape matching ``expand_to``.</span>
 <span class="sd">    """</span>
-    <span class="k">assert</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">,</span> <span class="s2">"Input tensor must be a 1d vector."</span>
-    <span class="k">assert</span> <span class="p">(</span>
-        <span class="n">input_tensor</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">expand_to</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-    <span class="p">),</span> <span class="sa">f</span><span class="s2">"The first (batch_size) dimension must match. Got shape </span><span class="si">{</span><span class="n">input_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="n">expand_to</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">."</span>
+    <span class="k">if</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span><span class="s2">"Input tensor must be a 1d vector."</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">!=</span> <span class="n">expand_to</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]:</span>
+        <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"The first (batch_size) dimension must match. Got shape </span><span class="si">{</span><span class="n">input_tensor</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="n">expand_to</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
 
     <span class="n">dim_diff</span> <span class="o">=</span> <span class="n">expand_to</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span>
 

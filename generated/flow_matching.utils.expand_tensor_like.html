@@ -459,11 +459,15 @@ and broadcasts it across all trailing dimensions of <code class="docutils litera
 <li><p><strong>expand_to</strong> (<em>Tensor</em>) – Target tensor of shape <code class="docutils literal notranslate"><span class="pre">(batch_size,</span> <span class="pre">...)</span></code>.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>Broadcast view with shape matching <code class="docutils literal notranslate"><span class="pre">expand_to</span></code>.</p>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">input_tensor</span></code> is not 1-D or its leading dimension does not
+    match <code class="docutils literal notranslate"><span class="pre">expand_to.shape[0]</span></code>.</p>
 </dd>
-<dt class="field-odd">Return type<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Tensor</p>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Broadcast view with shape matching <code class="docutils literal notranslate"><span class="pre">expand_to</span></code>.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>

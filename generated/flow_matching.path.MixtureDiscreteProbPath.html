@@ -483,6 +483,9 @@ The scheduler determines the flip probability using the parameter <span class="m
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>scheduler</strong> (<a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.ConvexScheduler"><em>ConvexScheduler</em></a>) – The scheduler that provides <span class="math">\(\sigma_t\)</span>.</p>
 </dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> is not a <code class="xref py py-class docutils literal notranslate"><span class="pre">ConvexScheduler</span></code>.</p>
+</dd>
 </dl>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.MixtureDiscreteProbPath.sample">

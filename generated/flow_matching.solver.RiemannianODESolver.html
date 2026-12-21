@@ -487,6 +487,8 @@ and returning <span class="math">\(u_t(x)\)</span> which is assumed to lie on th
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><ul class="simple">
+<li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">method</span></code> is unknown or if <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not smaller
+    than the integration interval.</p></li>
 <li><p><strong>ImportError</strong> – To run in verbose mode, tqdm must be installed.</p></li>
 <li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is 0-D, empty, has non-singleton trailing
     dimensions, or contains <code class="docutils literal notranslate"><span class="pre">NaN</span></code> in eager intermediate mode, or if
