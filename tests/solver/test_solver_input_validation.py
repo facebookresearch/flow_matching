@@ -180,7 +180,7 @@ class TestODESolverInputValidation(unittest.TestCase):
         # For u(x, t) = x on [0, 1] with Euler step h = 0.3, y(h) = (1 + h)^3 * (2 - 3h)
         # and dy/dh = 3*(1 + h)^2*(2 - 3h) - 3*(1 + h)^3 = -1.014 at h = 0.3.
         pos_solver = ODESolver(lambda x, t: x)
-        for h_raw in (0.3, [0.3]):
+        for h_raw in (0.3, [0.3], [[0.3]]):
             with self.subTest(grad_h=h_raw):
                 x_g = torch.ones(1, 1, dtype=torch.float64, requires_grad=True)
                 h_g = torch.tensor(h_raw, dtype=torch.float64, requires_grad=True)
@@ -194,6 +194,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                 grad_h = torch.autograd.grad(y_g.sum(), h_g, allow_unused=True)[0]
                 self.assertIsNotNone(grad_h)
                 assert grad_h is not None
+                self.assertEqual(grad_h.shape, h_g.shape)
                 torch.testing.assert_close(
                     grad_h.reshape(()),
                     torch.tensor(-1.014, dtype=torch.float64),

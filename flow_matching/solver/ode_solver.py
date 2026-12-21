@@ -38,7 +38,7 @@ def _validate_step_size(
             val = float(step_size.detach().item())
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"step_size must be positive and finite, got {val}.")
-        return step_size
+        return step_size.reshape(()) if step_size.ndim > 1 else step_size
     if isinstance(step_size, np.ndarray):
         if step_size.size != 1 or step_size.dtype.kind not in ("i", "u", "f"):
             raise TypeError(
