@@ -176,7 +176,14 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         raise NotImplementedError
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        return self.logmap(x, y)
+        out_dtype = _promoted_float_dtype(x, y)
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64
+            or not (x.is_floating_point() and y.is_floating_point())
+            else torch.float32
+        )
+        return self.logmap(x.to(dtype=acc_dtype), y.to(dtype=acc_dtype))
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute geodesic distance :math:`d(x, y)` on the manifold.

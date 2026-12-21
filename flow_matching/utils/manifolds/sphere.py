@@ -69,11 +69,21 @@ class Sphere(Manifold):
         # everywhere, including exact antipodes (||c|| == pi) and coincident points
         # (smooth polynomial in r^2 / s^2 with no sqrt(0) kink so product-manifold
         # partial-coincidence Hessians remain exact).
-        non_finite = (~torch.isfinite(x)).any(dim=-1, keepdim=True) | (
-            ~torch.isfinite(y)
+        out_dtype = _promoted_float_dtype(x, y)
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64
+            or not (x.is_floating_point() and y.is_floating_point())
+            else torch.float32
+        )
+        x_acc, y_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        )
+        non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y_acc)
         ).any(dim=-1, keepdim=True)
-        safe_x = torch.where(non_finite, torch.zeros_like(x), x)
-        safe_y = torch.where(non_finite, torch.zeros_like(y), y)
+        safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
+        safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
         diff = safe_y - safe_x
         diff_sq = diff.square().sum(dim=-1, keepdim=True)
@@ -82,17 +92,18 @@ class Sphere(Manifold):
         is_small = has_sum & (diff_sq <= 1e-6 * sum_sq)
 
         safe_sum_sq = torch.where(has_sum, sum_sq, torch.ones_like(sum_sq))
-        safe_diff_sq = torch.where(
-            ~is_small & (diff_sq > 0), diff_sq, torch.ones_like(diff_sq)
-        )
-
-        ratio_sq = torch.where(
-            is_small, diff_sq / safe_sum_sq, torch.zeros_like(diff_sq)
-        )
-        ratio_small = (2.0 / torch.sqrt(safe_sum_sq)) * (
+        # Sanitize BOTH numerator and denominator of the inactive small-angle branch
+        # before division so near-antipode tiny sum_sq never overflows in backward.
+        small_sum_sq = torch.where(is_small, safe_sum_sq, torch.ones_like(safe_sum_sq))
+        small_diff_sq = torch.where(is_small, diff_sq, torch.zeros_like(diff_sq))
+        ratio_sq = small_diff_sq / small_sum_sq
+        ratio_small = (2.0 / torch.sqrt(small_sum_sq)) * (
             1.0 - ratio_sq / 3.0 + (ratio_sq * ratio_sq) / 5.0
         )
 
+        safe_diff_sq = torch.where(
+            ~is_small & (diff_sq > 0), diff_sq, torch.ones_like(diff_sq)
+        )
         norm_diff = torch.sqrt(safe_diff_sq)
         norm_sum = torch.where(
             has_sum, torch.sqrt(safe_sum_sq), torch.zeros_like(sum_sq)
@@ -106,8 +117,9 @@ class Sphere(Manifold):
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
-        x_acc = x.to(dtype=acc_dtype)
-        y_acc = y.to(dtype=acc_dtype)
+        x_acc, y_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        )
 
         non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
             ~torch.isfinite(y_acc)

@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
+from flow_matching.utils.manifolds.manifold import _promoted_float_dtype
 
 
 class FlatTorus(Manifold):
@@ -26,3 +27,24 @@ class FlatTorus(Manifold):
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u
+
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        out_dtype = _promoted_float_dtype(x, y)
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64
+            or not (x.is_floating_point() and y.is_floating_point())
+            else torch.float32
+        )
+        x_acc, y_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        )
+        # Sanitize non-finite rows BEFORE sin/cos/atan2 so broadcast backward on
+        # shared inputs (e.g. x=[0.], y=[[1.], [nan]]) does not poison valid rows.
+        non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y_acc)
+        ).any(dim=-1, keepdim=True)
+        safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
+        safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
+        out = self.logmap(safe_x, safe_y)
+        return torch.where(non_finite, torch.full_like(out, float("nan")), out)

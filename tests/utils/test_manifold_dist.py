@@ -159,6 +159,75 @@ class TestManifoldDist(unittest.TestCase):
                 )
                 self.assertTrue(torch.isnan(d_pm_s_nan).all())
 
+                # Near-antipode Sphere gradient inside ProductManifold must equal -1 (never NaN).
+                pm_s2 = ProductManifold((Sphere(), 2))
+                for angle in (1e-12, 1e-10, 1e-8, 1e-6):
+                    a_t = torch.tensor(
+                        angle, dtype=torch.float32, device=dev, requires_grad=True
+                    )
+                    x_s2 = torch.tensor([1.0, 0.0], dtype=torch.float32, device=dev)
+                    y_s2 = torch.stack([-a_t.cos(), a_t.sin()])
+                    d_na = pm_s2.dist(x_s2, y_s2)
+                    (ga_na,) = torch.autograd.grad(d_na, (a_t,))
+                    self.assertTrue(torch.isfinite(ga_na).all())
+                    torch.testing.assert_close(
+                        ga_na,
+                        torch.tensor(-1.0, dtype=torch.float32, device=dev),
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+
+                # Unsigned uint8 inputs must promote before subtraction in single & nested
+                # Sphere and FlatTorus ProductManifolds (no unsigned wraparound).
+                xu8 = torch.tensor([1, 0], dtype=torch.uint8, device=dev)
+                yu8 = torch.tensor([0, 1], dtype=torch.uint8, device=dev)
+                for spm in (
+                    ProductManifold((Sphere(), 2)),
+                    ProductManifold((ProductManifold((Sphere(), 2)), 2)),
+                ):
+                    torch.testing.assert_close(
+                        spm.dist(xu8, yu8),
+                        torch.tensor(math.pi / 2.0, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                for tpm in (
+                    ProductManifold((FlatTorus(), 1)),
+                    ProductManifold((ProductManifold((FlatTorus(), 1)), 1)),
+                ):
+                    torch.testing.assert_close(
+                        tpm.dist(xu8[:1], yu8[:1]),
+                        torch.tensor(1.0, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        tpm.dist(yu8[:1], xu8[:1]),
+                        torch.tensor(1.0, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+
+                # Shared broadcast x over valid + NaN/inf rows on FlatTorus (standalone & product)
+                # must preserve exact gradient -1 on row 0 without NaN poisoning from row 1.
+                for torus_m in (FlatTorus(), ProductManifold((FlatTorus(), 1))):
+                    for bad_val in (float("nan"), float("inf")):
+                        x_sh = torch.tensor([0.0], device=dev, requires_grad=True)
+                        y_sh = torch.tensor([[1.0], [bad_val]], device=dev)
+                        d_sh = torus_m.dist(x_sh, y_sh)
+                        torch.testing.assert_close(
+                            d_sh[0], torch.tensor(1.0, device=dev), rtol=1e-6, atol=1e-6
+                        )
+                        self.assertTrue(torch.isnan(d_sh[1]))
+                        (gx_sh,) = torch.autograd.grad(d_sh[0], (x_sh,))
+                        self.assertTrue(torch.isfinite(gx_sh).all())
+                        torch.testing.assert_close(
+                            gx_sh,
+                            torch.tensor([-1.0], device=dev),
+                            rtol=1e-6,
+                            atol=1e-6,
+                        )
+
         # Infinite coordinate returns +inf; NaN coordinates propagate NaN (never silent 0).
         d_inf = m.dist(torch.tensor([[float("inf"), 0.0]]), torch.tensor([[0.0, 0.0]]))
         self.assertTrue(torch.isinf(d_inf).all() and (d_inf > 0).all())

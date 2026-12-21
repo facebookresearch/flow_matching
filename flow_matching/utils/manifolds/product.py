@@ -17,6 +17,7 @@ from flow_matching.utils.manifolds.manifold import (
     Manifold,
 )
 from flow_matching.utils.manifolds.sphere import Sphere
+from flow_matching.utils.manifolds.torus import FlatTorus
 
 
 class ProductManifold(Manifold):
@@ -197,6 +198,7 @@ class ProductManifold(Manifold):
         return (
             cls._dist_components is Manifold._dist_components
             or cls._dist_components is Euclidean._dist_components
+            or cls._dist_components is FlatTorus._dist_components
             or cls._dist_components is Sphere._dist_components
             or cls._dist_components is ProductManifold._dist_components
         )
