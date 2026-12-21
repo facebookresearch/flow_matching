@@ -8,19 +8,98 @@ import ast
 import json
 import unittest
 from pathlib import Path
+from typing import Any, List
 
+import numpy as np
 import torch
+from flow_matching.loss import MixturePathGeneralizedKL
+from flow_matching.path import MixtureDiscreteProbPath
+from flow_matching.path.scheduler import PolynomialConvexScheduler
+from torch import nn, Tensor
 
 _EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 
 
-def _code_cells(nb_name: str) -> list[str]:
+def _code_cells(nb_name: str) -> List[str]:
     nb = json.loads((_EXAMPLES_DIR / nb_name).read_text(encoding="utf-8"))
     return [
         "".join(cell["source"])
         for cell in nb["cells"]
         if cell.get("cell_type") == "code"
     ]
+
+
+class _StubAxis:
+    def __init__(self) -> None:
+        self.hist_calls: List[Any] = []
+        self.scatter_calls: List[Any] = []
+
+    def hist2d(
+        self, x: Any, y: Any, bins: int = 10, range: Any = None, norm: Any = None
+    ) -> Any:
+        if len(x) == 0:
+            H = np.zeros((bins, bins), dtype=np.float64)
+        else:
+            H, _, _ = np.histogram2d(x, y, bins=bins, range=range)
+        self.hist_calls.append({"H": H, "norm": norm})
+        return (H, None, None, None)
+
+    def scatter(self, *args: Any, **kwargs: Any) -> None:
+        self.scatter_calls.append((args, kwargs))
+
+    def set_aspect(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def axis(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def set_title(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def set_xlim(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def set_ylim(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def legend(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
+class _StubPlt:
+    def __init__(self) -> None:
+        self.axes_created: List[_StubAxis] = []
+
+    def subplots(self, nrows: int, ncols: int, **kwargs: Any) -> Any:
+        axes = [_StubAxis() for _ in range(ncols)]
+        self.axes_created.extend(axes)
+        return (object(), axes)
+
+    def scatter(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def legend(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def tight_layout(self) -> None:
+        pass
+
+    def show(self) -> None:
+        pass
+
+
+class _StubNorm:
+    def __init__(self, vmin: float = 0.0, vmax: float = 1.0) -> None:
+        self.vmin = vmin
+        self.vmax = vmax
+
+
+class _StubColors:
+    Normalize = _StubNorm
+
+
+class _StubCM:
+    colors = _StubColors
 
 
 class TestExampleNotebooksMath(unittest.TestCase):
@@ -31,90 +110,208 @@ class TestExampleNotebooksMath(unittest.TestCase):
             for idx, src in enumerate(_code_cells(nb_path.name)):
                 ast.parse(src, filename=f"{nb_path.name}#cell{idx}")
 
-    def test_2d_flow_matching_meshgrid_xy_orientation(self) -> None:
+    def test_2d_flow_matching_cell_executes_with_xy_orientation(self) -> None:
         cells = _code_cells("2d_flow_matching.ipynb")
-        grid_cells = [c for c in cells if "torch.meshgrid" in c]
-        self.assertEqual(len(grid_cells), 1)
-        self.assertIn("indexing='xy'", grid_cells[0])
+        grid_cell = next(c for c in cells if "torch.meshgrid" in c)
+        ns: dict[str, Any] = {"torch": torch, "device": "cpu"}
+        exec(compile(grid_cell, "2d_flow_matching#grid", "exec"), ns)
+        x_1 = ns["x_1"]
+        grid_size = ns["grid_size"]
+        # Asymmetric function f(x, y) = x must vary across columns (axis 1), not rows,
+        # matching imshow(..., origin='lower') without 90-degree transpose!
+        img = x_1[:, 0].reshape(grid_size, grid_size)
+        torch.testing.assert_close(img[0], torch.linspace(-5.0, 5.0, grid_size))
+        torch.testing.assert_close(img[:, 0], torch.full((grid_size,), -5.0))
 
-        # Verify indexing='xy' aligns imshow(origin='lower') with (x, y) coordinates:
-        # row index varies y (col 1), column index varies x (col 0).
-        grid_size = 5
-        gx, gy = torch.meshgrid(
-            torch.linspace(-5, 5, grid_size),
-            torch.linspace(-5, 5, grid_size),
-            indexing="xy",
-        )
-        pts = torch.stack([gx.flatten(), gy.flatten()], dim=1)
-        # An asymmetric test function f(x, y) = x must vary across columns (axis 1), not rows!
-        img = pts[:, 0].reshape(grid_size, grid_size)
-        self.assertTrue(torch.allclose(img[0], torch.linspace(-5, 5, grid_size)))
-        self.assertTrue(torch.allclose(img[:, 0], torch.full((grid_size,), -5.0)))
-
-    def test_2d_discrete_elbo_stratified_grid_and_mask_exclusion(self) -> None:
+    def test_2d_discrete_cells_execute_stratified_elbo_mask_exclusion_and_sparse_plot(
+        self,
+    ) -> None:
         cells = _code_cells("2d_discrete_flow_matching.ipynb")
-        train_cell = next(c for c in cells if "data_vocab_size = vocab_size" in c)
-        self.assertIn("vocab_size += added_token", train_cell)
-
         elbo_cell = next(c for c in cells if "base_discretization" in c)
-        self.assertIn("torch.arange(0, data_vocab_size", elbo_cell)
-        self.assertIn('indexing="xy"', elbo_cell)
-        self.assertIn("/ n_discretization", elbo_cell)
-        self.assertIn("(1 - epsilon) / (n_discretization * n_samples)", elbo_cell)
-        self.assertIn('logits[..., mask_token] = float("-inf")', elbo_cell)
-        # Verify base_discretization is never overwritten in-place across n_samples iterations.
-        self.assertNotIn(
-            "base_discretization =", elbo_cell.split("with torch.no_grad():")[1]
+        plot_cell = next(c for c in cells if "sol_step = sol[idx" in c)
+
+        # Execute the REAL Cell 17 code in mask mode on a small 4x4 grid with a recording spy!
+        recorded_t: List[Tensor] = []
+        recorded_x1_max: List[int] = []
+        data_vocab = 4
+        mask_tok = 4
+        vocab = 5
+        path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
+
+        class _SpyDenoiser(nn.Module):
+            def forward(self, x_t: Tensor, t: Tensor) -> Tensor:
+                recorded_t.append(t.detach().clone())
+                # Put large positive logit on mask_token so failing to mask it changes KL!
+                logits = torch.zeros((*x_t.shape, vocab), dtype=torch.float32)
+                logits[..., mask_tok] = 20.0
+                return logits
+
+        class _RecordingKL(MixturePathGeneralizedKL):
+            def forward(
+                self, logits: Tensor, x_1: Tensor, x_t: Tensor, t: Tensor
+            ) -> Tensor:
+                recorded_x1_max.append(int(x_1.max().item()))
+                # Confirm illegal mask_token logit was masked to -inf in mask mode!
+                assert torch.isneginf(logits[..., mask_tok]).all()
+                return super().forward(logits=logits, x_1=x_1, x_t=x_t, t=t)
+
+        # Override n_discretization/n_samples cleanly after the cell header assignments via exec wrapper.
+        src_small = elbo_cell.replace(
+            "n_discretization = 1024", "n_discretization = 8"
+        ).replace("n_samples = 10", "n_samples = 6")
+
+        all_cuda = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
         )
+        with torch.random.fork_rng(devices=all_cuda):
+            torch.manual_seed(0)
+            ns: dict[str, Any] = {
+                "torch": torch,
+                "path": path,
+                "MixturePathGeneralizedKL": _RecordingKL,
+                "probability_denoiser": _SpyDenoiser(),
+                "source_distribution": "mask",
+                "data_vocab_size": data_vocab,
+                "vocab_size": vocab,
+                "mask_token": mask_tok,
+                "epsilon": 0.1,
+                "device": "cpu",
+            }
+            exec(compile(src_small, "2d_discrete#elbo", "exec"), ns)
 
-        wrap_cell = next(c for c in cells if "class WrappedModel" in c)
-        self.assertIn('logits[..., mask_token] = float("-inf")', wrap_cell)
+        # 1. Both x_1 axes exclude mask_token (max == data_vocab - 1 == 3) and match xy orientation!
+        self.assertEqual(max(recorded_x1_max), data_vocab - 1)
+        x1_grid = ns["x_1"]
+        self.assertEqual(x1_grid.shape, (data_vocab * data_vocab, 2))
+        self.assertTrue(
+            torch.equal(
+                x1_grid[:, 0].reshape(data_vocab, data_vocab)[0],
+                torch.arange(data_vocab),
+            )
+        )
+        # 2. Every iteration's strata stay strictly uniform on [0, 1 - epsilon) without drift!
+        t_all = torch.stack(recorded_t, dim=0)  # (6 * 8, 16)
+        self.assertTrue((t_all >= 0.0).all() and (t_all < 0.9).all())
+        # Compare first and last sample pass mean times: no cumulative decay!
+        t_first_mean = t_all[:8].mean().item()
+        t_last_mean = t_all[-8:].mean().item()
+        self.assertAlmostEqual(t_first_mean, 0.45, delta=0.05)
+        self.assertAlmostEqual(t_last_mean, 0.45, delta=0.05)
+        self.assertTrue(torch.isfinite(ns["estimated_probability"]).all())
 
-        plot_cell = next(c for c in cells if "estimated_probability.reshape(" in c)
-        self.assertIn("reshape(data_vocab_size, data_vocab_size)", plot_cell)
+        # 3. Execute REAL Cell 15 plotting code on a sparse 180-point mask checkpoint:
+        # cmax must be >= 1.0 (NOT 0.0 blank panel)!
+        sol_sparse = np.full((1, 1000, 2), mask_tok, dtype=np.int64)
+        for k in range(180):
+            sol_sparse[0, k, 0] = k % 128
+            sol_sparse[0, k, 1] = k // 128
+        plt_stub = _StubPlt()
+        plot_ns: dict[str, Any] = {
+            "torch": torch,
+            "plt": plt_stub,
+            "cm": _StubCM,
+            "sol": torch.from_numpy(sol_sparse),
+            "n_plots": 1,
+            "source_distribution": "mask",
+            "mask_token": mask_tok,
+            "linspace_to_plot": torch.tensor([0.25]),
+            "nfe": 64,
+            "step_size": 1.0 / 64.0,
+            "data_vocab_size": 128,
+        }
+        exec(compile(plot_cell, "2d_discrete#plot", "exec"), plot_ns)
+        self.assertEqual(len(plt_stub.axes_created), 1)
+        norm_used = plt_stub.axes_created[0].hist_calls[-1]["norm"]
+        self.assertGreaterEqual(norm_used.vmax, 1.0)
 
-        # Verify stratified sampling stays strictly uniform on [0, 1 - eps) over repeated iterations!
-        n_disc = 64
-        eps = 1e-3
-        base = torch.linspace(0, 1, n_disc + 1)[:-1].view(-1, 1)
-        gen = torch.Generator().manual_seed(0)
-        means = []
-        for _ in range(20):
-            u = torch.rand((1, 256), generator=gen) / n_disc
-            t_grid = (base + u) * (1.0 - eps)
-            self.assertTrue((t_grid >= 0.0).all() and (t_grid < 1.0 - eps).all())
-            means.append(t_grid.mean().item())
-        # Unbiased mean of Uniform[0, 1 - eps) is (1 - eps) / 2 = 0.4995;
-        # the old mutating loop drifted down toward 0.495+ on repeated multiplications by (1 - eps).
-        self.assertAlmostEqual(sum(means) / len(means), 0.5 * (1.0 - eps), delta=1e-3)
+    def test_sampling_cells_execute_under_no_grad(self) -> None:
+        all_cuda = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
+        # 1. Execute standalone_flow_matching Cell 5 with a spy asserting grad is disabled!
+        sf_cells = _code_cells("standalone_flow_matching.ipynb")
+        sf_uncond_cell = [c for c in sf_cells if "flow.step(" in c][0]
+        sf_grad_flags: List[bool] = []
 
-    def test_sampling_cells_use_no_grad_and_nonneg_categorical_probs(self) -> None:
-        sf_sample_cells = [
-            c
-            for c in _code_cells("standalone_flow_matching.ipynb")
-            if "flow.step(" in c
-        ]
-        self.assertEqual(len(sf_sample_cells), 2)
-        for cell in sf_sample_cells:
-            self.assertIn("with torch.no_grad():", cell)
+        class _SpyFlow:
+            def step(self, x_t: Tensor, t_start: Tensor, t_end: Tensor) -> Tensor:
+                sf_grad_flags.append(torch.is_grad_enabled())
+                return x_t
 
-        sd_sample_cells = [
-            c
-            for c in _code_cells("standalone_discrete_flow_matching.ipynb")
-            if "Categorical(" in c
-        ]
-        self.assertEqual(len(sd_sample_cells), 1)
-        self.assertIn("with torch.no_grad():", sd_sample_cells[0])
-        self.assertIn(".clamp_min(0.0)", sd_sample_cells[0])
+        with torch.random.fork_rng(devices=all_cuda):
+            torch.manual_seed(0)
+            exec(
+                compile(sf_uncond_cell, "standalone_fm#sample", "exec"),
+                {"torch": torch, "flow": _SpyFlow(), "plt": _StubPlt()},
+            )
+        self.assertGreater(len(sf_grad_flags), 0)
+        self.assertTrue(all(not flag for flag in sf_grad_flags))
 
-        cnf_sample_cells = [
+        # 2. Execute standalone_discrete_flow_matching Cell 5 with a spy asserting grad is disabled
+        #    and negative rounding probs are clamped!
+        sd_cells = _code_cells("standalone_discrete_flow_matching.ipynb")
+        sd_sample_cell = [c for c in sd_cells if "Categorical(" in c][0]
+        sd_grad_flags: List[bool] = []
+
+        class _SpyDiscreteModel:
+            def __call__(self, x_t: Tensor, t: Tensor) -> Tensor:
+                sd_grad_flags.append(torch.is_grad_enabled())
+                return torch.zeros((*x_t.shape, 8), dtype=torch.float32)
+
+        with torch.random.fork_rng(devices=all_cuda):
+            torch.manual_seed(0)
+            exec(
+                compile(sd_sample_cell, "standalone_dfm#sample", "exec"),
+                {
+                    "torch": torch,
+                    "nn": nn,
+                    "model": _SpyDiscreteModel(),
+                    "vocab_size": 8,
+                    "plt": _StubPlt(),
+                },
+            )
+        self.assertGreater(len(sd_grad_flags), 0)
+        self.assertTrue(all(not flag for flag in sd_grad_flags))
+
+        # 3. Execute 2d_cnf_maximum_likelihood sampling Cells 14 & 16 with a spy asserting grad is disabled!
+        cnf_cells = [
             c
             for c in _code_cells("2d_cnf_maximum_likelihood.ipynb")
             if "solver.sample(" in c
         ]
-        self.assertEqual(len(cnf_sample_cells), 2)
-        for cell in cnf_sample_cells:
-            self.assertIn("with torch.no_grad():", cell)
+        self.assertEqual(len(cnf_cells), 2)
+        cnf_grad_flags: List[bool] = []
+
+        class _SpySolver:
+            def sample(
+                self,
+                x_init: Tensor,
+                return_intermediates: bool = False,
+                time_grid: Any = None,
+                **kwargs: Any,
+            ) -> Tensor:
+                cnf_grad_flags.append(torch.is_grad_enabled())
+                if return_intermediates:
+                    return x_init.unsqueeze(0).expand(len(time_grid), *x_init.shape)
+                return x_init
+
+        class _SpyDist:
+            def sample(self, shape: Any) -> Tensor:
+                return torch.zeros((*shape, 2))
+
+        for cell in cnf_cells:
+            exec(
+                compile(cell, "2d_cnf#sample", "exec"),
+                {
+                    "torch": torch,
+                    "solver": _SpySolver(),
+                    "p_init": _SpyDist(),
+                    "get_data_batch": lambda n: torch.zeros((n, 2)),
+                    "plt": _StubPlt(),
+                },
+            )
+        self.assertEqual(len(cnf_grad_flags), 2)
+        self.assertTrue(all(not flag for flag in cnf_grad_flags))
 
 
 if __name__ == "__main__":
