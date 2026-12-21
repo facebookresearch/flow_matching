@@ -133,10 +133,10 @@ class PolynomialConvexScheduler(ConvexScheduler):
     """Polynomial Scheduler."""
 
     def __init__(self, n: Union[float, int]) -> None:
-        assert isinstance(
-            n, (float, int)
-        ), f"`n` must be a float or int. Got {type(n)=}."
-        assert n > 0, f"`n` must be positive. Got {n=}."
+        if isinstance(n, bool) or not isinstance(n, (float, int)):
+            raise AssertionError(f"`n` must be a float or int. Got {type(n)=}.")
+        if not n > 0:
+            raise AssertionError(f"`n` must be positive. Got {n=}.")
 
         self.n = n
 

@@ -69,12 +69,16 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
     Args:
         scheduler (ConvexScheduler): The scheduler that provides :math:`\sigma_t`.
+
+    Raises:
+        AssertionError: If ``scheduler`` is not a :class:`ConvexScheduler`.
     """
 
     def __init__(self, scheduler: ConvexScheduler):
-        assert isinstance(
-            scheduler, ConvexScheduler
-        ), "Scheduler for ConvexProbPath must be a ConvexScheduler."
+        if not isinstance(scheduler, ConvexScheduler):
+            raise AssertionError(
+                "Scheduler for ConvexProbPath must be a ConvexScheduler."
+            )
 
         self.scheduler = scheduler
 

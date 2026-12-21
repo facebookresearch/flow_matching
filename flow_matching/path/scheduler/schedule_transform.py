@@ -4,11 +4,14 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import cast
+
 import torch
 from torch import Tensor
 
 from flow_matching.path.scheduler.scheduler import (
     CondOTScheduler,
+    ConvexScheduler,
     CosineScheduler,
     LinearVPScheduler,
     PolynomialConvexScheduler,
@@ -25,13 +28,15 @@ def _is_identical_builtin_scheduler(orig: Scheduler, new: Scheduler) -> bool:
     if orig_type in (CondOTScheduler, CosineScheduler, LinearVPScheduler):
         return True
     if orig_type is PolynomialConvexScheduler:
-        assert isinstance(orig, PolynomialConvexScheduler) and isinstance(
-            new, PolynomialConvexScheduler
-        )
-        return orig.n == new.n
+        orig_poly = cast(PolynomialConvexScheduler, orig)
+        new_poly = cast(PolynomialConvexScheduler, new)
+        return orig_poly.n == new_poly.n
     if orig_type is VPScheduler:
-        assert isinstance(orig, VPScheduler) and isinstance(new, VPScheduler)
-        return orig.beta_min == new.beta_min and orig.beta_max == new.beta_max
+        orig_vp = cast(VPScheduler, orig)
+        new_vp = cast(VPScheduler, new)
+        return (
+            orig_vp.beta_min == new_vp.beta_min and orig_vp.beta_max == new_vp.beta_max
+        )
     return False
 
 
@@ -101,6 +106,9 @@ class ScheduleTransformedModel(ModelWrapper):
         velocity_model (ModelWrapper): The original velocity model to be transformed.
         original_scheduler (Scheduler): The scheduler used by the original model. Must implement the snr_inverse function.
         new_scheduler (Scheduler): The new scheduler to be applied to the model.
+
+    Raises:
+        AssertionError: If ``original_scheduler`` lacks a callable ``snr_inverse`` method.
     """
 
     def __init__(
@@ -113,9 +121,13 @@ class ScheduleTransformedModel(ModelWrapper):
         self.original_scheduler = original_scheduler
         self.new_scheduler = new_scheduler
 
-        assert hasattr(self.original_scheduler, "snr_inverse") and callable(
-            getattr(self.original_scheduler, "snr_inverse")
-        ), "The original scheduler must have a callable 'snr_inverse' method."
+        if not (
+            hasattr(self.original_scheduler, "snr_inverse")
+            and callable(self.original_scheduler.snr_inverse)
+        ):
+            raise AssertionError(
+                "The original scheduler must have a callable 'snr_inverse' method."
+            )
 
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
         r"""
@@ -196,16 +208,16 @@ class ScheduleTransformedModel(ModelWrapper):
             # matching integrated rates T_orig(t) = T_new(r) with s_r == 1 and
             # d_log_s_r == 0 identically (avoiding float32 cancellation near r = 1
             # and preserving exact finite values and derivatives at r = 1).
-            assert isinstance(self.original_scheduler, VPScheduler)
-            assert isinstance(self.new_scheduler, VPScheduler)
+            orig_vp = cast(VPScheduler, self.original_scheduler)
+            new_vp = cast(VPScheduler, self.new_scheduler)
             vp_acc_dtype = (
                 torch.float32 if r_orig.device.type == "mps" else torch.float64
             )
             r_vp = r_orig.to(dtype=vp_acc_dtype)
-            b_o = self.original_scheduler.beta_min
-            B_o = self.original_scheduler.beta_max
-            b_n = self.new_scheduler.beta_min
-            B_n = self.new_scheduler.beta_max
+            b_o = orig_vp.beta_min
+            B_o = orig_vp.beta_max
+            b_n = new_vp.beta_min
+            B_n = new_vp.beta_max
             one_minus_r = 1.0 - r_vp
             T_new = b_n * one_minus_r + 0.5 * (B_n - b_n) * one_minus_r * one_minus_r
             dT_new = b_n + (B_n - b_n) * one_minus_r
@@ -232,7 +244,7 @@ class ScheduleTransformedModel(ModelWrapper):
             # alpha_t^2 + sigma_t^2 = 1. Evaluate the scalar time transform in
             # float64 (where supported) so decreasing-rate discriminants
             # b^2 + 2*(B - b)*T do not suffer float32 cancellation inside (0, 1).
-            assert isinstance(self.original_scheduler, VPScheduler)
+            orig_vp = cast(VPScheduler, self.original_scheduler)
             vp_acc_dtype = (
                 torch.float32 if r_orig.device.type == "mps" else torch.float64
             )
@@ -254,8 +266,8 @@ class ScheduleTransformedModel(ModelWrapper):
                 sigma_r = r_vp_out.sigma_t.to(dtype=vp_acc_dtype)
                 d_alpha_r = r_vp_out.d_alpha_t.to(dtype=vp_acc_dtype)
                 d_sigma_r = r_vp_out.d_sigma_t.to(dtype=vp_acc_dtype)
-            b = self.original_scheduler.beta_min
-            B = self.original_scheduler.beta_max
+            b = orig_vp.beta_min
+            B = orig_vp.beta_max
             unit_norm_new = new_type in (CosineScheduler, LinearVPScheduler)
             if unit_norm_new:
                 zero_vp = 0.0 * alpha_r
@@ -357,13 +369,8 @@ class ScheduleTransformedModel(ModelWrapper):
                     d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
             else:
                 if orig_type in (CondOTScheduler, PolynomialConvexScheduler):
-                    assert isinstance(
-                        self.original_scheduler,
-                        (CondOTScheduler, PolynomialConvexScheduler),
-                    )
-                    t_acc = self.original_scheduler.kappa_inverse(
-                        alpha_r / (alpha_r + sigma_r)
-                    )
+                    orig_convex = cast(ConvexScheduler, self.original_scheduler)
+                    t_acc = orig_convex.kappa_inverse(alpha_r / (alpha_r + sigma_r))
                 elif orig_type is CosineScheduler:
                     t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
                 else:
