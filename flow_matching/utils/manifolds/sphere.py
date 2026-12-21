@@ -10,7 +10,11 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
-from flow_matching.utils.manifolds.manifold import _is_compiling, _promoted_float_dtype
+from flow_matching.utils.manifolds.manifold import (
+    _COMPILER_IS_COMPILING,
+    _is_compiling,
+    _promoted_float_dtype,
+)
 
 
 class Sphere(Manifold):
@@ -26,10 +30,23 @@ class Sphere(Manifold):
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         if u.shape[-1] == 0:
             return x + u
-        eps = self._eps_for_dtype(u.dtype) if _is_compiling() else self.EPS[u.dtype]
+        out_dtype = _promoted_float_dtype(x, u)
+        # Respect subclass/instance EPS overrides in both eager and torch.compile
+        # on PyTorch 2.3+; PyTorch 2.1-2.2 Dynamo cannot read class dict on nn.Module.
+        if _COMPILER_IS_COMPILING is None and _is_compiling():
+            eps = self._eps_for_dtype(u.dtype)
+        else:
+            eps = self.EPS[u.dtype]
+        # Promote fp16/bf16 intermediates to fp32 so large tangents and large
+        # upstream gradients do not overflow in scaled norm or backward.
+        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        x_acc, u_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), u.to(dtype=acc_dtype)
+        )
+
         # Scale-safe detached norm avoids both sqrt(0) second-order NaNs at u=0
-        # and squaring overflow on large finite tangents (e.g. fp16 or 1e25 fp32).
-        u_det = u.detach()
+        # and squaring overflow on large finite tangents (e.g. 1e25 fp32).
+        u_det = u_acc.detach()
         s_det = u_det.abs().amax(dim=-1, keepdim=True)
         safe_sd = torch.where(
             (s_det > 0) & torch.isfinite(s_det), s_det, torch.ones_like(s_det)
@@ -37,20 +54,33 @@ class Sphere(Manifold):
         norm_det = safe_sd * (u_det / safe_sd).norm(dim=-1, keepdim=True)
         cond = norm_det > eps
 
-        u_safe = torch.where(cond, u, torch.ones_like(u))
-        s = u_safe.abs().amax(dim=-1, keepdim=True)
+        # Use an even-power Taylor series in ||u||^2 for small nonzero radii
+        # (<= 1e-2) so second-order derivatives match -sin(r) without 1/r^3
+        # cancellation, and direct sin(norm_u)/norm_u for larger radii to avoid
+        # pi-division phase drift on huge tangents.
+        is_large = cond & (norm_det > 1e-2)
+        u_large = torch.where(is_large, u_acc, torch.ones_like(u_acc))
+        s = u_large.abs().amax(dim=-1, keepdim=True)
         safe_s = torch.where(
             (s > 0) & torch.isfinite(s), s.detach(), torch.ones_like(s)
         )
-        norm_u = safe_s * (u_safe / safe_s).norm(dim=-1, keepdim=True)
-        # On the nonzero branch (norm_u > eps), use sin(norm_u) directly on norm_u
-        # rather than sinc(norm_u / pi) to avoid phase drift on huge tangents.
-        exp = x * torch.cos(norm_u) + (u / norm_u) * torch.sin(norm_u)
+        norm_u = safe_s * (u_large / safe_s).norm(dim=-1, keepdim=True)
+        exp_large = x_acc * torch.cos(norm_u) + (u_acc / norm_u) * torch.sin(norm_u)
+
+        u_small = torch.where(cond & (~is_large), u_acc, torch.zeros_like(u_acc))
+        r2 = (u_small * u_small).sum(dim=-1, keepdim=True)
+        r4 = r2 * r2
+        r6 = r4 * r2
+        cos_small = 1.0 - r2 / 2.0 + r4 / 24.0 - r6 / 720.0
+        sinc_small = 1.0 - r2 / 6.0 + r4 / 120.0 - r6 / 5040.0
+        exp_small = x_acc * cos_small + u_acc * sinc_small
+        exp = torch.where(is_large, exp_large, exp_small)
+
         # Guard unselected retraction against x + u == 0 dividing 0 / 0 in backward.
-        x_plus_u = torch.where(cond, x, x + u)
+        x_plus_u = torch.where(cond, x_acc, x_acc + u_acc)
         retr = self.projx(x_plus_u)
 
-        return torch.where(cond, exp, retr)
+        return torch.where(cond, exp, retr).to(dtype=out_dtype)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)

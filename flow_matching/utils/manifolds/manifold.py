@@ -243,15 +243,21 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
             Tensor: Geodesic distances with promoted floating-point dtype.
         """
         out_dtype = _promoted_float_dtype(x, y)
+        both_float = x.is_floating_point() and y.is_floating_point()
         acc_dtype = (
             torch.float64
-            if out_dtype == torch.float64
-            or not (x.is_floating_point() and y.is_floating_point())
+            if out_dtype == torch.float64 or not both_float
             else torch.float32
         )
-        x_acc = x.to(dtype=acc_dtype)
-        y_acc = y.to(dtype=acc_dtype)
-        components = self._dist_components(x_acc, y_acc)
+        if (
+            not both_float
+            and type(self)._dist_components is not Manifold._dist_components
+        ):
+            components = self._dist_components(x, y)
+        else:
+            x_acc = x.to(dtype=acc_dtype)
+            y_acc = y.to(dtype=acc_dtype)
+            components = self._dist_components(x_acc, y_acc)
         return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)
 
     @staticmethod
@@ -404,8 +410,22 @@ class Euclidean(Manifold):
         if type(self) is not Euclidean:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        u = self.logmap(x_0, x_1)
-        x_0_base = x_0.to(dtype=u.dtype) if x_0.dtype in _UNSIGNED_INT_DTYPES else x_0
+        if x_0.dtype in _UNSIGNED_INT_DTYPES or x_1.dtype in _UNSIGNED_INT_DTYPES:
+            d_x = _promoted_float_dtype(x_0, x_1)
+            d_a = _promoted_float_dtype(alpha_t, d_alpha_t)
+            acc_dtype = (
+                torch.float64
+                if (d_x == torch.float64 or d_a == torch.float64)
+                else (d_x if d_x == d_a else torch.float32)
+            )
+            if not x_0.is_floating_point() and not x_1.is_floating_point():
+                u = _exact_int_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
+            else:
+                u = _exact_mixed_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
+            x_0_base = x_0.to(dtype=acc_dtype)
+        else:
+            u = x_1 - x_0
+            x_0_base = x_0
         x_t = x_0_base + alpha_t * u
         dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
