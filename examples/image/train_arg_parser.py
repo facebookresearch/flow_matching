@@ -135,6 +135,12 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         type=int,
         help="Number of sampling steps for discrete flow matching.",
     )
+    parser.add_argument(
+        "--time_factor",
+        default=1.0,
+        type=float,
+        help="Multiplier applied to continuous [0, 1] timesteps before sinusoidal embedding (defaults to 1.0 for compatibility with released checkpoints).",
+    )
 
     # Runtime, checkpoint, and evaluation parameters
     parser.add_argument(

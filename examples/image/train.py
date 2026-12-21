@@ -100,12 +100,6 @@ def _run(args: argparse.Namespace) -> None:
 
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info("%s", str(args).replace(", ", ",\n"))
-    if args.output_dir and distributed_mode.is_main_process():
-        Path(args.output_dir).mkdir(parents=True, exist_ok=True)
-        args_filepath = Path(args.output_dir) / "args.json"
-        logger.info("Saving args to %s", args_filepath)
-        with open(args_filepath, "w", encoding="utf-8") as f:
-            json.dump(vars(args), f, indent=2)
 
     device = torch.device(args.device)
 
@@ -135,6 +129,7 @@ def _run(args: argparse.Namespace) -> None:
         architecture=args.dataset,
         is_discrete=args.discrete_flow_matching,
         use_ema=args.use_ema,
+        time_factor=args.time_factor,
     ).to(device)
     model_without_ddp = model
     if args.distributed:
@@ -163,6 +158,12 @@ def _run(args: argparse.Namespace) -> None:
         loss_scaler=loss_scaler,
         lr_schedule=lr_schedule,
     )
+    if args.output_dir and distributed_mode.is_main_process():
+        Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+        args_filepath = Path(args.output_dir) / "args.json"
+        logger.info("Saving args to %s", args_filepath)
+        with open(args_filepath, "w", encoding="utf-8") as f:
+            json.dump(vars(args), f, indent=2)
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:

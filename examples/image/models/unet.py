@@ -22,7 +22,8 @@ from models.nn import (
     conv_nd,
     linear,
     normalization,
-    timestep_embedding,
+    timestep_embedding_unchecked,
+    validate_timestep_embedding_params,
     zero_module,
 )
 
@@ -480,9 +481,96 @@ class UNetModel(nn.Module):
 
     image_size: int = -1  # not used...
     _target_: str = "lib.models.gd_unet.UNetModel"
+    time_factor: float = 1.0
+
+    _TIME_FACTOR_STATE_KEY = "_time_factor"
+    _LEGACY_TIME_EMBED_KEYS = (
+        "time_embed.0.weight",
+        "time_embed.0.bias",
+        "time_embed.2.weight",
+        "time_embed.2.bias",
+    )
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if not self.ignore_time:
+            destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
+                self.time_factor, dtype=torch.float64, device="cpu"
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        has_full_legacy_time_embed = all(
+            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+        )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if key in state_dict:
+            if key in unexpected_keys:
+                unexpected_keys.remove(key)
+            if not self.ignore_time:
+                loaded_val = state_dict[key]
+                if (
+                    not isinstance(loaded_val, torch.Tensor)
+                    or loaded_val.numel() != 1
+                    or loaded_val.dtype == torch.bool
+                ):
+                    error_msgs.append(
+                        f"Invalid {key} in state_dict: expected numeric scalar tensor."
+                    )
+                    return
+                if loaded_val.is_meta:
+                    has_real_weights = any(
+                        isinstance(state_dict.get(prefix + k), torch.Tensor)
+                        and not state_dict[prefix + k].is_meta
+                        for k in self._LEGACY_TIME_EMBED_KEYS
+                    )
+                    if has_real_weights:
+                        error_msgs.append(
+                            f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
+                        )
+                    return
+                _, validated_tf = validate_timestep_embedding_params(
+                    dim=self.model_channels,
+                    max_period=10000,
+                    time_factor=float(loaded_val.item()),
+                )
+                if validated_tf != self.time_factor:
+                    raise ValueError(
+                        f"Checkpoint time_factor ({validated_tf}) does not match "
+                        f"configured UNetModel time_factor ({self.time_factor})."
+                    )
+            return
+
+        if (
+            not self.ignore_time
+            and has_full_legacy_time_embed
+            and self.time_factor != 1.0
+        ):
+            missing_keys.append(key)
 
     def __post_init__(self):
         super().__init__()
+
+        _, self.time_factor = validate_timestep_embedding_params(
+            dim=self.model_channels, max_period=10000, time_factor=self.time_factor
+        )
 
         if self.with_fourier_features:
             self.in_channels += 12
@@ -678,7 +766,11 @@ class UNetModel(nn.Module):
             x = torch.cat([x, z_f], dim=1)
 
         hs = []
-        emb = self.time_embed(timestep_embedding(timesteps, self.model_channels).to(x))
+        emb = self.time_embed(
+            timestep_embedding_unchecked(
+                timesteps, self.model_channels, time_factor=self.time_factor
+            ).to(x)
+        )
 
         if self.ignore_time:
             emb = emb * 0.0
