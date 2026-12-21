@@ -7,6 +7,7 @@
 Modified from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion/unet.py
 """
 
+import math
 import sys
 from abc import abstractmethod
 from dataclasses import dataclass
@@ -154,11 +155,19 @@ def _has_forward_ad_or_functorch(
     return False
 
 
+def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+    softmax_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    weights = torch.softmax(scores, dim=-1, dtype=softmax_dtype).to(dtype=q.dtype)
+    return torch.matmul(weights, v)
+
+
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     if _is_compiling():
         if torch._C._are_functorch_transforms_active():
-            with _math_sdp_context():
-                return F.scaled_dot_product_attention(q, k, v)
+            return _math_sdpa(q, k, v)
         return F.scaled_dot_product_attention(q, k, v)
     if torch.jit.is_tracing():
         return F.scaled_dot_product_attention(q, k, v)
