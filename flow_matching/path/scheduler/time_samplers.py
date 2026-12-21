@@ -23,12 +23,13 @@ from flow_matching.path.scheduler.scheduler import (
 ShapeLike = Union[int, Sequence[int]]
 
 
+_IS_COMPILING_FN = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+
+
 def _is_compiling() -> bool:
-    compiler = getattr(torch, "compiler", None)
-    if compiler is not None and hasattr(compiler, "is_compiling"):
-        return bool(compiler.is_compiling())
-    dynamo = getattr(torch, "_dynamo", None)
-    return bool(dynamo is not None and dynamo.is_compiling())
+    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
 
 
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
@@ -81,21 +82,18 @@ def _resolve_float_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     return out_dtype
 
 
-_FLOAT_SPEC = {
-    torch.float16: (11, -14),
-    torch.bfloat16: (8, -126),
-    torch.float32: (24, -126),
-}
-
-
 def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     """Pure-Python IEEE round-to-nearest-even matching PyTorch casts (Dynamo-safe on PyTorch 2.1+)."""
     if dtype == torch.float64 or value == 0.0 or not math.isfinite(value):
         return float(value)
-    spec = _FLOAT_SPEC.get(dtype)
-    if spec is None:
+    if dtype == torch.float16:
+        prec, emin = 11, -14
+    elif dtype == torch.bfloat16:
+        prec, emin = 8, -126
+    elif dtype == torch.float32:
+        prec, emin = 24, -126
+    else:
         return float(value)
-    prec, emin = spec
     abs_val = abs(value)
     _, exp = math.frexp(abs_val)
     shift = (prec - exp) if (exp - 1 >= emin) else (prec - 1 - emin)
@@ -103,28 +101,21 @@ def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     return math.copysign(rounded, value)
 
 
-_MIN_POS_FLOAT = {
-    torch.float16: 2.0**-24,
-    torch.bfloat16: 2.0**-133,
-    torch.float32: 2.0**-149,
-    torch.float64: 2.0**-1074,
-}
-_MAX_BELOW_ONE_FLOAT = {
-    torch.float16: 1.0 - 2.0**-11,
-    torch.bfloat16: 1.0 - 2.0**-8,
-    torch.float32: 1.0 - 2.0**-24,
-    torch.float64: 1.0 - 2.0**-53,
-}
-
-
 def _representable_open_unit_bounds(
     eps: float, out_dtype: torch.dtype
 ) -> Tuple[float, float]:
     """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)``."""
-    min_pos = _MIN_POS_FLOAT.get(out_dtype, float(torch.finfo(out_dtype).tiny))
-    max_lt_one = _MAX_BELOW_ONE_FLOAT.get(
-        out_dtype, 1.0 - float(torch.finfo(out_dtype).eps)
-    )
+    if out_dtype == torch.float16:
+        min_pos, max_lt_one = 2.0**-24, 1.0 - 2.0**-11
+    elif out_dtype == torch.bfloat16:
+        min_pos, max_lt_one = 2.0**-133, 1.0 - 2.0**-8
+    elif out_dtype == torch.float32:
+        min_pos, max_lt_one = 2.0**-149, 1.0 - 2.0**-24
+    elif out_dtype == torch.float64:
+        min_pos, max_lt_one = 2.0**-1074, 1.0 - 2.0**-53
+    else:
+        min_pos = float(torch.finfo(out_dtype).tiny)
+        max_lt_one = 1.0 - float(torch.finfo(out_dtype).eps)
     return max(eps, min_pos), min(1.0 - eps, max_lt_one)
 
 
@@ -185,24 +176,42 @@ def _validate_finite_unit_times(
         )
 
 
-def _builtin_snr_inverse_py(sched: Scheduler, snr: float) -> Optional[float]:
-    """Pure-Python exact snr_inverse for built-in schedulers (Dynamo-safe)."""
+def _py_softplus(x: float) -> float:
+    if x > 0.0:
+        return x + math.log1p(math.exp(-x))
+    return math.log1p(math.exp(x))
+
+
+def _py_sigmoid(x: float) -> float:
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    ex = math.exp(x)
+    return ex / (1.0 + ex)
+
+
+def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
+    """Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""
     cls = type(sched)
     if cls is CondOTScheduler:
-        return snr / (1.0 + snr)
+        return _py_sigmoid(0.5 * logsnr)
     if (
         isinstance(sched, PolynomialConvexScheduler)
         and cls is PolynomialConvexScheduler
     ):
-        return float((snr / (1.0 + snr)) ** (1.0 / sched.n))
+        return math.exp(-_py_softplus(-0.5 * logsnr) / sched.n)
     if cls is CosineScheduler:
-        return (2.0 / math.pi) * math.atan(snr)
+        half = 0.5 * logsnr
+        if half > 700.0:
+            return 1.0
+        if half < -700.0:
+            return 0.0
+        return (2.0 / math.pi) * math.atan(math.exp(half))
     if cls is LinearVPScheduler:
-        return snr / math.hypot(1.0, snr)
+        return math.sqrt(_py_sigmoid(logsnr))
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
         b = sched.beta_min
         B = sched.beta_max
-        T = math.log1p(1.0 / (snr * snr)) if snr > 0.0 else math.inf
+        T = _py_softplus(-logsnr)
         if B == b:
             return 1.0 - T / b
         disc = b * b + 2.0 * (B - b) * T
@@ -210,6 +219,18 @@ def _builtin_snr_inverse_py(sched: Scheduler, snr: float) -> Optional[float]:
             return math.nan
         return 1.0 - (-b + math.sqrt(disc)) / (B - b)
     return None
+
+
+def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
+    """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space for VP."""
+    if isinstance(sched, VPScheduler) and type(sched) is VPScheduler:
+        T = torch.nn.functional.softplus(-logsnrs)
+        b = sched.beta_min
+        B = sched.beta_max
+        if B == b:
+            return 1.0 - T / b
+        return 1.0 - (-b + torch.sqrt(b * b + 2.0 * (B - b) * T)) / (B - b)
+    return sched.snr_inverse(torch.exp(0.5 * logsnrs))
 
 
 def sample_logit_normal(
@@ -568,7 +589,7 @@ def _logsnr_grid_on_device(
             logsnrs = torch.linspace(
                 lo, hi, n_interior, device=device, dtype=torch.float64
             )
-        t_interior = sched.snr_inverse(torch.exp(0.5 * logsnrs))
+        t_interior = _eval_logsnr_tensor(sched, logsnrs)
         if validate:
             _validate_finite_unit_times(t_interior, tuple(logsnrs.shape), lo, hi)
         t_grid = torch.cat(
@@ -583,7 +604,7 @@ def _logsnr_grid_on_device(
         return t_grid
 
     logsnrs = torch.linspace(lo, hi, n_steps + 1, device=device, dtype=torch.float64)
-    t_grid = sched.snr_inverse(torch.exp(0.5 * logsnrs))
+    t_grid = _eval_logsnr_tensor(sched, logsnrs)
     if validate:
         _validate_finite_unit_times(t_grid, tuple(logsnrs.shape), lo, hi)
     out = t_grid.to(dtype=out_dtype)
@@ -597,11 +618,7 @@ def _eval_builtin_logsnrs_py(
 ) -> List[float]:
     out: List[float] = []
     for lam in logsnrs:
-        try:
-            snr_v = math.exp(0.5 * lam)
-        except OverflowError as exc:
-            raise ValueError(f"logsnr value {lam} overflowed float64.") from exc
-        tv = _builtin_snr_inverse_py(sched, snr_v)
+        tv = _builtin_logsnr_inverse_py(sched, lam)
         if tv is None or not (math.isfinite(tv) and 0.0 <= tv <= 1.0):
             raise ValueError(
                 f"scheduler.snr_inverse produced invalid time {tv} for logsnr range {(lo, hi)}."
@@ -675,7 +692,7 @@ def logsnr_time_grid(
 
     # Pure-Python validation for built-in schedulers works identically in eager and
     # torch.compile with zero CUDA syncs and zero graph breaks.
-    if _builtin_snr_inverse_py(sched, 1.0) is not None:
+    if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
         if include_endpoints:
             if n_steps == 1:
                 py_t = [0.0, 1.0]

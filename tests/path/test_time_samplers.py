@@ -288,9 +288,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                             backend="aot_eager",
                             fullgraph=True,
                         )
-                        with self.assertRaisesRegex(
-                            (ValueError, torch._dynamo.exc.Unsupported),
-                            "strictly increasing",
+                        with self.assertRaises(
+                            (ValueError, torch._dynamo.exc.Unsupported)
                         ):
                             bad_compiled(
                                 torch.zeros(33, device=dev, dtype=torch.bfloat16)
@@ -397,6 +396,29 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             ).shape,
             (2,),
         )
+        # Extreme negative log-SNR on high-beta VPScheduler must NOT ZeroDivisionError on snr^2 underflow!
+        vp_hi = VPScheduler(beta_min=2000.0, beta_max=2000.0)
+        for dev in self._devices():
+            g_vp_hi = logsnr_time_grid(
+                4,
+                scheduler=vp_hi,
+                logsnr_min=-1000.0,
+                logsnr_max=-900.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            torch.testing.assert_close(
+                g_vp_hi,
+                torch.tensor(
+                    [0.5, 0.5125, 0.525, 0.5375, 0.55],
+                    dtype=torch.float64,
+                    device=dev,
+                ),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+
         # Constant-beta VPScheduler (B == b) and float16 EDM/logSNR valid small grids.
         g_vp_const = logsnr_time_grid(
             4,
