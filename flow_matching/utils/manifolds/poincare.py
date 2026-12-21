@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -92,9 +92,31 @@ class PoincareBall(Manifold):
 
     def __init__(self, c: float = 1.0) -> None:
         super().__init__()
+        self._custom_dist: Optional[Callable[..., Tensor]] = None
+        self._dist_override_version: int = 0
         self._c: float = 1.0
         self._sqrt_c: float = 1.0
         self.c = c
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "dist":
+            object.__setattr__(self, "_custom_dist", value)
+            object.__setattr__(
+                self,
+                "_dist_override_version",
+                int(self.__dict__.get("_dist_override_version", 0)) + 1,
+            )
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "dist":
+            object.__setattr__(self, "_custom_dist", None)
+            object.__setattr__(
+                self,
+                "_dist_override_version",
+                int(self.__dict__.get("_dist_override_version", 0)) + 1,
+            )
 
     @property
     def c(self) -> float:
@@ -337,9 +359,11 @@ class PoincareBall(Manifold):
         return torch.where(non_finite, torch.full_like(comp, float("nan")), comp)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        dist_fn = self.dist
-        if getattr(dist_fn, "__func__", None) is not PoincareBall.dist:
-            return dist_fn(x, y, keepdim=True)
+        _ = self._dist_override_version
+        if self._custom_dist is not None:
+            return self._custom_dist(x, y, keepdim=True)
+        if type(self).dist is not PoincareBall.dist:
+            return self.dist(x, y, keepdim=True)
         return self._base_dist_components(x, y)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:

@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
-from typing import ContextManager, Tuple
+from typing import Any, Callable, ContextManager, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -220,6 +220,31 @@ class SO3(Manifold):
     ``(..., 3, 3)`` and ``(..., 9)``.
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._custom_dist: Optional[Callable[..., Tensor]] = None
+        self._dist_override_version: int = 0
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "dist":
+            object.__setattr__(self, "_custom_dist", value)
+            object.__setattr__(
+                self,
+                "_dist_override_version",
+                int(self.__dict__.get("_dist_override_version", 0)) + 1,
+            )
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "dist":
+            object.__setattr__(self, "_custom_dist", None)
+            object.__setattr__(
+                self,
+                "_dist_override_version",
+                int(self.__dict__.get("_dist_override_version", 0)) + 1,
+            )
+
     @staticmethod
     def from_matrix(rot: Tensor) -> Tensor:
         """Flatten ``(..., 3, 3)`` rotation matrices to ``(..., 9)`` vectors.
@@ -396,9 +421,11 @@ class SO3(Manifold):
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        dist_fn = self.dist
-        if getattr(dist_fn, "__func__", None) is not SO3.dist:
-            return dist_fn(x, y, keepdim=True)
+        _ = self._dist_override_version
+        if self._custom_dist is not None:
+            return self._custom_dist(x, y, keepdim=True)
+        if type(self).dist is not SO3.dist:
+            return self.dist(x, y, keepdim=True)
         out_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         r0, r1 = _broadcast_pair(
