@@ -42,6 +42,7 @@ class MixturePathGeneralizedKL(_Loss):
                 ``()`` / ``(1,)``.
 
         Raises:
+            TypeError: If ``x_1`` or ``x_t`` is not an integer tensor.
             ValueError: If ``x_1`` is 0-D, if ``t`` is not 0-D or 1-D with length
                 1 or ``x_1.shape[0]``, or if ``reduction`` is not one of
                 ``'none'`` | ``'mean'`` | ``'sum'``.
@@ -49,6 +50,15 @@ class MixturePathGeneralizedKL(_Loss):
         Returns:
             Tensor: Generalized KL loss.
         """
+        for name, tok in (("x_1", x_1), ("x_t", x_t)):
+            if (
+                tok.dtype == torch.bool
+                or tok.dtype.is_floating_point
+                or tok.dtype.is_complex
+            ):
+                raise TypeError(
+                    f"{name} must be an integer tensor of token indices, got dtype {tok.dtype}."
+                )
         x_1_shape = x_1.shape
         if x_1.ndim < 1:
             raise ValueError(
@@ -60,27 +70,33 @@ class MixturePathGeneralizedKL(_Loss):
                 f"got shape {tuple(t.shape)}."
             )
 
-        # Extract x_1 log-probability and gather x_t before exp to avoid a full
-        # (batch, ..., K) probability buffer.
+        # Extract x_1 log-probability and gather x_t before exp/expm1 to avoid
+        # a full (batch, ..., K) probability buffer.
         log_p_1t = torch.log_softmax(logits, dim=-1)
-        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1.unsqueeze(-1)).view(
+        x_1_idx = x_1 if x_1.dtype == torch.long else x_1.long()
+        x_t_idx = x_t if x_t.dtype == torch.long else x_t.long()
+        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1_idx.unsqueeze(-1)).view(
             *x_1_shape
         )
-        log_p_1t_xt = torch.gather(log_p_1t, dim=-1, index=x_t.unsqueeze(-1))
-        p_1t_xt = torch.exp(log_p_1t_xt).view(*x_1_shape)
+        log_p_1t_xt = torch.gather(log_p_1t, dim=-1, index=x_t_idx.unsqueeze(-1)).view(
+            *x_1_shape
+        )
 
         scheduler_output = self.path.scheduler(t)
 
-        jump_coefficient = (
-            scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
-        )[(...,) + (None,) * (x_1.dim() - 1)].expand(
-            1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:]
-        )
-        delta_x1_xt = (x_t == x_1).to(log_p_1t.dtype)
+        jump_coefficient = (scheduler_output.d_alpha_t / scheduler_output.sigma_t)[
+            (...,) + (None,) * (x_1.dim() - 1)
+        ].expand(1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:])
 
-        # An aligned target has no log-probability jump contribution.
-        log_jump = torch.where(x_t != x_1, log_p_1t_x1, torch.zeros_like(log_p_1t_x1))
-        loss = -jump_coefficient * (p_1t_xt - delta_x1_xt + log_jump)
+        # For aligned tokens (x_t == x_1), exp(log_p) - 1 = expm1(log_p) avoids
+        # bfloat16/float16 cancellation when log_p is near 0; for unaligned tokens,
+        # exp(log_p_xt) + log_p_x1 preserves exact tail values and finite gradients.
+        inner = torch.where(
+            x_t_idx == x_1_idx,
+            torch.expm1(log_p_1t_xt),
+            torch.exp(log_p_1t_xt) + log_p_1t_x1,
+        )
+        loss = -jump_coefficient * inner
 
         if self.reduction == "mean":
             return torch.mean(loss)

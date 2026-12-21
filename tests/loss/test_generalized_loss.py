@@ -232,17 +232,15 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
 
         mp_t_ref = torch.tensor([0.5], dtype=torch.float16, requires_grad=True)
         log_p_ref = torch.log_softmax(mp_logits, dim=-1)
-        p_xt_ref = torch.gather(torch.exp(log_p_ref), -1, mp_xt.unsqueeze(-1)).view(
-            1, 2
-        )
+        log_xt_ref = torch.gather(log_p_ref, -1, mp_xt.unsqueeze(-1)).view(1, 2)
         log_x1_ref = torch.gather(log_p_ref, -1, mp_x1.unsqueeze(-1)).view(1, 2)
         jc_ref = (1.0 / (1.0 - mp_t_ref)).unsqueeze(-1).repeat(1, 2)
         loss_ref = (
             -jc_ref
-            * (
-                p_xt_ref
-                - (mp_xt == mp_x1).to(torch.float32)
-                + torch.where(mp_xt != mp_x1, log_x1_ref, torch.zeros_like(log_x1_ref))
+            * torch.where(
+                mp_xt == mp_x1,
+                torch.expm1(log_xt_ref),
+                torch.exp(log_xt_ref) + log_x1_ref,
             )
         ).sum()
         (g_mp_t_ref,) = torch.autograd.grad(loss_ref, mp_t_ref)
@@ -263,15 +261,15 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     sh_shape, 0.5, dtype=torch.float16, requires_grad=True
                 )
                 lp = torch.log_softmax(sh_logits, dim=-1)
-                pxt = torch.gather(torch.exp(lp), -1, sh_xt.unsqueeze(-1)).view(2, 2)
+                lxt = torch.gather(lp, -1, sh_xt.unsqueeze(-1)).view(2, 2)
                 lx1 = torch.gather(lp, -1, sh_x1.unsqueeze(-1)).view(2, 2)
                 jc = (1.0 / (1.0 - st_ref))[(...,) + (None,)].repeat(1, 2)
                 sl_ref = (
                     -jc
-                    * (
-                        pxt
-                        - (sh_xt == sh_x1).to(torch.float32)
-                        + torch.where(sh_xt != sh_x1, lx1, torch.zeros_like(lx1))
+                    * torch.where(
+                        sh_xt == sh_x1,
+                        torch.expm1(lxt),
+                        torch.exp(lxt) + lx1,
                     )
                 ).sum()
                 (g_st_ref,) = torch.autograd.grad(sl_ref, st_ref)
@@ -299,20 +297,19 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     self.assertEqual(len(obs.shapes), 1)
                     self.assertEqual(math.prod(obs.shapes[0]), x_1.numel())
 
-                    # Compare against unreduced explicit reference over full vocab.
+                    # Compare against an independent explicit reference.
                     logits_ref = logits_data.clone().requires_grad_(True)
                     log_p = torch.log_softmax(logits_ref, dim=-1)
-                    p = torch.exp(log_p)
                     log_p_x1 = torch.gather(log_p, -1, x_1.unsqueeze(-1)).view(*shape)
-                    p_xt = torch.gather(p, -1, x_t.unsqueeze(-1)).view(*shape)
+                    log_p_xt = torch.gather(log_p, -1, x_t.unsqueeze(-1)).view(*shape)
                     coeff = (2.0 * t / (1.0 - t**2)).reshape(
                         shape[0], *([1] * (len(shape) - 1))
                     )
-                    delta = (x_t == x_1).to(torch.float64)
-                    log_term = torch.where(
-                        x_t != x_1, log_p_x1, torch.zeros_like(log_p_x1)
+                    expected = -coeff * torch.where(
+                        x_t == x_1,
+                        torch.expm1(log_p_xt),
+                        torch.exp(log_p_xt) + log_p_x1,
                     )
-                    expected = -coeff * (p_xt - delta + log_term)
                     if reduction == "mean":
                         expected = expected.mean()
                     elif reduction == "sum":
@@ -353,6 +350,126 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         # Baseline exp(log_p_1t) allocates >= 2 * logits_bytes (log_p_1t + p_1t);
         # gathering before exp allocates only log_p_1t (~1 * logits_bytes).
         self.assertLess(peak_delta, int(1.3 * logits_bytes))
+
+    def test_expm1_prevents_bfloat16_aligned_cancellation_and_supports_integer_indices(
+        self,
+    ) -> None:
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="mean")
+
+        # 1. Near-confident aligned tokens: on CUDA (where log_softmax accumulates
+        # in float32), exp(log_p) rounds to 1.0 in float16/bfloat16 so exp(log_p) - 1
+        # collapses to 0.0 (100% error), whereas expm1(log_p) preserves the exact
+        # non-zero loss. Use exact dyadic t=0.9375 (1/(1-t)=16.0) for zero t-quantization.
+        if torch.cuda.is_available():
+            for dt, logit_val in (
+                (torch.float16, 12.0),
+                (torch.bfloat16, 8.0),
+                (torch.bfloat16, 10.0),
+            ):
+                with self.subTest(device="cuda", dtype=dt, logit_val=logit_val):
+                    logits_f64 = torch.zeros(
+                        4, 16, 10, device="cuda", dtype=torch.float64
+                    )
+                    logits_f64[..., 0] = logit_val
+                    x1 = torch.zeros(4, 16, device="cuda", dtype=torch.long)
+                    xt = torch.zeros(4, 16, device="cuda", dtype=torch.long)
+                    t_f64 = torch.full((4,), 0.9375, device="cuda", dtype=torch.float64)
+
+                    expected = loss_fn(logits=logits_f64, x_1=x1, x_t=xt, t=t_f64)
+                    actual_lp = loss_fn(
+                        logits=logits_f64.to(dt),
+                        x_1=x1,
+                        x_t=xt,
+                        t=t_f64.to(dt),
+                    )
+                    self.assertGreater(actual_lp.item(), 0.0)
+                    torch.testing.assert_close(
+                        actual_lp.double(), expected, rtol=2e-2, atol=1e-6
+                    )
+
+        # 2. Non-int64 integer token indices (uint8, int8, int16, int32) match
+        # int64 bitwise; bool, float, and complex indices raise TypeError.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(213)
+            logits_i = torch.randn(3, 5, 12, dtype=torch.float64)
+            x1_i64 = torch.randint(0, 12, (3, 5), dtype=torch.long)
+            xt_i64 = torch.randint(0, 12, (3, 5), dtype=torch.long)
+            t_i = torch.tensor([0.2, 0.5, 0.8], dtype=torch.float64)
+        ref_i = loss_fn(logits=logits_i, x_1=x1_i64, x_t=xt_i64, t=t_i)
+        for idx_dtype in (torch.uint8, torch.int8, torch.int16, torch.int32):
+            with self.subTest(idx_dtype=idx_dtype):
+                act_i = loss_fn(
+                    logits=logits_i,
+                    x_1=x1_i64.to(idx_dtype),
+                    x_t=xt_i64.to(idx_dtype),
+                    t=t_i,
+                )
+                torch.testing.assert_close(act_i, ref_i, rtol=0.0, atol=0.0)
+                # Mixed integer token dtypes (e.g. idx_dtype x_1 with int64 x_t).
+                act_mix = loss_fn(
+                    logits=logits_i,
+                    x_1=x1_i64.to(idx_dtype),
+                    x_t=xt_i64,
+                    t=t_i,
+                )
+                torch.testing.assert_close(act_mix, ref_i, rtol=0.0, atol=0.0)
+
+        for uname in ("uint16", "uint32", "uint64"):
+            udtype = getattr(torch, uname, None)
+            if udtype is not None:
+                with self.subTest(mixed_unsigned=uname):
+                    act_u = loss_fn(
+                        logits=logits_i,
+                        x_1=x1_i64.to(udtype),
+                        x_t=xt_i64,
+                        t=t_i,
+                    )
+                    torch.testing.assert_close(act_u, ref_i, rtol=0.0, atol=0.0)
+
+        for bad_dtype in (torch.bool, torch.float32, torch.complex64):
+            with self.subTest(bad_x1=bad_dtype), self.assertRaises(TypeError):
+                loss_fn(
+                    logits=logits_i,
+                    x_1=x1_i64.to(bad_dtype),
+                    x_t=xt_i64,
+                    t=t_i,
+                )
+            with self.subTest(bad_xt=bad_dtype), self.assertRaises(TypeError):
+                loss_fn(
+                    logits=logits_i,
+                    x_1=x1_i64,
+                    x_t=xt_i64.to(bad_dtype),
+                    t=t_i,
+                )
+
+        # 3. Masked -inf target logit on an aligned token (x_t == x_1) must
+        # keep both forward loss and reverse-mode gradients finite.
+        m_logits = torch.tensor(
+            [[[-float("inf"), 0.5, -0.2]]], dtype=torch.float64, requires_grad=True
+        )
+        m_t = torch.tensor([0.4], dtype=torch.float64, requires_grad=True)
+        m_loss = loss_fn(
+            logits=m_logits,
+            x_1=torch.tensor([[0]], dtype=torch.int32),
+            x_t=torch.tensor([[0]], dtype=torch.int32),
+            t=m_t,
+        )
+        g_ml, g_mt = torch.autograd.grad(m_loss, (m_logits, m_t))
+        self.assertTrue(torch.isfinite(m_loss))
+        self.assertTrue(torch.isfinite(g_ml).all())
+        self.assertTrue(torch.isfinite(g_mt).all())
+
+        # 4. torch.compile(fullgraph=True, backend="aot_eager") with int32 indices.
+        try:
+            torch._dynamo.reset()
+            compiled = torch.compile(loss_fn, fullgraph=True, backend="aot_eager")
+            out_c = compiled(
+                logits_i, x1_i64.to(torch.int32), xt_i64.to(torch.int32), t_i
+            )
+            torch.testing.assert_close(out_c, ref_i, rtol=1e-12, atol=1e-12)
+        finally:
+            torch._dynamo.reset()
 
 
 if __name__ == "__main__":
