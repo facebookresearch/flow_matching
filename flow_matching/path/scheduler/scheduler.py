@@ -103,7 +103,11 @@ class ConvexScheduler(Scheduler):
         Returns:
             Tensor: t, shape (...)
         """
-        kappa_t = snr / (1.0 + snr)
+        is_pos_inf = torch.isposinf(snr)
+        safe_snr = torch.where(is_pos_inf, torch.zeros_like(snr), snr)
+        kappa_t = torch.where(
+            is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
+        )
 
         return self.kappa_inverse(kappa=kappa_t)
 
