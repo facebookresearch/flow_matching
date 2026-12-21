@@ -512,6 +512,63 @@ class TestManifoldDist(unittest.TestCase):
                         atol=1e-6,
                     )
 
+                # Zero-width event dimension D == 0 returns zeros cleanly across manifolds.
+                z0 = torch.zeros(2, 0, device=dev)
+                for man in (Euclidean(), FlatTorus(), Sphere()):
+                    torch.testing.assert_close(
+                        man.dist(z0, z0), torch.zeros(2, device=dev)
+                    )
+                    torch.testing.assert_close(
+                        man.dist(z0, z0, keepdim=True), torch.zeros(2, 1, device=dev)
+                    )
+
+                # Custom Manifold._dist_components sanitizes non-finite rows before logmap
+                # so unselected/broadcast NaN rows do not poison valid row gradients.
+                class _PosReals(Manifold):
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return x * torch.exp(u / x)
+
+                    def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                        return x * torch.log(y / x)
+
+                    def projx(self, x: torch.Tensor) -> torch.Tensor:
+                        return x.clamp_min(1e-6)
+
+                    def proju(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        return u
+
+                xb_pr = torch.tensor([[1.0], [1.0]], device=dev, requires_grad=True)
+                yb_pr = torch.tensor([[math.e], [float("nan")]], device=dev)
+                db_pr = _PosReals().dist(xb_pr, yb_pr)
+                self.assertTrue(torch.isfinite(db_pr[0]) and torch.isnan(db_pr[1]))
+                (gb_pr,) = torch.autograd.grad(db_pr[0], (xb_pr,))
+                self.assertTrue(torch.isfinite(gb_pr).all())
+                self.assertEqual(gb_pr[1].item(), 0.0)
+
+                # Large finite off-manifold Sphere inputs do not overflow Sphere.dist or ProductManifold.dist.
+                for dtype, scale in ((torch.float32, 1e20), (torch.float64, 1e200)):
+                    xs_big = torch.tensor(
+                        [[3.0 * scale, 0.0, 0.0]], dtype=dtype, device=dev
+                    )
+                    ys_big = torch.tensor(
+                        [[4.0 * scale, 0.0, 0.0]], dtype=dtype, device=dev
+                    )
+                    expected_big = torch.tensor(
+                        [2.0 * math.atan2(1.0, 7.0)], dtype=dtype, device=dev
+                    )
+                    torch.testing.assert_close(
+                        Sphere().dist(xs_big, ys_big),
+                        expected_big,
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        ProductManifold((Sphere(), 3)).dist(xs_big, ys_big),
+                        expected_big,
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+
                 # Custom Manifold factor only defining maps promotes uint8 inside ProductManifold.
                 class _Line(Manifold):
                     def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:

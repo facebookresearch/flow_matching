@@ -86,6 +86,13 @@ class Sphere(Manifold):
         safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
+        if safe_x.shape[-1] > 0:
+            huge = 1e150 if acc_dtype == torch.float64 else 1e18
+            scale = torch.maximum(safe_x.abs(), safe_y.abs()).amax(dim=-1, keepdim=True)
+            safe_s = torch.where(scale > huge, scale.detach(), torch.ones_like(scale))
+            safe_x = safe_x / safe_s
+            safe_y = safe_y / safe_s
+
         diff = safe_y - safe_x
         diff_sq = diff.square().sum(dim=-1, keepdim=True)
         sum_sq = (safe_y + safe_x).square().sum(dim=-1, keepdim=True)
@@ -145,6 +152,13 @@ class Sphere(Manifold):
         ).any(dim=-1, keepdim=True)
         safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
+
+        if safe_x.shape[-1] > 0:
+            huge = 1e150 if acc_dtype == torch.float64 else 1e18
+            scale = torch.maximum(safe_x.abs(), safe_y.abs()).amax(dim=-1, keepdim=True)
+            safe_s = torch.where(scale > huge, scale.detach(), torch.ones_like(scale))
+            safe_x = safe_x / safe_s
+            safe_y = safe_y / safe_s
 
         out = self._angle(safe_x, safe_y, keepdim=keepdim)
         non_finite_out = non_finite if keepdim else non_finite.squeeze(-1)

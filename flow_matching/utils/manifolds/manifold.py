@@ -63,6 +63,9 @@ def _safe_l2_norm_in_dtype(
     v: Tensor, work_dtype: torch.dtype, *, keepdim: bool = False
 ) -> Tensor:
     orig_dtype = v.dtype
+    if v.shape[-1] == 0:
+        out_shape = v.shape[:-1] + (1,) if keepdim else v.shape[:-1]
+        return torch.zeros(out_shape, device=v.device, dtype=orig_dtype)
     v_w = v.to(dtype=work_dtype) if orig_dtype != work_dtype else v
     has_nan = torch.isnan(v_w).any(dim=-1, keepdim=True)
     is_inf_row = torch.isinf(v_w).any(dim=-1, keepdim=True) & ~has_nan
@@ -195,7 +198,16 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
             or not (x.is_floating_point() and y.is_floating_point())
             else torch.float32
         )
-        return self.logmap(x.to(dtype=acc_dtype), y.to(dtype=acc_dtype))
+        x_acc, y_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        )
+        non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y_acc)
+        ).any(dim=-1, keepdim=True)
+        safe_x = torch.where(torch.isfinite(x_acc), x_acc, torch.ones_like(x_acc))
+        safe_y = torch.where(non_finite, safe_x, y_acc)
+        u = self.logmap(safe_x, safe_y)
+        return torch.where(non_finite, torch.full_like(u, float("nan")), u)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute geodesic distance :math:`d(x, y)` on the manifold.
@@ -250,6 +262,9 @@ class Euclidean(Manifold):
                 return _exact_int_diff_to_float64(x, y)
             if not x.is_floating_point() or not y.is_floating_point():
                 return _exact_mixed_diff_to_float64(x, y)
+            out_dtype = _promoted_float_dtype(x, y)
+            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+            return y.to(dtype=acc_dtype) - x.to(dtype=acc_dtype)
         return super()._dist_components(x, y)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
