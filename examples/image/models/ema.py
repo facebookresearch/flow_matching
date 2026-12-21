@@ -63,6 +63,7 @@ def _ema_pre_load_state_dict(
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
+    untracked_prev_requires_grad: Dict[str, bool] = {}
     alias_groups: Dict[int, List[str]] = {idx: [] for idx in range(len(tracked))}
     loaded_live: Set[int] = set()
     loaded_live_aliases: Dict[int, List[str]] = {}
@@ -72,6 +73,7 @@ def _ema_pre_load_state_dict(
     for alias_name, param in module.model.named_parameters(remove_duplicate=False):
         idx = param_id_to_idx.get(id(param))
         if idx is None:
+            untracked_prev_requires_grad[alias_name] = param.requires_grad
             continue
         alias_groups[idx].append(alias_name)
         live_key = f"{prefix}model.{alias_name}"
@@ -109,6 +111,7 @@ def _ema_pre_load_state_dict(
         loaded_live_aliases,
         alias_groups,
         prev_requires_grad,
+        untracked_prev_requires_grad,
         loaded_shadow,
         state_dict,
         orig_entries,
@@ -120,12 +123,14 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
 
+    untracked_prev_requires_grad: Dict[str, bool] = {}
     if load_info is not None:
         (
             loaded_live,
             loaded_live_aliases,
             alias_groups,
             prev_requires_grad,
+            untracked_prev_requires_grad,
             loaded_shadow,
             state_dict,
             orig_entries,
@@ -176,9 +181,12 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
                 pid = id(param)
                 ordinary_p = converted_untracked.get(pid)
                 if ordinary_p is None:
+                    req_grad = untracked_prev_requires_grad.get(
+                        alias_name, param.requires_grad
+                    )
                     with torch.inference_mode(False), torch.no_grad():
                         ordinary_p = Parameter(
-                            param.detach().clone(), requires_grad=False
+                            param.detach().clone(), requires_grad=req_grad
                         )
                     converted_untracked[pid] = ordinary_p
                 _set_submodule_param(module.model, alias_name, ordinary_p)

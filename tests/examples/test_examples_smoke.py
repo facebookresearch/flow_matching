@@ -740,6 +740,33 @@ class TestImageExampleComponents(unittest.TestCase):
                     bn_ema(torch.tensor([[1.0, 2.0], [3.0, 4.0]])).sum().backward()
                     self.assertIsNotNone(bn_ema.model[0].weight.grad)
 
+                    # Untracked parameter frozen at EMA.__init__ and unfrozen BEFORE
+                    # inference-mode assign=True load must keep requires_grad=True.
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(425)
+                        unfrozen_layer = torch.nn.Linear(2, 1)
+                        unfrozen_layer.bias.requires_grad_(False)
+                        unfrozen_ema = ema_mod.EMA(unfrozen_layer, decay=0.9)
+                    unfrozen_ema.model.bias.requires_grad_(True)
+                    if eval_before_load:
+                        unfrozen_ema.eval()
+                    with torch.inference_mode():
+                        sd_unfr = {
+                            k: v.detach().clone()
+                            for k, v in unfrozen_ema.state_dict().items()
+                        }
+                        unfrozen_ema.load_state_dict(sd_unfr, assign=True)
+                    unfrozen_ema.train()
+                    self.assertFalse(unfrozen_ema.model.bias.is_inference())
+                    self.assertTrue(unfrozen_ema.model.bias.requires_grad)
+                    unfrozen_ema(torch.ones(3, 2)).sum().backward()
+                    torch.testing.assert_close(
+                        unfrozen_ema.model.bias.grad,
+                        torch.tensor([3.0]),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
     def test_edm_time_discretization_and_grad_norm(self) -> None:
         with _scoped_sys_path(_IMAGE_DIR):
             edm_mod = importlib.import_module("training.edm_time_discretization")
