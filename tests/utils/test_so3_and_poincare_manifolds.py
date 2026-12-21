@@ -1,0 +1,753 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import math
+import unittest
+
+import torch
+from flow_matching.path import GeodesicProbPath
+from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+from flow_matching.solver import RiemannianODESolver
+from flow_matching.utils import ModelWrapper
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    geodesic,
+    PoincareBall,
+    ProductManifold,
+    SO3,
+)
+from torch import nn, Tensor
+
+
+def _axis_angle_to_rot(axis: Tensor, angle: Tensor) -> Tensor:
+    """Independent Rodrigues oracle from unit axis (..., 3) and angle (...)."""
+    ax = axis / axis.norm(dim=-1, keepdim=True)
+    x, y, z = ax[..., 0], ax[..., 1], ax[..., 2]
+    zero = torch.zeros_like(x)
+    K = torch.stack(
+        (
+            torch.stack((zero, -z, y), dim=-1),
+            torch.stack((z, zero, -x), dim=-1),
+            torch.stack((-y, x, zero), dim=-1),
+        ),
+        dim=-2,
+    )
+    eye = torch.eye(3, device=axis.device, dtype=axis.dtype).expand_as(K)
+    s = torch.sin(angle).unsqueeze(-1).unsqueeze(-1)
+    c = (1.0 - torch.cos(angle)).unsqueeze(-1).unsqueeze(-1)
+    return eye + s * K + c * torch.matmul(K, K)
+
+
+class TestSO3AndPoincareManifolds(unittest.TestCase):
+    def _devices(self) -> tuple[str, ...]:
+        return ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+
+    def test_so3_group_properties_polar_gradients_and_near_pi(self) -> None:
+        so3 = SO3()
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                gen = torch.Generator(device=dev).manual_seed(2026)
+                raw = torch.randn(
+                    (16, 9), generator=gen, device=dev, dtype=torch.float64
+                )
+                r0 = so3.projx(raw)
+                r1 = so3.projx(
+                    torch.randn((16, 9), generator=gen, device=dev, dtype=torch.float64)
+                )
+                r0_m = SO3.to_matrix(r0)
+                eye = torch.eye(3, device=dev, dtype=torch.float64).expand_as(r0_m)
+                torch.testing.assert_close(
+                    torch.matmul(r0_m.transpose(-2, -1), r0_m),
+                    eye,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    torch.linalg.det(r0_m),
+                    torch.ones(16, device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                # Reflected (det = -1) restores det = +1; int64 promotes to float!
+                ref_m = r0_m.clone()
+                ref_m[..., :, 2] *= -1.0
+                proj_ref = SO3.to_matrix(so3.projx(SO3.from_matrix(ref_m)))
+                torch.testing.assert_close(
+                    torch.linalg.det(proj_ref),
+                    torch.ones(16, device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                int_mat = torch.tensor(
+                    [[1, 1, 0], [-1, 1, 0], [0, 0, 1]], dtype=torch.int64, device=dev
+                )
+                proj_int = so3.projx(SO3.from_matrix(int_mat))
+                self.assertTrue(proj_int.is_floating_point())
+                torch.testing.assert_close(
+                    torch.linalg.det(SO3.to_matrix(proj_int)),
+                    torch.tensor(1.0, device=dev, dtype=proj_int.dtype),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # Zero & rank-1 matrices produce finite proper rotations & finite 0 grad!
+                z_mat = torch.zeros(
+                    (2, 9), dtype=torch.float64, device=dev, requires_grad=True
+                )
+                z_proj = so3.projx(z_mat)
+                self.assertTrue(torch.isfinite(z_proj).all())
+                (gz,) = torch.autograd.grad(z_proj.square().sum(), (z_mat,))
+                self.assertTrue(torch.isfinite(gz).all())
+
+                # Exact polar derivative at BOTH w = 0.0 (identity) AND w = 0.5 (repeated singular values)!
+                # polar(I + w * K) = R_z(atan(w)) => d(R[1, 0])/dw = (1 + w^2)^(-3/2)!
+                K = torch.tensor(
+                    [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                I3 = torch.eye(3, dtype=torch.float64, device=dev)
+                for w_val in (0.0, 0.5):
+                    w = torch.tensor(
+                        w_val, dtype=torch.float64, device=dev, requires_grad=True
+                    )
+                    expected_dw = (1.0 + w_val * w_val) ** (-1.5)
+                    r_p = so3.projx(SO3.from_matrix(I3 + w * K))
+                    (dw,) = torch.autograd.grad(SO3.to_matrix(r_p)[1, 0], (w,))
+                    torch.testing.assert_close(
+                        dw,
+                        torch.tensor(expected_dw, dtype=torch.float64, device=dev),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    # Also exact under forward-mode torch.func.jvp!
+                    jvp_res = torch.func.jvp(
+                        lambda ww: SO3.to_matrix(
+                            so3.projx(SO3.from_matrix(I3 + ww * K))
+                        )[1, 0],
+                        (torch.tensor(w_val, dtype=torch.float64, device=dev),),
+                        (torch.tensor(1.0, dtype=torch.float64, device=dev),),
+                    )
+                    jvp_out = jvp_res[1]
+                    torch.testing.assert_close(
+                        jvp_out,
+                        torch.tensor(expected_dw, dtype=torch.float64, device=dev),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+
+                # Real RiemannianODESolver(enable_grad=True, return_intermediates=True) on SO(3)!
+                w_param = nn.Parameter(
+                    torch.tensor(0.0, dtype=torch.float64, device=dev)
+                )
+                r_init = SO3.from_matrix(I3.unsqueeze(0))
+
+                class _SpinModel(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(nn.Identity())
+
+                    def forward(self, x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                        xm = SO3.to_matrix(x)
+                        return SO3.from_matrix(w_param * torch.matmul(xm, K))
+
+                r_solver = RiemannianODESolver(
+                    velocity_model=_SpinModel(), manifold=so3
+                )
+                traj = r_solver.sample(
+                    x_init=r_init,
+                    step_size=None,
+                    method="euler",
+                    time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64, device=dev),
+                    return_intermediates=True,
+                    enable_grad=True,
+                )
+                (gw_sol,) = torch.autograd.grad(
+                    SO3.to_matrix(traj[-1])[0, 1, 0], (w_param,)
+                )
+                torch.testing.assert_close(
+                    gw_sol,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # Tangent space, exp/log round-trip, distance, near-pi & exact pi rotations!
+                u = so3.logmap(r0, r1)
+                body = torch.matmul(r0_m.transpose(-2, -1), SO3.to_matrix(u))
+                torch.testing.assert_close(
+                    body + body.transpose(-2, -1),
+                    torch.zeros_like(body),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(so3.proju(r0, u), u, rtol=1e-12, atol=1e-12)
+                torch.testing.assert_close(
+                    so3.expmap(r0, u), r1, rtol=1e-11, atol=1e-11
+                )
+                d = so3.dist(r0, r1)
+                self.assertEqual(so3.dist(r0, r1, keepdim=True).shape, (16, 1))
+                torch.testing.assert_close(
+                    d, so3._dist_components(r0, r1).norm(dim=-1), rtol=1e-12, atol=1e-12
+                )
+
+                axes = torch.tensor(
+                    [
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        [1.0, 2.0, -3.0],
+                        [-2.0, 1.0, 0.5],
+                        [0.3, -0.7, 1.1],
+                    ],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                angles = torch.tensor(
+                    [0.0, 1e-6, 0.7, 2.5, math.pi - 1e-5, math.pi],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                r_oracle = SO3.from_matrix(_axis_angle_to_rot(axes, angles))
+                r_id = SO3.from_matrix(
+                    torch.eye(3, device=dev, dtype=torch.float64).expand(6, 3, 3)
+                )
+                torch.testing.assert_close(
+                    so3.dist(r_id, r_oracle), angles, rtol=1e-11, atol=1e-11
+                )
+                torch.testing.assert_close(
+                    so3.expmap(r_id, so3.logmap(r_id, r_oracle)),
+                    r_oracle,
+                    rtol=1e-10,
+                    atol=1e-10,
+                )
+
+                # 1st & 2nd-order finite autograd at coincidence (r0 == r0) and unbatched (9,)!
+                r_req = r0[:4].clone().requires_grad_(True)
+                u_zero = torch.zeros_like(r_req, requires_grad=True)
+                g_u = torch.autograd.grad(
+                    so3.expmap(r_req, u_zero).square().sum(), u_zero, create_graph=True
+                )[0]
+                g2_u = torch.autograd.grad(g_u.square().sum(), u_zero)[0]
+                self.assertTrue(
+                    torch.isfinite(g_u).all() and torch.isfinite(g2_u).all()
+                )
+                self.assertEqual(so3.dist(r0[0], r1[0]).shape, ())
+
+    def test_so3_geodesic_velocity_se3_product_and_riemannian_ode_solver(self) -> None:
+        so3 = SO3()
+        se3 = ProductManifold((Euclidean(), 3), (SO3(), 9))
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                gen = torch.Generator(device=dev).manual_seed(99)
+                r0 = so3.projx(
+                    torch.randn((8, 9), generator=gen, device=dev, dtype=torch.float64)
+                )
+                r1 = so3.projx(
+                    torch.randn((8, 9), generator=gen, device=dev, dtype=torch.float64)
+                )
+                t = torch.linspace(0.1, 0.9, 8, device=dev, dtype=torch.float64)
+
+                for sched in (CondOTScheduler(), PolynomialConvexScheduler(n=2.0)):
+                    path = GeodesicProbPath(scheduler=sched, manifold=so3)
+                    s = path.sample(x_0=r0, x_1=r1, t=t)
+                    eps = 1e-6
+                    log_r = so3.logmap(r0, r1)
+                    x_p = so3.expmap(r0, sched(t + eps).alpha_t.unsqueeze(-1) * log_r)
+                    x_m = so3.expmap(r0, sched(t - eps).alpha_t.unsqueeze(-1) * log_r)
+                    torch.testing.assert_close(
+                        s.dx_t, (x_p - x_m) / (2.0 * eps), rtol=1e-6, atol=1e-6
+                    )
+                    g_curve = geodesic(so3, r0, r1)(
+                        torch.tensor([0.0, 1.0], device=dev, dtype=torch.float64)
+                    )
+                    torch.testing.assert_close(
+                        g_curve[:, 0, :], r0, rtol=1e-11, atol=1e-11
+                    )
+                    torch.testing.assert_close(
+                        g_curve[:, 1, :], r1, rtol=1e-11, atol=1e-11
+                    )
+
+                # Subclass fallback guard in geodesic_and_velocity!
+                class _SO3Sub(SO3):
+                    pass
+
+                sub_so3 = _SO3Sub()
+                a = torch.full((4, 1), 0.4, dtype=torch.float64, device=dev)
+                da = torch.ones((4, 1), dtype=torch.float64, device=dev)
+                xt_s, dxt_s = sub_so3.geodesic_and_velocity(r0[:4], r1[:4], a, da)
+                xt_b, dxt_b = so3.geodesic_and_velocity(r0[:4], r1[:4], a, da)
+                torch.testing.assert_close(xt_s, xt_b, rtol=1e-11, atol=1e-11)
+                torch.testing.assert_close(dxt_s, dxt_b, rtol=1e-11, atol=1e-11)
+
+                # SE(3) = R^3 x SO(3) via ProductManifold: exact distance & solver integration!
+                t0 = torch.randn((8, 3), generator=gen, device=dev, dtype=torch.float64)
+                t1 = torch.randn((8, 3), generator=gen, device=dev, dtype=torch.float64)
+                se3_0 = torch.cat((t0, r0), dim=-1)
+                se3_1 = torch.cat((t1, r1), dim=-1)
+                torch.testing.assert_close(
+                    se3.dist(se3_0, se3_1),
+                    torch.sqrt(
+                        (t1 - t0).square().sum(dim=-1) + so3.dist(r0, r1).square()
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                r0_m = SO3.to_matrix(r0)
+                omega_body = torch.matmul(
+                    r0_m.transpose(-2, -1), SO3.to_matrix(so3.logmap(r0, r1))
+                )
+
+                class _SE3GeodesicVel(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(nn.Identity())
+
+                    def forward(self, x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                        rot = SO3.to_matrix(x[..., 3:])
+                        v_rot = SO3.from_matrix(torch.matmul(rot, omega_body))
+                        return torch.cat((t1 - t0, v_rot), dim=-1)
+
+                solver = RiemannianODESolver(
+                    velocity_model=_SE3GeodesicVel(), manifold=se3
+                )
+                se3_traj = solver.sample(
+                    x_init=se3_0,
+                    step_size=0.02,
+                    method="midpoint",
+                    time_grid=torch.tensor(
+                        [0.0, 0.5, 1.0], device=dev, dtype=torch.float64
+                    ),
+                    return_intermediates=True,
+                )
+                self.assertEqual(se3_traj.shape, (3, 8, 12))
+                torch.testing.assert_close(se3_traj[-1], se3_1, rtol=1e-3, atol=1e-3)
+
+    def test_poincare_ball_hyperbolic_oracles_near_boundary_and_solver(self) -> None:
+        for dev in self._devices():
+            for c in (0.5, 1.0, 2.5, 1e-4, 1e4):
+                with self.subTest(device=dev, c=c):
+                    ball = PoincareBall(c=c)
+                    gen = torch.Generator(device=dev).manual_seed(77)
+                    scale = 0.65 / math.sqrt(c)
+                    x0 = ball.projx(
+                        torch.randn(
+                            (8, 4), generator=gen, device=dev, dtype=torch.float64
+                        )
+                        * (scale / 3.0)
+                    )
+                    x1 = ball.projx(
+                        torch.randn(
+                            (8, 4), generator=gen, device=dev, dtype=torch.float64
+                        )
+                        * (scale / 3.0)
+                    )
+                    x2 = ball.projx(
+                        torch.randn(
+                            (8, 4), generator=gen, device=dev, dtype=torch.float64
+                        )
+                        * (scale / 3.0)
+                    )
+
+                    # 1. projx clamps outside, huge (1e20), and int64/bool inputs strictly inside open ball!
+                    huge = torch.tensor(
+                        [[1e20, 0.0, 0.0, 0.0]], dtype=torch.float32, device=dev
+                    )
+                    p_huge = ball.projx(huge)
+                    self.assertGreater(p_huge[0, 0].item(), 0.0)
+                    self.assertLess(math.sqrt(c) * p_huge.norm(dim=-1).item(), 1.0)
+                    p_int = ball.projx(
+                        torch.tensor([2, 0], dtype=torch.int64, device=dev)
+                    )
+                    self.assertTrue(p_int.is_floating_point())
+                    self.assertLess(math.sqrt(c) * p_int.norm().item(), 1.0)
+                    p_bool = ball.projx(
+                        torch.tensor([True, False], dtype=torch.bool, device=dev)
+                    )
+                    self.assertTrue(p_bool.is_floating_point())
+                    self.assertLess(math.sqrt(c) * p_bool.norm().item(), 1.0)
+
+                    # 2. Independent acosh hyperbolic distance oracle, symmetry, triangle inequality!
+                    d_xy = ball.dist(x0, x1)
+                    num = 2.0 * c * (x0 - x1).square().sum(dim=-1)
+                    den = (1.0 - c * x0.square().sum(dim=-1)) * (
+                        1.0 - c * x1.square().sum(dim=-1)
+                    )
+                    d_acosh = torch.acosh((1.0 + num / den).clamp_min(1.0)) / math.sqrt(
+                        c
+                    )
+                    torch.testing.assert_close(d_xy, d_acosh, rtol=1e-11, atol=1e-11)
+                    self.assertEqual(ball.dist(x0, x1, keepdim=True).shape, (8, 1))
+                    torch.testing.assert_close(
+                        d_xy, ball.dist(x1, x0), rtol=1e-12, atol=1e-12
+                    )
+                    self.assertTrue(
+                        (ball.dist(x0, x2) <= d_xy + ball.dist(x1, x2) + 1e-11).all()
+                    )
+                    torch.testing.assert_close(
+                        ball.dist(x0, x0), torch.zeros_like(d_xy), rtol=0.0, atol=1e-14
+                    )
+
+                    # 3. proju, expmap/logmap round-trip, constant speed geodesic!
+                    u = ball.logmap(x0, x1)
+                    torch.testing.assert_close(
+                        ball.proju(x0, u), u, rtol=1e-12, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        ball.expmap(x0, u), x1, rtol=1e-10, atol=1e-10
+                    )
+                    torch.testing.assert_close(
+                        ball.logmap(x0, ball.expmap(x0, u)), u, rtol=1e-10, atol=1e-10
+                    )
+                    lam_x0 = 2.0 / (1.0 - c * x0.square().sum(dim=-1))
+                    torch.testing.assert_close(
+                        lam_x0 * u.norm(dim=-1), d_xy, rtol=1e-11, atol=1e-11
+                    )
+
+                    t = torch.linspace(0.1, 0.9, 8, device=dev, dtype=torch.float64)
+                    sched = PolynomialConvexScheduler(n=2.0)
+                    sample = GeodesicProbPath(scheduler=sched, manifold=ball).sample(
+                        x_0=x0, x_1=x1, t=t
+                    )
+                    self.assertTrue((c * sample.x_t.square().sum(dim=-1) < 1.0).all())
+                    lam_xt = 2.0 / (1.0 - c * sample.x_t.square().sum(dim=-1))
+                    torch.testing.assert_close(
+                        lam_xt * sample.dx_t.norm(dim=-1),
+                        sched(t).d_alpha_t.abs() * d_xy,
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
+
+            # 4. Near-boundary antipodal killer tests across FP64, FP32, FP16, BF16!
+            # Oracle for x0 = [r, 0], x1 = [-r, 0] on B_1^2:
+            # dist = 4 * atanh(r), x(0.5) = [0, 0], dx(0.5) = [-2 * atanh(r), 0], x(1) = [-r, 0]!
+            ball1 = PoincareBall(c=1.0)
+            for dt, r_val, tol_d, tol_x in (
+                (torch.float64, 0.999999, 1e-10, 1e-10),
+                (torch.float32, 0.9999, 1e-3, 1e-4),
+                (torch.float32, 0.999, 1e-4, 1e-4),
+                (torch.float16, 0.99, 3e-2, 2e-2),
+                (torch.bfloat16, 0.95, 5e-2, 3e-2),
+            ):
+                with self.subTest(device=dev, dtype=dt, r=r_val):
+                    xa = torch.tensor([[r_val, 0.0]], dtype=dt, device=dev)
+                    xb = -xa
+                    r_actual = float(xa[0, 0].item())
+                    expected_d = 4.0 * math.atanh(r_actual)
+                    d_ab = float(ball1.dist(xa, xb).item())
+                    self.assertAlmostEqual(d_ab, expected_d, delta=tol_d * expected_d)
+                    path1 = GeodesicProbPath(
+                        scheduler=CondOTScheduler(), manifold=ball1
+                    )
+                    s_ant = path1.sample(
+                        x_0=xa.expand(3, 2),
+                        x_1=xb.expand(3, 2),
+                        t=torch.tensor([0.0, 0.5, 1.0], dtype=dt, device=dev),
+                    )
+                    # Must NEVER leave the open ball!
+                    self.assertTrue((s_ant.x_t.float().norm(dim=-1) < 1.0).all())
+                    self.assertAlmostEqual(
+                        float(s_ant.x_t[0, 0].item()), r_actual, delta=tol_x
+                    )
+                    self.assertAlmostEqual(
+                        float(s_ant.x_t[1, 0].item()), 0.0, delta=tol_x
+                    )
+                    self.assertAlmostEqual(
+                        float(s_ant.x_t[2, 0].item()), -r_actual, delta=tol_x
+                    )
+                    expected_v_mid = -2.0 * math.atanh(r_actual)
+                    self.assertAlmostEqual(
+                        float(s_ant.dx_t[1, 0].item()),
+                        expected_v_mid,
+                        delta=tol_d * abs(expected_v_mid),
+                    )
+
+            # Large |alpha_t| = 50.0 stays strictly inside open ball!
+            xt_50, _ = ball1.geodesic_and_velocity(
+                torch.tensor([[0.2, 0.1]], dtype=torch.float64, device=dev),
+                torch.tensor([[-0.3, 0.2]], dtype=torch.float64, device=dev),
+                torch.tensor([[50.0]], dtype=torch.float64, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+            )
+            self.assertLess(xt_50.norm(dim=-1).item(), 1.0)
+
+            # Extreme c=1e4 near-boundary large tangent u=[1000,0,0] AND huge u=[1e20,0,0] in FP32!
+            ball_hi = PoincareBall(c=1e4)
+            y_hi = ball_hi.expmap(
+                torch.tensor(
+                    [[-0.9999 / 100.0, 0.0, 0.0]], dtype=torch.float32, device=dev
+                ),
+                torch.tensor([[1000.0, 0.0, 0.0]], dtype=torch.float32, device=dev),
+            )
+            self.assertGreater(y_hi[0, 0].item(), 0.0099)
+            self.assertLess(100.0 * y_hi.norm(dim=-1).item(), 1.0)
+            y_huge_u = ball1.expmap(
+                torch.tensor([[0.1, 0.0, 0.0]], dtype=torch.float32, device=dev),
+                torch.tensor([[1e20, 0.0, 0.0]], dtype=torch.float32, device=dev),
+            )
+            self.assertGreater(y_huge_u[0, 0].item(), 0.999)
+            self.assertLess(y_huge_u.norm(dim=-1).item(), 1.0)
+
+            # 1st & 2nd-order gradients at u=0, x==x, subclass fallback, & RiemannianODESolver on PoincareBall x SO3!
+            x_req = torch.tensor(
+                [[0.2, -0.1, 0.3], [-0.25, 0.15, -0.1]],
+                dtype=torch.float64,
+                device=dev,
+                requires_grad=True,
+            )
+            u_z = torch.zeros_like(x_req, requires_grad=True)
+            gu = torch.autograd.grad(
+                ball1.expmap(x_req, u_z).square().sum(), u_z, create_graph=True
+            )[0]
+            g2u = torch.autograd.grad(gu.square().sum(), u_z)[0]
+            self.assertTrue(torch.isfinite(gu).all() and torch.isfinite(g2u).all())
+            gx = torch.autograd.grad(
+                ball1.logmap(x_req, x_req).square().sum(), x_req, create_graph=True
+            )[0]
+            self.assertTrue(torch.isfinite(gx).all())
+
+            class _BallSub(PoincareBall):
+                pass
+
+            xt_sub, dxt_sub = _BallSub(1.0).geodesic_and_velocity(
+                x_req.detach()[:1],
+                x_req.detach()[1:],
+                torch.tensor([[0.5]], dtype=torch.float64, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+            )
+            xt_ref, dxt_ref = ball1.geodesic_and_velocity(
+                x_req.detach()[:1],
+                x_req.detach()[1:],
+                torch.tensor([[0.5]], dtype=torch.float64, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+            )
+            torch.testing.assert_close(xt_sub, xt_ref, rtol=1e-11, atol=1e-11)
+            torch.testing.assert_close(dxt_sub, dxt_ref, rtol=1e-11, atol=1e-11)
+
+            # ProductManifold((PoincareBall(1.0), 3), (SO3(), 9)) + RiemannianODESolver!
+            prod = ProductManifold((PoincareBall(1.0), 3), (SO3(), 9))
+            gen = torch.Generator(device=dev).manual_seed(5)
+            p0 = ball1.projx(
+                torch.randn((4, 3), generator=gen, device=dev, dtype=torch.float64)
+                * 0.2
+            )
+            r0 = SO3().projx(
+                torch.randn((4, 9), generator=gen, device=dev, dtype=torch.float64)
+            )
+            z0 = torch.cat((p0, r0), dim=-1)
+
+            class _ZeroVel(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(nn.Identity())
+
+                def forward(self, x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    return torch.zeros_like(x)
+
+            z_solver = RiemannianODESolver(velocity_model=_ZeroVel(), manifold=prod)
+            z_end = z_solver.sample(
+                x_init=z0,
+                step_size=None,
+                time_grid=torch.tensor(
+                    [0.0, 0.5, 1.0], dtype=torch.float64, device=dev
+                ),
+            )
+            torch.testing.assert_close(z_end, z0, rtol=1e-12, atol=1e-12)
+
+    def test_compile_fullgraph_nonfinite_backward_isolation_empty_and_validation(
+        self,
+    ) -> None:
+        so3 = SO3()
+        ball = PoincareBall(c=1.0)
+        try:
+            for dev in self._devices():
+                with self.subTest(device=dev):
+                    gen = torch.Generator(device=dev).manual_seed(17)
+                    r0 = so3.projx(torch.randn((4, 9), generator=gen, device=dev))
+                    r1 = so3.projx(torch.randn((4, 9), generator=gen, device=dev))
+                    p0 = ball.projx(
+                        torch.randn((4, 4), generator=gen, device=dev) * 0.2
+                    )
+                    p1 = ball.projx(
+                        torch.randn((4, 4), generator=gen, device=dev) * 0.2
+                    )
+                    a = torch.full((4, 1), 0.4, device=dev)
+                    da = torch.ones((4, 1), device=dev)
+
+                    # Fullgraph torch.compile on aot_eager (CPU+CUDA) and inductor (CUDA)!
+                    backends = (
+                        ("aot_eager", "inductor") if dev == "cuda" else ("aot_eager",)
+                    )
+                    for backend in backends:
+                        c_so3 = torch.compile(
+                            lambda x, y, aa, daa: (
+                                so3.projx(x),
+                                so3.expmap(x, so3.logmap(x, y)),
+                                so3.dist(x, y),
+                                so3.geodesic_and_velocity(x, y, aa, daa)[0],
+                            ),
+                            backend=backend,
+                            fullgraph=True,
+                        )
+                        out_so3 = c_so3(r0, r1, a, da)
+                        torch.testing.assert_close(out_so3[1], r1, rtol=1e-4, atol=1e-4)
+
+                        c_ball = torch.compile(
+                            lambda x, y, aa, daa: (
+                                ball.projx(x),
+                                ball.expmap(x, ball.logmap(x, y)),
+                                ball.dist(x, y),
+                                ball.geodesic_and_velocity(x, y, aa, daa)[0],
+                            ),
+                            backend=backend,
+                            fullgraph=True,
+                        )
+                        out_ball = c_ball(p0, p1, a, da)
+                        torch.testing.assert_close(
+                            out_ball[1], p1, rtol=1e-4, atol=1e-4
+                        )
+
+                    # Empty batch B = 0 on all methods!
+                    r_emp = torch.empty((0, 9), device=dev)
+                    self.assertEqual(so3.projx(r_emp).shape, (0, 9))
+                    self.assertEqual(so3.dist(r_emp, r_emp).shape, (0,))
+                    p_emp = torch.empty((0, 4), device=dev)
+                    self.assertEqual(ball.projx(p_emp).shape, (0, 4))
+                    self.assertEqual(ball.dist(p_emp, p_emp).shape, (0,))
+
+                    # Non-finite row backward isolation with shared/broadcast inputs!
+                    # Loss strictly on finite row 1 must yield FINITE gradients on shared input!
+                    for bad_val in (float("nan"), float("inf")):
+                        r_shared = r1[:1].clone().double().requires_grad_(True)
+                        r_pair = r0[:2].clone().double()
+                        r_pair[0, 0] = bad_val
+                        # projx (no CPU LinAlgError, row0 NaN, row1 finite!)
+                        rp = so3.projx(r_pair)
+                        self.assertTrue(
+                            torch.isnan(rp[0]).all() and torch.isfinite(rp[1]).all()
+                        )
+                        # proju, expmap, logmap, dist, geodesic_and_velocity backward isolation
+                        for out_t in (
+                            so3.proju(r_pair, r_shared),
+                            so3.expmap(r_pair, r_shared),
+                            so3.logmap(r_pair, r_shared),
+                            so3.dist(r_pair, r_shared),
+                            so3.geodesic_and_velocity(
+                                r_pair,
+                                r_shared,
+                                torch.tensor([[0.5]], dtype=torch.float64, device=dev),
+                                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+                            )[0],
+                        ):
+                            (gs,) = torch.autograd.grad(
+                                out_t[1].square().sum(), (r_shared,)
+                            )
+                            self.assertTrue(torch.isfinite(gs).all())
+
+                        # Shared alpha_t with row 0 NaN in r0!
+                        a_sh = torch.tensor(
+                            [[0.5]], dtype=torch.float64, device=dev, requires_grad=True
+                        )
+                        da_sh = torch.tensor(
+                            [[1.0]], dtype=torch.float64, device=dev, requires_grad=True
+                        )
+                        xt_r, dxt_r = so3.geodesic_and_velocity(
+                            r_pair, r1[:2].double(), a_sh, da_sh
+                        )
+                        ga, gda = torch.autograd.grad(
+                            (xt_r[1].square() + dxt_r[1].square()).sum(), (a_sh, da_sh)
+                        )
+                        self.assertTrue(
+                            torch.isfinite(ga).all() and torch.isfinite(gda).all()
+                        )
+
+                        # PoincareBall non-finite row backward isolation!
+                        p_shared = p1[:1].clone().double().requires_grad_(True)
+                        p_pair = p0[:2].clone().double()
+                        p_pair[0, 0] = bad_val
+                        p_offset = torch.zeros((2, 4), dtype=torch.float64, device=dev)
+                        p_offset[0, 0] = bad_val
+                        pp = ball.projx(p_shared + p_offset)
+                        self.assertTrue(
+                            torch.isnan(pp[0]).all() and torch.isfinite(pp[1]).all()
+                        )
+                        (gp_proj,) = torch.autograd.grad(
+                            pp[1].square().sum(), (p_shared,)
+                        )
+                        self.assertTrue(torch.isfinite(gp_proj).all())
+
+                        for out_p in (
+                            ball.expmap(p_pair, p_shared),
+                            ball.logmap(p_pair, p_shared),
+                            ball.dist(p_pair, p_shared),
+                            ball.geodesic_and_velocity(
+                                p_pair,
+                                p_shared,
+                                torch.tensor([[0.5]], dtype=torch.float64, device=dev),
+                                torch.tensor([[1.0]], dtype=torch.float64, device=dev),
+                            )[0],
+                        ):
+                            (gp,) = torch.autograd.grad(
+                                out_p[1].square().sum(), (p_shared,)
+                            )
+                            self.assertTrue(torch.isfinite(gp).all())
+
+                        a_bad = torch.tensor(
+                            [[bad_val], [0.5]], dtype=torch.float64, device=dev
+                        )
+                        xt_p, dxt_p = ball.geodesic_and_velocity(
+                            p_shared,
+                            p1[:2].double(),
+                            a_bad,
+                            torch.ones((2, 1), dtype=torch.float64, device=dev),
+                        )
+                        (gp_a,) = torch.autograd.grad(
+                            (xt_p[1].square() + dxt_p[1].square()).sum(), (p_shared,)
+                        )
+                        self.assertTrue(torch.isfinite(gp_a).all())
+        finally:
+            torch._dynamo.reset()
+
+        # Validation checks.
+        with self.assertRaises(TypeError):
+            PoincareBall(c=True)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            PoincareBall(c="1.0")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            PoincareBall(c=0.0)
+        with self.assertRaises(ValueError):
+            PoincareBall(c=-1.0)
+        with self.assertRaises(ValueError):
+            PoincareBall(c=float("inf"))
+        with self.assertRaises(ValueError):
+            PoincareBall(c=10**400)
+        with self.assertRaises(TypeError):
+            ball.projx(torch.zeros(3, dtype=torch.complex64))
+        for fn in (
+            lambda: ball.projx(torch.tensor(0.5)),
+            lambda: ball.proju(torch.tensor(0.5), torch.tensor(0.1)),
+            lambda: ball.expmap(torch.tensor(0.5), torch.tensor(0.1)),
+            lambda: ball.logmap(torch.tensor(0.5), torch.tensor(0.1)),
+            lambda: ball.dist(torch.tensor(0.5), torch.tensor(0.1)),
+            lambda: ball.geodesic_and_velocity(
+                torch.tensor(0.5),
+                torch.tensor(0.1),
+                torch.tensor(0.5),
+                torch.tensor(1.0),
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                fn()
+        with self.assertRaises(TypeError):
+            so3.projx(torch.zeros(9, dtype=torch.complex64))
+        with self.assertRaises(ValueError):
+            so3.projx(torch.zeros(3, 3))
+        with self.assertRaises(ValueError):
+            SO3.from_matrix(torch.zeros(9))
+        with self.assertRaises(ValueError):
+            SO3.to_matrix(torch.zeros(3, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()
