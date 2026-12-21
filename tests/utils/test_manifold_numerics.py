@@ -145,14 +145,20 @@ class TestManifoldNumerics(unittest.TestCase):
                 float(exp_pyth_g[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
             )
 
-        # Top-binade inputs (>= 2^127 fp32/bf16, >= 2^1023 fp64) must not overflow
-        # ldexp to inf inside _safe_pow2_scale (uses exp - 1).
+        # Extreme top-binade (>= 2^127 fp32/bf16, >= 2^1023 fp64) and subnormal
+        # inputs must stay finite with exact normal power-of-two scaling (including
+        # under CUDA Inductor, where exp2(-127) flushes to 0 without min_exp clamp).
         for tb_dtype, tb_val in (
             (torch.float32, 2e38),
             (torch.bfloat16, 2e38),
             (torch.float64, 1e308),
+            (torch.float32, 2.0**-149),
+            (torch.float32, 2.0**-127),
+            (torch.bfloat16, 2.0**-133),
+            (torch.bfloat16, 2.0**-127),
+            (torch.float64, 2.0**-1074),
         ):
-            with self.subTest(top_binade_dtype=tb_dtype):
+            with self.subTest(extreme_dtype=tb_dtype, extreme_val=tb_val):
                 p_tb = sphere.projx(torch.tensor([[tb_val, 0.0]], dtype=tb_dtype))
                 torch.testing.assert_close(
                     p_tb,
@@ -165,6 +171,22 @@ class TestManifoldNumerics(unittest.TestCase):
                     torch.tensor([[0.0, tb_val, 0.0]], dtype=tb_dtype),
                 )
                 self.assertTrue(torch.isfinite(e_tb).all(), f"{tb_dtype}: {e_tb}")
+                if torch.cuda.is_available():
+                    try:
+                        c_proj = torch.compile(
+                            sphere.projx, backend="inductor", fullgraph=True
+                        )
+                        p_tb_g = c_proj(
+                            torch.tensor([[tb_val, 0.0]], dtype=tb_dtype, device="cuda")
+                        )
+                        torch.testing.assert_close(
+                            p_tb_g,
+                            torch.tensor([[1.0, 0.0]], dtype=tb_dtype, device="cuda"),
+                            rtol=1e-3,
+                            atol=1e-3,
+                        )
+                    finally:
+                        torch._dynamo.reset()
 
         # Unselected retraction branch must not divide 0 / 0 in backward when x + u == 0.
         x_opp = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True)

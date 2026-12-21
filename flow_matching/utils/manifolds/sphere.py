@@ -31,15 +31,17 @@ class Sphere(Manifold):
     def _safe_pow2_scale(x: Tensor) -> Tensor:
         # Power-of-two rescaling applies only outside the safe squaring range
         # so ordinary norms stay bit-exact and huge/tiny norms avoid mantissa rounding.
+        # Uses log2/floor/exp2 rather than frexp/ldexp so bfloat16 keeps native dtype
+        # and identical op count across PyTorch 2.1 through 2.16.
         scale = x.detach().abs().amax(dim=-1, keepdim=True)
         huge = (1e150 if x.dtype == torch.float64 else 1e18) / (x.shape[-1] ** 0.5)
         tiny = 1e-150 if x.dtype == torch.float64 else 1e-18
         need = ((scale > huge) | ((scale > 0) & (scale < tiny))) & torch.isfinite(scale)
         safe_in = torch.where(need, scale, torch.ones_like(scale))
-        _, exp = torch.frexp(safe_in)
-        return torch.where(
-            need, torch.ldexp(torch.ones_like(scale), exp - 1), torch.ones_like(scale)
-        )
+        min_exp = -1022.0 if x.dtype == torch.float64 else -126.0
+        max_exp = 1023.0 if x.dtype == torch.float64 else 127.0
+        exp = torch.floor(torch.log2(safe_in)).clamp(min=min_exp, max=max_exp)
+        return torch.where(need, torch.exp2(exp), torch.ones_like(scale))
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         if u.shape[-1] == 0:
