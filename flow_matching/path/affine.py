@@ -4,6 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+
+from typing import Any, Callable, Optional
+
 from torch import Tensor
 
 from flow_matching.path.path import ProbPath
@@ -12,17 +15,25 @@ from flow_matching.path.scheduler.scheduler import CondOTScheduler, Scheduler
 from flow_matching.utils import expand_tensor_like
 
 try:
-    from torch.fx.experimental.symbolic_shapes import (
-        guard_or_false as _TORCH_GUARD_OR_FALSE,
+    import torch.fx.experimental.symbolic_shapes as _sym_shapes
+
+    _STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = getattr(
+        _sym_shapes, "statically_known_true", None
     )
 except ImportError:
-    _TORCH_GUARD_OR_FALSE = None  # type: ignore[assignment]
+    _STATICALLY_KNOWN_TRUE = None
 
 
-def _guard_or_false(cond: bool) -> bool:
-    if _TORCH_GUARD_OR_FALSE is not None:
-        return _TORCH_GUARD_OR_FALSE(cond)
-    return bool(cond)
+def _should_align_batch(wide_b: Any, narrow_b: Any) -> bool:
+    """Return True when narrow's leading axis aligns with wide's batch axis 0."""
+    if _STATICALLY_KNOWN_TRUE is not None and (
+        _STATICALLY_KNOWN_TRUE(wide_b == 1)
+        or _STATICALLY_KNOWN_TRUE(narrow_b == wide_b)
+    ):
+        return True
+    if wide_b == 1 or narrow_b == wide_b:
+        return True
+    return False
 
 
 def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
@@ -35,20 +46,13 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
 
 
 def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
-    """Align event axes for batched conversions without breaking scalar-t, vmap, or dynamic compile."""
+    """Align event axes for batched conversions consistently across eager and torch.compile."""
     if t.ndim == 0 or x.ndim == y.ndim or x.ndim == 0 or y.ndim == 0:
         return x, y
     wide, narrow = (x, y) if x.ndim > y.ndim else (y, x)
-    same_leading = _guard_or_false(wide.shape[0] == narrow.shape[0])
-    singleton_wide_batched_narrow = (
-        _guard_or_false(wide.shape[0] == 1)
-        and not _guard_or_false(narrow.shape[0] == 1)
-        and _guard_or_false(narrow.shape[0] == t.shape[0])
-    )
-    if not (same_leading or singleton_wide_batched_narrow):
-        return x, y
-    while narrow.ndim < wide.ndim:
-        narrow = narrow.unsqueeze(1)
+    if _should_align_batch(wide.shape[0], narrow.shape[0]):
+        while narrow.ndim < wide.ndim:
+            narrow = narrow.unsqueeze(1)
     return (wide, narrow) if x.ndim > y.ndim else (narrow, wide)
 
 

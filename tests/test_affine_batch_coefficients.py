@@ -276,7 +276,7 @@ class TestAffineBatchCoefficients(unittest.TestCase):
                 )
                 self.assertEqual(tuple(out_sing_3.shape), (2, 3, 4))
 
-                # 3b. Scalar 0-D t disambiguation: t.reshape(1) vs explicit v[:, None, :].
+                # 3b. Scalar 0-D t disambiguation AND shared t=(1,) with singleton wide (1, 3, 1) + (3, 1).
                 v_m = torch.tensor([[2.0], [8.0]], dtype=torch.float64, device=dev)
                 x_m = torch.zeros((2, 2, 1), dtype=torch.float64, device=dev)
                 t_s = torch.tensor(0.25, dtype=torch.float64, device=dev)
@@ -286,56 +286,88 @@ class TestAffineBatchCoefficients(unittest.TestCase):
                     rtol=0.0,
                     atol=1e-12,
                 )
+                x1_sing = torch.tensor(
+                    [[[1.0], [2.0], [3.0]]], dtype=torch.float64, device=dev
+                )
+                xt_b3 = torch.zeros((3, 1), dtype=torch.float64, device=dev)
+                out_t1 = path.target_to_velocity(
+                    x1_sing, xt_b3, torch.tensor([0.5], dtype=torch.float64, device=dev)
+                )
+                out_tb = path.target_to_velocity(
+                    x1_sing,
+                    xt_b3,
+                    torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64, device=dev),
+                )
+                self.assertEqual(out_t1.shape, (3, 3, 1))
+                torch.testing.assert_close(out_t1, out_tb, rtol=0.0, atol=1e-12)
 
-                # 4. Dynamic unbacked SymInt batch (u0, 3, 4) across shared, matched, and singleton cases.
-                import flow_matching.path.affine as affine_mod
+                # 4. Dynamic backed-SymInt fullgraph compile (PyTorch 2.1+ compatible, no helper needed).
+                if dev == "cpu":
+                    try:
+                        fn_backed = torch.compile(
+                            path.target_to_velocity,
+                            backend="aot_eager",
+                            dynamic=True,
+                            fullgraph=True,
+                        )
+                        a_b = torch.ones((3, 2), dtype=torch.float32, device=dev)
+                        b_b = torch.zeros((4, 3, 2), dtype=torch.float32, device=dev)
+                        t_b = torch.full((4,), 0.5, dtype=torch.float32, device=dev)
+                        torch.testing.assert_close(
+                            fn_backed(a_b, b_b, t_b),
+                            path.target_to_velocity(a_b, b_b, t_b),
+                            rtol=0.0,
+                            atol=1e-6,
+                        )
+                    finally:
+                        torch._dynamo.reset()
 
-                if (
-                    dev == "cpu"
-                    and affine_mod._TORCH_GUARD_OR_FALSE is not None
-                    and hasattr(
-                        torch._dynamo.config, "capture_dynamic_output_shape_ops"
-                    )
+                # 5. Dynamic unbacked SymInt (u0) across k=(4, 3, 2, 1, 0): unambiguous
+                #    shapes compile fullgraph=True and match eager on every k (including k==3!).
+                if dev == "cpu" and hasattr(
+                    torch._dynamo.config, "capture_dynamic_output_shape_ops"
                 ):
                     z_wide = torch.arange(
-                        6 * 3 * 4, dtype=torch.float32, device=dev
-                    ).reshape(6, 3, 4)
-                    z_shared = torch.arange(
-                        3 * 4, dtype=torch.float32, device=dev
-                    ).reshape(3, 4)
+                        8 * 3 * 2, dtype=torch.float32, device=dev
+                    ).reshape(8, 3, 2)
                     z_narrow = torch.arange(
-                        6 * 4, dtype=torch.float32, device=dev
-                    ).reshape(6, 4)
-                    z_sing = torch.arange(
-                        1 * 3 * 4, dtype=torch.float32, device=dev
-                    ).reshape(1, 3, 4)
-                    t_all = torch.linspace(0.1, 0.9, 6, dtype=torch.float32, device=dev)
-                    mask = torch.arange(6, device=dev) < 4
+                        8 * 2, dtype=torch.float32, device=dev
+                    ).reshape(8, 2)
+                    z_sing = torch.tensor(
+                        [[[2.0, 2.0], [4.0, 4.0], [8.0, 8.0]]],
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                    t_all = torch.full((8,), 0.5, dtype=torch.float32, device=dev)
+                    t_one = torch.tensor([0.5], dtype=torch.float32, device=dev)
                     for fn_eager in (
-                        lambda m: path.target_to_velocity(
-                            z_shared, z_wide[m], t_all[m]
-                        ),
+                        lambda m: path.target_to_velocity(z_sing, z_wide[m], t_all[m]),
                         lambda m: path.target_to_velocity(
                             z_narrow[m], z_wide[m], t_all[m]
                         ),
                         lambda m: path.target_to_velocity(
                             z_narrow[m], z_sing, t_all[m]
                         ),
+                        lambda m: path.target_to_velocity(z_narrow[m], z_sing, t_one),
                     ):
                         try:
                             with torch._dynamo.config.patch(
                                 capture_dynamic_output_shape_ops=True
                             ):
-                                fn = torch.compile(
+                                fn_u0 = torch.compile(
                                     fn_eager,
                                     backend="aot_eager",
                                     dynamic=True,
                                     fullgraph=True,
                                 )
-                                out_dyn = fn(mask)
-                            torch.testing.assert_close(
-                                out_dyn, fn_eager(mask), rtol=0.0, atol=1e-6
-                            )
+                                for k in (4, 3, 2, 1, 0):
+                                    mk = torch.arange(8, device=dev) < k
+                                    torch.testing.assert_close(
+                                        fn_u0(mk),
+                                        fn_eager(mk),
+                                        rtol=0.0,
+                                        atol=1e-6,
+                                    )
                         finally:
                             torch._dynamo.reset()
 
