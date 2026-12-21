@@ -1,0 +1,289 @@
+name: Extended CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  static-hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install static analysis tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install flake8==7.0.0 ruff pyyaml nbformat
+
+      - name: Lint examples and docs (flake8)
+        run: flake8 examples docs
+
+      - name: Run ruff pyflakes, syntax, and escape checks across repository
+        run: |
+          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
+          ruff check --select F821,E9,W605 examples
+
+      - name: Run repository, notebook, and workflow hygiene checks
+        run: python -m unittest tests/test_repo_hygiene.py -v
+
+  examples-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and full example dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm pytest \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run all example tests with zero skips allowed
+        run: |
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful():
+              raise SystemExit("Example tests failed.")
+          if result.skipped:
+              reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
+              raise SystemExit(
+                  f"Expected 0 skipped tests in examples-full, got {len(result.skipped)}: {reasons}"
+              )
+          if result.testsRun == 0:
+              raise SystemExit("No example tests were discovered.")
+          print(f"All {result.testsRun} example tests executed and passed with 0 skips.")
+          EOF
+
+  test-isolation-and-warnings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and isolation test tools
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run randomized test order with strict warnings
+        run: |
+          pytest -q -p randomly \
+            -W error::SyntaxWarning \
+            -W error::RuntimeWarning \
+            -W "error::UserWarning:flow_matching" \
+            tests
+
+      - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
+        run: |
+          python - <<'EOF'
+          import sys
+          import unittest
+          import torch
+
+          SHADOWED = ("models", "training", "data", "logic", "model", "utils")
+
+          def walk(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from walk(item)
+                  else:
+                      yield item
+
+          leaks = []
+          suite = unittest.defaultTestLoader.discover("tests")
+          for test in walk(suite):
+              dtype_before = torch.get_default_dtype()
+              path_before = list(sys.path)
+              mods_before = set(sys.modules.keys())
+
+              result = unittest.TestResult()
+              test.run(result)
+              if result.failures or result.errors:
+                  raise SystemExit(f"Test failed during isolation check: {test.id()}")
+
+              if torch.get_default_dtype() != dtype_before:
+                  leaks.append(f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}")
+              if list(sys.path) != path_before:
+                  leaks.append(f"{test.id()}: sys.path mutated")
+              extra_mods = sorted(
+                  m
+                  for m in (set(sys.modules.keys()) - mods_before)
+                  if m in SHADOWED or m.startswith(tuple(f"{p}." for p in SHADOWED))
+              )
+              if extra_mods:
+                  leaks.append(f"{test.id()}: leaked shadowed modules {extra_mods}")
+
+          if leaks:
+              raise SystemExit("Isolation leaks detected:\n" + "\n".join(leaks))
+          print("Isolation audit passed: 0 default_dtype, sys.path, or shadowed sys.modules leaks.")
+          EOF
+
+  sdist-and-docs-snippets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and smoke-test source install without optional dependencies
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist
+          python -m venv /tmp/sdist-smoke-venv
+          /tmp/sdist-smoke-venv/bin/python -m pip install --upgrade pip
+          /tmp/sdist-smoke-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/sdist-smoke-venv/bin/python -m pip install dist/*.tar.gz
+          cd /tmp
+          /tmp/sdist-smoke-venv/bin/python - <<'EOF'
+          import importlib.metadata
+          import importlib.util
+          import torch
+          import flow_matching
+          from flow_matching.loss import MixturePathGeneralizedKL
+          from flow_matching.path import (
+              CondOTProbPath,
+              GeodesicProbPath,
+              MixtureDiscreteProbPath,
+          )
+          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+          from flow_matching.solver import (
+              MixtureDiscreteEulerSolver,
+              ODESolver,
+              RiemannianODESolver,
+          )
+          from flow_matching.utils import ModelWrapper
+          from flow_matching.utils.manifolds import FlatTorus, ProductManifold, Sphere
+
+          for opt in ("tqdm", "matplotlib", "PIL", "torchvision", "datasets"):
+              assert importlib.util.find_spec(opt) is None, f"Unexpected optional pkg installed: {opt}"
+
+          assert flow_matching.__version__ == importlib.metadata.version("flow_matching")
+
+          class ZeroModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.zeros_like(x)
+
+          out = ODESolver(ZeroModel(torch.nn.Identity())).sample(
+              x_init=torch.ones(2, 3), step_size=0.5, method="euler"
+          )
+          assert torch.allclose(out, torch.ones(2, 3))
+
+          pm = ProductManifold((Sphere(), 3), (FlatTorus(), 1))
+          x0 = pm.projx(torch.tensor([[1.0, 0.0, 0.0, 0.5]]))
+          sample = GeodesicProbPath(CondOTScheduler(), pm).sample(x0, x0, torch.tensor([0.5]))
+          assert sample.x_t.shape == (1, 4)
+          r_out = RiemannianODESolver(pm, ZeroModel(torch.nn.Identity())).sample(
+              x_init=x0, step_size=0.5, method="euler"
+          )
+          assert torch.allclose(r_out, x0)
+
+          class UniformModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.full((*x.shape, 4), 0.25)
+
+          dpath = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=2.0))
+          d_out = MixtureDiscreteEulerSolver(
+              UniformModel(torch.nn.Identity()), dpath, vocabulary_size=4
+          ).sample(x_init=torch.zeros(2, 3, dtype=torch.long), step_size=0.5)
+          assert d_out.shape == (2, 3)
+
+          loss = MixturePathGeneralizedKL(dpath)(
+              logits=torch.zeros(2, 3, 4),
+              x_1=torch.zeros(2, 3, dtype=torch.long),
+              x_t=torch.ones(2, 3, dtype=torch.long),
+              t=torch.tensor([0.2, 0.8]),
+          )
+          assert torch.isfinite(loss)
+          print("Source tarball (sdist) install without tqdm passed.")
+          EOF
+
+      - name: Execute Python snippets in README.md and docs/source/user_guide.rst
+        run: |
+          /tmp/sdist-smoke-venv/bin/python - <<'EOF'
+          import pathlib
+          import re
+
+          def run_blocks(path_str, pattern):
+              text = pathlib.Path(path_str).read_text(encoding="utf-8")
+              blocks = pattern.findall(text)
+              assert len(blocks) > 0, f"No Python blocks found in {path_str}"
+              for idx, code in enumerate(blocks):
+                  lines = code.splitlines()
+                  non_empty = [line for line in lines if line.strip()]
+                  indent = min(len(line) - len(line.lstrip()) for line in non_empty)
+                  dedented = "\n".join(line[indent:] for line in lines)
+                  ns = {}
+                  exec(compile(dedented, f"{path_str}#block{idx}", "exec"), ns)
+              print(f"Executed {len(blocks)} Python snippet(s) from {path_str} cleanly.")
+
+          run_blocks("README.md", re.compile(r"```python\n(.*?)```", re.S))
+          run_blocks(
+              "docs/source/user_guide.rst",
+              re.compile(r"\.\. code-block:: python\n\n((?:    .*|\n)+)"),
+          )
+          EOF
+
+  min-deps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install minimum supported dependency floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1"
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run unittest suite against minimum supported dependency floor
+        run: python -m unittest discover tests -v
