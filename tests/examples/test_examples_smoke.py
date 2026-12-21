@@ -1212,28 +1212,66 @@ class TestImageExampleComponents(unittest.TestCase):
                 self.assertIs(seen_models[0], inner)
 
                 # Calling the real examples/image/train.py:main() with a caller-created
-                # process group must leave the process group initialized on return.
+                # process group must leave the process group initialized on return,
+                # while a process group created by main() itself must be destroyed on
+                # both normal return and raised exceptions.
                 train_img_mod = importlib.import_module("train")
-                if not torch.distributed.is_initialized():
-                    with tempfile.TemporaryDirectory() as pg_dir:
-                        torch.distributed.init_process_group(
-                            "gloo",
-                            init_method=f"file://{os.path.join(pg_dir, 'store')}",
-                            rank=0,
+                self.assertFalse(torch.distributed.is_initialized())
+                with tempfile.TemporaryDirectory() as pg_dir:
+                    torch.distributed.init_process_group(
+                        "gloo",
+                        init_method=f"file://{os.path.join(pg_dir, 'store')}",
+                        rank=0,
+                        world_size=1,
+                    )
+                    try:
+                        caller_args = argparse.Namespace(
+                            device="cpu",
                             world_size=1,
+                            dist_url="env://",
+                            distributed=False,
+                        )
+                        with patch.object(
+                            train_img_mod, "_run", lambda a: None
+                        ), patch.object(train_img_mod.logging, "basicConfig"):
+                            train_img_mod.main(caller_args)
+                        self.assertTrue(torch.distributed.is_initialized())
+                    finally:
+                        if torch.distributed.is_initialized():
+                            torch.distributed.destroy_process_group()
+
+                for should_raise in (False, True):
+                    with tempfile.TemporaryDirectory() as pg_dir2:
+                        seen_init: List[bool] = []
+
+                        def _owned_run(_a: Any, _raise: bool = should_raise) -> None:
+                            seen_init.append(torch.distributed.is_initialized())
+                            if _raise:
+                                raise RuntimeError("boom")
+
+                        owned_args = argparse.Namespace(
+                            device="cpu",
+                            world_size=1,
+                            dist_url=f"file://{os.path.join(pg_dir2, 'store')}",
+                            distributed=False,
                         )
                         try:
-                            caller_args = argparse.Namespace(
-                                device="cpu",
-                                world_size=1,
-                                dist_url="env://",
-                                distributed=False,
-                            )
-                            with patch.object(
-                                train_img_mod, "_run", lambda a: None
-                            ), patch.object(train_img_mod.logging, "basicConfig"):
-                                train_img_mod.main(caller_args)
-                            self.assertTrue(torch.distributed.is_initialized())
+                            with patch.dict(
+                                os.environ,
+                                {"RANK": "0", "WORLD_SIZE": "1"},
+                                clear=False,
+                            ), patch.object(
+                                train_img_mod, "_run", side_effect=_owned_run
+                            ), patch.object(
+                                train_img_mod.logging, "basicConfig"
+                            ):
+                                if should_raise:
+                                    with self.assertRaisesRegex(RuntimeError, "boom"):
+                                        train_img_mod.main(owned_args)
+                                else:
+                                    train_img_mod.main(owned_args)
+                            self.assertEqual(seen_init, [True])
+                            self.assertFalse(torch.distributed.is_initialized())
                         finally:
                             if torch.distributed.is_initialized():
                                 torch.distributed.destroy_process_group()
