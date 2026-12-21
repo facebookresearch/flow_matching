@@ -187,9 +187,9 @@ class RiemannianODESolver(Solver):
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
             if isinstance(step_size, Tensor):
-                if step_size.ndim != 0:
-                    raise ValueError(
-                        f"step_size tensor must be 0-D, got shape {tuple(step_size.shape)}."
+                if step_size.numel() != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element tensor, got shape {tuple(step_size.shape)}."
                     )
                 if step_size.dtype == torch.bool or step_size.is_complex():
                     raise TypeError(
@@ -197,9 +197,9 @@ class RiemannianODESolver(Solver):
                     )
                 step_size = float(step_size.detach().item())
             elif isinstance(step_size, np.ndarray):
-                if step_size.ndim != 0:
-                    raise ValueError(
-                        f"step_size array must be 0-D, got shape {step_size.shape}."
+                if step_size.size != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element array, got shape {step_size.shape}."
                     )
                 if step_size.dtype.kind in ("b", "c") or not np.issubdtype(
                     step_size.dtype, np.number
@@ -419,6 +419,10 @@ class RiemannianODESolver(Solver):
                         )
                     ):
                         kind = 1
+                    elif q_t == b and projx:
+                        kind = 3
+                    elif q_t == a and projx and (q_t != b or i_plan == 0):
+                        kind = 4
                     else:
                         kind = 2
                     entries.append((i_plan, kind))
@@ -528,6 +532,35 @@ class RiemannianODESolver(Solver):
                                     if xt_next.dtype != snap_dtype
                                     else xt_next.clone()
                                 )
+                            elif kind == 3:
+                                interp_val = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[q_idx],
+                                )
+                                snap = xt_next.to(dtype=interp_val.dtype)
+                                xts.append(
+                                    snap.detach() + (interp_val - interp_val.detach())
+                                )
+                            elif kind == 4:
+                                interp_val = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[q_idx],
+                                )
+                                base = xt.to(dtype=interp_val.dtype)
+                                snap = (
+                                    self.manifold.projx(base) if step_idx == 0 else base
+                                )
+                                xts.append(
+                                    snap.detach() + (interp_val - interp_val.detach())
+                                )
                             else:
                                 xts.append(
                                     interp(
@@ -583,16 +616,36 @@ class RiemannianODESolver(Solver):
                                 else:
                                     xts.append(xt_next.to(dtype=snap_dtype))
                             else:
-                                xts.append(
-                                    interp(
-                                        self.manifold,
-                                        xt,
-                                        xt_next,
-                                        t0,
-                                        t1,
-                                        time_grid[i_ret],
-                                    )
+                                interp_val = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[i_ret],
                                 )
+                                if projx:
+                                    snap_r = xt_next.to(dtype=interp_val.dtype)
+                                    st_r = snap_r.detach() + (
+                                        interp_val - interp_val.detach()
+                                    )
+                                    base_l = xt.to(dtype=interp_val.dtype)
+                                    snap_l = (
+                                        self.manifold.projx(base_l)
+                                        if step_idx == 0
+                                        else base_l
+                                    )
+                                    st_l = snap_l.detach() + (
+                                        interp_val - interp_val.detach()
+                                    )
+                                    interp_val = torch.where(
+                                        time_grid[i_ret] == t1,
+                                        st_r,
+                                        torch.where(
+                                            time_grid[i_ret] == t0, st_l, interp_val
+                                        ),
+                                    )
+                                xts.append(interp_val)
                             i_ret += 1
                 xt = xt_next
 

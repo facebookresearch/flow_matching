@@ -256,11 +256,18 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 np.float32(0.25),
                 np.float64(0.25),
                 np.array(0.25),
+                np.array([0.25]),
                 torch.tensor(0.25, device=dev),
+                torch.tensor([0.25], device=dev),
             ):
-                with self.subTest(device=dev, ss=type(ss).__name__):
+                with self.subTest(
+                    device=dev, ss=f"{type(ss).__name__}:{getattr(ss, 'shape', ())}"
+                ):
                     out = solver.sample(
-                        x0, step_size=ss, method="euler", time_grid=tg  # type: ignore[arg-type]
+                        x0,
+                        step_size=ss,  # type: ignore[arg-type]
+                        method="euler",
+                        time_grid=tg,
                     )
                     torch.testing.assert_close(out, ref, rtol=0.0, atol=1e-6)
 
@@ -269,21 +276,16 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 np.array(True),
                 torch.tensor(True, device=dev),
                 torch.tensor(1.0 + 0.0j, device=dev),
+                torch.tensor([0.25, 0.5], device=dev),
+                np.array([0.25, 0.5]),
             ):
                 with self.subTest(device=dev, bad_type=repr(bad_t)):
                     with self.assertRaises(TypeError):
                         solver.sample(
-                            x0, step_size=bad_t, method="euler", time_grid=tg  # type: ignore[arg-type]
-                        )
-
-            for bad_v in (
-                torch.tensor([0.25], device=dev),
-                np.array([0.25]),
-            ):
-                with self.subTest(device=dev, bad_val=repr(bad_v)):
-                    with self.assertRaises(ValueError):
-                        solver.sample(
-                            x0, step_size=bad_v, method="euler", time_grid=tg  # type: ignore[arg-type]
+                            x0,
+                            step_size=bad_t,  # type: ignore[arg-type]
+                            method="euler",
+                            time_grid=tg,
                         )
 
     def test_fixed_step_antipodal_sphere_terminal_checkpoint_matches_final_and_ad(
@@ -358,3 +360,81 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 (v_j,),
             )[1]
             self.assertAlmostEqual(j_inter.item(), -9.428571428571429, places=6)
+
+            # Repeated terminal timestamp [0.0, 0.5, 0.75, 0.75] must return [-1, 0]
+            # at BOTH terminal entries in reverse AD and JVP while preserving
+            # independent query-time derivatives on well-defined manifolds.
+            with self.subTest(device=dev, case="repeated_terminal_antipodal"):
+                g_dup = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                with torch.no_grad():
+                    y_dup = s.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=g_dup,
+                        enable_grad=True,
+                        return_intermediates=True,
+                    )
+                exp_neg = torch.tensor([[-1.0, 0.0]], dtype=torch.float64, device=dev)
+                torch.testing.assert_close(y_dup[-2], exp_neg, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(y_dup[-1], exp_neg, rtol=0.0, atol=1e-12)
+
+                # Forward-AD / JVP also returns [-1, 0] at both terminal entries.
+                g_dup_j = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75], dtype=torch.float64, device=dev
+                )
+                v_dup_j = torch.tensor(
+                    [0.0, 0.0, 0.0, 1.0], dtype=torch.float64, device=dev
+                )
+                jvp_dup = torch.func.jvp(
+                    lambda tg: s.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=tg,
+                        enable_grad=True,
+                        return_intermediates=True,
+                    ),
+                    (g_dup_j,),
+                    (v_dup_j,),
+                )
+                y_dup_p, j_dup = jvp_dup[0], jvp_dup[1]
+                torch.testing.assert_close(y_dup_p[-2], exp_neg, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(y_dup_p[-1], exp_neg, rtol=0.0, atol=1e-12)
+                self.assertAlmostEqual(
+                    j_dup[-1, 0, 1].item(), -9.428571428571429, places=6
+                )
+
+                # On Euclidean with constant velocity 2.0, duplicate terminal query g[-2]
+                # retains its independent query-time derivative d(y[-2])/d(g[-2]) == 2.0!
+                class _ConstTwoLocal(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.full_like(x, 2.0)
+
+                s_euc = RiemannianODESolver(Euclidean(), _ConstTwoLocal())
+                g_e = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                y_e = s_euc.sample(
+                    torch.zeros((1, 1), dtype=torch.float64, device=dev),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=g_e,
+                    enable_grad=True,
+                    return_intermediates=True,
+                )
+                (ge_penult,) = torch.autograd.grad(y_e[-2].sum(), (g_e,))
+                self.assertAlmostEqual(ge_penult[-2].item(), 2.0, places=12)
