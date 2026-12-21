@@ -1,7 +1,7 @@
 Installation
 ============
 
-This repository requires Python 3.10 and PyTorch 2.1 or greater. To install the latest release run:
+This repository requires Python 3.10 and PyTorch 2.1.2 or greater. To install the latest release run:
 
 .. code-block:: bash
 
