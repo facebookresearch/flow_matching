@@ -287,12 +287,34 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 mod._download("https://img.shields.io/static/v1?label=xss", dest)
             self.assertFalse(dest.exists())
 
-            # Oversized payload must be rejected before creating destination file.
+            # Non-SVG or HTML payloads with an SVG Content-Type must fail.
+            for bad_body in (
+                b"not an svg",
+                b"<!DOCTYPE html><svg></svg>",
+                b"<html><svg></svg></html>",
+            ):
+                bad_body_resp = MagicMock()
+                bad_body_resp.__enter__.return_value = bad_body_resp
+                bad_body_resp.status_code = 200
+                bad_body_resp.headers = {"Content-Type": "image/svg+xml"}
+                bad_body_resp.iter_content.return_value = [bad_body]
+                with (
+                    self.subTest(bad_body=bad_body),
+                    patch.object(mod.requests, "get", return_value=bad_body_resp),
+                    self.assertRaises(ValueError),
+                ):
+                    mod._download("https://img.shields.io/static/v1?label=body", dest)
+                self.assertFalse(dest.exists())
+
+            # Oversized payload must be rejected before creating destination file
+            # (use valid <svg> prefix so only the size limit triggers rejection).
             oversized_resp = MagicMock()
             oversized_resp.__enter__.return_value = oversized_resp
             oversized_resp.status_code = 200
             oversized_resp.headers = {"Content-Type": "image/svg+xml"}
-            oversized_resp.iter_content.return_value = [b"x" * (600 * 1024)] * 2
+            oversized_resp.iter_content.return_value = [
+                b"<svg>" + b"x" * (600 * 1024)
+            ] * 2
             with (
                 patch.object(mod.requests, "get", return_value=oversized_resp) as mget,
                 self.assertRaises(ValueError),
