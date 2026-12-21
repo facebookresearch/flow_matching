@@ -209,16 +209,19 @@ def _parse_step_fields(
     # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
     if first_after_dash.startswith("{"):
         joined = " ".join(_strip_yaml_comment(ln).strip() for ln in item_lines)
-        uses_m = re.search(r"\buses\s*:\s*([^,}]+)", joined)
+        uses_m = re.search(r"""(?:^|[{,\s])['"]?uses['"]?\s*:\s*([^,}]+)""", joined)
         uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
-        run_m = re.search(r"\brun\s*:\s*([^,}]+)", joined)
+        run_m = re.search(r"""(?:^|[{,\s])['"]?run['"]?\s*:\s*([^,}]+)""", joined)
         run_texts = [run_m.group(1)] if run_m else []
-        with_m = re.search(r"\bwith\s*:\s*\{([^}]*)\}", joined)
+        with_m = re.search(r"""(?:^|[{,\s])['"]?with['"]?\s*:\s*\{([^}]*)\}""", joined)
         persist_val: Optional[str] = None
         if with_m:
-            pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", with_m.group(1))
+            pc_m = re.search(
+                r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
+                with_m.group(1),
+            )
             if pc_m:
-                persist_val = pc_m.group(1).strip().lower()
+                persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
         return uses_val, persist_val, run_texts
 
     # Normalize first line `- key: val` to the step key indentation (`item_indent + 2`).
@@ -250,7 +253,7 @@ def _parse_step_fields(
             idx += 1
             continue
 
-        uses_m = re.match(r"^uses:\s*(.*)$", text)
+        uses_m = re.match(r"""^['"]?uses['"]?:\s*(.*)$""", text)
         if uses_m:
             raw_val = uses_m.group(1).strip()
             if raw_val:
@@ -270,13 +273,16 @@ def _parse_step_fields(
                 uses_val = " ".join(parts).strip()
             continue
 
-        with_m = re.match(r"^with:\s*(.*)$", text)
+        with_m = re.match(r"""^['"]?with['"]?:\s*(.*)$""", text)
         if with_m:
             inline_with = with_m.group(1).strip()
             if inline_with.startswith("{"):
-                pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", inline_with)
+                pc_m = re.search(
+                    r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
+                    inline_with,
+                )
                 if pc_m:
-                    persist_val = pc_m.group(1).strip().lower()
+                    persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
                 idx += 1
             else:
                 idx += 1
@@ -284,13 +290,15 @@ def _parse_step_fields(
                     n_ind, n_text = norm_lines[idx]
                     if n_text and n_ind <= step_key_indent:
                         break
-                    pc_m = re.match(r"^persist-credentials:\s*(.+)$", n_text)
+                    pc_m = re.match(
+                        r"""^['"]?persist-credentials['"]?:\s*(.+)$""", n_text
+                    )
                     if pc_m:
                         persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
                     idx += 1
             continue
 
-        run_m = re.match(r"^run:\s*(.*)$", text)
+        run_m = re.match(r"""^['"]?run['"]?:\s*(.*)$""", text)
         if run_m:
             raw_run = run_m.group(1).strip()
             collected = []
@@ -384,6 +392,48 @@ def _validate_workflow(text: str, name: str) -> List[str]:
     return _validate_workflow_text_fallback(text, name)
 
 
+def _collect_action_shas_yaml(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, list[str]]]:
+    yaml_mod = importlib.import_module("yaml")
+    seen_shas: dict[str, dict[str, list[str]]] = {}
+    for wf_name, text in workflows:
+        data = yaml_mod.safe_load(text)
+        if not isinstance(data, dict):
+            continue
+        jobs = data.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            continue
+        for job in jobs.values():
+            if not isinstance(job, dict):
+                continue
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                uses_val = step.get("uses")
+                if isinstance(uses_val, str) and "@" in uses_val:
+                    action_name, sha = uses_val.rsplit("@", 1)
+                    seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                        sha, []
+                    ).append(wf_name)
+    return seen_shas
+
+
+def _collect_action_shas_fallback(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, list[str]]]:
+    seen_shas: dict[str, dict[str, list[str]]] = {}
+    for wf_name, text in workflows:
+        for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+            uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
+            if uses_val and "@" in uses_val:
+                action_name, sha = uses_val.rsplit("@", 1)
+                seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                    sha, []
+                ).append(wf_name)
+    return seen_shas
+
+
 class TestWorkflowSecurity(unittest.TestCase):
     @unittest.skipUnless(
         _WORKFLOWS_DIR.is_dir(),
@@ -413,25 +463,46 @@ class TestWorkflowSecurity(unittest.TestCase):
         workflow_files = sorted(
             list(_WORKFLOWS_DIR.glob("*.yaml")) + list(_WORKFLOWS_DIR.glob("*.yml"))
         )
-        seen_shas: dict[str, dict[str, list[str]]] = {}
-        for wf_path in workflow_files:
-            text = wf_path.read_text(encoding="utf-8")
-            for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
-                uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
-                if uses_val and "@" in uses_val:
-                    action_name, sha = uses_val.rsplit("@", 1)
-                    seen_shas.setdefault(action_name.lower(), {}).setdefault(
-                        sha, []
-                    ).append(wf_path.name)
+        workflows = [
+            (wf_path.name, wf_path.read_text(encoding="utf-8"))
+            for wf_path in workflow_files
+        ]
+        collectors: List[Tuple[str, Any]] = [
+            ("fallback", _collect_action_shas_fallback)
+        ]
+        if _HAS_PYYAML:
+            collectors.append(("yaml", _collect_action_shas_yaml))
 
-        self.assertGreater(len(seen_shas), 0)
-        for action_name, sha_map in sorted(seen_shas.items()):
-            with self.subTest(action=action_name):
+        for cname, collector in collectors:
+            seen_shas = collector(workflows)
+            self.assertGreater(len(seen_shas), 0)
+            for action_name, sha_map in sorted(seen_shas.items()):
+                with self.subTest(collector=cname, action=action_name):
+                    self.assertEqual(
+                        len(sha_map),
+                        1,
+                        f"[{cname}] Action {action_name!r} is pinned to inconsistent SHAs "
+                        f"across workflows: {sha_map}",
+                    )
+
+        # Synthetic drift fixture with a quoted `"uses"` key must be caught by both paths.
+        sha_new = "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+        sha_old = "ece7cb06caefa5fff74198d8649806c4678c61a1"
+        drift_workflows = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/setup-python@{sha_new}\n",
+            ),
+            (
+                "b.yaml",
+                f'jobs:\n  j:\n    steps:\n      - "uses": actions/setup-python@{sha_old}\n',
+            ),
+        ]
+        for cname, collector in collectors:
+            with self.subTest(drift_collector=cname):
+                drift_map = collector(drift_workflows)
                 self.assertEqual(
-                    len(sha_map),
-                    1,
-                    f"Action {action_name!r} is pinned to inconsistent SHAs across "
-                    f"workflows: {sha_map}",
+                    set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
                 )
 
     def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
