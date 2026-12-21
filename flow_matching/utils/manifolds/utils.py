@@ -33,8 +33,10 @@ def geodesic(
     """
 
     both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
-    defer_euclidean_int = type(manifold) is Euclidean and (
-        not start_point.is_floating_point() or not end_point.is_floating_point()
+    defer_euclidean_int = (
+        type(manifold) is Euclidean
+        and not manifold._has_instance_logmap
+        and (not start_point.is_floating_point() or not end_point.is_floating_point())
     )
     if defer_euclidean_int:
         # Reject complex endpoints immediately (matching Euclidean.logmap) and

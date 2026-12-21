@@ -404,6 +404,24 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=0.0,
                     atol=0.0,
                 )
+        # Instance logmap override on Euclidean must not be bypassed by geodesic(),
+        # geodesic_and_velocity(), or dist(), and deleting it must clean __dict__.
+        m_euc_ov = Euclidean()
+        base_log = m_euc_ov.logmap
+        setattr(m_euc_ov, "logmap", lambda a, b: 3.0 * base_log(a, b))
+        x_ov = torch.tensor([[1, 2]], dtype=torch.int32)
+        y_ov = torch.tensor([[2.0, 3.0]], dtype=torch.float64, requires_grad=True)
+        z_ov = geodesic(m_euc_ov, x_ov, y_ov)(torch.tensor([0.5], dtype=torch.float64))
+        (gy_ov,) = torch.autograd.grad(z_ov.sum(), (y_ov,))
+        torch.testing.assert_close(
+            z_ov, torch.tensor([[[2.5, 3.5]]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        torch.testing.assert_close(
+            gy_ov, torch.tensor([[1.5, 1.5]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        delattr(m_euc_ov, "logmap")
+        self.assertNotIn("_has_instance_logmap", m_euc_ov.__dict__)
+
         # Integer endpoints with fp16 t preserve fp16 dtype; complex raises TypeError eagerly.
         g_fp16 = geodesic(
             euclidean,

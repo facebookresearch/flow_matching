@@ -6,7 +6,7 @@
 
 import abc
 import sys
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -383,6 +383,18 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
 class Euclidean(Manifold):
     """The Euclidean manifold."""
 
+    _has_instance_logmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
+
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         return x + u
 
@@ -411,7 +423,7 @@ class Euclidean(Manifold):
         return u
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        if type(self).logmap is Euclidean.logmap:
+        if type(self).logmap is Euclidean.logmap and not self._has_instance_logmap:
             if not x.is_floating_point() and not y.is_floating_point():
                 return _exact_int_diff_to_float64(x, y)
             if not x.is_floating_point() or not y.is_floating_point():
@@ -423,8 +435,10 @@ class Euclidean(Manifold):
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         out_dtype = _promoted_float_dtype(x, y)
-        if type(self).logmap is Euclidean.logmap and (
-            not x.is_floating_point() or not y.is_floating_point()
+        if (
+            type(self).logmap is Euclidean.logmap
+            and not self._has_instance_logmap
+            and (not x.is_floating_point() or not y.is_floating_point())
         ):
             diff = self._dist_components(x, y)
             return _safe_l2_norm(diff, keepdim=keepdim).to(dtype=out_dtype)
@@ -433,7 +447,7 @@ class Euclidean(Manifold):
     def geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> Tuple[Tensor, Tensor]:
-        if type(self) is not Euclidean:
+        if type(self) is not Euclidean or self._has_instance_logmap:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not x_0.is_floating_point() or not x_1.is_floating_point():
