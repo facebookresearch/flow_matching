@@ -469,6 +469,18 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 device=dev,
             )
             self.assertTrue((g_lvp > 0.0).all() and (g_lvp[1:] > g_lvp[:-1]).all())
+            # Default CondOT stays strictly positive and increasing even in float64 subnormal range!
+            g_cot_ext = logsnr_time_grid(
+                4,
+                logsnr_min=-1460.0,
+                logsnr_max=-1440.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            self.assertTrue(
+                (g_cot_ext > 0.0).all() and (g_cot_ext[1:] > g_cot_ext[:-1]).all()
+            )
 
         # Constant-beta VPScheduler (B == b) and float16 EDM/logSNR valid small grids.
         g_vp_const = logsnr_time_grid(

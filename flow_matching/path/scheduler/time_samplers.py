@@ -80,7 +80,9 @@ def _validate_num_steps(num_steps: Any) -> int:
 
 def _resolve_float_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     out_dtype = torch.get_default_dtype() if dtype is None else dtype
-    if not isinstance(out_dtype, torch.dtype) or not out_dtype.is_floating_point:
+    if (not _is_compiling() and not isinstance(out_dtype, torch.dtype)) or not getattr(
+        out_dtype, "is_floating_point", False
+    ):
         raise TypeError(
             f"dtype must be a floating-point torch.dtype, got {out_dtype!r}."
         )
@@ -232,20 +234,21 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
 def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space."""
     cls = sched.__class__
+    zeros = torch.zeros_like(logsnrs)
     if cls is CondOTScheduler:
-        return torch.sigmoid(0.5 * logsnrs)
+        return torch.exp(-torch.logaddexp(zeros, -0.5 * logsnrs))
     if (
         isinstance(sched, PolynomialConvexScheduler)
         and cls is PolynomialConvexScheduler
     ):
-        return torch.exp(-torch.nn.functional.softplus(-0.5 * logsnrs) / sched.n)
+        return torch.exp(-torch.logaddexp(zeros, -0.5 * logsnrs) / sched.n)
     if cls is CosineScheduler:
         half = (0.5 * logsnrs).clamp(min=-700.0, max=700.0)
         return (2.0 / math.pi) * torch.atan(torch.exp(half))
     if cls is LinearVPScheduler:
-        return torch.exp(-0.5 * torch.nn.functional.softplus(-logsnrs))
+        return torch.exp(-0.5 * torch.logaddexp(zeros, -logsnrs))
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
-        T = torch.nn.functional.softplus(-logsnrs)
+        T = torch.logaddexp(zeros, -logsnrs)
         b = sched.beta_min
         B = sched.beta_max
         denom = b + torch.sqrt(b * b + 2.0 * (B - b) * T)
