@@ -7,6 +7,9 @@
 import torch
 from torch import Tensor
 
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_TORCH_CHECK = getattr(torch, "_check", None)
+
 
 def categorical(probs: Tensor) -> Tensor:
     r"""Categorical sampler according to weights in the last dimension of ``probs`` using :func:`torch.multinomial`.
@@ -26,11 +29,14 @@ def categorical(probs: Tensor) -> Tensor:
         raise ValueError(
             f"probs must have at least 1 dimension, got shape {tuple(probs.shape)}."
         )
-    if probs.shape[-1] == 0:
+    is_compiling = _TORCH_IS_COMPILING() if _TORCH_IS_COMPILING is not None else False
+    if is_compiling and _TORCH_CHECK is not None:
+        _TORCH_CHECK(probs.shape[-1] > 0)
+    elif probs.shape[-1] == 0:
         raise ValueError(
             f"probs last dimension must be positive, got shape {tuple(probs.shape)}."
         )
-    if not probs.is_floating_point():
+    if not probs.dtype.is_floating_point:
         raise RuntimeError(
             f"probs must have a floating-point dtype, got {probs.dtype}."
         )

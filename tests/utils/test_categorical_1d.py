@@ -82,6 +82,35 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
+        # Dynamic masking along the category axis must not guard on Eq(u0, 0).
+        if getattr(torch, "_check", None) is not None:
+            devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+            for dev in devices:
+                p_eye = torch.eye(2, 4, device=dev)
+                idx_cat = torch.arange(4, device=dev)
+                fork_devs = [] if dev == "cpu" else [torch.cuda.current_device()]
+                try:
+                    torch._dynamo.reset()
+                    with torch._dynamo.config.patch(
+                        capture_dynamic_output_shape_ops=True
+                    ):
+                        compiled_cat = torch.compile(
+                            lambda p, m: categorical(p[:, m]),
+                            dynamic=True,
+                            fullgraph=True,
+                            backend="aot_eager",
+                        )
+                        with torch.random.fork_rng(devices=fork_devs):
+                            if dev == "cpu":
+                                torch.default_generator.manual_seed(206)
+                            else:
+                                torch.cuda.manual_seed(206)
+                            for k in (3, 2, 4):
+                                out_k = compiled_cat(p_eye, idx_cat < k)
+                                self.assertEqual(out_k.tolist(), [0, 1])
+                finally:
+                    torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
