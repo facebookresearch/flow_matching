@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
-from typing import Any, Callable, Optional
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -29,39 +29,9 @@ def _is_compiling() -> bool:
     return bool(torch._dynamo.is_compiling())
 
 
-def _torch_major_minor() -> tuple[int, int]:
-    parts = torch.__version__.split("+", 1)[0].split(".")
-    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-        return (int(parts[0]), int(parts[1]))
-    return (0, 0)
-
-
-# Only call statically_known_true on PyTorch >= 2.7; on 2.5.x the helper exists
-# but TorchDynamo skips it under fullgraph=True.
-_STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = None
-if _torch_major_minor() >= (2, 7):
-    try:
-        import torch.fx.experimental.symbolic_shapes as _sym_shapes
-
-        _STATICALLY_KNOWN_TRUE = getattr(_sym_shapes, "statically_known_true", None)
-    except ImportError:
-        _STATICALLY_KNOWN_TRUE = None
-
-
-def _should_align_batch(wide_b: Any, narrow_b: Any, t_b: Any) -> bool:
-    """Return True when narrow's leading axis aligns with wide's batch axis 0."""
-    if _STATICALLY_KNOWN_TRUE is not None:
-        if _STATICALLY_KNOWN_TRUE(narrow_b == wide_b):
-            return True
-        if _STATICALLY_KNOWN_TRUE(wide_b == 1) and (
-            _STATICALLY_KNOWN_TRUE(t_b == 1) or _STATICALLY_KNOWN_TRUE(narrow_b == t_b)
-        ):
-            return True
-    if narrow_b == wide_b:
-        return True
-    if wide_b == 1 and (t_b == 1 or narrow_b == t_b):
-        return True
-    return False
+def _guard_or_false(cond: Any) -> bool:
+    """Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""
+    return True if cond else False
 
 
 def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
@@ -76,18 +46,33 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
 def _align_logits_and_tokens(
     posterior: Tensor, x_t: Tensor, t: Tensor
 ) -> tuple[Tensor, Tensor]:
-    """Align mixed-rank posterior logits ``(..., V)`` and token states ``(...)``."""
+    """Align the lower-rank operand to batch axis 0 only when that is the one valid reading."""
     p_batch_ndim = posterior.ndim - 1
     if t.ndim == 0 or p_batch_ndim == x_t.ndim or p_batch_ndim == 0 or x_t.ndim == 0:
         return posterior, x_t
+    wide = posterior.shape[:-1] if p_batch_ndim > x_t.ndim else x_t.shape
+    narrow = x_t.shape if p_batch_ndim > x_t.ndim else posterior.shape[:-1]
+    batched = _guard_or_false(wide[0] == narrow[0]) or (
+        _guard_or_false(wide[0] == 1) and _guard_or_false(narrow[0] == t.shape[0])
+    )
+    if not batched or _guard_or_false(narrow[0] == 1):
+        return posterior, x_t
+    right_aligned = all(
+        _guard_or_false(a == b) or _guard_or_false(a == 1) or _guard_or_false(b == 1)
+        for a, b in zip(wide[len(wide) - len(narrow) :], narrow)
+    )
+    if right_aligned:
+        raise ValueError(
+            f"Ambiguous shapes: posterior batch shape {tuple(posterior.shape[:-1])} and "
+            f"x_t shape {tuple(x_t.shape)}. Insert the missing axes explicitly "
+            "(x[:, None] for a batch, x[None] for a shared tensor)."
+        )
     if p_batch_ndim > x_t.ndim:
-        if _should_align_batch(posterior.shape[0], x_t.shape[0], t.shape[0]):
-            while x_t.ndim < p_batch_ndim:
-                x_t = x_t.unsqueeze(1)
+        while x_t.ndim < p_batch_ndim:
+            x_t = x_t.unsqueeze(1)
     else:
-        if _should_align_batch(x_t.shape[0], posterior.shape[0], t.shape[0]):
-            while posterior.ndim - 1 < x_t.ndim:
-                posterior = posterior.unsqueeze(1)
+        while posterior.ndim - 1 < x_t.ndim:
+            posterior = posterior.unsqueeze(1)
     return posterior, x_t
 
 
@@ -212,9 +197,13 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
         Note:
             For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
-            and ``x_t``, matching leading dimensions (or an explicit singleton batch
-            axis ``1`` paired with shared or matching ``t``) are aligned along batch axis 0
-            without mixing examples across batch items.
+            and ``x_t``, the lower-rank operand is aligned along batch axis 0 only
+            when batched alignment is the unique valid reading (equal leading sizes,
+            or a higher-rank singleton batch axis ``1`` paired with
+            ``narrow[0] == t.shape[0]``); if both batched and right-aligned shared
+            readings are valid (for example ``B == L``), a ``ValueError`` is raised
+            asking for explicit axes. With a 0-D scalar ``t``, standard
+            right-aligned broadcasting is used.
 
         Returns:
             Tensor: velocity.

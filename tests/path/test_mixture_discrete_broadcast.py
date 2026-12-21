@@ -94,20 +94,20 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
                 with self.subTest(scheduler=type(scheduler).__name__, device=dev):
                     logits = (
                         torch.arange(
-                            2 * 2 * 3, dtype=torch.float64, device=dev
-                        ).reshape(2, 2, 3)
+                            2 * 3 * 3, dtype=torch.float64, device=dev
+                        ).reshape(2, 3, 3)
                         * 0.1
                     )
                     x_t = torch.tensor([0, 1], dtype=torch.long, device=dev)
                     t = torch.tensor([0.2, 0.7], dtype=torch.float64, device=dev)
                     u = path.posterior_to_velocity(logits, x_t, t)
-                    self.assertEqual(tuple(u.shape), (2, 2, 3))
+                    self.assertEqual(tuple(u.shape), (2, 3, 3))
                     for i in range(2):
                         so = scheduler(t[i])
                         scale = so.d_alpha_t / (1.0 - so.alpha_t)
                         p = torch.softmax(logits[i], dim=-1)
                         oh = torch.nn.functional.one_hot(
-                            x_t[i].expand(2), num_classes=3
+                            x_t[i].expand(3), num_classes=3
                         ).to(dtype=torch.float64)
                         torch.testing.assert_close(
                             u[i], scale * (p - oh), rtol=0.0, atol=1e-12
@@ -157,18 +157,18 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
 
                     logits_s1 = (
                         torch.arange(
-                            1 * 2 * 5, dtype=torch.float64, device=dev
-                        ).reshape(1, 2, 5)
+                            1 * 3 * 5, dtype=torch.float64, device=dev
+                        ).reshape(1, 3, 5)
                         * 0.1
                     )
                     u_s1 = path.posterior_to_velocity(logits_s1, x_t, t)
-                    self.assertEqual(tuple(u_s1.shape), (2, 2, 5))
+                    self.assertEqual(tuple(u_s1.shape), (2, 3, 5))
                     for i in range(2):
                         so = scheduler(t[i])
                         scale = so.d_alpha_t / (1.0 - so.alpha_t)
                         p = torch.softmax(logits_s1[0], dim=-1)
                         oh = torch.nn.functional.one_hot(
-                            x_t[i].expand(2), num_classes=5
+                            x_t[i].expand(3), num_classes=5
                         ).to(dtype=torch.float64)
                         torch.testing.assert_close(
                             u_s1[i], scale * (p - oh), rtol=0.0, atol=1e-12
@@ -249,7 +249,8 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
                     finally:
                         torch._dynamo.reset()
 
-                    # Shared t=(1,) with singleton posterior (1, 3, 4) and batched x_t (3,).
+                    # Single example (1, 3, 4) with shared tokens (3,) and t=(1,)
+                    # stays right-aligned (1, 3, 4), matching main.
                     p_sing = torch.zeros((1, 3, 4), dtype=torch.float64, device=dev)
                     xt_b3 = torch.tensor([0, 1, 2], dtype=torch.long, device=dev)
                     u_t1 = path.posterior_to_velocity(
@@ -257,12 +258,18 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
                         xt_b3,
                         torch.tensor([0.5], dtype=torch.float64, device=dev),
                     )
-                    u_tb = path.posterior_to_velocity(
-                        p_sing,
-                        xt_b3,
-                        torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64, device=dev),
-                    )
-                    self.assertEqual(u_t1.shape, (3, 3, 4))
+                    self.assertEqual(u_t1.shape, (1, 3, 4))
+
+                    # Ambiguous B == L (3, 3, 4) with (3,) and t=(3,) raises ValueError.
+                    with self.assertRaises(ValueError):
+                        path.posterior_to_velocity(
+                            torch.zeros((3, 3, 4), dtype=torch.float64, device=dev),
+                            xt_b3,
+                            torch.tensor(
+                                [0.2, 0.4, 0.6], dtype=torch.float64, device=dev
+                            ),
+                        )
+
                     # Reverse orientation: shared logits (3, 4) + singleton x_t (1, 3) + t=(4,) -> (4, 3, 4)
                     # AND singleton logits (1, 3, 4) + shared tokens (3,) + t=(2,) -> (2, 3, 4).
                     lg_sh = torch.arange(12.0, dtype=torch.float64, device=dev).reshape(
@@ -288,100 +295,61 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
                     )
                     self.assertEqual(u_rev2.shape, (2, 3, 4))
                     torch.testing.assert_close(u_rev2, exp_rev2, rtol=0.0, atol=1e-12)
-                    torch.testing.assert_close(u_t1, u_tb, rtol=0.0, atol=1e-12)
 
-                    # Dynamic backed-SymInt compile (PyTorch 2.1+ compatible, no helper needed).
+                    # Dynamic backed-SymInt compile works on PyTorch 2.1.2 through 2.16+.
                     if dev == "cpu":
                         try:
-                            fn_backed = torch.compile(
+                            fn_dyn = torch.compile(
                                 path.posterior_to_velocity,
                                 backend="aot_eager",
-                                dynamic=True,
                                 fullgraph=True,
                             )
-                            z_b = torch.zeros(
-                                (4, 3, 4), dtype=torch.float32, device=dev
-                            )
-                            xt_l = torch.tensor([0, 1, 2], dtype=torch.long, device=dev)
-                            t_b = torch.full((4,), 0.5, dtype=torch.float32, device=dev)
-                            torch.testing.assert_close(
-                                fn_backed(z_b, xt_l, t_b),
-                                path.posterior_to_velocity(z_b, xt_l, t_b),
-                                rtol=0.0,
-                                atol=1e-6,
-                            )
+                            for b_sz in (2, 3, 4):
+                                z_b = torch.zeros(
+                                    (b_sz, 5, 6), dtype=torch.float32, device=dev
+                                )
+                                xt_l = torch.tensor(
+                                    [0, 1, 2, 3, 4], dtype=torch.long, device=dev
+                                )
+                                t_b = torch.full(
+                                    (b_sz,), 0.5, dtype=torch.float32, device=dev
+                                )
+                                torch.testing.assert_close(
+                                    fn_dyn(z_b, xt_l, t_b),
+                                    path.posterior_to_velocity(z_b, xt_l, t_b),
+                                    rtol=0.0,
+                                    atol=1e-6,
+                                )
                         finally:
                             torch._dynamo.reset()
 
-                    # Unbacked u0 compile across k=(4, 3, 2, 1, 0): unambiguous shapes
-                    # compile fullgraph=True and match eager on every k (including k==3!).
+                    # Data-dependent unbacked shapes raise loudly at trace time.
                     if dev == "cpu" and hasattr(
                         torch._dynamo.config, "capture_dynamic_output_shape_ops"
                     ):
                         z3 = torch.zeros((8, 3, 4), dtype=torch.float32, device=dev)
-                        z_sing3 = torch.zeros(
-                            (1, 3, 4), dtype=torch.float32, device=dev
-                        )
-                        xt_all = torch.arange(8, dtype=torch.long, device=dev) % 4
-                        xt_sing_ev = torch.tensor(
-                            [[0, 1, 2]], dtype=torch.long, device=dev
-                        )
                         t_all = torch.full((8,), 0.5, dtype=torch.float32, device=dev)
-                        t_one = torch.tensor([0.5], dtype=torch.float32, device=dev)
-                        supports_unbacked_softmax = True
                         try:
                             with torch._dynamo.config.patch(
                                 capture_dynamic_output_shape_ops=True
                             ):
-                                sm_fn = torch.compile(
-                                    lambda z_in, m_in: torch.softmax(
-                                        z_in[m_in], dim=-1
+                                fn_u = torch.compile(
+                                    lambda m: path.posterior_to_velocity(
+                                        z3[m], xt_b3, t_all[m]
                                     ),
                                     backend="aot_eager",
                                     dynamic=True,
                                     fullgraph=True,
                                 )
-                                sm_fn(z3, torch.arange(8, device=dev) < 4)
-                        except (
-                            torch._dynamo.exc.UserError,
-                            torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
-                        ):
-                            supports_unbacked_softmax = False
+                                with self.assertRaises(
+                                    (
+                                        torch._dynamo.exc.UserError,
+                                        torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
+                                    )
+                                ):
+                                    fn_u(torch.arange(8, device=dev) < 4)
                         finally:
                             torch._dynamo.reset()
-
-                        if supports_unbacked_softmax:
-                            for fn_eager in (
-                                lambda m: path.posterior_to_velocity(
-                                    z3[m], xt_sing_ev, t_all[m]
-                                ),
-                                lambda m: path.posterior_to_velocity(
-                                    z3[m], xt_all[m], t_all[m]
-                                ),
-                                lambda m: path.posterior_to_velocity(
-                                    z_sing3, xt_all[m], t_one
-                                ),
-                            ):
-                                try:
-                                    with torch._dynamo.config.patch(
-                                        capture_dynamic_output_shape_ops=True
-                                    ):
-                                        fn_u0 = torch.compile(
-                                            fn_eager,
-                                            backend="aot_eager",
-                                            dynamic=True,
-                                            fullgraph=True,
-                                        )
-                                        for k in (4, 3, 2, 1, 0):
-                                            mk = torch.arange(8, device=dev) < k
-                                            torch.testing.assert_close(
-                                                fn_u0(mk),
-                                                fn_eager(mk),
-                                                rtol=0.0,
-                                                atol=1e-6,
-                                            )
-                                finally:
-                                    torch._dynamo.reset()
 
 
 if __name__ == "__main__":

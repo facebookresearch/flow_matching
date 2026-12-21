@@ -160,15 +160,19 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
             torch.testing.assert_close(
                 out_shared[:, 0, 0], expected_batch, rtol=1e-6, atol=1e-6
             )
-            out_beq = path.posterior_to_velocity(
-                torch.zeros(4, 4, 5), torch.zeros(4, dtype=torch.long), t_batch
+            with self.assertRaises(ValueError):
+                path.posterior_to_velocity(
+                    torch.zeros(4, 4, 5), torch.zeros(4, dtype=torch.long), t_batch
+                )
+            out_batched = path.posterior_to_velocity(
+                torch.zeros(4, 3, 5), torch.zeros(4, dtype=torch.long), t_batch
             )
             torch.testing.assert_close(
-                out_beq[:, 0, 0], expected_batch, rtol=1e-6, atol=1e-6
+                out_batched[:, 0, 0], expected_batch, rtol=1e-6, atol=1e-6
             )
             torch.testing.assert_close(
-                out_beq[0, :, 0],
-                expected_batch[0].expand(4),
+                out_batched[0, :, 0],
+                expected_batch[0].expand(3),
                 rtol=1e-6,
                 atol=1e-6,
             )
