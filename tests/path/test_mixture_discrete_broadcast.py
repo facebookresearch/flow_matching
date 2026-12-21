@@ -263,6 +263,31 @@ class TestMixtureDiscreteBroadcastAlignment(unittest.TestCase):
                         torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64, device=dev),
                     )
                     self.assertEqual(u_t1.shape, (3, 3, 4))
+                    # Reverse orientation: shared logits (3, 4) + singleton x_t (1, 3) + t=(4,) -> (4, 3, 4)
+                    # AND singleton logits (1, 3, 4) + shared tokens (3,) + t=(2,) -> (2, 3, 4).
+                    lg_sh = torch.arange(12.0, dtype=torch.float64, device=dev).reshape(
+                        3, 4
+                    )
+                    xt_s1 = torch.tensor([[0, 1, 2]], dtype=torch.long, device=dev)
+                    t_4 = torch.tensor(
+                        [0.1, 0.2, 0.3, 0.4], dtype=torch.float64, device=dev
+                    )
+                    u_rev1 = path.posterior_to_velocity(lg_sh, xt_s1, t_4)
+                    exp_rev1 = torch.cat(
+                        [path.posterior_to_velocity(lg_sh, xt_s1, r) for r in t_4],
+                        dim=0,
+                    )
+                    self.assertEqual(u_rev1.shape, (4, 3, 4))
+                    torch.testing.assert_close(u_rev1, exp_rev1, rtol=0.0, atol=1e-12)
+
+                    t_2 = torch.full((2,), 0.5, dtype=torch.float64, device=dev)
+                    u_rev2 = path.posterior_to_velocity(p_sing, xt_b3, t_2)
+                    exp_rev2 = torch.cat(
+                        [path.posterior_to_velocity(p_sing, xt_b3, r) for r in t_2],
+                        dim=0,
+                    )
+                    self.assertEqual(u_rev2.shape, (2, 3, 4))
+                    torch.testing.assert_close(u_rev2, exp_rev2, rtol=0.0, atol=1e-12)
                     torch.testing.assert_close(u_t1, u_tb, rtol=0.0, atol=1e-12)
 
                     # Dynamic backed-SymInt compile (PyTorch 2.1+ compatible, no helper needed).

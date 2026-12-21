@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn.functional as F
@@ -28,26 +29,37 @@ def _is_compiling() -> bool:
     return bool(torch._dynamo.is_compiling())
 
 
-from typing import Any, Callable, Optional
-
-try:
-    import torch.fx.experimental.symbolic_shapes as _sym_shapes
-
-    _STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = getattr(
-        _sym_shapes, "statically_known_true", None
-    )
-except ImportError:
-    _STATICALLY_KNOWN_TRUE = None
+def _torch_major_minor() -> tuple[int, int]:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    return (0, 0)
 
 
-def _should_align_batch(wide_b: Any, narrow_b: Any) -> bool:
+# Only call statically_known_true on PyTorch >= 2.7; on 2.5.x the helper exists
+# but TorchDynamo skips it under fullgraph=True.
+_STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = None
+if _torch_major_minor() >= (2, 7):
+    try:
+        import torch.fx.experimental.symbolic_shapes as _sym_shapes
+
+        _STATICALLY_KNOWN_TRUE = getattr(_sym_shapes, "statically_known_true", None)
+    except ImportError:
+        _STATICALLY_KNOWN_TRUE = None
+
+
+def _should_align_batch(wide_b: Any, narrow_b: Any, t_b: Any) -> bool:
     """Return True when narrow's leading axis aligns with wide's batch axis 0."""
-    if _STATICALLY_KNOWN_TRUE is not None and (
-        _STATICALLY_KNOWN_TRUE(wide_b == 1)
-        or _STATICALLY_KNOWN_TRUE(narrow_b == wide_b)
-    ):
+    if _STATICALLY_KNOWN_TRUE is not None:
+        if _STATICALLY_KNOWN_TRUE(narrow_b == wide_b):
+            return True
+        if _STATICALLY_KNOWN_TRUE(wide_b == 1) and (
+            _STATICALLY_KNOWN_TRUE(t_b == 1) or _STATICALLY_KNOWN_TRUE(narrow_b == t_b)
+        ):
+            return True
+    if narrow_b == wide_b:
         return True
-    if wide_b == 1 or narrow_b == wide_b:
+    if wide_b == 1 and (t_b == 1 or narrow_b == t_b):
         return True
     return False
 
@@ -69,11 +81,11 @@ def _align_logits_and_tokens(
     if t.ndim == 0 or p_batch_ndim == x_t.ndim or p_batch_ndim == 0 or x_t.ndim == 0:
         return posterior, x_t
     if p_batch_ndim > x_t.ndim:
-        if _should_align_batch(posterior.shape[0], x_t.shape[0]):
+        if _should_align_batch(posterior.shape[0], x_t.shape[0], t.shape[0]):
             while x_t.ndim < p_batch_ndim:
                 x_t = x_t.unsqueeze(1)
     else:
-        if _should_align_batch(x_t.shape[0], posterior.shape[0]):
+        if _should_align_batch(x_t.shape[0], posterior.shape[0], t.shape[0]):
             while posterior.ndim - 1 < x_t.ndim:
                 posterior = posterior.unsqueeze(1)
     return posterior, x_t
@@ -201,7 +213,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         Note:
             For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
             and ``x_t``, matching leading dimensions (or an explicit singleton batch
-            axis ``1`` paired with ``t.shape[0]``) are aligned along batch axis 0
+            axis ``1`` paired with shared or matching ``t``) are aligned along batch axis 0
             without mixing examples across batch items.
 
         Returns:
