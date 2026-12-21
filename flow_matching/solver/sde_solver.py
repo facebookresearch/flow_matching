@@ -114,6 +114,18 @@ def _scheduler_score_terms(
     return alpha_t, sigma_sq, d_alpha_t, denom
 
 
+def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
+    """Compute ``1 - t^n`` without rounding to 0 at interior times near ``t = 1``."""
+    near_one = t_safe > 0.5
+    delta = torch.where(near_one, t_safe - 1.0, torch.zeros_like(t_safe))
+    t_lo = torch.where(near_one, torch.full_like(t_safe, 0.5), t_safe)
+    return torch.where(
+        near_one,
+        -torch.expm1(n * torch.log1p(delta)),
+        1.0 - t_lo.pow(n),
+    )
+
+
 def velocity_to_score(
     velocity: Tensor,
     x_t: Tensor,
@@ -186,8 +198,8 @@ def velocity_to_score(
         is_cusp_zero = (t_det == 0.0) & (n < 1.0)
         is_sing_one = t_det == 1.0
         t_safe = torch.where(is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b)
-        t_pow = t_safe.pow(n)
-        score_poly = ((t_safe / n) * u - x) / (1.0 - t_pow)
+        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
+        score_poly = ((t_safe / n) * u - x) / one_minus_t_pow
         score_poly = torch.where(is_cusp_zero, -x, score_poly)
         score_poly = torch.where(
             is_sing_one, torch.full_like(score_poly, float("nan")), score_poly
@@ -283,10 +295,24 @@ def score_to_velocity(
         and scheduler.__class__ is PolynomialConvexScheduler
     ):
         n = float(scheduler.n)
-        velocity = (n / t_b) * (x + (1.0 - t_b.pow(n)) * s)
-        return velocity.to(dtype=out_dtype)
-    alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(scheduler, t_b, acc_dtype)
+        is_zero = t_b.detach() == 0.0
+        t_safe = torch.where(is_zero, torch.full_like(t_b, 0.5), t_b)
+        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
+        vel_poly = (n / t_safe) * (x + one_minus_t_pow * s)
+        vel_poly = torch.where(
+            is_zero, torch.full_like(vel_poly, float("nan")), vel_poly
+        )
+        return vel_poly.to(dtype=out_dtype)
+
+    with torch.no_grad():
+        a_probe, _, _, _ = _scheduler_score_terms(scheduler, t_b.detach(), acc_dtype)
+        is_zero_alpha = a_probe == 0.0
+    t_safe = torch.where(is_zero_alpha, torch.full_like(t_b, 0.5), t_b)
+    alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(scheduler, t_safe, acc_dtype)
     velocity = (d_alpha_t * x + denom * s) / alpha_t
+    velocity = torch.where(
+        is_zero_alpha, torch.full_like(velocity, float("nan")), velocity
+    )
     return velocity.to(dtype=out_dtype)
 
 
@@ -466,7 +492,7 @@ class SDESolver(Solver):
             t_safe = torch.where(
                 (~has_g) | is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b
             )
-            score_poly = ((t_safe / n) * u_t - x) / (1.0 - t_safe.pow(n))
+            score_poly = ((t_safe / n) * u_t - x) / _poly_one_minus_t_pow(t_safe, n)
             score_t = torch.where(is_cusp_zero, -x, score_poly)
             score_term = torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t))
             return u_t + score_term, singular_flag

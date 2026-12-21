@@ -186,6 +186,43 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
             self.assertEqual(gt_p05_1[0].item(), 0.0)
             self.assertTrue(torch.isfinite(gt_p05_1[1]))
             self.assertEqual(gt_p05_1[2].item(), 0.0)
+            # PolynomialConvex(0.25) at interior FP32 t = nextafter(1, 0) stays finite via -expm1(n*log1p(t-1))!
+            t_near1 = torch.nextafter(
+                torch.tensor([1.0], dtype=torch.float32, device=dev),
+                torch.tensor([0.0], dtype=torch.float32, device=dev),
+            )
+            s_near1 = velocity_to_score(
+                torch.tensor([[2.0]], dtype=torch.float32, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float32, device=dev),
+                t_near1,
+                PolynomialConvexScheduler(n=0.25),
+            )
+            self.assertTrue(torch.isfinite(s_near1).all())
+            expected_near1 = (float(t_near1.item()) * 8.0 - 1.0) / (
+                -math.expm1(0.25 * math.log1p(float(t_near1.item()) - 1.0))
+            )
+            self.assertAlmostEqual(
+                float(s_near1.item()), expected_near1, delta=1e-4 * expected_near1
+            )
+            # score_to_velocity isolates singular t=0 row so interior u[1] grad w.r.t. shared weight is exact!
+            for s_iso in (
+                CondOTScheduler(),
+                LinearVPScheduler(),
+                PolynomialConvexScheduler(n=0.5),
+                PolynomialConvexScheduler(n=2.0),
+            ):
+                w_iso = torch.tensor(
+                    1.0, dtype=torch.float64, device=dev, requires_grad=True
+                )
+                x_iso = torch.ones((2, 1), dtype=torch.float64, device=dev)
+                t_iso = torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev)
+                u_iso = score_to_velocity(-w_iso * x_iso, x_iso, t_iso, s_iso)
+                (gw_iso,) = torch.autograd.grad(u_iso[1].sum(), (w_iso,))
+                u_ref = score_to_velocity(
+                    -w_iso * x_iso[1:], x_iso[1:], t_iso[1:], s_iso
+                )
+                (gw_ref,) = torch.autograd.grad(u_ref.sum(), (w_iso,))
+                torch.testing.assert_close(gw_iso, gw_ref, rtol=1e-12, atol=1e-12)
 
             # Excess trailing singleton dim on t squeezes cleanly instead of expanding output!
             t_extra = torch.tensor([[0.5], [0.5]], dtype=torch.float64, device=dev)
