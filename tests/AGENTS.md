@@ -45,6 +45,7 @@ CUDA_VISIBLE_DEVICES="" python -m unittest tests/path/test_scheduler.py
 # Lint, formatting & type checks on tests (exact CI commands; pinned ufmt==2.3.0 / black==26.10.1 / usort==1.0.4)
 git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
+mypy --ignore-missing-imports --follow-imports=silent flow_matching/
 mypy --follow-imports=silent tests/
 ```
 

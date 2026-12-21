@@ -402,12 +402,12 @@ class TestODESampleLikelihoodAndZeroJacobian(unittest.TestCase):
                     allow_unused_x=bad_flag,  # type: ignore[arg-type]
                 )
             with self.subTest(sample_bad_flag=bad_flag), self.assertRaises(TypeError):
-                solver.sample(
+                solver.sample(  # type: ignore[call-overload]
                     x_init=x,
                     step_size=0.5,
                     log_p0=_gaussian_log_p,
                     exact_divergence=True,
-                    allow_unused_x=bad_flag,  # type: ignore[arg-type]
+                    allow_unused_x=bad_flag,
                 )
             with self.subTest(grad_bad_flag=bad_flag), self.assertRaises(TypeError):
                 gradient(

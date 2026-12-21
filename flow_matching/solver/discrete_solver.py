@@ -19,7 +19,7 @@ from flow_matching.utils import categorical, ModelWrapper
 from .utils import get_nearest_times
 
 try:
-    from tqdm import tqdm
+    from tqdm import tqdm  # type: ignore[import-untyped]
 
     TQDM_AVAILABLE = True
 except ImportError:
@@ -124,7 +124,7 @@ class MixtureDiscreteEulerSolver(Solver):
         self,
         x_init: Tensor,
         step_size: Optional[float],
-        div_free: Union[float, Callable[[float], float]] = 0.0,
+        div_free: Union[float, Callable[[Tensor], Union[float, Tensor]]] = 0.0,
         dtype_categorical: torch.dtype = torch.float32,
         time_grid: Tensor = torch.tensor([0.0, 1.0]),
         return_intermediates: bool = False,
@@ -158,7 +158,7 @@ class MixtureDiscreteEulerSolver(Solver):
         Args:
             x_init (Tensor): The initial state.
             step_size (Optional[float]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
-            div_free (Union[float, Callable[[float], float]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function. Defaults to 0.0.
+            div_free (Union[float, Callable[[Tensor], Union[float, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
             dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.
             time_grid (Tensor): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.

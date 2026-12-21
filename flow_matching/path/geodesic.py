@@ -14,7 +14,7 @@ from flow_matching.utils import unsqueeze_to_match
 from flow_matching.utils.manifolds import Manifold
 
 
-class GeodesicProbPath(ProbPath):
+class GeodesicProbPath(ProbPath[PathSample]):
     r"""The ``GeodesicProbPath`` class represents a specific type of probability path where the transformation between distributions is defined through the geodesic path.
     Mathematically, a geodesic path can be represented as:
 

@@ -29,7 +29,7 @@ def _is_compiling() -> bool:
     return bool(torch._dynamo.is_compiling())
 
 
-class MixtureDiscreteProbPath(ProbPath):
+class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     r"""The ``MixtureDiscreteProbPath`` class defines a factorized discrete probability path.
 
     This path remains constant at the source data point :math:`X_0` until a random time, determined by the scheduler, when it flips to the target data point :math:`X_1`.

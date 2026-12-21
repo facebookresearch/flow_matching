@@ -276,19 +276,19 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                         batched_divergence=bad,  # type: ignore[arg-type]
                     )
                 with self.assertRaises(TypeError):
-                    zero_solver.sample(
+                    zero_solver.sample(  # type: ignore[call-overload]
                         x_init=torch.zeros(2, 2),
                         step_size=None,
                         log_p0=log_p0,
                         exact_divergence=True,
-                        batched_divergence=bad,  # type: ignore[arg-type]
+                        batched_divergence=bad,
                     )
                 with self.assertRaises(TypeError):
-                    zero_solver.sample(
+                    zero_solver.sample(  # type: ignore[call-overload]
                         x_init=torch.zeros(2, 2),
                         step_size=None,
                         log_p0=None,
-                        batched_divergence=bad,  # type: ignore[arg-type]
+                        batched_divergence=bad,
                     )
 
 
