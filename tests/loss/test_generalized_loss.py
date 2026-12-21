@@ -188,17 +188,27 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         with self.assertRaises(ValueError):
             loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=t)
 
-        # Non-1D or batch-mismatched t must fail loudly instead of broadcasting.
+        # Non-1D or batch-mismatched t must fail loudly instead of broadcasting,
+        # while shared 0-D and (1,) times remain supported and match (batch,) t.
         valid_loss_fn = MixturePathGeneralizedKL(path=path, reduction="mean")
         for bad_t in (
             torch.tensor([[0.2], [0.7]]),
-            torch.tensor(0.5),
             torch.tensor([0.2, 0.5, 0.7]),
         ):
             with self.subTest(bad_t_shape=tuple(bad_t.shape)), self.assertRaises(
                 ValueError
             ):
                 valid_loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=bad_t)
+
+        batch_shared_loss = valid_loss_fn(
+            logits=logits, x_1=x_1, x_t=x_t, t=torch.tensor([0.5, 0.5])
+        )
+        for shared_t in (torch.tensor(0.5), torch.tensor([0.5])):
+            with self.subTest(shared_t_shape=tuple(shared_t.shape)):
+                shared_loss = valid_loss_fn(logits=logits, x_1=x_1, x_t=x_t, t=shared_t)
+                torch.testing.assert_close(
+                    shared_loss, batch_shared_loss, rtol=0.0, atol=0.0
+                )
 
         # Mixed-precision fp32 logits + fp16 t with expand_as(x_1) must match
         # the repeat-based parent gradient bitwise (no reduction-order drift).

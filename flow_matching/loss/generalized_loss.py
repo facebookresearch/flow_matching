@@ -41,17 +41,22 @@ class MixturePathGeneralizedKL(_Loss):
             t (Tensor): times in :math:`[0,1]`, shape (batch).
 
         Raises:
-            ValueError: If ``t`` does not have shape ``(batch,)`` matching
-                ``x_1.shape[0]``, or if ``reduction`` is not one of ``'none'`` |
-                ``'mean'`` | ``'sum'``.
+            ValueError: If ``x_1`` is 0-D, if ``t`` is not 0-D or 1-D with length
+                1 or ``x_1.shape[0]``, or if ``reduction`` is not one of
+                ``'none'`` | ``'mean'`` | ``'sum'``.
 
         Returns:
             Tensor: Generalized KL loss.
         """
         x_1_shape = x_1.shape
-        if t.ndim != 1 or t.shape[0] != x_1_shape[0]:
+        if x_1.ndim < 1:
             raise ValueError(
-                f"t must have shape {(x_1_shape[0],)}, got {tuple(t.shape)}."
+                f"x_1 must have at least 1 dimension, got shape {tuple(x_1_shape)}."
+            )
+        if t.ndim > 1 or (t.ndim == 1 and t.shape[0] not in (1, x_1_shape[0])):
+            raise ValueError(
+                f"t must be 0-D or 1-D with length 1 or {x_1_shape[0]}, "
+                f"got shape {tuple(t.shape)}."
             )
 
         # Extract x_1 log-probability and gather x_t before exp to avoid a full
