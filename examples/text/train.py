@@ -389,9 +389,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
 def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
     dist.all_reduce(tensor, dist.ReduceOp.SUM)
-    if dist.is_initialized():
-        tensor = tensor / dist.get_world_size()
-    return tensor
+    return tensor / dist.get_world_size()
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
@@ -413,8 +411,8 @@ def cleanup() -> None:
 
 
 def run_mp_training(rank: int, world_size: int, cfg: OmegaConf, port: int) -> None:
+    setup(rank=rank, world_size=world_size, port=port)
     try:
-        setup(rank=rank, world_size=world_size, port=port)
         run_train(rank=rank, cfg=cfg)
     finally:
         cleanup()

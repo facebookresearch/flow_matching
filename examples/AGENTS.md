@@ -53,8 +53,8 @@ examples/
 
 - **Import style:** Scripts assume `examples/text/` is on `sys.path` (`from data...`, `from logic...`, `from model...`, `from utils...`). Note `data/__init__.py` imports `.data`, which pulls in `datasets` at package import time.
 - **Precision & ELBO notes:**
-  - `model/transformer.py:251` uses CUDA autocast with `bfloat16` (disabled on CPU). Both `logic/training.py` and `logic/evaluate.py:29` cast logits to `float32` before `MixturePathGeneralizedKL` so near-one probabilities do not round to `1.0`.
-  - `scripts/eval.py:149` prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
+  - `Transformer.forward` (`model/transformer.py`) uses CUDA `bfloat16` autocast on FP32 models (preserving explicit half/bfloat16/float64 dtypes and CPU autocast). Both `logic/training.py` and `WrappedModel.forward` (`logic/evaluate.py`) cast logits to `float32` before `MixturePathGeneralizedKL` so near-one probabilities do not round to `1.0`.
+  - `run_eval` (`scripts/eval.py`) prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
 - **Known traps to be aware of before editing:**
-  - `scripts/run_eval.py:75`: `--elbo_data` defaults to `wikitext103` regardless of `cfg.data.valid`.
+  - `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103` regardless of `cfg.data.valid`.
   - `model/timestep_embedder.py`: `TimestepEmbedder` defaults to `time_factor=1.0` for direct callers and saved configs without `model.time_factor`, while `configs/config.yaml` sets `model.time_factor: 1000.0` (Issue #17). If a checkpoint's `_time_factor` differs from the configured `time_factor`, loading raises `ValueError` (also with `strict=False`); a strict load of a checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).

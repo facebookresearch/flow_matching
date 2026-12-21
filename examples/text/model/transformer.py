@@ -215,6 +215,12 @@ class Transformer(nn.Module):
         )
         self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
 
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self.time_embedding._check_time_factor_state_dict(
+            state_dict, "time_embedding.", strict=strict
+        )
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
     def _validate_time_factor_pre_hook(
         self,
         state_dict,
@@ -225,8 +231,11 @@ class Transformer(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
-        self.time_embedding._check_time_factor_mismatch(
-            state_dict, prefix + "time_embedding."
+        # PyTorch always passes strict=True into _load_from_state_dict hooks;
+        # validate malformed/mismatched metadata here and enforce strict missing
+        # legacy keys in load_state_dict() where the caller's strict flag is known.
+        self.time_embedding._check_time_factor_state_dict(
+            state_dict, prefix + "time_embedding.", strict=False
         )
 
     def forward(self, x_t: Tensor, time: Tensor) -> Tensor:
@@ -235,9 +244,11 @@ class Transformer(nn.Module):
 
         rotary_cos_sin = self.rotary_emb(x=x)
 
+        # Apply default BF16 autocast only for FP32 CUDA runs; preserve explicit
+        # half/bfloat16/float64 model dtypes and any outer CPU autocast context.
         autocast_ctx = (
             torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if x.device.type == "cuda"
+            if x.device.type == "cuda" and x.dtype == torch.float32
             else nullcontext()
         )
         with autocast_ctx:

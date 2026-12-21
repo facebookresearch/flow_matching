@@ -7,10 +7,16 @@
 # which is released under MIT license
 
 import argparse
+import sys
+from pathlib import Path
 
 import torch.multiprocessing as mp
 
-from eval import run_mp_eval
+_TEXT_ROOT = str(Path(__file__).resolve().parents[1])
+if _TEXT_ROOT not in sys.path:
+    sys.path.insert(0, _TEXT_ROOT)
+
+from scripts.eval import run_mp_eval  # noqa: E402
 
 
 def main(args: argparse.Namespace):

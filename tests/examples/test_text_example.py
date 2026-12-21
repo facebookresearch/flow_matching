@@ -1604,6 +1604,8 @@ class TestTextExampleFixes(unittest.TestCase):
             with patch.object(train_entry, "DDP", _FakeDDP), patch.object(
                 train_entry.dist, "all_reduce", lambda *a, **kw: None
             ), patch.object(
+                train_entry.dist, "get_world_size", lambda: 1
+            ), patch.object(
                 train_entry.dist, "barrier", lambda *a, **kw: None
             ), patch.object(
                 step_mod, "step", side_effect=_tracked_step

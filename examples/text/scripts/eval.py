@@ -6,16 +6,23 @@
 
 import datetime
 import os
+import sys
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+_TEXT_ROOT = str(Path(__file__).resolve().parents[1])
+if _TEXT_ROOT not in sys.path:
+    sys.path.insert(0, _TEXT_ROOT)
 
 from data import data
 from flow_matching.loss import MixturePathGeneralizedKL
 
 from logic import evaluate, flow, generate
 
-from torch.utils.data import DataLoader
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Subset
 from transformers import GPT2TokenizerFast
 from utils import checkpointing
 
@@ -65,10 +72,12 @@ def run_eval(
         cfg=cfg.model,
         vocab_size=vocab_size,
     )
-    model.eval()
+    # Unwrap DDP for evaluation so uneven per-rank shards cannot hang DDP collectives.
+    eval_model = model.module if isinstance(model, DDP) else model
+    eval_model.eval()
 
     if cfg.model.compile:
-        model = torch.compile(model)
+        eval_model = torch.compile(eval_model)
         torch.set_float32_matmul_precision("high")
 
     if eval_perplexity:
@@ -84,7 +93,7 @@ def run_eval(
             cur_batch = min(batch_size, remaining)
             samples.append(
                 generate.generate_samples(
-                    model=model,
+                    model=eval_model,
                     step=0,
                     sample_dir=None,
                     vocab_size=vocab_size,
@@ -136,17 +145,21 @@ def run_eval(
             ngpus=world_size,
         )
 
+        # Shard without DistributedSampler padding so every validation sequence
+        # is evaluated exactly once across ranks even when N % world_size != 0.
+        shard_indices = list(range(rank, len(data_state.dataset), world_size))
+        eval_dataset = Subset(data_state.dataset, shard_indices)
+
         dataloader = DataLoader(
-            data_state.dataset,
+            eval_dataset,
             batch_size=batch_size,
-            sampler=data_state.sampler,
             num_workers=cfg.data.num_workers,
             pin_memory=torch.cuda.is_available(),
-            shuffle=(data_state.sampler is None),
+            shuffle=False,
         )
 
         elbo, num_elements = evaluate.estimate_likelihood(
-            model=model,
+            model=eval_model,
             dataloader=dataloader,
             source_distribution=source_distribution,
             n_discretization=n_discretization,
@@ -202,8 +215,8 @@ def run_mp_eval(
     perplexity_n_samples: int,
     port: int,
 ) -> None:
+    setup(rank=rank, world_size=world_size, port=port)
     try:
-        setup(rank=rank, world_size=world_size, port=port)
         run_eval(
             rank=rank,
             seed=seed,

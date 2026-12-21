@@ -9,12 +9,8 @@ from typing import Optional
 
 import torch
 from flow_matching.path import ProbPath
-from flow_matching.solver import (
-    discrete_solver as _discrete_solver,
-    MixtureDiscreteEulerSolver,
-)
+from flow_matching.solver import MixtureDiscreteEulerSolver
 from flow_matching.utils import ModelWrapper
-from flow_matching.utils.categorical_sampler import categorical
 from torch import nn, Tensor
 from transformers.tokenization_utils import PreTrainedTokenizer
 
@@ -51,12 +47,17 @@ def generate_samples(
     time_epsilon: float = 0.0,
     sample_dir: Optional[Path] = None,
     dtype_categorical: torch.dtype = torch.float64,
+    verbose: bool = True,
 ) -> Tensor:
-    mask_token = (
-        getattr(source_distribution, "mask_token", vocab_size)
-        if source_distribution.masked
-        else None
-    )
+    if (
+        isinstance(sampling_steps, bool)
+        or not isinstance(sampling_steps, int)
+        or sampling_steps < 1
+    ):
+        raise ValueError(
+            f"sampling_steps must be a positive integer, got {sampling_steps!r}."
+        )
+    mask_token = source_distribution.mask_token if source_distribution.masked else None
     wrapped_probability_denoiser = WrappedModel(model=model, mask_token=mask_token)
 
     add_token = 1 if source_distribution.masked else 0
@@ -71,23 +72,19 @@ def generate_samples(
     )
 
     t_final = 1.0 - time_epsilon
+    time_grid = torch.linspace(0.0, t_final, sampling_steps + 1)
     sample = solver.sample(
         x_init=x_init,
-        step_size=1 / sampling_steps,
-        verbose=bool(getattr(_discrete_solver, "TQDM_AVAILABLE", False)),
+        step_size=None,
+        verbose=verbose,
         dtype_categorical=dtype_categorical,
-        time_grid=torch.tensor([0.0, t_final]),
+        time_grid=time_grid,
     )
 
-    if mask_token is not None:
-        still_masked = sample == mask_token
-        if bool(still_masked.any()):
-            t_tensor = torch.full((sample.shape[0],), t_final, device=sample.device)
-            probs = wrapped_probability_denoiser(x=sample, t=t_tensor).to(
-                dtype=dtype_categorical
-            )
-            replacement = categorical(probs)
-            sample = torch.where(still_masked, replacement, sample)
+    if mask_token is not None and bool((sample == mask_token).any()):
+        raise RuntimeError(
+            f"Generated samples unexpectedly contain mask token {mask_token}."
+        )
 
     sentences = tokenizer.batch_decode(sample)
 
