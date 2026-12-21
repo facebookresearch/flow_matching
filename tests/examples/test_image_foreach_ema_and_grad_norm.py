@@ -81,17 +81,17 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                         p.detach().double().clone() for p in model.parameters()
                     ]
 
-                    orig_mul = torch._foreach_mul_
+                    orig_sub = torch._foreach_sub
                     orig_addcmul = torch._foreach_addcmul_
                     foreach_calls = 0
 
-                    def spy_mul(*args, **kwargs):
+                    def spy_sub(*args, **kwargs):
                         nonlocal foreach_calls
                         foreach_calls += 1
-                        return orig_mul(*args, **kwargs)
+                        return orig_sub(*args, **kwargs)
 
                     with (
-                        patch("torch._foreach_mul_", side_effect=spy_mul),
+                        patch("torch._foreach_sub", side_effect=spy_sub),
                         patch(
                             "torch._foreach_addcmul_", side_effect=orig_addcmul
                         ) as spy_addcmul,
@@ -154,6 +154,33 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     torch.testing.assert_close(
                         ema_ov.shadow_params[0], expected_ov, rtol=1e-5, atol=1e-5
                     )
+
+                    # Fixed-point invariance: calling update_ema 50 times without
+                    # changing model weights must leave shadow_params bitwise
+                    # unchanged across bf16, fp16, fp32, and fp64.
+                    for fp_dt in (
+                        torch.bfloat16,
+                        torch.float16,
+                        torch.float32,
+                        torch.float64,
+                    ):
+                        with self.subTest(fixed_point_dev=dev, dtype=fp_dt):
+                            fp_m = nn.Linear(4096, 1, bias=False).to(
+                                device=dev, dtype=fp_dt
+                            )
+                            with torch.no_grad():
+                                fp_m.weight.copy_(
+                                    torch.linspace(
+                                        0.5, 2.0, 4096, device=dev, dtype=fp_dt
+                                    ).unsqueeze(0)
+                                )
+                            fp_ema = EMA(fp_m, decay=0.999).to(dev)
+                            orig_sh = fp_ema.shadow_params[0].clone()
+                            for _ in range(50):
+                                fp_ema.update_ema()
+                            self.assertTrue(
+                                torch.equal(fp_ema.shadow_params[0], orig_sh)
+                            )
 
                     # Sparse COO parameters must fall back cleanly (never sparse lerp_).
                     sp_model = nn.ParameterList(

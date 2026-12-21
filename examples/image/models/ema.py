@@ -395,22 +395,36 @@ class EMA(Module):
                     fallback_pairs.append((shadow, param))
 
             if foreach_groups:
+                max_chunk_bytes = 64 * 1024 * 1024
                 with torch.inference_mode(False), torch.no_grad():
                     for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
-                        d_grp = decay_t.to(device=dev, dtype=dt)
                         w_grp = weight_t.to(device=dev, dtype=dt)
-                        try:
-                            # Fused multi-tensor kernels (~3 CUDA launches total
-                            # vs O(#params)) with zero GPU-CPU host syncs.
-                            torch._foreach_mul_(shadows_grp, d_grp)
+                        # Delta-form fused multi-tensor update:
+                        #   shadow += (param - shadow) * (1 - decay)
+                        # Preserves the exact bitwise fixed point (param == shadow
+                        # -> delta == 0) in every dtype (including bf16/fp16) with
+                        # zero host syncs and bounded (~64 MiB) temporary memory.
+                        s_chunk: List[torch.Tensor] = []
+                        p_chunk: List[torch.Tensor] = []
+                        chunk_bytes = 0
+                        for sh, pr in zip(shadows_grp, params_grp):
+                            nbytes = sh.numel() * sh.element_size()
+                            if s_chunk and chunk_bytes + nbytes > max_chunk_bytes:
+                                deltas = torch._foreach_sub(p_chunk, s_chunk)
+                                torch._foreach_addcmul_(
+                                    s_chunk, deltas, [w_grp] * len(s_chunk)
+                                )
+                                del deltas
+                                s_chunk, p_chunk, chunk_bytes = [], [], 0
+                            s_chunk.append(sh)
+                            p_chunk.append(pr)
+                            chunk_bytes += nbytes
+                        if s_chunk:
+                            deltas = torch._foreach_sub(p_chunk, s_chunk)
                             torch._foreach_addcmul_(
-                                shadows_grp, params_grp, [w_grp] * len(shadows_grp)
+                                s_chunk, deltas, [w_grp] * len(s_chunk)
                             )
-                        except TypeError:
-                            # PyTorch 2.1 fallback when _foreach_mul_ lacks Tensor overload.
-                            torch._foreach_lerp_(
-                                shadows_grp, params_grp, [w_grp] * len(shadows_grp)
-                            )
+                            del deltas
         else:
             fallback_pairs = pairs
 
