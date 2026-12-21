@@ -495,7 +495,7 @@ class UNetModel(nn.Module):
         super()._save_to_state_dict(destination, prefix, keep_vars)
         if not self.ignore_time:
             destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
-                self.time_factor, dtype=torch.float64
+                self.time_factor, dtype=torch.float64, device="cpu"
             )
 
     def _load_from_state_dict(
@@ -535,17 +535,27 @@ class UNetModel(nn.Module):
                         f"Invalid {key} in state_dict: expected numeric scalar tensor."
                     )
                     return
-                if not loaded_val.is_meta:
-                    _, validated_tf = validate_timestep_embedding_params(
-                        dim=self.model_channels,
-                        max_period=10000,
-                        time_factor=float(loaded_val.item()),
+                if loaded_val.is_meta:
+                    has_real_weights = any(
+                        isinstance(state_dict.get(prefix + k), torch.Tensor)
+                        and not state_dict[prefix + k].is_meta
+                        for k in self._LEGACY_TIME_EMBED_KEYS
                     )
-                    if validated_tf != self.time_factor:
-                        raise ValueError(
-                            f"Checkpoint time_factor ({validated_tf}) does not match "
-                            f"configured UNetModel time_factor ({self.time_factor})."
+                    if has_real_weights:
+                        error_msgs.append(
+                            f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
                         )
+                    return
+                _, validated_tf = validate_timestep_embedding_params(
+                    dim=self.model_channels,
+                    max_period=10000,
+                    time_factor=float(loaded_val.item()),
+                )
+                if validated_tf != self.time_factor:
+                    raise ValueError(
+                        f"Checkpoint time_factor ({validated_tf}) does not match "
+                        f"configured UNetModel time_factor ({self.time_factor})."
+                    )
             return
 
         if (

@@ -123,11 +123,12 @@ class TimestepEmbedder(nn.Module):
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
-        # Emit float64 scalar directly from authoritative Python float so module
-        # dtype casts (.half(), .bfloat16()) never corrupt saved time_factor and
-        # meta-device initialization leaves no uninitialized buffer behind.
+        # Emit float64 scalar on CPU directly from authoritative Python float so
+        # module dtype casts (.half(), .bfloat16()) never corrupt saved time_factor
+        # and calling state_dict() inside `with torch.device("meta"):` never creates
+        # a meta-only metadata entry for real weights.
         destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
-            self.time_factor, dtype=torch.float64
+            self.time_factor, dtype=torch.float64, device="cpu"
         )
 
     def _load_from_state_dict(
@@ -166,18 +167,28 @@ class TimestepEmbedder(nn.Module):
                     f"Invalid {key} in state_dict: expected numeric scalar tensor."
                 )
                 return
-            if not loaded_val.is_meta:
-                loaded_tf = float(loaded_val.item())
-                _, validated_tf = _validate_embedding_params(
-                    dim=self.frequency_embedding_size,
-                    max_period=self.max_period,
-                    time_factor=loaded_tf,
+            if loaded_val.is_meta:
+                has_real_weights = any(
+                    isinstance(state_dict.get(prefix + k), Tensor)
+                    and not state_dict[prefix + k].is_meta
+                    for k in self._LEGACY_MLP_KEYS
                 )
-                if validated_tf != self.time_factor:
-                    raise ValueError(
-                        f"Checkpoint time_factor ({validated_tf}) does not match "
-                        f"configured TimestepEmbedder time_factor ({self.time_factor})."
+                if has_real_weights:
+                    error_msgs.append(
+                        f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
                     )
+                return
+            loaded_tf = float(loaded_val.item())
+            _, validated_tf = _validate_embedding_params(
+                dim=self.frequency_embedding_size,
+                max_period=self.max_period,
+                time_factor=loaded_tf,
+            )
+            if validated_tf != self.time_factor:
+                raise ValueError(
+                    f"Checkpoint time_factor ({validated_tf}) does not match "
+                    f"configured TimestepEmbedder time_factor ({self.time_factor})."
+                )
             return
 
         # Legacy checkpoint without _time_factor: compatible with time_factor=1.0;

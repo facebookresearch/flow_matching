@@ -868,6 +868,42 @@ class TestTimestepScaling(unittest.TestCase):
                             unet_meta_sd, strict=True, assign=True
                         )
 
+                        # Calling state_dict() inside `with torch.device("meta"):` must still
+                        # emit CPU _time_factor and reject mismatched assign=True loads!
+                        with torch.device("meta"):
+                            emb_meta_mismatch = mod.TimestepEmbedder(
+                                hidden_size=16,
+                                frequency_embedding_size=32,
+                                time_factor=1.0,
+                            )
+                            sd_inside_meta = emb_src.state_dict()
+                            self.assertFalse(sd_inside_meta["_time_factor"].is_meta)
+                            with self.assertRaisesRegex(ValueError, "time_factor"):
+                                emb_meta_mismatch.load_state_dict(
+                                    sd_inside_meta, strict=True, assign=True
+                                )
+                            unet_meta_mismatch = cfg_mod.instantiate_model(
+                                architecture="cifar10",
+                                is_discrete=False,
+                                time_factor=1.0,
+                            )
+                            unet_sd_inside_meta = scaled_m.state_dict()
+                            self.assertFalse(
+                                unet_sd_inside_meta["_time_factor"].is_meta
+                            )
+                            with self.assertRaisesRegex(ValueError, "time_factor"):
+                                unet_meta_mismatch.load_state_dict(
+                                    unet_sd_inside_meta, strict=True, assign=True
+                                )
+
+                        # Meta _time_factor mixed with real materialized weights is rejected loudly.
+                        mixed_meta_sd = dict(emb_src.state_dict())
+                        mixed_meta_sd["_time_factor"] = torch.empty(
+                            (), dtype=torch.float64, device="meta"
+                        )
+                        with self.assertRaisesRegex(RuntimeError, "meta metadata"):
+                            emb_src.load_state_dict(mixed_meta_sd, strict=True)
+
                         # Boolean _time_factor tensor in state_dict is rejected.
                         bad_bool_sd = dict(emb_src.state_dict())
                         bad_bool_sd["_time_factor"] = torch.tensor(True)
