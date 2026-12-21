@@ -1185,3 +1185,49 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 self.assertNotIn("_kl_bracket_pure", called)
             finally:
                 torch._dynamo.reset()
+
+    def test_mixed_dtype_compile_and_jit_trace_roundtrip(self) -> None:
+        """All 16 float dtype pairs compile fullgraph and torch.jit.trace round-trips."""
+        import io
+
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        x_1 = torch.tensor([[0, 1]], dtype=torch.long)
+        x_t = torch.tensor([[1, 1]], dtype=torch.long)
+        for dt_l in dtypes:
+            for dt_t in dtypes:
+                with self.subTest(logits_dtype=dt_l, t_dtype=dt_t):
+                    lg = torch.tensor(
+                        [[[0.5, -0.5], [1.0, 0.0]]], dtype=dt_l, requires_grad=True
+                    )
+                    t = torch.tensor([0.5], dtype=dt_t)
+                    eager_out = loss_fn(lg, x_1, x_t, t)
+                    fn_c = torch.compile(loss_fn, backend="aot_eager", fullgraph=True)
+                    try:
+                        comp_out = fn_c(lg, x_1, x_t, t)
+                        self.assertEqual(comp_out.dtype, eager_out.dtype)
+                        torch.testing.assert_close(
+                            comp_out.float(), eager_out.float(), rtol=1e-2, atol=1e-2
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+        # Verify torch.jit.trace + torch.jit.save/load round-trip when supported.
+        jit_trace = getattr(torch.jit, "trace", None)
+        jit_save = getattr(torch.jit, "save", None)
+        jit_load = getattr(torch.jit, "load", None)
+        if jit_trace is not None and jit_save is not None and jit_load is not None:
+            lg_j = torch.tensor([[[0.5, -0.5], [1.0, 0.0]]], dtype=torch.float32)
+            t_j = torch.tensor([0.5], dtype=torch.float32)
+            traced = jit_trace(loss_fn, (lg_j, x_1, x_t, t_j))
+            buf = io.BytesIO()
+            jit_save(traced, buf)
+            buf.seek(0)
+            loaded = jit_load(buf)
+            torch.testing.assert_close(
+                loaded(lg_j, x_1, x_t, t_j),
+                loss_fn(lg_j, x_1, x_t, t_j),
+                rtol=1e-6,
+                atol=1e-6,
+            )

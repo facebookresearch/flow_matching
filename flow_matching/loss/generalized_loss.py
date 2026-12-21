@@ -18,23 +18,30 @@ from flow_matching.utils import unsqueeze_to_match
 
 _VALID_REDUCTIONS = ("mean", "sum", "none")
 
-_FLOAT_DTYPE_RANK = {
-    torch.float16: 0,
-    torch.bfloat16: 0,
-    torch.float32: 1,
-    torch.float64: 2,
-}
-
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
-    """Promote two floating dtypes without calling ``torch.promote_types`` (Dynamo-safe)."""
+    """Promote two floating dtypes without set/dict ops (PyTorch 2.1 Dynamo safe)."""
     if a == b:
         return a
-    if {a, b} == {torch.float16, torch.bfloat16}:
+    a_std = (
+        a == torch.float16
+        or a == torch.bfloat16
+        or a == torch.float32
+        or a == torch.float64
+    )
+    b_std = (
+        b == torch.float16
+        or b == torch.bfloat16
+        or b == torch.float32
+        or b == torch.float64
+    )
+    if a_std and b_std:
+        if a == torch.float64 or b == torch.float64:
+            return torch.float64
         return torch.float32
-    return a if _FLOAT_DTYPE_RANK.get(a, -1) >= _FLOAT_DTYPE_RANK.get(b, -1) else b
+    return torch.promote_types(a, b)
 
 
 def _kl_bracket_pure(
@@ -414,7 +421,9 @@ class MixturePathGeneralizedKL(_Loss):
         t_dtype = t.dtype if t.dtype.is_floating_point else torch.get_default_dtype()
         out_dtype = _promoted_float_dtype(logits.dtype, t_dtype)
         acc_dtype = (
-            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+            torch.float32
+            if (out_dtype == torch.float16 or out_dtype == torch.bfloat16)
+            else out_dtype
         )
 
         x_1_long = x_1.to(dtype=torch.long)
@@ -429,6 +438,7 @@ class MixturePathGeneralizedKL(_Loss):
         )
         use_pure = (
             compiling
+            or torch.jit.is_tracing()
             or torch._C._are_functorch_transforms_active()
             or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
         )
