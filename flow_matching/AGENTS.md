@@ -65,7 +65,7 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
   - `source_distribution_p` (shape `[vocabulary_size]`) is required whenever `div_free != 0` and is moved to `x_init.device` once per `sample()` call.
   - At `k_t == 0` with `div_free > 0`, samples the per-coordinate entrance marginal `(1 - k_next) * p0 + k_next * p_{1|0}` on non-final steps (note the final step `i == n_steps - 1` still assigns `x_t = x_1` before the entrance branch). Consecutive duplicate integration times are collapsed via `torch.unique_consecutive` and checkpoint indices are planned once on CPU via `torch.searchsorted`; decreasing explicit `time_grid` (`step_size=None`) raises `ValueError`.
   - Uses an $O(1)$ `div_free == 0` fast path and avoids allocating vocab-sized rate buffers for `div_free > 0`; keep new changes free of per-step GPU-CPU syncs and `(B, L, V)` temporary buffers.
-- `RiemannianODESolver`: supports `method` in `{"euler", "midpoint", "rk4"}` with optional `projx` / `proju` projections, `step_size: Optional[float]`, deduplicated `time_grid` handling, CPU checkpoint planning, boundary bypass for geodesic `interp`, and `torch.promote_types(time_grid.dtype, torch.float32)` fixed-step promotion.
+- `RiemannianODESolver`: supports `method` in `{"euler", "midpoint", "rk4"}` with optional `projx` / `proju` projections, `step_size: Optional[float]`, duplicate-checkpoint interpolation handling, CPU checkpoint planning, boundary bypass for geodesic `interp`, and `torch.promote_types(time_grid.dtype, torch.float32)` fixed-step promotion.
 - Keep package `__all__` lists synchronized with actual imports whenever editing `__init__.py`.
 
 ### `flow_matching/utils/manifolds/`

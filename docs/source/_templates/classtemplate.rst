@@ -7,6 +7,7 @@
 
 .. autoclass:: {{ name }}
     :members:
+    :special-members: __call__
 
 
 ..
