@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import sys
 from typing import Callable, Optional, Tuple
 
 import torch
@@ -80,8 +81,9 @@ class RiemannianODESolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
-            ValueError: If ``time_grid`` is 0-D or has non-singleton trailing dimensions,
-                or if ``step_size`` is not positive.
+            ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
+                dimensions, or contains ``NaN`` in eager intermediate mode, or if
+                ``step_size`` is not positive.
         """
         step_fns = {
             "euler": _euler_step,
@@ -95,9 +97,9 @@ class RiemannianODESolver(Solver):
             return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
-        if time_grid.ndim == 0:
+        if time_grid.ndim == 0 or time_grid.numel() == 0:
             raise ValueError(
-                f"time_grid must have at least 1 dimension, got shape {tuple(time_grid.shape)}."
+                f"time_grid must be non-empty with at least 1 dimension, got shape {tuple(time_grid.shape)}."
             )
         raw_time_grid = time_grid
         if time_grid.ndim > 1:
@@ -161,10 +163,13 @@ class RiemannianODESolver(Solver):
         use_eager_while = return_intermediates and step_size is not None
         mask_zero_width = False
         if return_intermediates and step_size is None and len(t_discretization) > 1:
-            is_compiling_fn = _TORCH_IS_COMPILING
-            if is_compiling_fn is None:
-                is_compiling_fn = torch._dynamo.is_compiling
-            is_compiling = is_compiling_fn()
+            if _TORCH_IS_COMPILING is not None:
+                is_compiling = _TORCH_IS_COMPILING()
+            else:
+                # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
+                is_compiling = (
+                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+                )
             if is_compiling:
                 in_functorch = (
                     not _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
@@ -204,6 +209,37 @@ class RiemannianODESolver(Solver):
                 )
                 use_eager_while = not in_transform
                 mask_zero_width = in_transform
+
+        if (
+            return_intermediates
+            and time_grid.dtype.is_floating_point
+            and (
+                use_eager_while
+                or (
+                    len(t_discretization) == 1
+                    and not (
+                        (
+                            _TORCH_IS_COMPILING()
+                            if _TORCH_IS_COMPILING is not None
+                            else (
+                                "torch._dynamo" in sys.modules
+                                and torch._dynamo.is_compiling()
+                            )
+                        )
+                        or torch.jit.is_tracing()
+                        or torch._C._functorch.is_functorch_wrapped_tensor(
+                            t_discretization
+                        )
+                        or (
+                            t_discretization.is_cuda
+                            and torch.cuda.is_current_stream_capturing()
+                        )
+                    )
+                )
+            )
+            and bool(torch.isnan(time_grid).any())
+        ):
+            raise ValueError("time_grid must not contain NaN values.")
 
         # Precompute a 1-element true-division zero tensor once so direct
         # boundary snapshots match interp's dtype promotion without per-step
@@ -248,7 +284,10 @@ class RiemannianODESolver(Solver):
                         projx=projx,
                         proju=proju,
                     )
-                    xt_next = torch.where(is_zero, xt, xt_next)
+                    proj_xt = (
+                        self.manifold.projx(xt.to(dtype=xt_next.dtype)) if projx else xt
+                    )
+                    xt_next = torch.where(is_zero, proj_xt, xt_next)
                 else:
                     xt_next = step_fn(
                         velocity_func,

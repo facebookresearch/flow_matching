@@ -966,6 +966,27 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         rtol=0.0,
                         atol=1e-12,
                     )
+                    jvp_q = torch.func.jvp(
+                        lambda g_in: s_euc.sample(
+                            x_e.detach(),
+                            step_size=0.25,
+                            time_grid=g_in,
+                            return_intermediates=True,
+                            enable_grad=True,
+                        )[1].sum(),
+                        (g_q.detach(),),
+                        (
+                            torch.tensor(
+                                [0.0, 1.0, 0.0], device=dev, dtype=torch.float64
+                            ),
+                        ),
+                    )
+                    torch.testing.assert_close(
+                        jvp_q[1],
+                        torch.tensor(1.0, device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
 
             # Initial snapshot casts to promoted snap_dtype BEFORE projx (FP16 FlatTorus & int64 Sphere).
             with self.subTest(device=dev, case="initial_snapshot_cast_before_projx"):
@@ -1001,15 +1022,91 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float32),
                     return_intermediates=True,
                 )
-                self.assertEqual(out_sp.dtype, torch.get_default_dtype())
+                self.assertEqual(out_sp.dtype, torch.float32)
                 torch.testing.assert_close(
                     out_sp[0],
+                    torch.tensor([[1.0, 0.0]], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-6,
+                )
+
+                # vmap on int64 Sphere [[1, 0]] with proju=False, projx=True and float32 grid casts before projx.
+                class FloatZeroField(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.zeros_like(x, dtype=torch.float32)
+
+                s_sp_f = RiemannianODESolver(Sphere(), FloatZeroField())
+                out_sp_vmap = torch.vmap(
+                    lambda q: s_sp_f.sample(
+                        torch.tensor([[1, 0]], device=dev, dtype=torch.int64),
+                        None,
+                        projx=True,
+                        proju=False,
+                        time_grid=q,
+                        return_intermediates=True,
+                    )
+                )(torch.tensor([[0.0, 1.0]], device=dev, dtype=torch.float32))[0]
+                torch.testing.assert_close(
+                    out_sp_vmap,
                     torch.tensor(
-                        [[1.0, 0.0]], device=dev, dtype=torch.get_default_dtype()
+                        [[[1.0, 0.0]], [[1.0, 0.0]]], device=dev, dtype=torch.float32
                     ),
                     rtol=0.0,
                     atol=1e-6,
                 )
+
+                # vmap on FP16 FlatTorus [[6.28125]] with float32 grid preserves 6.28125 seam.
+                out_ft_vmap = torch.vmap(
+                    lambda q: s_ft.sample(
+                        torch.tensor([[6.28125]], device=dev, dtype=torch.float16),
+                        None,
+                        projx=True,
+                        time_grid=q,
+                        return_intermediates=True,
+                    )
+                )(torch.tensor([[0.0, 1.0]], device=dev, dtype=torch.float32))[0]
+                torch.testing.assert_close(
+                    out_ft_vmap[0],
+                    torch.tensor([[6.28125]], device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-5,
+                )
+
+                # Off-manifold Sphere zero-width step under vmap matches eager projx=True.
+                x_off = torch.tensor([[2.0, 0.0, 0.0]], device=dev, dtype=torch.float32)
+                g_off = torch.tensor([0.0, 0.0, 1.0], device=dev, dtype=torch.float32)
+                eager_off = s_sp.sample(
+                    x_off, None, projx=True, time_grid=g_off, return_intermediates=True
+                )
+                vmap_off = torch.vmap(
+                    lambda q: s_sp.sample(
+                        x_off, None, projx=True, time_grid=q, return_intermediates=True
+                    )
+                )(g_off.unsqueeze(0))[0]
+                torch.testing.assert_close(vmap_off, eager_off, rtol=0.0, atol=1e-6)
+
+                # Empty 1-D time_grid and eager NaN time_grid raise ValueError.
+                with self.assertRaises(ValueError):
+                    s_sp.sample(
+                        x_off,
+                        None,
+                        time_grid=torch.empty(0, device=dev, dtype=torch.float32),
+                    )
+                for bad_grid in ([0.0, float("nan"), 1.0], [float("nan")]):
+                    with self.assertRaises(ValueError):
+                        s_sp.sample(
+                            x_off,
+                            None,
+                            time_grid=torch.tensor(
+                                bad_grid, device=dev, dtype=torch.float32
+                            ),
+                            return_intermediates=True,
+                        )
 
 
 if __name__ == "__main__":
