@@ -396,8 +396,8 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                     time_grid=torch.tensor([0.0, 0.5, 0.75, 1.0]),
                     return_intermediates=True,
                 )
-        # Only the t=0.5 -> 0.75 step uses F.one_hot (2 calls: delta_1 and delta_t).
-        self.assertEqual(obs_pw.one_hot_calls, 2)
+        # Neither step invokes F.one_hot under the O(1) rate-update paths.
+        self.assertEqual(obs_pw.one_hot_calls, 0)
         # Step 0 (t=0 -> 0.5, div_free=0) keeps already-correct tokens at 2.
         self.assertTrue((states[1] == 2).all())
         # Step 1 (t=0.5 -> 0.75, div_free=1.0) produces exact outflow rate 1.2.
