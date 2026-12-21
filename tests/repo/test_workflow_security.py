@@ -692,7 +692,8 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - run: echo "${{{{ github.event_name }}}} ${{{{ github.event_path }}}} '
-                f'${{{{ github.ref }}}} ${{{{ github.sha }}}} ${{{{ matrix.python-version }}}}"\n'
+                f"${{{{ github.ref }}}} ${{{{ github.sha }}}} ${{{{ matrix.python-version }}}} "
+                f'${{{{ github . ref }}}}"\n'
             ),
             "non_context_names_containing_env_or_github": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
@@ -703,7 +704,8 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - id: env\n"
                 f'        run: echo "name=x" >> "$GITHUB_OUTPUT"\n'
                 f'      - run: echo "${{{{ steps.env.outputs.name }}}} ${{{{ matrix.env.name }}}} '
-                f"${{{{ inputs.github-token }}}} ${{{{ github.repository_owner == 'github' }}}}\"\n"
+                f"${{{{ inputs.github-token }}}} ${{{{ github.repository_owner == 'github' }}}} "
+                f'${{{{ vars.DEPLOY_ENV }}}} ${{{{ steps.setup-env.outputs.path }}}}"\n'
             ),
         }
 
@@ -845,6 +847,22 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - run: echo "${{{{ toJSON(env) }}}}"\n'
+            ),
+            "untrusted_github_event_spaced_dot": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github . event.pull_request.title }}}}"\n'
+            ),
+            "untrusted_github_event_mixed_case": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ GitHub.Event.pull_request.title }}}}"\n'
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
