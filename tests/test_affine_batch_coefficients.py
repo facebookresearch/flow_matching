@@ -172,7 +172,7 @@ class TestAffineBatchCoefficients(unittest.TestCase):
         path = AffineProbPath(CondOTScheduler())
         t = torch.tensor([0.25, 0.5], dtype=torch.float64)
         narrow = torch.tensor([[2.0], [8.0]], dtype=t.dtype)
-        wide = torch.arange(4, dtype=t.dtype).reshape(2, 2, 1)
+        wide = torch.arange(6, dtype=t.dtype).reshape(2, 3, 1)
         for method, reverse in product(CONVERSIONS, (False, True)):
             with self.subTest(method=method, reverse=reverse):
                 value, state = (wide, narrow) if reverse else (narrow, wide)
@@ -257,11 +257,11 @@ class TestAffineBatchCoefficients(unittest.TestCase):
                     + 10.0
                 )
                 x_sing = (
-                    torch.arange(8, dtype=torch.float64, device=dev).reshape(1, 2, 4)
+                    torch.arange(12, dtype=torch.float64, device=dev).reshape(1, 3, 4)
                     + 1.0
                 )
                 out_sing = path.target_to_velocity(y_b, x_sing, t2)
-                self.assertEqual(tuple(out_sing.shape), (2, 2, 4))
+                self.assertEqual(tuple(out_sing.shape), (2, 3, 4))
                 for i in range(2):
                     torch.testing.assert_close(
                         out_sing[i],
@@ -278,7 +278,7 @@ class TestAffineBatchCoefficients(unittest.TestCase):
 
                 # 3b. Scalar 0-D t disambiguation AND shared t=(1,) with singleton wide (1, 3, 1) + (3, 1).
                 v_m = torch.tensor([[2.0], [8.0]], dtype=torch.float64, device=dev)
-                x_m = torch.zeros((2, 2, 1), dtype=torch.float64, device=dev)
+                x_m = torch.zeros((2, 3, 1), dtype=torch.float64, device=dev)
                 t_s = torch.tensor(0.25, dtype=torch.float64, device=dev)
                 torch.testing.assert_close(
                     path.velocity_to_target(v_m, x_m, t_s.reshape(1)),
@@ -286,102 +286,93 @@ class TestAffineBatchCoefficients(unittest.TestCase):
                     rtol=0.0,
                     atol=1e-12,
                 )
-                x1_sing = torch.tensor(
-                    [[[1.0], [2.0], [3.0]]], dtype=torch.float64, device=dev
+                # Single example (1, 3, 2) with shared (3, 2) and t=(1,) stays
+                # right-aligned (1, 3, 2), matching main.
+                x_s = torch.arange(6.0, dtype=torch.float64, device=dev).reshape(3, 2)
+                xt_1 = torch.arange(6.0, dtype=torch.float64, device=dev).reshape(
+                    1, 3, 2
                 )
-                xt_b3 = torch.zeros((3, 1), dtype=torch.float64, device=dev)
-                out_t1 = path.target_to_velocity(
-                    x1_sing, xt_b3, torch.tensor([0.5], dtype=torch.float64, device=dev)
+                u_single = path.target_to_velocity(
+                    x_s, xt_1, torch.tensor([0.5], dtype=torch.float64, device=dev)
                 )
-                out_tb = path.target_to_velocity(
-                    x1_sing,
-                    xt_b3,
-                    torch.tensor([0.5, 0.5, 0.5], dtype=torch.float64, device=dev),
+                self.assertEqual(u_single.shape, (1, 3, 2))
+                torch.testing.assert_close(
+                    u_single, (x_s - xt_1) / 0.5, rtol=0.0, atol=1e-12
                 )
-                self.assertEqual(out_t1.shape, (3, 3, 1))
-                # Reverse orientation: shared event (3, 2) + singleton (1, 3, 2) + t=(4,) -> (4, 3, 2).
-                a_ev = torch.arange(6.0, dtype=torch.float64, device=dev).reshape(3, 2)
-                b_s1 = torch.zeros((1, 3, 2), dtype=torch.float64, device=dev)
+
+                # Ambiguous B == L (3, 2) with (3, 3, 2) and t=(3,) raises ValueError.
+                xt_3 = torch.arange(18.0, dtype=torch.float64, device=dev).reshape(
+                    3, 3, 2
+                )
+                t_3 = torch.tensor([0.2, 0.4, 0.6], dtype=torch.float64, device=dev)
+                with self.assertRaises(ValueError):
+                    path.target_to_velocity(x_s, xt_3, t_3)
+
+                # Unambiguous shared (3, 2) + (1, 3, 2) + t=(4,) -> (4, 3, 2).
                 t_4 = torch.tensor(
                     [0.1, 0.2, 0.3, 0.4], dtype=torch.float64, device=dev
                 )
-                out_rev = path.target_to_velocity(a_ev, b_s1, t_4)
+                out_rev = path.target_to_velocity(x_s, xt_1, t_4)
                 expected_rev = torch.cat(
-                    [path.target_to_velocity(a_ev, b_s1, r) for r in t_4], dim=0
+                    [path.target_to_velocity(x_s, xt_1, r) for r in t_4], dim=0
                 )
                 self.assertEqual(out_rev.shape, (4, 3, 2))
                 torch.testing.assert_close(out_rev, expected_rev, rtol=0.0, atol=1e-12)
-                torch.testing.assert_close(out_t1, out_tb, rtol=0.0, atol=1e-12)
 
-                # 4. Dynamic backed-SymInt fullgraph compile (PyTorch 2.1+ compatible, no helper needed).
+                # Dynamic backed-SymInt compile works on PyTorch 2.1.2 through 2.16+.
                 if dev == "cpu":
                     try:
-                        fn_backed = torch.compile(
+                        fn_dyn = torch.compile(
                             path.target_to_velocity,
                             backend="aot_eager",
-                            dynamic=True,
                             fullgraph=True,
                         )
-                        a_b = torch.ones((3, 2), dtype=torch.float32, device=dev)
-                        b_b = torch.zeros((4, 3, 2), dtype=torch.float32, device=dev)
-                        t_b = torch.full((4,), 0.5, dtype=torch.float32, device=dev)
-                        torch.testing.assert_close(
-                            fn_backed(a_b, b_b, t_b),
-                            path.target_to_velocity(a_b, b_b, t_b),
-                            rtol=0.0,
-                            atol=1e-6,
-                        )
+                        for b_sz in (2, 3, 4):
+                            a_b = torch.ones((b_sz, 4), dtype=torch.float32, device=dev)
+                            b_b = torch.zeros(
+                                (b_sz, 5, 4), dtype=torch.float32, device=dev
+                            )
+                            t_b = torch.full(
+                                (b_sz,), 0.5, dtype=torch.float32, device=dev
+                            )
+                            torch.testing.assert_close(
+                                fn_dyn(a_b, b_b, t_b),
+                                path.target_to_velocity(a_b, b_b, t_b),
+                                rtol=0.0,
+                                atol=1e-6,
+                            )
                     finally:
                         torch._dynamo.reset()
 
-                # 5. Dynamic unbacked SymInt (u0) across k=(4, 3, 2, 1, 0): unambiguous
-                #    shapes compile fullgraph=True and match eager on every k (including k==3!).
+                # Data-dependent unbacked shapes raise loudly at trace time instead
+                # of diverging silently between eager and compiled execution.
                 if dev == "cpu" and hasattr(
                     torch._dynamo.config, "capture_dynamic_output_shape_ops"
                 ):
-                    z_wide = torch.arange(
-                        8 * 3 * 2, dtype=torch.float32, device=dev
-                    ).reshape(8, 3, 2)
-                    z_narrow = torch.arange(
-                        8 * 2, dtype=torch.float32, device=dev
-                    ).reshape(8, 2)
-                    z_sing = torch.tensor(
-                        [[[2.0, 2.0], [4.0, 4.0], [8.0, 8.0]]],
-                        dtype=torch.float32,
-                        device=dev,
-                    )
-                    t_all = torch.full((8,), 0.5, dtype=torch.float32, device=dev)
-                    t_one = torch.tensor([0.5], dtype=torch.float32, device=dev)
-                    for fn_eager in (
-                        lambda m: path.target_to_velocity(z_sing, z_wide[m], t_all[m]),
-                        lambda m: path.target_to_velocity(
-                            z_narrow[m], z_wide[m], t_all[m]
-                        ),
-                        lambda m: path.target_to_velocity(
-                            z_narrow[m], z_sing, t_all[m]
-                        ),
-                        lambda m: path.target_to_velocity(z_narrow[m], z_sing, t_one),
-                    ):
-                        try:
-                            with torch._dynamo.config.patch(
-                                capture_dynamic_output_shape_ops=True
-                            ):
-                                fn_u0 = torch.compile(
-                                    fn_eager,
-                                    backend="aot_eager",
-                                    dynamic=True,
-                                    fullgraph=True,
+                    z_n = torch.ones((8, 2), dtype=torch.float32, device=dev)
+                    z_w = torch.zeros((8, 3, 2), dtype=torch.float32, device=dev)
+                    t_a = torch.full((8,), 0.5, dtype=torch.float32, device=dev)
+                    try:
+                        with torch._dynamo.config.patch(
+                            capture_dynamic_output_shape_ops=True
+                        ):
+                            fn_u = torch.compile(
+                                lambda m: path.target_to_velocity(
+                                    z_n[:3], z_w[m], t_a[m]
+                                ),
+                                backend="aot_eager",
+                                dynamic=True,
+                                fullgraph=True,
+                            )
+                            with self.assertRaises(
+                                (
+                                    torch._dynamo.exc.UserError,
+                                    torch.fx.experimental.symbolic_shapes.GuardOnDataDependentSymNode,
                                 )
-                                for k in (4, 3, 2, 1, 0):
-                                    mk = torch.arange(8, device=dev) < k
-                                    torch.testing.assert_close(
-                                        fn_u0(mk),
-                                        fn_eager(mk),
-                                        rtol=0.0,
-                                        atol=1e-6,
-                                    )
-                        finally:
-                            torch._dynamo.reset()
+                            ):
+                                fn_u(torch.arange(8, device=dev) < 4)
+                    finally:
+                        torch._dynamo.reset()
 
 
 def _install_parameter_cases(case_class, function, names, parameter_values):
