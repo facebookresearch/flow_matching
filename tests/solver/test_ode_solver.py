@@ -32,6 +32,10 @@ class ConstantVelocityModel(ModelWrapper):
 
 class TestODESolver(unittest.TestCase):
     def setUp(self):
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1005)
         self.mock_velocity_model = MagicMock(spec=ModelWrapper)
         self.mock_velocity_model.return_value = torch.tensor([1.0, 1.0])
 
