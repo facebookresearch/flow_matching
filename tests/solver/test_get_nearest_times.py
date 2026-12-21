@@ -415,6 +415,28 @@ class TestGetNearestTimes(unittest.TestCase):
                     atol=0.0,
                 )
 
+                # Two-sided float64 rounding plateau: q=0.5 with unsorted
+                # d=[0.0, 1.0, 2**-56] has rounded distances all equal to 0.5;
+                # TwoSum residual selects the mathematically closest 2**-56 (idx 2).
+                for dt_two in (torch.float64, torch.float32):
+                    d_two = torch.tensor(
+                        [0.0, 1.0, 2.0**-56],
+                        device=dev,
+                        dtype=dt_two,
+                        requires_grad=True,
+                    )
+                    out_two = get_nearest_times(
+                        torch.tensor([0.5], device=dev, dtype=dt_two), d_two
+                    )
+                    self.assertEqual(out_two.item(), d_two[2].item())
+                    (g_two,) = torch.autograd.grad(out_two.sum(), (d_two,))
+                    torch.testing.assert_close(
+                        g_two,
+                        torch.tensor([0.0, 0.0, 1.0], device=dev, dtype=dt_two),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
                 # vmap over both queries and unsorted duplicate grids: in_dims=(0, 0).
                 qb = torch.tensor(
                     [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
@@ -431,6 +453,19 @@ class TestGetNearestTimes(unittest.TestCase):
                     rtol=0.0,
                     atol=0.0,
                 )
+
+        # make_fx(..., tracing_mode="real") must trace cleanly via proxy-mode guard.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm_real = make_fx(get_nearest_times, tracing_mode="real")(
+            torch.tensor([0.25, 0.75]), torch.tensor([0.0, 0.5, 1.0])
+        )
+        torch.testing.assert_close(
+            gm_real(torch.tensor([0.25, 0.75]), torch.tensor([0.0, 0.5, 1.0])),
+            torch.tensor([0.0, 0.5]),
+            rtol=0.0,
+            atol=0.0,
+        )
 
         # 2. Subquadratic memory: on CUDA (N=2000, M=10000), O(N*M) float64
         # allocates ~458 MiB while O((N+M) log M) stays well below 10 MiB.

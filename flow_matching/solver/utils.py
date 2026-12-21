@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
+from typing import Tuple
 
 import torch
 from torch import Tensor
@@ -35,8 +36,27 @@ def _is_fake_tensor(tensor: Tensor) -> bool:
     return bool(is_fake(tensor)) if is_fake is not None else False
 
 
+def _has_active_proxy_mode() -> bool:
+    fx_mod = getattr(torch, "fx", None)
+    exp_mod = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt_mod = getattr(exp_mod, "proxy_tensor", None) if exp_mod is not None else None
+    if pt_mod is None:
+        return False
+    for getter_name in ("get_proxy_mode", "get_innermost_proxy_mode"):
+        getter = getattr(pt_mod, getter_name, None)
+        if getter is not None and getter() is not None:
+            return True
+    proxy_cls = getattr(pt_mod, "ProxyTorchDispatchMode", None)
+    get_active = getattr(
+        torch.utils._python_dispatch, "_get_current_dispatch_mode_stack", None
+    )
+    if proxy_cls is not None and get_active is not None:
+        return any(isinstance(m, proxy_cls) for m in get_active())
+    return False
+
+
 def _is_in_transform(tensor: Tensor) -> bool:
-    if _is_compiling():
+    if _is_compiling() or _has_active_proxy_mode():
         return True
     return (
         tensor.is_meta
@@ -45,6 +65,17 @@ def _is_in_transform(tensor: Tensor) -> bool:
         or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
         or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
     )
+
+
+def _exact_abs_diff_f64(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
+    """Return exact IEEE-754 TwoSum representation ``(s, err)`` of ``|a - b|``."""
+    hi = torch.maximum(a, b)
+    lo = torch.minimum(a, b)
+    s = hi - lo
+    b_virt = hi - s
+    a_virt = s + b_virt
+    err = (hi - a_virt) - (lo - b_virt)
+    return s, err
 
 
 def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
@@ -63,13 +94,13 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     """Snap each requested time in ``time_grid`` to its nearest point in ``t_discretization``.
 
     Pure real integer pairs (excluding ``uint64``) compare exact 64-bit signed
-    distances without overflow. Pure floating-point pairs compare distances in
-    ``float64`` between the two sorted bracketing neighbors (breaking exact
-    duplicate and bracketing ties by first original index; distinct same-side
-    values that tie only due to ``float64`` subtraction rounding select the
-    mathematically closer bracketing neighbor). Mixed floating-point and integer
-    pairs require all integer values to lie within ``[-2**53, 2**53]`` across
-    all execution modes (eager, ``torch.vmap``, and ``torch.compile``) so
+    distances without overflow. Pure floating-point pairs compare exact
+    ``float64`` distances between the two sorted bracketing neighbors using
+    compensated TwoSum residuals (selecting the mathematically closer neighbor
+    even across ``float64`` subtraction rounding plateaus, and breaking exact
+    duplicate and midpoint ties by first original index). Mixed floating-point
+    and integer pairs require all integer values to lie within ``[-2**53, 2**53]``
+    across all execution modes (eager, ``torch.vmap``, and ``torch.compile``) so
     conversion to ``float64`` is exact. Eager mode enforces finiteness for
     floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed
     ``int64`` inputs at runtime, while transformed or compiled execution
@@ -169,14 +200,18 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         )
         s_lo = pair_scores[:, 0]
         s_hi = pair_scores[:, 1]
+        pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
     else:
-        dist_lo = (q - v_lo).abs()
-        dist_hi = (q - v_hi).abs()
-        overflow = torch.isinf(dist_lo) | torch.isinf(dist_hi)
-        s_lo = torch.where(overflow, (0.5 * q - 0.5 * v_lo).abs(), dist_lo)
-        s_hi = torch.where(overflow, (0.5 * q - 0.5 * v_hi).abs(), dist_hi)
+        overflow = torch.isinf(q - v_lo) | torch.isinf(q - v_hi)
+        q_s = torch.where(overflow, 0.5 * q, q)
+        v_lo_s = torch.where(overflow, 0.5 * v_lo, v_lo)
+        v_hi_s = torch.where(overflow, 0.5 * v_hi, v_hi)
+        s_lo, e_lo = _exact_abs_diff_f64(q_s, v_lo_s)
+        s_hi, e_hi = _exact_abs_diff_f64(q_s, v_hi_s)
+        closer_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (e_lo < e_hi))
+        exact_tie = (s_lo == s_hi) & (e_lo == e_hi)
+        pick_lo = closer_lo | (exact_tie & (orig_lo <= orig_hi))
 
-    pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
     nearest_indices = torch.where(pick_lo, orig_lo, orig_hi)
     if nearest_indices.device != dev:
         nearest_indices = nearest_indices.to(device=dev)
