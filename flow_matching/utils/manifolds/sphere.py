@@ -64,20 +64,44 @@ class Sphere(Manifold):
         x_acc = x.to(dtype=acc_dtype)
         u_acc = u.to(dtype=acc_dtype)
 
-        # Mask u_norm_sq before sqrt so second-order gradients stay finite at u=0
-        # without allocating extra full-size (B, D) tensors.
+        # Mask u_norm_sq before sqrt so second-order gradients stay finite at u=0,
+        # mask overflowing/non-finite rows before trig/retraction so bad rows
+        # return NaN without poisoning shared broadcast gradients on valid rows,
+        # and use a scalar even-power Taylor series in ||u||^2 for r <= 0.02 so
+        # second-order derivatives match -sin(r) without 1/r^3 cancellation on
+        # x86_64/ARM64/CUDA — with zero extra full-size (B, D) tensor copies.
         u_norm_sq = (u_acc * u_acc).sum(dim=-1, keepdim=True)
-        cond = torch.sqrt(u_norm_sq.detach()) > eps
-        norm_u = torch.sqrt(torch.where(cond, u_norm_sq, u_norm_sq.new_ones(())))
-        exp = x_acc * torch.cos(norm_u) + u_acc * torch.sinc(norm_u / torch.pi)
+        bad = ~torch.isfinite(u_norm_sq.detach())
+        r_det = torch.sqrt(torch.where(bad, u_norm_sq.new_ones(()), u_norm_sq.detach()))
+        cond = (~bad) & (r_det > eps)
+        use_trig = cond & (r_det > 2e-2)
+        norm_u = torch.sqrt(torch.where(use_trig, u_norm_sq, u_norm_sq.new_ones(())))
+        r2 = torch.where(cond & (~use_trig), u_norm_sq, u_norm_sq.new_zeros(()))
+        cos_c = torch.where(
+            use_trig,
+            torch.cos(norm_u),
+            1.0 - r2 * (0.5 - r2 * (1.0 / 24.0 - r2 / 720.0)),
+        )
+        sinc_c = torch.where(
+            use_trig,
+            torch.sinc(norm_u / torch.pi),
+            1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 / 5040.0)),
+        )
+        exp = x_acc * cos_c + u_acc * sinc_c
 
-        # Guard unselected retraction norm against x + u == 0 dividing 0 / 0 in backward.
-        x_plus_u = x_acc + u_acc
+        # Guard unselected retraction against x + u == 0 (0 / 0) and non-finite
+        # rows (0 * inf) in backward so valid broadcast sibling gradients stay exact.
+        x_plus_u = torch.where(cond | bad, x_acc.new_zeros(()), x_acc + u_acc)
         xpu_sq = (x_plus_u * x_plus_u).sum(dim=-1, keepdim=True)
-        retr = x_plus_u / torch.sqrt(torch.where(cond, xpu_sq.new_ones(()), xpu_sq))
+        retr = x_plus_u / torch.sqrt(
+            torch.where(cond | bad, xpu_sq.new_ones(()), xpu_sq)
+        )
         del x_plus_u
 
-        return torch.where(cond, exp, retr).to(dtype=out_dtype)
+        out = torch.where(cond, exp, retr)
+        del exp, retr
+        out = torch.where(bad, x_acc.new_full((), float("nan")), out)
+        return out.to(dtype=out_dtype)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)

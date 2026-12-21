@@ -138,6 +138,32 @@ class TestManifoldNumerics(unittest.TestCase):
                 float(exp_pyth_g[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
             )
 
+        # Overflowing or non-finite sibling tangent rows (u_norm_sq == inf / nan)
+        # must return NaN without poisoning a valid sibling row's broadcast gradient.
+        for bad_val in (1e20, float("inf")):
+            with self.subTest(expmap_broadcast_bad=bad_val):
+                x_bcast = torch.tensor(
+                    [[1.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True
+                )
+                u_bcast = torch.tensor(
+                    [[0.0, 1.0, 0.0], [0.0, bad_val, 0.0]],
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                z_bcast = sphere.expmap(x_bcast, u_bcast)
+                self.assertTrue(torch.isfinite(z_bcast[0]).all())
+                self.assertTrue(torch.isnan(z_bcast[1]).all())
+                gx_bcast, gu_bcast = torch.autograd.grad(
+                    z_bcast[0, 0], (x_bcast, u_bcast)
+                )
+                torch.testing.assert_close(
+                    gx_bcast,
+                    torch.tensor([[math.cos(1.0), 0.0, 0.0]], dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+                self.assertTrue(torch.isfinite(gu_bcast[0]).all())
+
         # Unselected retraction branch must not divide 0 / 0 in backward when x + u == 0.
         x_opp = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True)
         u_opp = torch.tensor(
@@ -348,18 +374,49 @@ class TestManifoldNumerics(unittest.TestCase):
         self.assertEqual(int(euclidean.logmap(a_i32, b_i32).item()), -(2**32 - 1))
 
         # Public geodesic() helper and geodesic_and_velocity must both retain exact
-        # float64 precision for integer endpoints above 2**24 with float64 times.
-        g_curve = geodesic(
+        # float64 precision for integer and mixed low-precision+int endpoints with fp64 times.
+        t_fp64 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
+        for label, x_ep, y_ep, expected_vals in (
+            (
+                "uint8_int32",
+                torch.tensor([[0]], dtype=torch.uint8),
+                torch.tensor([[2**24 + 1]], dtype=torch.int32),
+                [[[0.0], [8388608.5], [16777217.0]]],
+            ),
+            (
+                "fp16_int32",
+                torch.tensor([[0.0]], dtype=torch.float16),
+                torch.tensor([[100000]], dtype=torch.int32),
+                [[[0.0], [50000.0], [100000.0]]],
+            ),
+            (
+                "bf16_int32",
+                torch.tensor([[0.0]], dtype=torch.bfloat16),
+                torch.tensor([[257]], dtype=torch.int32),
+                [[[0.0], [128.5], [257.0]]],
+            ),
+        ):
+            with self.subTest(public_geodesic_case=label):
+                g_curve = geodesic(euclidean, x_ep, y_ep)(t_fp64)
+                torch.testing.assert_close(
+                    g_curve,
+                    torch.tensor(expected_vals, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+        # Integer endpoints with fp16 t preserve fp16 dtype; complex raises TypeError eagerly.
+        g_fp16 = geodesic(
             euclidean,
-            torch.tensor([[0]], dtype=torch.uint8),
-            torch.tensor([[2**24 + 1]], dtype=torch.int32),
-        )(torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64))
-        torch.testing.assert_close(
-            g_curve,
-            torch.tensor([[[0.0], [8388608.5], [16777217.0]]], dtype=torch.float64),
-            rtol=0.0,
-            atol=0.0,
-        )
+            torch.tensor([[0]], dtype=torch.int32),
+            torch.tensor([[10]], dtype=torch.int32),
+        )(torch.tensor([0.0, 0.5, 1.0], dtype=torch.float16))
+        self.assertEqual(g_fp16.dtype, torch.float16)
+        with self.assertRaises(TypeError):
+            geodesic(
+                euclidean,
+                torch.tensor([[1.0 + 0.0j]], dtype=torch.complex64),
+                torch.tensor([[2.0 + 0.0j]], dtype=torch.complex64),
+            )
         if hasattr(torch, "uint32"):
             x0_big = torch.full((3, 1), 2**24 + 1, dtype=torch.uint32)
             x1_big = torch.full((3, 1), 2**24 + 2, dtype=torch.uint32)
