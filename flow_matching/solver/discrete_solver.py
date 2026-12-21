@@ -356,14 +356,24 @@ class MixtureDiscreteEulerSolver(Solver):
                         x_t = torch.where(mask_jump, x_1, x_t)
                     elif bool(torch.all(k_t == 0)):
                         # At k_t == 0 the integrated refresh rate diverges. Draw the
-                        # entrance marginal before evaluating the regular rates.
+                        # entrance marginal from the validated float64 source CDF so
+                        # extreme weights never underflow/overflow dtype_categorical.
                         k_next = self.path.scheduler(t_next).alpha_t
                         if x_t.numel() > 0 and bool(torch.any(k_next > 0)):
-                            assert source_p is not None
-                            source_probs = source_p.to(dtype=dtype_categorical)
-                            source_token = torch.multinomial(
-                                source_probs, x_t.numel(), replacement=True
-                            ).reshape_as(x_t)
+                            assert p0_prefix_inc is not None
+                            total = p0_prefix_inc[-1]
+                            u_ent = torch.minimum(
+                                torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_prefix_inc.dtype,
+                                )
+                                * total,
+                                torch.nextafter(total, torch.zeros_like(total)),
+                            )
+                            source_token = torch.searchsorted(
+                                p0_prefix_inc, u_ent, right=True
+                            )
                             gate = (
                                 torch.rand(size=x_t.shape, device=x_t.device) < k_next
                             )
