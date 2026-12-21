@@ -7,10 +7,10 @@
 Modified from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion/unet.py
 """
 
-import math
+import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,6 +26,75 @@ from models.nn import (
     validate_timestep_embedding_params,
     zero_module,
 )
+
+_TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return bool(_TORCH_IS_COMPILING())
+    return "torch._dynamo" in sys.modules and bool(torch._dynamo.is_compiling())
+
+
+def _math_sdp_context():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel"):
+        return torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=False, enable_math=True, enable_mem_efficient=False
+    )
+
+
+class _DoubleBackwardSafeSDPA(torch.autograd.Function):
+    """Run fast SDPA in forward/1st-order backward, falling back to MATH SDPA on create_graph=True."""
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(q, k, v)
+        return F.scaled_dot_product_attention(q, k, v)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            # Double backward (e.g. ODESolver.compute_likelihood(enable_grad=True)
+            # or GradScaler create_graph=True): keep q/k/v attached to the outer
+            # autograd graph and compute exact VJP under MATH SDPA.
+            with torch.enable_grad(), _math_sdp_context():
+                out = F.scaled_dot_product_attention(q, k, v)
+                grads = torch.autograd.grad(
+                    out,
+                    (q, k, v),
+                    grad_out,
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            return grads
+        req = ctx.needs_input_grad
+        if not any(req):
+            return None, None, None
+        with torch.enable_grad():
+            q_ = q.detach().requires_grad_(req[0])
+            k_ = k.detach().requires_grad_(req[1])
+            v_ = v.detach().requires_grad_(req[2])
+            out = F.scaled_dot_product_attention(q_, k_, v_)
+            req_inputs = [t for t, need in zip((q_, k_, v_), req) if need]
+            req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
+            return tuple(next(req_grads) if need else None for need in req)
+
+
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    if (
+        not torch.is_grad_enabled()
+        or _is_compiling()
+        or torch.jit.is_tracing()
+        or torch._C._functorch.is_functorch_wrapped_tensor(q)
+        or torch._C._functorch.is_functorch_wrapped_tensor(k)
+        or torch._C._functorch.is_functorch_wrapped_tensor(v)
+    ):
+        return F.scaled_dot_product_attention(q, k, v)
+    return _DoubleBackwardSafeSDPA.apply(q, k, v)
 
 
 class ConstantEmbedding(nn.Module):
@@ -375,16 +444,19 @@ class QKVAttentionLegacy(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts", q * scale, k * scale
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum("bts,bcs->bct", weight, v)
-        return a.reshape(bs, -1, length)
+        q, k, v = (
+            qkv.reshape(bs, self.n_heads, 3, ch, length)
+            .permute(2, 0, 1, 4, 3)
+            .contiguous()
+            .unbind(0)
+        )
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
@@ -407,20 +479,19 @@ class QKVAttention(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.chunk(3, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts",
-            (q * scale).view(bs * self.n_heads, ch, length),
-            (k * scale).view(bs * self.n_heads, ch, length),
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum(
-            "bts,bcs->bct", weight, v.reshape(bs * self.n_heads, ch, length)
+        q, k, v = (
+            qkv.reshape(bs, 3, self.n_heads, ch, length)
+            .permute(1, 0, 2, 4, 3)
+            .contiguous()
+            .unbind(0)
         )
-        return a.reshape(bs, -1, length)
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
