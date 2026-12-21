@@ -434,6 +434,30 @@ class TestImageUNetSDPA(unittest.TestCase):
                             torch.testing.assert_close(
                                 comp_ac[1], eager_ac[1], rtol=0.0, atol=0.0
                             )
+
+                            # Cross-precision autocast eligibility: FP16 inputs under
+                            # BF16 autocast (and BF16 inputs under FP16 autocast)
+                            # must match ordinary forward dtype in eager & compiled JVP.
+                            for in_dt, ac_dt in (
+                                (torch.float16, torch.bfloat16),
+                                (torch.bfloat16, torch.float16),
+                            ):
+                                x_cross = x_ac.to(in_dt)
+                                dx_cross = dx_ac.to(in_dt)
+                                with torch.amp.autocast(device_type=dev, dtype=ac_dt):
+                                    ord_out = attn_cj(x_cross)
+                                    ej_out = torch.func.jvp(
+                                        attn_cj, (x_cross,), (dx_cross,)
+                                    )
+                                    cj_out = compiled_jvp(x_cross, dx_cross)
+                                self.assertEqual(ej_out[0].dtype, ord_out.dtype)
+                                self.assertEqual(cj_out[0].dtype, ord_out.dtype)
+                                torch.testing.assert_close(
+                                    cj_out[0], ej_out[0], rtol=0.0, atol=0.0
+                                )
+                                torch.testing.assert_close(
+                                    cj_out[1], ej_out[1], rtol=0.0, atol=0.0
+                                )
                         finally:
                             torch._dynamo.reset()
 

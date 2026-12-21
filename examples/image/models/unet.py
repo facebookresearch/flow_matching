@@ -199,7 +199,11 @@ def _has_forward_ad_or_functorch(
 def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
     dev_type, ac_enabled, ac_dtype = _capture_autocast_state(q.device.type)
-    eff_dtype = ac_dtype if (ac_enabled and q.dtype == torch.float32) else q.dtype
+    eff_dtype = (
+        ac_dtype
+        if (ac_enabled and q.dtype in (torch.float16, torch.bfloat16, torch.float32))
+        else q.dtype
+    )
     acc_dtype = torch.float64 if eff_dtype == torch.float64 else torch.float32
     s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
     with torch.amp.autocast(device_type=dev_type, enabled=False):
