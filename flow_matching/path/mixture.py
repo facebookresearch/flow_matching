@@ -103,12 +103,23 @@ class MixtureDiscreteProbPath(ProbPath):
             x_t (Tensor): path sample at time t, shape (...).
             t (Tensor): time in [0,1].
 
+        Raises:
+            TypeError: If ``x_t`` is not an integer tensor.
+
         Returns:
             Tensor: velocity.
         """
+        if (
+            x_t.dtype == torch.bool
+            or x_t.dtype.is_floating_point
+            or x_t.dtype.is_complex
+        ):
+            raise TypeError(
+                f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
+            )
         posterior = torch.softmax(posterior_logits, dim=-1)
         vocabulary_size = posterior.shape[-1]
-        x_t = F.one_hot(x_t, num_classes=vocabulary_size)
+        x_t = F.one_hot(x_t.to(dtype=torch.long), num_classes=vocabulary_size)
         t = unsqueeze_to_match(source=t, target=x_t)
 
         scheduler_output = self.scheduler(t)
