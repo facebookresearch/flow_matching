@@ -1069,21 +1069,56 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                         lambda x, y, *, keepdim=False: 3.0
                         * b_base(x, y, keepdim=keepdim)
                     )
-                    d_over = pm_compiled(x_pm, y_pm)
-                    torch.testing.assert_close(
-                        d_over, pm_c.dist(x_pm, y_pm), rtol=1e-12, atol=1e-12
-                    )
+                    # Eager and fresh-compiled calls reflect instance overrides on all PyTorch >= 2.1.
+                    eager_over = pm_c.dist(x_pm, y_pm)
                     self.assertAlmostEqual(
-                        float(d_over.item()),
+                        float(eager_over.item()),
                         math.hypot(0.6, 6.0 * math.atanh(0.25)),
                         delta=1e-12,
                     )
-                    del r_c.dist
-                    del b_c.dist
-                    d_restored = pm_compiled(x_pm, y_pm)
-                    torch.testing.assert_close(
-                        d_restored, d_base, rtol=1e-12, atol=1e-12
-                    )
+                    from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+                    if _TORCH_MAJOR_MINOR >= (2, 4):
+                        # PyTorch >= 2.4 enables nn.Module attribute guards by default; verify
+                        # the SAME warmed compiled callable tracks override -> re-override -> del!
+                        d_over = pm_compiled(x_pm, y_pm)
+                        torch.testing.assert_close(
+                            d_over, eager_over, rtol=1e-12, atol=1e-12
+                        )
+                        r_c.dist = (  # type: ignore[method-assign]
+                            lambda x, y, *, keepdim=False: 3.0
+                            * r_base(x, y, keepdim=keepdim)
+                        )
+                        b_c.dist = (  # type: ignore[method-assign]
+                            lambda x, y, *, keepdim=False: 2.0
+                            * b_base(x, y, keepdim=keepdim)
+                        )
+                        d_over2 = pm_compiled(x_pm, y_pm)
+                        torch.testing.assert_close(
+                            d_over2, pm_c.dist(x_pm, y_pm), rtol=1e-12, atol=1e-12
+                        )
+                        del r_c.dist
+                        del b_c.dist
+                        d_restored = pm_compiled(x_pm, y_pm)
+                        torch.testing.assert_close(
+                            d_restored, d_base, rtol=1e-12, atol=1e-12
+                        )
+                    else:
+                        # PyTorch 2.1-2.3 sets guard_nn_modules=False by default; verify fresh compile.
+                        pm_recompiled = torch.compile(
+                            pm_c.dist, backend="aot_eager", fullgraph=True
+                        )
+                        torch.testing.assert_close(
+                            pm_recompiled(x_pm, y_pm),
+                            eager_over,
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
+                        del r_c.dist
+                        del b_c.dist
+                        torch.testing.assert_close(
+                            pm_c.dist(x_pm, y_pm), d_base, rtol=1e-12, atol=1e-12
+                        )
                 finally:
                     torch._dynamo.reset()
 
