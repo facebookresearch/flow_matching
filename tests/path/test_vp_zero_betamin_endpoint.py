@@ -268,6 +268,27 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                     )
                     self.assertEqual(jvp_ext[1][0].item(), 0.0)
 
+            # Near-threshold interior control (B = 4096, t = 0.9 -> T = 20.48) must stay
+            # unmasked and match the exact closed form to rtol=1e-12.
+            with self.subTest(case="inside_tail_threshold_control", device=dev):
+                sched_hi = VPScheduler(beta_min=0.0, beta_max=4096.0)
+                out_hi = sched_hi(torch.tensor([0.9], device=dev, dtype=torch.float64))
+                T_ref = 0.5 * 4096.0 * (0.1**2)
+                alpha_ref = math.exp(-0.5 * T_ref)
+                d_alpha_ref = 0.5 * 4096.0 * 0.1 * alpha_ref
+                torch.testing.assert_close(
+                    out_hi.alpha_t,
+                    torch.tensor([alpha_ref], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    out_hi.d_alpha_t,
+                    torch.tensor([d_alpha_ref], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+
     def test_complex_and_bool_time_fall_through_to_standard_path(self) -> None:
         sched = VPScheduler(beta_min=0.0, beta_max=20.0)
         z = torch.tensor([0.25 + 0.5j], dtype=torch.complex128)
