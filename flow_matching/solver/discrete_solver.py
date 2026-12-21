@@ -221,6 +221,10 @@ class MixtureDiscreteEulerSolver(Solver):
             ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate
             draws need not reproduce the joint law for a correlated target.
             Repeated checkpoints do not cause additional model evaluations.
+            A callable ``div_free`` is evaluated and validated once for every
+            non-final step before sampling starts (before any model calls), so
+            stateful callbacks see zero prior model evaluations and random
+            callbacks draw before the sampling loop.
             Custom :class:`ConvexScheduler` subclasses use their own
             ``scheduler_output.sigma_t`` directly in the jump rate
             ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
@@ -411,6 +415,7 @@ class MixtureDiscreteEulerSolver(Solver):
         base_rate_all: Optional[Tensor] = None
         rev_num_all: Optional[Tensor] = None
         rev_den_all: Optional[Tensor] = None
+        zero_df_jump_prob_all: Optional[Tensor] = None
         k_is_zero_cpu: Optional[List[bool]] = None
         k_is_pos_cpu: Optional[List[bool]] = None
         if n_steps > 1 and type(scheduler) in (
@@ -421,6 +426,18 @@ class MixtureDiscreteEulerSolver(Solver):
             k_all, d_k_all, base_rate_all, rev_num_all, rev_den_all = (
                 self._scheduler_rate_components(t_sched)
             )
+            h_all = t_discretization[1:] - t_sched
+            zero_df_jump_prob_all = -torch.expm1(
+                -(h_all.to(dtype=base_rate_all.dtype) * base_rate_all)
+            ).to(dtype=k_all.dtype)
+            if need_singular_guard:
+                k_next_all = self.path.scheduler(t=t_discretization[1:]).alpha_t
+                integrated_all = ((k_next_all - k_all) / (1 - k_all)).clamp(0.0, 1.0)
+                zero_df_jump_prob_all = torch.where(
+                    torch.isinf(base_rate_all) & (k_all < 1),
+                    integrated_all,
+                    zero_df_jump_prob_all,
+                )
             if any_div_free_positive:
                 # For exact PolynomialConvexScheduler, kappa(t) == 0 iff t == 0
                 # (avoiding float32 underflow of t**n to 0 for large n at small t).
@@ -491,29 +508,29 @@ class MixtureDiscreteEulerSolver(Solver):
                         # off-diagonal transition rate is d_k_t / (1 - k_t) toward
                         # x_1 (tokens already equal to x_1 remain unchanged).
                         # Zero-div-free scalar jump probability in t's dtype
-                        # (compute h * base_rate in base_rate's float64 precision
-                        # before -expm1 so extreme polynomial powers never overflow
-                        # or underflow float32, then cast scalar to k_t.dtype).
-                        jump_prob = -torch.expm1(
-                            -(h.to(dtype=base_rate.dtype) * base_rate)
-                        ).to(dtype=k_t.dtype)
-                        if need_singular_guard:
-                            # At singular initial points where d_k_t == +inf while
-                            # k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5) at t=0),
-                            # use the exact integrated conditional jump probability
-                            # (k_next - k_t) / (1 - k_t).
-                            is_singular = torch.isinf(d_k_t) & (k_t < 1)
-                            k_next = (
-                                k_all[i + 1 : i + 2]
-                                if k_all is not None
-                                else self.path.scheduler(t=t_next).alpha_t
-                            )
-                            integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
-                                0.0, 1.0
-                            )
-                            jump_prob = torch.where(
-                                is_singular, integrated_prob, jump_prob
-                            )
+                        # (precomputed once for built-in schedulers; compute
+                        # h * base_rate in base_rate's float64 precision before
+                        # -expm1 so extreme polynomial powers never overflow or
+                        # underflow float32).
+                        if zero_df_jump_prob_all is not None:
+                            jump_prob = zero_df_jump_prob_all[i : i + 1]
+                        else:
+                            jump_prob = -torch.expm1(
+                                -(h.to(dtype=base_rate.dtype) * base_rate)
+                            ).to(dtype=k_t.dtype)
+                            if need_singular_guard:
+                                # At singular initial points where base_rate == +inf
+                                # while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
+                                # at t=0), use the exact integrated conditional jump
+                                # probability (k_next - k_t) / (1 - k_t).
+                                is_singular = torch.isinf(base_rate) & (k_t < 1)
+                                k_next = self.path.scheduler(t=t_next).alpha_t
+                                integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
+                                    0.0, 1.0
+                                )
+                                jump_prob = torch.where(
+                                    is_singular, integrated_prob, jump_prob
+                                )
                         mask_jump = (
                             torch.rand(
                                 size=x_t.shape, device=x_t.device, dtype=jump_prob.dtype

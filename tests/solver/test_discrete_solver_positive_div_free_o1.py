@@ -981,6 +981,25 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             self.assertAlmostEqual(
                 (low_mid == 1).double().mean().item(), exp_low, delta=0.015
             )
+            # Also verify div_free == 0 fast path preserves float64 hazard on Poly(1/64).
+            low_mid_zero = s_p_low.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.0,
+                time_grid=torch.tensor(
+                    [t_low, t_low + h_low, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )[1]
+            exp_low_zero = -math.expm1(
+                -h_low
+                * (1.0 / 64.0)
+                * (t_low ** (1.0 / 64.0 - 1.0))
+                / (-math.expm1((1.0 / 64.0) * math.log(t_low)))
+            )
+            self.assertAlmostEqual(
+                (low_mid_zero == 1).double().mean().item(), exp_low_zero, delta=0.015
+            )
 
             s_p_hi = MixtureDiscreteEulerSolver(
                 model=_ConstantTargetModel(target_token=1, vocab_size=2),
