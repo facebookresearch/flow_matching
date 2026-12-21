@@ -462,7 +462,7 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     all(seen_t[i + 1] > seen_t[i] for i in range(len(seen_t) - 1))
                 )
 
-                # 5. CondOT with constant g > 0 at singular t = 1.0 fails FAST (0 velocity calls)!
+                # 5. CondOT with constant OR callable g(1) > 0 at singular t = 1.0 fails FAST (0 velocity calls)!
                 n_calls = 0
 
                 def _fail_fast_vel(x: Tensor, t: Tensor, **kw: object) -> Tensor:
@@ -474,15 +474,16 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     velocity_model=_fail_fast_vel,
                     scheduler=CondOTScheduler(),
                 )
-                with self.assertRaisesRegex(ValueError, "singular"):
-                    condot_solver.sample(
-                        x_init=torch.ones(2, 2, device=dev),
-                        step_size=0.01,
-                        method="heun",
-                        diffusion_coeff=0.3,
-                        time_grid=torch.tensor([0.0, 1.0], device=dev),
-                        generator=torch.Generator(device=dev).manual_seed(5),
-                    )
+                for diff_arg in (0.3, lambda t: 0.3 * torch.ones_like(t)):
+                    with self.assertRaisesRegex(ValueError, "singular"):
+                        condot_solver.sample(
+                            x_init=torch.ones(2, 2, device=dev),
+                            step_size=0.01,
+                            method="heun",
+                            diffusion_coeff=diff_arg,
+                            time_grid=torch.tensor([0.0, 1.0], device=dev),
+                            generator=torch.Generator(device=dev).manual_seed(5),
+                        )
                 self.assertEqual(n_calls, 0)
 
                 # 6. Single-step hand-computed oracles killing all 5 SDE + 7 polynomial/endpoint mutants!
@@ -790,6 +791,68 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                         torch.manual_seed(21)
                         out_bad_cb = bad_callable_compiled(x0.detach(), t_dev)
                     self.assertTrue(torch.isnan(out_bad_cb).all())
+                    # Compiled constant g > 0 succeeds on terminal-nonsingular LinearVP & VP(0.1, 20),
+                    # and fails loud on terminal-singular VP(0.0, 20) (kills _is_terminal_nonsingular mutants)!
+                    for ok_sched in (
+                        LinearVPScheduler(),
+                        VPScheduler(beta_min=0.1, beta_max=20.0),
+                    ):
+                        ok_s = SDESolver(
+                            velocity_model=lambda x, t, **kw: param * x,
+                            scheduler=ok_sched,
+                        )
+                        ok_comp = torch.compile(
+                            lambda x_in, tg, slv=ok_s: slv.sample(
+                                x_init=x_in,
+                                step_size=None,
+                                method="heun",
+                                diffusion_coeff=0.2,
+                                time_grid=tg,
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        with torch.random.fork_rng(devices=all_cuda):
+                            torch.manual_seed(21)
+                            out_ok = ok_comp(x0.detach(), t_dev)
+                        self.assertTrue(torch.isfinite(out_ok).all())
+                    vp0_s = SDESolver(
+                        velocity_model=lambda x, t, **kw: param * x,
+                        scheduler=VPScheduler(beta_min=0.0, beta_max=20.0),
+                    )
+                    vp0_comp = torch.compile(
+                        lambda x_in, tg: vp0_s.sample(
+                            x_init=x_in,
+                            step_size=None,
+                            method="heun",
+                            diffusion_coeff=0.2,
+                            time_grid=tg,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with self.assertRaises((ValueError, torch._dynamo.exc.Unsupported)):
+                        vp0_comp(x0.detach(), t_dev)
+                    # Compiled polynomial callable g(1) > 0 returns NaN (kills polynomial singular mask mutant)!
+                    poly_s = SDESolver(
+                        velocity_model=lambda x, t, **kw: param * x,
+                        scheduler=PolynomialConvexScheduler(n=2.0),
+                    )
+                    poly_comp = torch.compile(
+                        lambda x_in, tg: poly_s.sample(
+                            x_init=x_in,
+                            step_size=None,
+                            method="heun",
+                            diffusion_coeff=lambda t: 0.1 * torch.ones_like(t),
+                            time_grid=tg,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with torch.random.fork_rng(devices=all_cuda):
+                        torch.manual_seed(21)
+                        out_poly_bad = poly_comp(x0.detach(), t_dev)
+                    self.assertTrue(torch.isnan(out_poly_bad).all())
 
                     if dev == "cuda":
                         # Compiled graph runs with 0 CUDA syncs; eager default grid + const g=0 also 0 syncs!

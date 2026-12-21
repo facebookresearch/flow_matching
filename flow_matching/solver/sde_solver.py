@@ -384,23 +384,22 @@ def _subdivide_time_grid(
     return t_steps, snap_indices
 
 
-def _has_singular_times_eager(
+def _singular_times_mask_eager(
     scheduler: Scheduler, eval_times: Tensor, acc_dtype: torch.dtype
-) -> bool:
-    """Fast pre-flight check (0 model evaluations) for singular endpoints on ``eval_times``."""
+) -> Tensor:
+    """Fast pre-flight mask (0 model evaluations) for singular endpoints on ``eval_times``."""
     t_det = eval_times.detach().to(dtype=acc_dtype)
     if (
         isinstance(scheduler, PolynomialConvexScheduler)
         and scheduler.__class__ is PolynomialConvexScheduler
     ):
-        return bool((t_det == 1.0).any().item())
+        return t_det == 1.0
     with torch.no_grad():
         a_p, _, da_p, d_p = _scheduler_score_terms(scheduler, t_det, acc_dtype)
         needs_src = (a_p == 0.0) & (
             (d_p == 0.0) | (~torch.isfinite(da_p)) | (~torch.isfinite(d_p))
         )
-        sing = (~needs_src) & ((d_p == 0.0) | (~torch.isfinite(d_p)))
-        return bool(sing.any().item())
+        return (~needs_src) & ((d_p == 0.0) | (~torch.isfinite(d_p)))
 
 
 class SDESolver(Solver):
@@ -722,21 +721,42 @@ class SDESolver(Solver):
                 )
                 snap_set = set(snap_indices)
 
-            # Fail fast BEFORE any model evaluations or RNG draws for constant g > 0 hitting a singular point!
+            # Fail fast BEFORE any model evaluations or RNG draws when g > 0 hits a singular point!
             if (
                 not compiling
                 and not is_zero_diffusion
-                and not callable(diffusion_arg)
                 and self.score_model is None
                 and self.scheduler is not None
             ):
                 eval_times = t_steps if method == "heun" else t_steps[:-1]
-                if _has_singular_times_eager(self.scheduler, eval_times, acc_dtype):
-                    raise ValueError(
-                        "Score cannot be inferred from velocity at a singular schedule endpoint "
-                        "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
-                        "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
-                    )
+                sing_mask = _singular_times_mask_eager(
+                    self.scheduler, eval_times, acc_dtype
+                )
+                if bool(sing_mask.any().item()):
+                    if not callable(diffusion_arg):
+                        raise ValueError(
+                            "Score cannot be inferred from velocity at a singular schedule endpoint "
+                            "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                            "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
+                        )
+                    for idx in sing_mask.nonzero(as_tuple=False).flatten().tolist():
+                        g_sing = self._eval_diffusion_coeff(
+                            diffusion_arg, eval_times[int(idx)], acc_dtype
+                        )
+                        if bool(
+                            (
+                                (~torch.isfinite(g_sing)).any() | (g_sing < 0.0).any()
+                            ).item()
+                        ):
+                            raise ValueError(
+                                "diffusion_coeff(t) must return finite non-negative values."
+                            )
+                        if bool((g_sing > 0.0).any().item()):
+                            raise ValueError(
+                                "Score cannot be inferred from velocity at a singular schedule endpoint "
+                                "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                                "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
+                            )
 
             x = x_init.to(dtype=acc_dtype)
             snapshots: List[Tensor] = []
