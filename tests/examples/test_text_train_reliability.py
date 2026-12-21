@@ -574,6 +574,45 @@ class TestTextTrainReliability(unittest.TestCase):
                 ):
                     run_mod.main(OmegaConf.create(env_dict))
                 (ip / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+                # Even if .hydra/config.yaml still holds the unresolved oc.env expression,
+                # evaluation via checkpointing.load_cfg_from_path immediately sees frozen 2.0
+                # after DEMO_EXPONENT changes to 1 (both before relaunch AND after +load_dir)!
+                (ip / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(OmegaConf.create(env_dict)), encoding="utf-8"
+                )
+                with patch.dict(os.environ, {"FM_TEST_DEMO_EXP": "1"}, clear=False):
+                    eval_cfg_immediate = run_mod.checkpointing.load_cfg_from_path(
+                        interp_dir
+                    )
+                    self.assertEqual(float(eval_cfg_immediate.flow.exponent), 2.0)
+
+                    sep_launched: List[Any] = []
+                    with tempfile.TemporaryDirectory() as sep_out:
+                        hc_sep = types.SimpleNamespace(
+                            get=lambda: types.SimpleNamespace(
+                                mode=run_mod.RunMode.RUN,
+                                run=types.SimpleNamespace(dir=sep_out),
+                                overrides=types.SimpleNamespace(
+                                    task=[f"+load_dir={interp_dir}"]
+                                ),
+                            )
+                        )
+                        with (
+                            patch.object(run_mod, "HydraConfig", hc_sep),
+                            patch.object(
+                                run_mod,
+                                "run_mp_training",
+                                side_effect=lambda rank, world_size, cfg, port: sep_launched.append(
+                                    cfg
+                                ),
+                            ),
+                        ):
+                            run_mod.main(OmegaConf.create({"load_dir": interp_dir}))
+                    self.assertEqual(float(sep_launched[0].flow.exponent), 2.0)
+                    eval_cfg_after_sep = run_mod.checkpointing.load_cfg_from_path(
+                        interp_dir
+                    )
+                    self.assertEqual(float(eval_cfg_after_sep.flow.exponent), 2.0)
 
                 env_launched: List[Any] = []
                 with (
@@ -612,32 +651,34 @@ class TestTextTrainReliability(unittest.TestCase):
                 ):
                     run_mod.main(OmegaConf.create({"load_dir": interp_dir}))
 
-            # 7. Real decorated @hydra.main CLI on a legacy checkpoint dir (NO run_config.yaml):
-            #    must snapshot .hydra/config.yaml BEFORE Hydra overwrites it (including
-            #    interpolated hydra.run.dir=${hydra_dir}/sub!) so BOTH same-dir forbidden
-            #    overrides (flow.exponent=4) AND +load_dir=<same_dir> with +optim.lrr=0.01
-            #    raise ValueError AND preserve exponent=2, time_factor=1!
+            # 7. Real decorated @hydra.main CLI on legacy checkpoint dirs (NO run_config.yaml):
+            #    Hydra must NEVER overwrite .hydra/config.yaml on any existing directory —
+            #    covering oc.env interpolation, YAML-defined hydra_dir interpolation, CLI
+            #    interpolation, same-dir +load_dir, AND distinct output dir B with +load_dir=A!
             with (
                 tempfile.TemporaryDirectory() as legacy_parent,
                 tempfile.TemporaryDirectory() as cfg_dir,
             ):
+                lp = pathlib.Path(legacy_parent) / "interpolated"
+                run_b = pathlib.Path(legacy_parent) / "run_b"
                 (pathlib.Path(cfg_dir) / "config.yaml").write_text(
                     OmegaConf.to_yaml(
-                        OmegaConf.create({**original_cfg_dict, "hydra_dir": "/tmp"})
+                        OmegaConf.create({**original_cfg_dict, "hydra_dir": str(lp)})
                     ),
                     encoding="utf-8",
                 )
-                lp = pathlib.Path(legacy_parent) / "interpolated"
-                (lp / ".hydra").mkdir(parents=True)
-                (lp / "checkpoints").mkdir(parents=True)
-                (lp / "checkpoints" / "checkpoint.pth").write_bytes(b"legacy-ckpt")
-                legacy_orig = OmegaConf.create(original_cfg_dict)
-                legacy_orig.flow.exponent = 2.0
-                legacy_orig.model.time_factor = 1.0
-                (lp / ".hydra" / "config.yaml").write_text(
-                    OmegaConf.to_yaml(legacy_orig), encoding="utf-8"
-                )
-                self.assertFalse((lp / "checkpoints" / "run_config.yaml").exists())
+                for target_dir, exp_val, tf_val in ((lp, 2.0, 1.0), (run_b, 3.0, 1.0)):
+                    (target_dir / ".hydra").mkdir(parents=True)
+                    (target_dir / "checkpoints").mkdir(parents=True)
+                    (target_dir / "checkpoints" / "checkpoint.pth").write_bytes(
+                        b"legacy-ckpt"
+                    )
+                    cfg_obj = OmegaConf.create(original_cfg_dict)
+                    cfg_obj.flow.exponent = exp_val
+                    cfg_obj.model.time_factor = tf_val
+                    (target_dir / ".hydra" / "config.yaml").write_text(
+                        OmegaConf.to_yaml(cfg_obj), encoding="utf-8"
+                    )
 
                 runner_code = (
                     "import sys, types; "
@@ -648,16 +689,21 @@ class TestTextTrainReliability(unittest.TestCase):
                 pypath_parts = [_TEXT_DIR, str(_REPO_ROOT)]
                 if prior_pypath:
                     pypath_parts.append(prior_pypath)
-                env = dict(
+                base_env = dict(
                     os.environ,
                     HYDRA_FULL_ERROR="1",
                     PYTHONPATH=os.pathsep.join(pypath_parts),
+                    FM_TEST_DEMO_OUT=str(lp),
                 )
                 for cli_args in (
                     [
                         f"--config-path={cfg_dir}",
-                        f"hydra_dir={legacy_parent}",
-                        "hydra.run.dir=${hydra_dir}/interpolated",
+                        "hydra.run.dir=${oc.env:FM_TEST_DEMO_OUT}",
+                        "flow.exponent=4",
+                    ],
+                    [
+                        f"--config-path={cfg_dir}",
+                        "hydra.run.dir=${hydra_dir}",
                         "flow.exponent=4",
                     ],
                     [
@@ -666,25 +712,30 @@ class TestTextTrainReliability(unittest.TestCase):
                         f"hydra.run.dir={str(lp)}",
                         "+optim.lrr=0.01",
                     ],
+                    [
+                        f"--config-path={cfg_dir}",
+                        f"+load_dir={str(lp)}",
+                        f"hydra.run.dir={str(run_b)}",
+                        "+optim.lrr=0.01",
+                    ],
                 ):
-                    # Reset run_config.yaml absent for each independent legacy case
-                    rc = lp / "checkpoints" / "run_config.yaml"
-                    if rc.exists():
-                        rc.unlink()
                     with self.subTest(legacy_cli=cli_args):
                         res = subprocess.run(
                             [sys.executable, "-c", runner_code, *cli_args],
                             cwd=_TEXT_DIR,
-                            env=env,
+                            env=base_env,
                             capture_output=True,
                             text=True,
                             timeout=30,
                         )
                         self.assertNotEqual(res.returncode, 0)
                         self.assertIn("ValueError", res.stderr)
-                        preserved = OmegaConf.load(lp / ".hydra" / "config.yaml")
-                        self.assertEqual(float(preserved.flow.exponent), 2.0)
-                        self.assertEqual(float(preserved.model.time_factor), 1.0)
+                        preserved_a = OmegaConf.load(lp / ".hydra" / "config.yaml")
+                        self.assertEqual(float(preserved_a.flow.exponent), 2.0)
+                        self.assertEqual(float(preserved_a.model.time_factor), 1.0)
+                        preserved_b = OmegaConf.load(run_b / ".hydra" / "config.yaml")
+                        self.assertEqual(float(preserved_b.flow.exponent), 3.0)
+                        self.assertEqual(float(preserved_b.model.time_factor), 1.0)
 
     def test_scoped_sys_path_helper_cleans_up_on_normal_and_error_exit(self) -> None:
         ddp_test_mod = (

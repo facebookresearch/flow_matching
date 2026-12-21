@@ -8,7 +8,6 @@
 
 import math
 import os
-import re
 import socket
 import sys
 import tempfile
@@ -266,73 +265,17 @@ def _freeze_protected_sections_for_snapshot(cfg: DictConfig) -> DictConfig:
     return OmegaConf.create(raw_container)
 
 
-def _expand_cli_interpolations(val: str, cli_vars: Dict[str, str]) -> str:
-    """Resolve simple ${key} references from CLI args (for pre-Hydra dir detection)."""
-
-    def _sub(match: re.Match) -> str:
-        ref = match.group(1)
-        return cli_vars.get(ref, match.group(0))
-
-    prev = None
-    cur = val
-    for _ in range(4):
-        if cur == prev or "${" not in cur:
-            break
-        prev = cur
-        cur = re.sub(r"\$\{([A-Za-z0-9_.]+)\}", _sub, cur)
-    return cur
-
-
-def _snapshot_legacy_hydra_config_from_argv(argv: Sequence[str]) -> None:
-    """Protect a pre-existing checkpoint dir's .hydra/config.yaml before @hydra.main overwrites it."""
-    cli_vars: Dict[str, str] = {}
-    raw_run_dirs: list = []
-    sweep_dir: Optional[str] = None
-    sweep_subdir: Optional[str] = None
+def _extract_requested_output_subdir(argv: Sequence[str]) -> Optional[str]:
+    """Return requested hydra.output_subdir from CLI argv (default '.hydra'; None if disabled)."""
+    subdir: Optional[str] = ".hydra"
     for raw_arg in argv:
-        arg = str(raw_arg)
-        key, sep, val = arg.partition("=")
+        key, sep, val = str(raw_arg).partition("=")
         if not sep:
             continue
-        norm_key = key.lstrip("+~")
-        clean_val = val.strip().strip("'\"")
-        if not clean_val:
-            continue
-        cli_vars[norm_key] = clean_val
-        if norm_key in ("hydra.run.dir", "load_dir"):
-            raw_run_dirs.append(clean_val)
-        elif norm_key == "hydra.sweep.dir":
-            sweep_dir = clean_val
-        elif norm_key == "hydra.sweep.subdir":
-            sweep_subdir = clean_val
-
-    run_dirs: list = []
-    for raw_dir in raw_run_dirs:
-        resolved = _expand_cli_interpolations(raw_dir, cli_vars)
-        if resolved and "${" not in resolved:
-            run_dirs.append(Path(resolved))
-    if sweep_dir and sweep_subdir:
-        r_sd = _expand_cli_interpolations(sweep_dir, cli_vars)
-        r_sub = _expand_cli_interpolations(sweep_subdir, cli_vars)
-        if r_sd and r_sub and "${" not in r_sd and "${" not in r_sub:
-            run_dirs.append(Path(r_sd) / r_sub)
-
-    for cand in run_dirs:
-        if cand.is_file() and cand.parent.name == "checkpoints":
-            root_dir = cand.parent.parent
-        elif cand.name == "checkpoints":
-            root_dir = cand.parent
-        else:
-            root_dir = cand
-        ckpt_path = root_dir / "checkpoints" / "checkpoint.pth"
-        hydra_cfg_path = root_dir / ".hydra" / "config.yaml"
-        run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
-        if (
-            ckpt_path.is_file()
-            and hydra_cfg_path.is_file()
-            and not run_cfg_path.exists()
-        ):
-            _write_text_atomic(run_cfg_path, hydra_cfg_path.read_text(encoding="utf-8"))
+        if key.lstrip("+~") == "hydra.output_subdir":
+            cleaned = val.strip().strip("'\"")
+            subdir = None if cleaned.lower() in ("null", "none", "") else cleaned
+    return subdir
 
 
 def _apply_resume_overrides(
@@ -406,16 +349,12 @@ def resolve_resume_config(
 ) -> Tuple[DictConfig, str]:
     """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
     work_dir = cfg.load_dir
-    root_dir, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
     if not ckpt_path.is_file():
         raise FileNotFoundError(
             f"Explicit resume checkpoint does not exist: {ckpt_path}"
         )
-    saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
-    if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
-        loaded_cfg = OmegaConf.load(saved_run_cfg_path)
-    else:
-        loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
     loaded_cfg, _ = _apply_resume_overrides(loaded_cfg, task_overrides=task_overrides)
     return loaded_cfg, work_dir
 
@@ -508,12 +447,11 @@ def _validate_same_dir_relaunch_overrides(
                     )
 
 
-@hydra.main(
-    version_base=None,
-    config_path=str(Path(__file__).resolve().parent / "configs"),
-    config_name="config",
-)
-def _hydra_main(cfg: DictConfig):
+def _run_with_cfg(
+    cfg: DictConfig,
+    cli_mode: bool = False,
+    deferred_output_subdir: Optional[str] = None,
+) -> None:
     def _extract_cli_optim_overrides(
         task_overrides: Optional[Sequence[str]],
     ) -> list:
@@ -573,17 +511,23 @@ def _hydra_main(cfg: DictConfig):
         work_path = Path(work_dir)
         existing_ckpt = work_path / "checkpoints" / "checkpoint.pth"
         saved_run_cfg_path = work_path / "checkpoints" / "run_config.yaml"
+        hydra_config_path = work_path / ".hydra" / "config.yaml"
         if existing_ckpt.is_file():
-            # Same-dir relaunch with an existing checkpoint: restore the original
-            # .hydra/config.yaml immediately (even if a forbidden override later
-            # raises ValueError), enforce the same resume guards as +load_dir,
-            # and keep downstream evaluation and model.time_factor intact.
+            # Same-dir relaunch with an existing checkpoint: prefer checkpoints/run_config.yaml,
+            # or fall back to untouched .hydra/config.yaml for legacy pre-PR checkpoints (which
+            # main() protected via hydra.output_subdir=null so Hydra never overwrote it).
             if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
                 original_yaml = saved_run_cfg_path.read_text(encoding="utf-8")
-                hydra_config_path = work_path / ".hydra" / "config.yaml"
                 if hydra_config_path.parent.is_dir():
                     _write_text_atomic(hydra_config_path, original_yaml)
                 base_cfg = OmegaConf.load(saved_run_cfg_path)
+                cfg, cli_optim_overrides = _apply_resume_overrides(
+                    base_cfg, task_overrides=hydra_cfg.overrides.task
+                )
+            elif (
+                cli_mode and hydra_config_path.is_file() and hasattr(OmegaConf, "load")
+            ):
+                base_cfg = OmegaConf.load(hydra_config_path)
                 cfg, cli_optim_overrides = _apply_resume_overrides(
                     base_cfg, task_overrides=hydra_cfg.overrides.task
                 )
@@ -622,9 +566,13 @@ def _hydra_main(cfg: DictConfig):
                 )
             if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
                 frozen_snapshot = _freeze_protected_sections_for_snapshot(cfg)
-                _write_text_atomic(
-                    saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
-                )
+                frozen_yaml = OmegaConf.to_yaml(frozen_snapshot)
+                _write_text_atomic(saved_run_cfg_path, frozen_yaml)
+                if deferred_output_subdir is not None:
+                    _write_text_atomic(
+                        work_path / deferred_output_subdir / "config.yaml",
+                        frozen_yaml,
+                    )
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
@@ -648,10 +596,34 @@ def _hydra_main(cfg: DictConfig):
 
 
 def main(cfg: Any = None):
-    if cfg is None:
-        _snapshot_legacy_hydra_config_from_argv(sys.argv[1:])
-        return _hydra_main()
-    return _hydra_main(cfg)
+    if cfg is not None:
+        return _run_with_cfg(cfg, cli_mode=False)
+    help_flags = {"-h", "--help", "--hydra-help", "--info", "--version"}
+    is_help = any(arg in help_flags for arg in sys.argv[1:])
+    requested_subdir = _extract_requested_output_subdir(sys.argv[1:])
+
+    @hydra.main(
+        version_base=None,
+        config_path=str(Path(__file__).resolve().parent / "configs"),
+        config_name="config",
+    )
+    def _cli_main(cli_cfg: DictConfig) -> None:
+        _run_with_cfg(
+            cli_cfg,
+            cli_mode=True,
+            deferred_output_subdir=requested_subdir,
+        )
+
+    if is_help:
+        return _cli_main()
+    # Prevent Hydra from overwriting an existing run's .hydra/config.yaml before
+    # _run_with_cfg validates the resolved output directory and checkpoint source.
+    prev_argv = list(sys.argv)
+    sys.argv.append("hydra.output_subdir=null")
+    try:
+        return _cli_main()
+    finally:
+        sys.argv[:] = prev_argv
 
 
 if __name__ == "__main__":

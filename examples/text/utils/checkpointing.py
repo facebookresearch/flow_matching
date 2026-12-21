@@ -31,6 +31,9 @@ def _resolve_root_and_checkpoint(work_dir: str) -> tuple:
 
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
     root_dir, _ = _resolve_root_and_checkpoint(work_dir)
+    run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+    if run_cfg_path.is_file():
+        return OmegaConf.load(run_cfg_path)
     cfg_path = root_dir / ".hydra/config.yaml"
     return OmegaConf.load(cfg_path)
 
