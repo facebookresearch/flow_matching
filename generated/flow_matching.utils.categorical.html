@@ -452,13 +452,20 @@
 <dd><p>Categorical sampler according to weights in the last dimension of <code class="docutils literal notranslate"><span class="pre">probs</span></code> using <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.multinomial()</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>probs</strong> (<em>Tensor</em>) – probabilities.</p>
+<dd class="field-odd"><p><strong>probs</strong> (<em>Tensor</em>) – Floating-point probabilities of shape
+<code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">num_categories)</span></code> with at least one dimension.</p>
 </dd>
-<dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>Samples.</p>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><ul class="simple">
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">probs</span></code> is 0-D or its last dimension has size 0.</p></li>
+<li><p><strong>RuntimeError</strong> – If <code class="docutils literal notranslate"><span class="pre">probs</span></code> does not have a floating-point dtype.</p></li>
+</ul>
 </dd>
-<dt class="field-odd">Return type<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Tensor</p>
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Sampled category indices of shape <code class="docutils literal notranslate"><span class="pre">probs.shape[:-1]</span></code>.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>

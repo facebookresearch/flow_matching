@@ -375,6 +375,9 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
+<span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_TORCH_CHECK</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_check"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+
 
 <div class="viewcode-block" id="categorical">
 <a class="viewcode-back" href="../../../generated/flow_matching.utils.categorical.html#flow_matching.utils.categorical">[docs]</a>
@@ -382,15 +385,35 @@
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Categorical sampler according to weights in the last dimension of ``probs`` using :func:`torch.multinomial`.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        probs (Tensor): probabilities.</span>
+<span class="sd">        probs (Tensor): Floating-point probabilities of shape</span>
+<span class="sd">            ``(..., num_categories)`` with at least one dimension.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        ValueError: If ``probs`` is 0-D or its last dimension has size 0.</span>
+<span class="sd">        RuntimeError: If ``probs`` does not have a floating-point dtype.</span>
 
 <span class="sd">    Returns:</span>
-<span class="sd">        Tensor: Samples.</span>
+<span class="sd">        Tensor: Sampled category indices of shape ``probs.shape[:-1]``.</span>
 <span class="sd">    """</span>
+    <span class="k">if</span> <span class="n">probs</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"probs must have at least 1 dimension, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="n">is_compiling</span> <span class="o">=</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span> <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="n">is_compiling</span> <span class="ow">and</span> <span class="n">_TORCH_CHECK</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">_TORCH_CHECK</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span>
+    <span class="k">elif</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"probs last dimension must be positive, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">probs</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"probs must have a floating-point dtype, got </span><span class="si">{</span><span class="n">probs</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
 
-    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="mi">1</span><span class="p">,</span> <span class="n">replacement</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
-        <span class="o">*</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-    <span class="p">)</span></div>
+    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span>
+        <span class="n">probs</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="mi">1</span><span class="p">,</span> <span class="n">replacement</span><span class="o">=</span><span class="kc">True</span>
+    <span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span></div>
 
 </pre></div>
 

@@ -381,6 +381,8 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">Solver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">gradient</span><span class="p">,</span> <span class="n">ModelWrapper</span>
 
+<span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span> <span class="o">=</span> <span class="mi">64</span>
+
 
 <div class="viewcode-block" id="ODESolver">
 <a class="viewcode-back" href="../../../generated/flow_matching.solver.ODESolver.html#flow_matching.solver.ODESolver">[docs]</a>
@@ -408,6 +410,7 @@
         <span class="n">exact_divergence</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+        <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">model_extras</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]:</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">allow_unused_x</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
@@ -450,24 +453,63 @@
 
                 <span class="k">if</span> <span class="n">exact_divergence</span><span class="p">:</span>
                     <span class="c1"># Compute exact divergence over the flattened non-batch dimensions</span>
-                    <span class="n">div</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
-                        <span class="n">xt</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">xt</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span>
-                    <span class="p">)</span>
                     <span class="n">ut_flat</span> <span class="o">=</span> <span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-                    <span class="n">n_coords</span> <span class="o">=</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
-                    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_coords</span><span class="p">):</span>
-                        <span class="n">need_retain</span> <span class="o">=</span> <span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">i</span> <span class="o">&lt;</span> <span class="n">n_coords</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
-                        <span class="n">g</span> <span class="o">=</span> <span class="n">gradient</span><span class="p">(</span>
-                            <span class="n">ut_flat</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span>
-                            <span class="n">xt</span><span class="p">,</span>
-                            <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
-                            <span class="n">retain_graph</span><span class="o">=</span><span class="n">need_retain</span><span class="p">,</span>
-                            <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
-                        <span class="p">)</span>
-                        <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)[:,</span> <span class="n">i</span><span class="p">]</span>
-                        <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
-                            <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
-                        <span class="n">div</span> <span class="o">+=</span> <span class="n">g</span>
+                    <span class="n">bsz</span><span class="p">,</span> <span class="n">n_coords</span> <span class="o">=</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">shape</span>
+                    <span class="n">div</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">bsz</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">xt</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">batched_divergence</span> <span class="ow">and</span> <span class="n">n_coords</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="n">allow_unused_x</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+                            <span class="k">pass</span>
+                        <span class="k">else</span><span class="p">:</span>
+                            <span class="k">for</span> <span class="n">start</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span>
+                                <span class="mi">0</span><span class="p">,</span> <span class="n">n_coords</span><span class="p">,</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span>
+                            <span class="p">):</span>
+                                <span class="n">end</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span>
+                                    <span class="n">start</span> <span class="o">+</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span><span class="p">,</span> <span class="n">n_coords</span>
+                                <span class="p">)</span>
+                                <span class="n">k</span> <span class="o">=</span> <span class="n">end</span> <span class="o">-</span> <span class="n">start</span>
+                                <span class="n">row_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+                                <span class="n">col_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
+                                    <span class="n">start</span><span class="p">,</span> <span class="n">end</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span>
+                                <span class="p">)</span>
+                                <span class="n">basis</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+                                    <span class="n">k</span><span class="p">,</span>
+                                    <span class="n">n_coords</span><span class="p">,</span>
+                                    <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                                    <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">,</span>
+                                <span class="p">)</span>
+                                <span class="n">basis</span><span class="p">[</span><span class="n">row_idx</span><span class="p">,</span> <span class="n">col_idx</span><span class="p">]</span> <span class="o">=</span> <span class="mf">1.0</span>
+                                <span class="n">grad_outputs</span> <span class="o">=</span> <span class="n">basis</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span>
+                                    <span class="n">k</span><span class="p">,</span> <span class="n">bsz</span><span class="p">,</span> <span class="n">n_coords</span>
+                                <span class="p">)</span>
+                                <span class="n">grads</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span>
+                                    <span class="n">ut_flat</span><span class="p">,</span>
+                                    <span class="n">xt</span><span class="p">,</span>
+                                    <span class="n">grad_outputs</span><span class="o">=</span><span class="n">grad_outputs</span><span class="p">,</span>
+                                    <span class="n">retain_graph</span><span class="o">=</span><span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">end</span> <span class="o">&lt;</span> <span class="n">n_coords</span><span class="p">),</span>
+                                    <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
+                                    <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
+                                    <span class="n">is_grads_batched</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                                <span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+                                <span class="k">if</span> <span class="n">grads</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                                    <span class="k">break</span>
+                                <span class="n">diag</span> <span class="o">=</span> <span class="n">grads</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)[</span><span class="n">row_idx</span><span class="p">,</span> <span class="p">:,</span> <span class="n">col_idx</span><span class="p">]</span>
+                                <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
+                                    <span class="n">diag</span> <span class="o">=</span> <span class="n">diag</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                                <span class="n">div</span> <span class="o">=</span> <span class="n">div</span> <span class="o">+</span> <span class="n">diag</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_coords</span><span class="p">):</span>
+                            <span class="n">need_retain</span> <span class="o">=</span> <span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">i</span> <span class="o">&lt;</span> <span class="n">n_coords</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+                            <span class="n">g</span> <span class="o">=</span> <span class="n">gradient</span><span class="p">(</span>
+                                <span class="n">ut_flat</span><span class="p">[:,</span> <span class="n">i</span><span class="p">],</span>
+                                <span class="n">xt</span><span class="p">,</span>
+                                <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
+                                <span class="n">retain_graph</span><span class="o">=</span><span class="n">need_retain</span><span class="p">,</span>
+                                <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
+                            <span class="p">)</span>
+                            <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)[:,</span> <span class="n">i</span><span class="p">]</span>
+                            <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
+                                <span class="n">g</span> <span class="o">=</span> <span class="n">g</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                            <span class="n">div</span> <span class="o">+=</span> <span class="n">g</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="c1"># Compute Hutchinson divergence estimator E[z^T D_x(ut) z]</span>
                     <span class="n">ut_dot_z</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
@@ -541,6 +583,7 @@
         <span class="n">log_p0</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">exact_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span>
         <span class="n">Tensor</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Sequence</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">]</span>
@@ -580,17 +623,23 @@
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>
 <span class="sd">            log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.</span>
-<span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Defaults to False.</span>
+<span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</span>
 <span class="sd">            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.</span>
+<span class="sd">            batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
+<span class="sd">            TypeError: If ``batched_divergence`` is not a ``bool``.</span>
 <span class="sd">            AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start</span>
 <span class="sd">                at 0.0 and end at 1.0.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Union[Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"batched_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="n">log_p0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">):</span>
                 <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
@@ -607,6 +656,7 @@
                 <span class="n">exact_divergence</span><span class="o">=</span><span class="n">exact_divergence</span><span class="p">,</span>
                 <span class="n">enable_grad</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
                 <span class="n">allow_unused_x</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
+                <span class="n">batched_divergence</span><span class="o">=</span><span class="n">batched_divergence</span><span class="p">,</span>
                 <span class="n">model_extras</span><span class="o">=</span><span class="n">model_extras</span><span class="p">,</span>
             <span class="p">)</span>
             <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
@@ -662,6 +712,7 @@
         <span class="n">exact_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Sequence</span><span class="p">[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">]]:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Solve for log likelihood given a target sample at :math:`t=1`.</span>
@@ -678,17 +729,23 @@
 <span class="sd">            rtol (float): Relative tolerance, used for adaptive step solvers.</span>
 <span class="sd">            time_grid (Tensor): If step_size is None then time discretization is set by the time grid. Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.</span>
-<span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator.</span>
+<span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode).</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>
 <span class="sd">            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.</span>
+<span class="sd">            batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
+<span class="sd">            TypeError: If ``batched_divergence`` is not a ``bool``.</span>
 <span class="sd">            AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: Samples at time_grid and log likelihood values of given x_1.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"batched_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Time grid must start at 1.0 and end at 0.0. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
@@ -705,6 +762,7 @@
             <span class="n">exact_divergence</span><span class="o">=</span><span class="n">exact_divergence</span><span class="p">,</span>
             <span class="n">enable_grad</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
             <span class="n">allow_unused_x</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
+            <span class="n">batched_divergence</span><span class="o">=</span><span class="n">batched_divergence</span><span class="p">,</span>
             <span class="n">model_extras</span><span class="o">=</span><span class="n">model_extras</span><span class="p">,</span>
         <span class="p">)</span>
 

@@ -539,6 +539,34 @@
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Manifold.dist">
+<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Manifold.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Manifold.dist" title="Link to this definition">#</a></dt>
+<dd><p>Compute geodesic distance <span class="math">\(d(x, y)\)</span> on the manifold.</p>
+<p>The default implementation computes the ambient L2 norm
+<span class="math">\(\|\log_x(y)\|_2\)</span> (exact for manifolds equipped with the metric
+induced by the ambient inner product) in at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> precision
+with finite gradients at <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">==</span> <span class="pre">y</span></code>. Subclasses with a non-ambient metric
+or a non-unique logarithmic map on a cut locus (such as <a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere" title="flow_matching.utils.manifolds.Sphere"><code class="xref py py-class docutils literal notranslate"><span class="pre">Sphere</span></code></a>
+or <a class="reference internal" href="flow_matching.utils.manifolds.ProductManifold.html#flow_matching.utils.manifolds.ProductManifold" title="flow_matching.utils.manifolds.ProductManifold"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProductManifold</span></code></a>) should override this method.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
+<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to keep the reduced last dimension of size 1.
+Defaults to False.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Geodesic distances with promoted floating-point dtype.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
 </dd></dl>
 
 </section>
@@ -595,6 +623,7 @@
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Manifold.logmap"><code class="docutils literal notranslate"><span class="pre">Manifold.logmap()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Manifold.projx"><code class="docutils literal notranslate"><span class="pre">Manifold.projx()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Manifold.proju"><code class="docutils literal notranslate"><span class="pre">Manifold.proju()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Manifold.dist"><code class="docutils literal notranslate"><span class="pre">Manifold.dist()</span></code></a></li>
 </ul>
 </li>
 </ul>

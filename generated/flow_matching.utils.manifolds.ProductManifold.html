@@ -556,6 +556,32 @@ last tensor axis.</p>
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.ProductManifold.dist">
+<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/product.html#ProductManifold.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.ProductManifold.dist" title="Link to this definition">#</a></dt>
+<dd><p>Compute the product geodesic distance <span class="math">\(\sqrt{\sum_i d_i(x_i, y_i)^2}\)</span>.</p>
+<p>Combines smooth factor distance components before applying a single outer
+L2 norm so cut-locus points (such as antipodes on <a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere" title="flow_matching.utils.manifolds.Sphere"><code class="xref py py-class docutils literal notranslate"><span class="pre">Sphere</span></code></a>) retain
+exact geodesic distances and partial-coincidence second derivatives stay
+intact.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>Tensor</em>) – Point on the product manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">total_dim)</span></code>.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Point on the product manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">total_dim)</span></code>.</p></li>
+<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to keep the reduced last dimension of size 1.
+Defaults to False.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Product geodesic distances with promoted floating-point dtype.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
 </dd></dl>
 
 </section>
@@ -612,6 +638,7 @@ last tensor axis.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.ProductManifold.logmap"><code class="docutils literal notranslate"><span class="pre">ProductManifold.logmap()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.ProductManifold.projx"><code class="docutils literal notranslate"><span class="pre">ProductManifold.projx()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.ProductManifold.proju"><code class="docutils literal notranslate"><span class="pre">ProductManifold.proju()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.ProductManifold.dist"><code class="docutils literal notranslate"><span class="pre">ProductManifold.dist()</span></code></a></li>
 </ul>
 </li>
 </ul>
