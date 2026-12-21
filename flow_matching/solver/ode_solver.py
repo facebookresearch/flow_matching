@@ -52,7 +52,6 @@ class ODESolver(Solver):
                 "Likelihood computation requires autograd for divergence; "
                 "use torch.no_grad() instead of torch.inference_mode()."
             )
-        time_grid = time_grid.to(x_start.device)
         state_dtype = x_start.dtype
         compute_dtype = (
             torch.float32
@@ -179,7 +178,7 @@ class ODESolver(Solver):
             sol, log_det = odeint(
                 dynamics_func,
                 y_init,
-                time_grid,
+                time_grid.to(x_start.device),
                 method=method,
                 options=ode_opts,
                 atol=atol,
@@ -371,8 +370,6 @@ class ODESolver(Solver):
                     returned = returned.to(dtype=state_dtype)
             return returned, log_likelihood
 
-        time_grid = time_grid.to(x_init.device)
-
         def ode_func(t, x):
             return self.velocity_model(x=x, t=t, **model_extras)
 
@@ -383,17 +380,14 @@ class ODESolver(Solver):
             sol = odeint(
                 ode_func,
                 x_init,
-                time_grid,
+                time_grid.to(x_init.device),
                 method=method,
                 options=ode_opts,
                 atol=atol,
                 rtol=rtol,
             )
-
-        if return_intermediates:
-            return sol
-        else:
-            return sol[-1]
+            # Select the final state while the requested grad mode is still active.
+            return sol if return_intermediates else sol[-1]
 
     def compute_likelihood(
         self,
