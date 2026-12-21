@@ -81,11 +81,11 @@ def get_grad_norm_(
         for g in grads:
             per_tensor_norms.append(torch.norm(g, norm_type).to(device))
 
-    if norm_type == math.inf:
-        with torch.amp.autocast(device_type=device.type, enabled=False):
-            return torch.stack(per_tensor_norms).amax()
-    stacked = torch.stack(per_tensor_norms)
-    return torch.linalg.vector_norm(stacked, ord=norm_type)
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        stacked = torch.stack(per_tensor_norms)
+        if norm_type == math.inf:
+            return stacked.amax()
+        return torch.linalg.vector_norm(stacked, ord=norm_type)
 
 
 class NativeScalerWithGradNormCount:

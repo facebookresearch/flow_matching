@@ -103,13 +103,83 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                             for rs, p in zip(ref_shadows, model.parameters()):
                                 rs.sub_((1.0 - decay) * (rs - p.detach().double()))
 
-                    self.assertEqual(foreach_calls, 4)
-                    self.assertGreaterEqual(spy_sub_.call_count, 4)
+                    # Check value and bitwise parity with main's update formula
+                    # BEFORE checking foreach spy counts so main hits value
+                    # regressions directly.
                     self.assertEqual(int(ema.num_updates.item()), 4)
                     for sh, rs in zip(ema.shadow_params, ref_shadows):
                         torch.testing.assert_close(
                             sh.double(), rs, rtol=1e-6, atol=1e-6
                         )
+
+                    # 60-step bitwise equality vs main's s.sub_((1 - decay) * (s - p))
+                    # for both fp32 and fp64.
+                    for bw_dt in (torch.float32, torch.float64):
+                        with self.subTest(bitwise_main_dev=dev, dtype=bw_dt):
+                            with torch.random.fork_rng(devices=rng_devs):
+                                torch.default_generator.manual_seed(814)
+                                if dev == "cuda":
+                                    torch.cuda.manual_seed(814)
+                                bw_model = nn.Linear(32, 32).to(device=dev, dtype=bw_dt)
+                                step_deltas = [
+                                    [
+                                        0.05 * torch.randn_like(p)
+                                        for p in bw_model.parameters()
+                                    ]
+                                    for _ in range(60)
+                                ]
+                            bw_ema = EMA(bw_model, decay=0.999)
+                            bw_ref = [p.detach().clone() for p in bw_ema.shadow_params]
+                            for step_idx, dlist in enumerate(step_deltas, start=1):
+                                with torch.no_grad():
+                                    for p, dp in zip(bw_model.parameters(), dlist):
+                                        p.add_(dp)
+                                bw_ema.update_ema()
+                                dec_m = min(0.999, (1 + step_idx) / (10 + step_idx))
+                                for r, p in zip(bw_ref, bw_model.parameters()):
+                                    r.sub_((1.0 - dec_m) * (r - p.detach()))
+                            for sh, r in zip(bw_ema.shadow_params, bw_ref):
+                                self.assertTrue(torch.equal(sh, r))
+
+                    # Wide-range fp16 update (-40000 -> +40000) through BOTH the
+                    # foreach path AND the per-tensor fallback path (mixed dtype):
+                    # difference 80000 exceeds fp16 max (65504), so fp32 scratch
+                    # must keep both finite (~25455, not inf).
+                    expected_wide = -40000.0 - (1.0 - 2.0 / 11.0) * (-40000.0 - 40000.0)
+                    wide_p = nn.Parameter(
+                        torch.full((4,), -40000.0, device=dev, dtype=torch.float16)
+                    )
+                    wide_ema = EMA(nn.ParameterList([wide_p]), decay=0.999)
+                    with torch.no_grad():
+                        wide_p.fill_(40000.0)
+                    wide_ema.update_ema()
+                    torch.testing.assert_close(
+                        wide_ema.shadow_params[0].float(),
+                        torch.full((4,), expected_wide, device=dev),
+                        rtol=1e-2,
+                        atol=64.0,
+                    )
+
+                    # Force per-tensor fallback via mixed dtype (fp16 shadow, fp32 param).
+                    fb_p = nn.Parameter(
+                        torch.full((4,), -40000.0, device=dev, dtype=torch.float32)
+                    )
+                    fb_ema = EMA(nn.ParameterList([fb_p]), decay=0.999)
+                    with torch.no_grad():
+                        fb_ema.shadow_params[0].data = fb_ema.shadow_params[
+                            0
+                        ].data.half()
+                        fb_p.fill_(40000.0)
+                    fb_ema.update_ema()
+                    torch.testing.assert_close(
+                        fb_ema.shadow_params[0].float(),
+                        torch.full((4,), expected_wide, device=dev),
+                        rtol=1e-2,
+                        atol=64.0,
+                    )
+
+                    self.assertEqual(foreach_calls, 4)
+                    self.assertGreaterEqual(spy_sub_.call_count, 4)
 
                     # External storage mutation of num_updates without version bump
                     # (e.g. via DLPack) must still drive decay authoritatively.
@@ -179,24 +249,6 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                             self.assertTrue(
                                 torch.equal(fp_ema.shadow_params[0], orig_sh)
                             )
-
-                    # Wide-range fp16 update (-40000 -> +40000): difference 80000
-                    # exceeds fp16 max (65504), so fp32 scratch must keep the
-                    # convex combination finite (~25455, not inf).
-                    wide_p = nn.Parameter(
-                        torch.full((4,), -40000.0, device=dev, dtype=torch.float16)
-                    )
-                    wide_ema = EMA(nn.ParameterList([wide_p]), decay=0.999)
-                    with torch.no_grad():
-                        wide_p.fill_(40000.0)
-                    wide_ema.update_ema()
-                    expected_wide = -40000.0 - (1.0 - 2.0 / 11.0) * (-40000.0 - 40000.0)
-                    torch.testing.assert_close(
-                        wide_ema.shadow_params[0].float(),
-                        torch.full((4,), expected_wide, device=dev),
-                        rtol=1e-2,
-                        atol=64.0,
-                    )
 
                     # Sparse COO parameters must fall back cleanly (never sparse lerp_).
                     sp_model = nn.ParameterList(
@@ -302,9 +354,21 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     n2_ac = get_grad_norm_([p_big], norm_type=2.0)
                     n1_ac = get_grad_norm_([p_big], norm_type=1.0)
                     ninf_ac = get_grad_norm_([p_big], norm_type=math.inf)
+                    n3_ac = get_grad_norm_([p_big], norm_type=3.0)
                 self.assertAlmostEqual(n2_ac.item(), 80000.0, delta=1.0)
                 self.assertAlmostEqual(n1_ac.item(), 160000.0, delta=1.0)
                 self.assertAlmostEqual(ninf_ac.item(), 40000.0, delta=1.0)
+                self.assertTrue(torch.isfinite(n3_ac))
+
+                # Non-finite gradients propagate inf/NaN cleanly (never masked).
+                p_inf = nn.Parameter(torch.zeros(4, device=dev))
+                p_inf.grad = torch.tensor([1.0, float("inf"), 0.0, 0.0], device=dev)
+                self.assertTrue(torch.isinf(get_grad_norm_([p_inf], 2.0)))
+                self.assertTrue(torch.isinf(get_grad_norm_([p_inf], math.inf)))
+                p_nan = nn.Parameter(torch.zeros(4, device=dev))
+                p_nan.grad = torch.tensor([1.0, float("nan"), 0.0, 0.0], device=dev)
+                self.assertTrue(torch.isnan(get_grad_norm_([p_nan], 2.0)))
+                self.assertTrue(torch.isnan(get_grad_norm_([p_nan], math.inf)))
 
                 # Global L0 norm (norm_type=0.0) must not overflow fp16 (> 65504)
                 # or round in bf16.
@@ -354,6 +418,24 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 self.assertTrue(torch.isfinite(n2))
                 self.assertTrue(torch.isfinite(ninf))
                 self.assertTrue(torch.isfinite(n0))
+
+                # Multi-device model (CPU + CUDA layers, counter on CPU) must
+                # also run update_ema() with ZERO CUDA host syncs (host float weight).
+                with torch.random.fork_rng(devices=[dev_idx]):
+                    torch.default_generator.manual_seed(815)
+                    torch.cuda.manual_seed(815)
+                    mixed_model = nn.ModuleList(
+                        [nn.Linear(32, 32), nn.Linear(32, 32).to(device)]
+                    )
+                mixed_ema = ema_mod.EMA(mixed_model, decay=0.999)
+                self.assertEqual(mixed_ema.num_updates.device.type, "cpu")
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                for _ in range(3):
+                    mixed_ema.update_ema()
+                torch.cuda.set_sync_debug_mode(0)
+                torch.cuda.synchronize()
+                self.assertEqual(int(mixed_ema.num_updates.item()), 3)
             finally:
                 torch.cuda.set_sync_debug_mode(prev_mode)
 

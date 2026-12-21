@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from torch.nn import Module, Parameter, ParameterList
@@ -344,25 +344,35 @@ class EMA(Module):
     def update_ema(self) -> None:
         with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
             self.num_updates += 1
-        # Compute decay and lerp weight directly on device from the authoritative
-        # num_updates buffer (zero GPU-CPU host syncs and always consistent even
-        # when num_updates storage is mutated externally via DLPack/NumPy).
-        calc_dtype = (
-            torch.float32 if self.num_updates.device.type == "mps" else torch.float64
-        )
-        with torch.inference_mode(False), torch.no_grad():
-            num_updates_f = self.num_updates.detach().to(dtype=calc_dtype).clone()
-            decay_t = torch.clamp(
-                (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
+        # Compute lerp weight without GPU-CPU syncs:
+        # - when num_updates lives on CPU (CPU-only or multi-device model), read
+        #   it on host as a Python float so CUDA groups need no host-to-device copy;
+        # - when num_updates lives on an accelerator (single-device CUDA/MPS model),
+        #   compute weight_t directly on device from the authoritative buffer.
+        weight_host: Optional[float] = None
+        weight_t: Optional[torch.Tensor] = None
+        if self.num_updates.device.type == "cpu":
+            n_host = int(self.num_updates.item())
+            weight_host = 1.0 - min(self.decay, (1 + n_host) / (10 + n_host))
+        else:
+            calc_dtype = (
+                torch.float32
+                if self.num_updates.device.type == "mps"
+                else torch.float64
             )
-            weight_t = 1.0 - decay_t
+            with torch.inference_mode(False), torch.no_grad():
+                num_updates_f = self.num_updates.detach().to(dtype=calc_dtype).clone()
+                decay_t = torch.clamp(
+                    (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
+                )
+                weight_t = 1.0 - decay_t
 
         tracked = self._tracked_params()
         pairs = list(zip(self.shadow_params, tracked))
 
         # Verify no two strided tensors share underlying storage (e.g. overlapping
         # views installed by load_state_dict(assign=True)) before using in-place
-        # multi-tensor torch._foreach_lerp_.
+        # multi-tensor foreach ops.
         storage_counts: Dict[Tuple[torch.device, int], int] = {}
         has_shared_storage = False
         for shadow, param in pairs:
@@ -410,7 +420,12 @@ class EMA(Module):
                     for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
                         is_low_prec = dt in (torch.float16, torch.bfloat16)
                         work_dt = torch.float32 if is_low_prec else dt
-                        w_grp = weight_t.to(device=dev, dtype=work_dt)
+                        w_grp: Union[float, torch.Tensor]
+                        if weight_host is not None:
+                            w_grp = weight_host
+                        else:
+                            assert weight_t is not None
+                            w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
                         # tensor's working scratch): 1x tensor bytes for fp32/fp64
                         # diffs, or 3x fp32 copies (12 bytes/elem for s_f32, p_f32,
@@ -425,19 +440,14 @@ class EMA(Module):
                             sc: List[torch.Tensor],
                             pc: List[torch.Tensor],
                             _low: bool = is_low_prec,
-                            _w: torch.Tensor = w_grp,
+                            _w: Union[float, torch.Tensor] = w_grp,
                         ) -> None:
                             if _low:
                                 s_f32 = [t.float() for t in sc]
                                 p_f32 = [t.float() for t in pc]
                                 diffs = torch._foreach_sub(s_f32, p_f32)
-                                try:
-                                    torch._foreach_mul_(diffs, _w)
-                                    torch._foreach_sub_(s_f32, diffs)
-                                except TypeError:
-                                    torch._foreach_addcmul_(
-                                        s_f32, diffs, [-_w] * len(s_f32)
-                                    )
+                                torch._foreach_mul_(diffs, _w)
+                                torch._foreach_sub_(s_f32, diffs)
                                 if hasattr(torch, "_foreach_copy_"):
                                     torch._foreach_copy_(sc, s_f32)
                                 else:
@@ -446,11 +456,8 @@ class EMA(Module):
                                 del s_f32, p_f32, diffs
                             else:
                                 diffs = torch._foreach_sub(sc, pc)
-                                try:
-                                    torch._foreach_mul_(diffs, _w)
-                                    torch._foreach_sub_(sc, diffs)
-                                except TypeError:
-                                    torch._foreach_addcmul_(sc, diffs, [-_w] * len(sc))
+                                torch._foreach_mul_(diffs, _w)
+                                torch._foreach_sub_(sc, diffs)
                                 del diffs
 
                         s_chunk: List[torch.Tensor] = []
@@ -477,7 +484,12 @@ class EMA(Module):
                     else param
                 )
                 if shadow.dtype in (torch.float16, torch.bfloat16):
-                    w_local = weight_t.to(device=shadow.device, dtype=torch.float32)
+                    w_local: Union[float, torch.Tensor]
+                    if weight_host is not None:
+                        w_local = weight_host
+                    else:
+                        assert weight_t is not None
+                        w_local = weight_t.to(device=shadow.device, dtype=torch.float32)
                     s_f = shadow.float()
                     shadow.copy_(
                         s_f.sub_(
@@ -491,7 +503,11 @@ class EMA(Module):
                         )
                     )
                 else:
-                    w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
+                    if weight_host is not None:
+                        w_local = weight_host
+                    else:
+                        assert weight_t is not None
+                        w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
                     shadow.sub_(w_local * (shadow - param_val))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
