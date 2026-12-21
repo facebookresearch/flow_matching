@@ -19,11 +19,13 @@ from torch.overrides import TorchFunctionMode
 
 
 def _cpu_multinomial_supports(dtype: torch.dtype) -> bool:
-    try:
-        torch.multinomial(torch.tensor([0.5, 0.5], dtype=dtype), 1)
-        return True
-    except RuntimeError:
-        return False
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
+        try:
+            torch.multinomial(torch.tensor([0.5, 0.5], dtype=dtype), 1)
+            return True
+        except RuntimeError:
+            return False
 
 
 class _ConstantTargetModel(ModelWrapper):
@@ -527,17 +529,22 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     vocabulary_size=k_mid + 2,
                     source_distribution_p=p_large,
                 )
-                y_mid = s_large.sample(
-                    x_init=torch.full(
-                        (32768, 1), k_mid + 1, dtype=torch.long, device=dev
-                    ),
-                    step_size=None,
-                    div_free=20.0,
-                    time_grid=torch.tensor([0.25, 0.75, 1.0]),
-                    return_intermediates=True,
-                )[1].squeeze(-1)
-                interior = y_mid[(y_mid >= 1) & (y_mid <= k_mid)]
-                residue_counts = torch.bincount(interior % 4, minlength=4)
+                # Chunk 32768 draws as 64 x 512 so peak test VRAM stays ~256 MiB
+                # instead of 8 GiB for p_1t at V=65538.
+                residue_counts = torch.zeros(4, dtype=torch.long, device=dev)
+                x_chunk = torch.full((512, 1), k_mid + 1, dtype=torch.long, device=dev)
+                grid_chunk = torch.tensor([0.25, 0.75, 1.0])
+                for _ in range(64):
+                    y_mid = s_large.sample(
+                        x_init=x_chunk,
+                        step_size=None,
+                        div_free=20.0,
+                        time_grid=grid_chunk,
+                        return_intermediates=True,
+                    )[1].squeeze(-1)
+                    interior = y_mid[(y_mid >= 1) & (y_mid <= k_mid)]
+                    if interior.numel() > 0:
+                        residue_counts += torch.bincount(interior % 4, minlength=4)
                 self.assertTrue(
                     (residue_counts > 0).all(),
                     msg=f"residues={residue_counts.tolist()}",
