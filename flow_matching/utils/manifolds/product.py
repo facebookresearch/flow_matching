@@ -250,3 +250,35 @@ class ProductManifold(Manifold):
         out_dtype = _promoted_float_dtype(x, y)
         components = self._dist_components(x, y)
         return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)
+
+    def geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        """Compute the scheduled geodesic point and velocity component-wise.
+
+        Args:
+            x_0 (Tensor): Source point with shape ``(..., total_dim)``.
+            x_1 (Tensor): Target point with shape ``(..., total_dim)``.
+            alpha_t (Tensor): Scalar-per-point schedule value (0-D or trailing
+                dimension 1, broadcastable to the common endpoint ``[..., :1]``
+                shape without expanding point axes).
+            d_alpha_t (Tensor): Scalar-per-point schedule time derivative (0-D or
+                trailing dimension 1, broadcastable to the common endpoint
+                ``[..., :1]`` shape without expanding point axes).
+
+        Returns:
+            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the
+            common broadcast shape of ``x_0`` and ``x_1``.
+        """
+        if type(self) is not ProductManifold:
+            return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
+        self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        xs, ys = self._split_pair(x_0, x_1)
+        pairs = [
+            m.geodesic_and_velocity(xi, yi, alpha_t, d_alpha_t)
+            for m, xi, yi in zip(self._iter_manifolds(), xs, ys)
+        ]
+        return (
+            torch.cat([p[0] for p in pairs], dim=-1),
+            torch.cat([p[1] for p in pairs], dim=-1),
+        )

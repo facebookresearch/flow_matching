@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+from typing import Tuple
 
 import torch
 from torch import Tensor
@@ -48,3 +49,16 @@ class FlatTorus(Manifold):
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
         out = self.logmap(safe_x, safe_y)
         return torch.where(non_finite, torch.full_like(out, float("nan")), out)
+
+    def geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        if type(self) is not FlatTorus:
+            return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
+        self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        u = self.logmap(x_0, x_1)
+        x_t = self.expmap(x_0, alpha_t * u)
+        dx_t = d_alpha_t * u
+        if alpha_t.requires_grad and not d_alpha_t.requires_grad:
+            dx_t = dx_t + 0.0 * alpha_t
+        return x_t, dx_t
