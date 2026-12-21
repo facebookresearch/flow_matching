@@ -126,9 +126,17 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
                 elif uses_val.lower().startswith("actions/checkout@"):
                     checkout_count += 1
                     step_with = step.get("with")
-                    if (
-                        not isinstance(step_with, dict)
-                        or step_with.get("persist-credentials") is not False
+                    pc_val = (
+                        step_with.get("persist-credentials")
+                        if isinstance(step_with, dict)
+                        else None
+                    )
+                    if not (
+                        pc_val is False
+                        or (
+                            isinstance(pc_val, str)
+                            and pc_val.strip().lower() == "false"
+                        )
                     ):
                         errors.append(
                             f"{name}: job {job_name!r} step {idx} actions/checkout must "
@@ -309,7 +317,10 @@ def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
     errors: List[str] = []
     lines = text.splitlines()
 
-    if re.search(r"\bpull_request_target\b", text):
+    if any(
+        re.search(r"\bpull_request_target\b", _strip_yaml_comment(line))
+        for line in lines
+    ):
         errors.append(f"{name}: pull_request_target trigger is disallowed")
 
     # Verify top-level permissions block contains ONLY `contents: read`.
@@ -416,8 +427,18 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
                 f"      - with:\n"
-                f"          persist-credentials: false\n"
+                f'          persist-credentials: "false"\n'
                 f'        uses: "actions/checkout@{sha}"\n'
+            ),
+            "comment_mentioning_pull_request_target": (
+                f"name: Ex\n"
+                f"# Use pull_request (not pull_request_target) so fork PRs get read-only tokens.\n"
+                f"on:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo ok\n"
             ),
         }
 
