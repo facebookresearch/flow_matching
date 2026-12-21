@@ -128,13 +128,14 @@ class TestExampleNotebooksMath(unittest.TestCase):
     ) -> None:
         cells = _code_cells("2d_discrete_flow_matching.ipynb")
         wrap_cell = next(c for c in cells if "class WrappedModel" in c)
-        elbo_cell = next(c for c in cells if "base_discretization" in c)
+        elbo_cell = next(c for c in cells if "n_discretization =" in c)
         plot_cell = next(c for c in cells if "sol_step = sol[idx" in c)
 
         # Execute the REAL Cell 17 code in mask mode on a small 4x4 grid with a recording spy!
         recorded_t: List[Tensor] = []
         recorded_x1_max: List[int] = []
         recorded_kl: List[Tensor] = []
+        recorded_mask_neginf: List[bool] = []
         data_vocab = 4
         mask_tok = 4
         vocab = 5
@@ -153,8 +154,9 @@ class TestExampleNotebooksMath(unittest.TestCase):
                 self, logits: Tensor, x_1: Tensor, x_t: Tensor, t: Tensor
             ) -> Tensor:
                 recorded_x1_max.append(int(x_1.max().item()))
-                # Confirm illegal mask_token logit was masked to -inf in mask mode!
-                assert torch.isneginf(logits[..., mask_tok]).all()
+                recorded_mask_neginf.append(
+                    bool(torch.isneginf(logits[..., mask_tok]).all().item())
+                )
                 kl = super().forward(logits=logits, x_1=x_1, x_t=x_t, t=t)
                 recorded_kl.append(kl.detach().sum(dim=1))
                 return kl
@@ -204,8 +206,10 @@ class TestExampleNotebooksMath(unittest.TestCase):
             }
             exec(compile(src_small, "2d_discrete#elbo", "exec"), ns)
 
-        # 1. Both x_1 axes exclude mask_token (max == data_vocab - 1 == 3) and match xy orientation!
+        # 1. Both x_1 axes exclude mask_token (max == data_vocab - 1 == 3), mask logits are -inf,
+        #    and grid matches xy orientation (checked with unittest assertions so python -O enforces them)!
         self.assertEqual(max(recorded_x1_max), data_vocab - 1)
+        self.assertTrue(len(recorded_mask_neginf) > 0 and all(recorded_mask_neginf))
         x1_grid = ns["x_1"]
         self.assertEqual(x1_grid.shape, (data_vocab * data_vocab, 2))
         self.assertTrue(
@@ -276,7 +280,7 @@ class TestExampleNotebooksMath(unittest.TestCase):
         self.assertTrue(all(not flag for flag in sf_grad_flags))
 
         # 2. Execute standalone_discrete_flow_matching Cell 5 with a spy asserting grad is disabled
-        #    and negative rounding probs are clamped!
+        #    and negative rounding probs are clamped cleanly before Categorical(probs=...)!
         sd_cells = _code_cells("standalone_discrete_flow_matching.ipynb")
         sd_sample_cell = [c for c in sd_cells if "Categorical(" in c][0]
         sd_grad_flags: List[bool] = []
@@ -284,12 +288,20 @@ class TestExampleNotebooksMath(unittest.TestCase):
         class _SpyDiscreteModel:
             def __call__(self, x_t: Tensor, t: Tensor) -> Tensor:
                 sd_grad_flags.append(torch.is_grad_enabled())
-                return torch.zeros((*x_t.shape, 8), dtype=torch.float32)
+                # Put all mass away from x_t so h / (1 - t) > 1 on the final step makes
+                # the unclamped diagonal 1 - sum(off_diag) negative unless clamped to >= 0!
+                logits = torch.full((*x_t.shape, 8), 20.0, dtype=torch.float32)
+                logits.scatter_(-1, x_t.unsqueeze(-1), -20.0)
+                return logits
 
         with torch.random.fork_rng(devices=all_cuda):
             torch.manual_seed(0)
             exec(
-                compile(sd_sample_cell, "standalone_dfm#sample", "exec"),
+                compile(
+                    sd_sample_cell.replace("h = 0.001", "h = 0.6"),
+                    "standalone_dfm#sample",
+                    "exec",
+                ),
                 {
                     "torch": torch,
                     "nn": nn,
