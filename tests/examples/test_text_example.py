@@ -1128,6 +1128,9 @@ class TestTextExampleFixes(unittest.TestCase):
                             float(c.optim.lr),
                             int(c.optim.n_iters),
                             float(c.optim.weight_decay),
+                            float(c.optim.beta1),
+                            float(c.optim.beta2),
+                            float(c.optim.eps),
                         )
                     )
 
@@ -1140,6 +1143,9 @@ class TestTextExampleFixes(unittest.TestCase):
                                 float(msg.optim.lr),
                                 int(msg.optim.n_iters),
                                 float(msg.optim.weight_decay),
+                                float(msg.optim.beta1),
+                                float(msg.optim.beta2),
+                                float(msg.optim.eps),
                             )
                         )
                     else:
@@ -1372,7 +1378,17 @@ class TestTextExampleFixes(unittest.TestCase):
                 override_cfg.optim.lr = 2e-3
                 override_cfg.optim.n_iters = 8
                 override_cfg.optim.weight_decay = 0.5
-                override_cfg._resume_optim_overrides = ["lr", "n_iters", "weight_decay"]
+                override_cfg.optim.beta1 = 0.85
+                override_cfg.optim.beta2 = 0.99
+                override_cfg.optim.eps = 1e-6
+                override_cfg._resume_optim_overrides = [
+                    "lr",
+                    "n_iters",
+                    "weight_decay",
+                    "beta1",
+                    "beta2",
+                    "eps",
+                ]
                 preempt_after_first_save[0] = True
                 with patch.object(step_mod, "step", side_effect=_wd_tracked_step):
                     with self.assertRaises(_Preempt):
@@ -1381,8 +1397,8 @@ class TestTextExampleFixes(unittest.TestCase):
                     self.assertEqual(seen_wds, [0.5])
 
                     # Run 5: plain resume without overrides must resolve persisted lr=2e-3
-                    # BEFORE constructing AdamW (_resolve_effective_optim_cfg) and finish
-                    # steps 7..8 with wd=0.5.
+                    # and optimizer params (wd, beta1, beta2, eps) BEFORE TrainLogger and
+                    # AdamW (_resolve_effective_optim_cfg) and finish steps 7..8.
                     orig_adamw = train_entry.optim.AdamW
                     adamw_lrs: List[float] = []
 
@@ -1398,8 +1414,12 @@ class TestTextExampleFixes(unittest.TestCase):
                     ):
                         train_entry.run_train(rank=0, cfg=_make_cfg())
                     self.assertEqual(adamw_lrs, [2e-3])
-                    self.assertEqual(logger_init_snapshots, [(2e-3, 8, 0.5)])
-                    self.assertEqual(logger_info_cfg_snapshots, [(2e-3, 8, 0.5)])
+                    self.assertEqual(
+                        logger_init_snapshots, [(2e-3, 8, 0.5, 0.85, 0.99, 1e-6)]
+                    )
+                    self.assertEqual(
+                        logger_info_cfg_snapshots, [(2e-3, 8, 0.5, 0.85, 0.99, 1e-6)]
+                    )
                     self.assertTrue(
                         any(
                             "Effective optimizer param_group[0]" in m
