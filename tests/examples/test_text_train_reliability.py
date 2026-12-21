@@ -113,8 +113,13 @@ class TestTextTrainReliability(unittest.TestCase):
             ckpt_path = pathlib.Path(tmpdir) / "checkpoints" / "checkpoint.pth"
 
             # Initial atomic save succeeds, matches default umask permissions (not 0o600),
-            # leaves zero temp files, and does not unlink another concurrent writer's temp file.
+            # reclaims stale temp files (> 1h old), leaves zero temp files, and does not
+            # unlink another active concurrent writer's fresh temp file.
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            stale_tmp = ckpt_path.parent / ".checkpoint.pth.99999.deadbeef.tmp"
+            stale_tmp.write_bytes(b"stale-sigkill-partial")
+            old_ts = os.path.getmtime(stale_tmp) - 7200.0
+            os.utime(stale_tmp, (old_ts, old_ts))
             ref_file = ckpt_path.parent / "umask_probe.bin"
             ref_file.write_bytes(b"x")
             expected_mode = ref_file.stat().st_mode & 0o777
@@ -122,6 +127,7 @@ class TestTextTrainReliability(unittest.TestCase):
 
             ts.save_checkpoint(ckpt_path, rank=0)
             self.assertTrue(ckpt_path.is_file())
+            self.assertFalse(stale_tmp.exists())
             self.assertEqual(ckpt_path.stat().st_mode & 0o777, expected_mode)
             self.assertEqual(
                 [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
@@ -576,6 +582,18 @@ class TestTextTrainReliability(unittest.TestCase):
             ):
                 run_mod.main(OmegaConf.create({"load_dir": tmpdir}))
 
+            # Bool vs int mismatch on a protected key (1 vs True) must be rejected on same-dir relaunch.
+            with (
+                patch.object(
+                    run_mod,
+                    "HydraConfig",
+                    _make_hydra(["flow.exponent=true"]),
+                ),
+                patch.object(run_mod, "run_mp_training"),
+                self.assertRaises(ValueError),
+            ):
+                run_mod.main(drifted_cfg)
+
             # 4b. Safe same-dir relaunch preserves original model.time_factor=1.0,
             #    applies optim.lr + model.compile overrides, and restores .hydra/config.yaml!
             launched.clear()
@@ -973,7 +991,9 @@ class TestTextTrainReliability(unittest.TestCase):
                     ["config.yaml", "hydra.yaml", "overrides.yaml"],
                 )
 
-                # (e) Local 2-value --multirun records all 3 metadata files in both jobs
+                # (e) Local 2-value --multirun with CLI-interpolated hydra.sweep.subdir=${hydra.job.num}
+                #     runs cleanly without resolving unresolved Hydra job interpolations in parent,
+                #     and records all 3 metadata files in both jobs!
                 out_sweep = fresh_root / "sweep_run"
                 res_sweep = subprocess.run(
                     [
@@ -983,6 +1003,7 @@ class TestTextTrainReliability(unittest.TestCase):
                         "--multirun",
                         f"--config-path={cfg_dir}",
                         f"hydra.sweep.dir={out_sweep}",
+                        "hydra.sweep.subdir=${hydra.job.num}",
                         "optim.lr=0.001,0.002",
                     ],
                     cwd=_TEXT_DIR,

@@ -632,9 +632,12 @@ def main(cfg: Any = None):
                 escaped = wrapped.replace("'", "\\'")
                 with open_dict(composed):
                     composed.hydra.output_subdir = wrapped
+                    raw_h_ovs = OmegaConf.to_container(
+                        composed.hydra.overrides.hydra, resolve=False
+                    )
                     h_ovs = [
                         str(o)
-                        for o in composed.hydra.overrides.hydra
+                        for o in (raw_h_ovs if isinstance(raw_h_ovs, list) else [])
                         if not str(o).lstrip("+~").startswith("hydra.output_subdir=")
                     ]
                     h_ovs.append(f"hydra.output_subdir='{escaped}'")

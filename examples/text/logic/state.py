@@ -7,6 +7,7 @@
 import logging
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -216,6 +217,15 @@ class TrainState:
             saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
+        # Reclaim stale temp files older than 1 hour from prior SIGKILLed saves
+        # without ever unlinking an active concurrent writer's fresh temp file.
+        stale_cutoff = time.time() - 3600.0
+        for stale in ckpt_path.parent.glob(f".{ckpt_path.name}.*.tmp"):
+            try:
+                if stale.stat().st_mtime < stale_cutoff:
+                    stale.unlink()
+            except OSError:
+                pass
         tmp_path = (
             ckpt_path.parent
             / f".{ckpt_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
