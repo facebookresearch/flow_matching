@@ -4,8 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+import numbers
 from contextlib import nullcontext
-from math import ceil
 from typing import Any, Callable, cast, List, Optional, Tuple, Union
 
 import torch
@@ -192,6 +193,10 @@ class MixtureDiscreteEulerSolver(Solver):
             ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate
             draws need not reproduce the joint law for a correlated target.
             Repeated checkpoints do not cause additional model evaluations.
+            Custom :class:`ConvexScheduler` subclasses use their own
+            ``scheduler_output.sigma_t`` directly in the jump rate
+            ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
+            ``sigma_t`` is not bitwise equal to ``1 - alpha_t``.
 
         Returns:
             Tensor: The sampled sequence of discrete values.
@@ -201,6 +206,7 @@ class MixtureDiscreteEulerSolver(Solver):
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
             ValueError: Explicit integration times are not nondecreasing,
+                ``step_size`` is not a finite positive real number,
                 ``x_init`` has invalid dtype or out-of-range token IDs,
                 model output shape does not match ``(*x_t.shape, vocabulary_size)``,
                 or ``source_distribution_p`` is invalid when ``div_free != 0``.
@@ -285,17 +291,32 @@ class MixtureDiscreteEulerSolver(Solver):
                 raise ValueError("Explicit integration times must be nondecreasing.")
             t_discretization = time_grid
         else:
+            if isinstance(step_size, bool) or not isinstance(step_size, numbers.Real):
+                raise ValueError(f"step_size must be positive, got {step_size!r}.")
+            step_size_f = float(step_size)
+            if not math.isfinite(step_size_f) or step_size_f <= 0.0:
+                raise ValueError(f"step_size must be positive, got {step_size!r}.")
             t_init = time_grid[0].item()
-            if not (t_final - t_init) > step_size:
+            if not (t_final - t_init) > step_size_f:
                 raise AssertionError(
                     f"Time interval [time_grid[0], time_grid[-1]] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
                 )
-            n_steps = ceil((t_final - t_init) / step_size)
+            n_steps = math.ceil((t_final - t_init) / step_size_f)
+            grid_pts = [t_init + step_size_f * i for i in range(n_steps)]
+            while len(grid_pts) > 1 and grid_pts[-1] >= t_final:
+                grid_pts.pop()
             t_discretization = torch.tensor(
-                [t_init + step_size * i for i in range(n_steps)] + [t_final],
+                grid_pts + [t_final],
                 device="cpu",
                 dtype=t_dtype,
             )
+            while (
+                len(t_discretization) > 2
+                and t_discretization[-2].item() >= t_discretization[-1].item()
+            ):
+                t_discretization = torch.cat(
+                    [t_discretization[:-2], t_discretization[-1:]]
+                )
 
         # Rounding can also produce a repeated final time on a fixed-step grid.
         t_discretization = torch.unique_consecutive(t_discretization)
@@ -455,9 +476,11 @@ class MixtureDiscreteEulerSolver(Solver):
                             source_token = torch.searchsorted(
                                 p0_prefix_inc_t, u_ent, right=True
                             )
-                            gate = (
-                                torch.rand(size=x_t.shape, device=x_t.device) < k_next
-                            )
+                            gate = torch.rand(
+                                size=x_t.shape,
+                                device=x_t.device,
+                                dtype=p0_prefix_inc_t.dtype,
+                            ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
                             x_t = torch.where(gate, x_1, source_token)
                     else:
                         div_free_val = cast("Union[float, Tensor]", div_free_t)
@@ -472,13 +495,13 @@ class MixtureDiscreteEulerSolver(Solver):
                         rate_dtype = torch.promote_types(
                             k_t.dtype, p0_left_excl_t.dtype
                         )
-                        div_free_scalar = (
-                            div_free_val.reshape(())
+                        div_free_scalar: Union[float, Tensor] = (
+                            div_free_val.to(dtype=rate_dtype).reshape(())
                             if isinstance(div_free_val, Tensor)
-                            else div_free_val
+                            else float(div_free_val)
                         )
                         a_coef = (
-                            (base_rate.to(dtype=rate_dtype) * (1 + div_free_scalar))
+                            (base_rate.to(dtype=rate_dtype) * (1.0 + div_free_scalar))
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
@@ -507,26 +530,21 @@ class MixtureDiscreteEulerSolver(Solver):
                         )
 
                         # Conditional on jumping: pick x_1 with probability
-                        # lam_1 / intensity, otherwise sample p_0(. | x != x_t)
-                        # by independently selecting left (< x_t) vs right (> x_t)
-                        # and searching the corresponding cumulative table from its
-                        # own origin (avoiding tail cancellation near total mass).
-                        # Handle infinite lam_1 (e.g. sigma_t underflowing to 0 on a
-                        # non-final step) explicitly so inf / inf does not yield NaN
-                        # and corrupt jumps to random source tokens.
-                        safe_intensity = torch.where(
-                            intensity > 0, intensity, torch.ones_like(intensity)
+                        # lam_1 / (lam_1 + lam_0), scaling finite rates by
+                        # max(lam_1, lam_0) so large finite rates (e.g. 1e308)
+                        # do not overflow the sum, while +inf lam_1 routes to 1.0.
+                        max_rate = torch.maximum(lam_1, lam_0)
+                        safe_max = torch.where(
+                            torch.isfinite(max_rate) & (max_rate > 0),
+                            max_rate,
+                            1.0,
                         )
-                        lam_1_inf = torch.isinf(lam_1)
-                        lam_0_inf = torch.isinf(lam_0)
+                        s1 = lam_1 / safe_max
+                        s_sum = s1 + (lam_0 / safe_max)
                         ratio_x1 = torch.where(
-                            lam_1_inf & ~lam_0_inf,
-                            torch.ones_like(lam_1),
-                            torch.where(
-                                lam_0_inf & ~lam_1_inf,
-                                torch.zeros_like(lam_1),
-                                lam_1 / safe_intensity,
-                            ),
+                            torch.isinf(lam_1) & ~torch.isinf(lam_0),
+                            1.0,
+                            s1 / torch.where(s_sum > 0, s_sum, 1.0),
                         )
                         choose_x1 = (
                             torch.rand(
