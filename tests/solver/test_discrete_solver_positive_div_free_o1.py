@@ -651,6 +651,30 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             jump_frac = (tiny_traj[1] == 1).float().mean().item()
             self.assertAlmostEqual(jump_frac, -math.expm1(-0.25 * 2.0), delta=0.015)
 
+        # 2b. High-degree PolynomialConvexScheduler(16) at t=2^-10 in fp32 where
+        # k_t = t^16 underflows to 0.0: must NOT trigger entrance branch and must
+        # evaluate d_k_t / k_t = n / t directly (analytic jump prob 1 - exp(-1)).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(935)
+            t0_p = 2.0**-10
+            s_poly16 = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(16.0)),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            p16_traj = s_poly16.sample(
+                x_init=torch.ones((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor(
+                    [t0_p, t0_p + t0_p / 16.0, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )
+            jump_p16 = (p16_traj[1] == 0).float().mean().item()
+            self.assertAlmostEqual(jump_p16, -math.expm1(-1.0), delta=0.015)
+
         # 3. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
         # works because vectorized precompute runs only on exact built-in classes.
         class _SingleElementOnlyScheduler(CondOTScheduler):

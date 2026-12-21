@@ -91,18 +91,21 @@ class MixtureDiscreteEulerSolver(Solver):
 
         self.source_distribution_p = source_distribution_p
 
-    def _scheduler_rate_components(self, t: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
-        """Return ``(k_t, d_k_t, base_rate)`` in ``k_t.dtype`` preserving small ``1 - k_t``."""
+    def _scheduler_rate_components(
+        self, t: Tensor
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Return ``(k_t, d_k_t, base_rate, refresh_rate)`` preserving small complements and ratios."""
         scheduler = self.path.scheduler
         scheduler_output = scheduler(t=t)
         k_t = scheduler_output.alpha_t
         d_k_t = scheduler_output.d_alpha_t
-        # For exact PolynomialConvexScheduler instances, compute the scalar ratio
-        # d_k_t / (1 - k_t) in float64 using -expm1(n * log(t)) on (0, 1) so small
-        # complements near t=1 (e.g. n=0.125 at u=1-2^-23) do not round to 0, then
-        # return base_rate in k_t.dtype to avoid promoting dense buffers to float64.
+        calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
+        # For exact PolynomialConvexScheduler instances, compute:
+        # - base_rate = d_k_t / (1 - k_t) via -expm1(n * log(t)) in float64 so small
+        #   complements near t=1 (e.g. n=0.125 at u=1-2^-23) do not round to 0;
+        # - refresh_rate = d_k_t / k_t = n / t directly in float64 so high-degree
+        #   polynomials at small t (e.g. n=16 at t=2^-10) never underflow k_t to 0.
         if type(scheduler) is PolynomialConvexScheduler:
-            calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
             t_f64 = t.to(device=calc_device, dtype=torch.float64)
             n = scheduler.n
             in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
@@ -120,8 +123,21 @@ class MixtureDiscreteEulerSolver(Solver):
             base_rate = (d_k_t_f64 / one_minus_kt).to(
                 device=k_t.device, dtype=k_t.dtype
             )
-            return k_t, d_k_t, base_rate
-        return k_t, d_k_t, d_k_t / scheduler_output.sigma_t
+            pos_t = t_f64 > 0.0
+            safe_pos_t = torch.where(pos_t, t_f64, torch.ones_like(t_f64))
+            refresh_f64 = torch.where(
+                pos_t,
+                n / safe_pos_t,
+                torch.full_like(t_f64, float("inf")),
+            )
+            refresh_rate = refresh_f64.to(
+                device=k_t.device,
+                dtype=torch.float32 if t.device.type == "mps" else torch.float64,
+            )
+            return k_t, d_k_t, base_rate, refresh_rate
+        refresh_dtype = torch.float32 if t.device.type == "mps" else torch.float64
+        refresh_rate = d_k_t.to(dtype=refresh_dtype) / k_t.to(dtype=refresh_dtype)
+        return k_t, d_k_t, d_k_t / scheduler_output.sigma_t, refresh_rate
 
     @torch.no_grad()
     def sample(
@@ -303,6 +319,7 @@ class MixtureDiscreteEulerSolver(Solver):
         k_all: Optional[Tensor] = None
         d_k_all: Optional[Tensor] = None
         base_rate_all: Optional[Tensor] = None
+        refresh_rate_all: Optional[Tensor] = None
         k_is_zero_cpu: Optional[List[bool]] = None
         k_is_pos_cpu: Optional[List[bool]] = None
         if n_steps > 1 and type(scheduler) in (
@@ -310,10 +327,18 @@ class MixtureDiscreteEulerSolver(Solver):
             PolynomialConvexScheduler,
         ):
             t_sched = t_discretization[:-1]
-            k_all, d_k_all, base_rate_all = self._scheduler_rate_components(t_sched)
+            k_all, d_k_all, base_rate_all, refresh_rate_all = (
+                self._scheduler_rate_components(t_sched)
+            )
             if div_free_fn is not None or div_free_const_positive:
-                k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
-                k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
+                # For exact PolynomialConvexScheduler, kappa(t) == 0 iff t == 0
+                # (avoiding float32 underflow of t**n to 0 for large n at small t).
+                if type(scheduler) is PolynomialConvexScheduler:
+                    k_is_zero_cpu = (t_sched == 0).to(device="cpu").tolist()
+                    k_is_pos_cpu = (t_sched > 0).to(device="cpu").tolist()
+                else:
+                    k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
+                    k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -351,12 +376,16 @@ class MixtureDiscreteEulerSolver(Solver):
                         k_all is not None
                         and d_k_all is not None
                         and base_rate_all is not None
+                        and refresh_rate_all is not None
                     ):
                         k_t = k_all[i : i + 1]
                         d_k_t = d_k_all[i : i + 1]
                         base_rate = base_rate_all[i : i + 1]
+                        refresh_rate = refresh_rate_all[i : i + 1]
                     else:
-                        k_t, d_k_t, base_rate = self._scheduler_rate_components(t)
+                        k_t, d_k_t, base_rate, refresh_rate = (
+                            self._scheduler_rate_components(t)
+                        )
                     if div_free_fn is not None:
                         div_free_t = div_free_fn(t)
                         div_free_positive = bool(div_free_t > 0)
@@ -454,11 +483,7 @@ class MixtureDiscreteEulerSolver(Solver):
                             .reshape(())
                         )
                         b_coef = (
-                            (
-                                div_free_scalar
-                                * d_k_t.to(dtype=rate_dtype)
-                                / k_t.to(dtype=rate_dtype)
-                            )
+                            (div_free_scalar * refresh_rate.to(dtype=rate_dtype))
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
