@@ -241,6 +241,33 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                         self.assertTrue(torch.isfinite(g).all())
                         self.assertEqual(g[0].item(), 0.0)
 
+            # Extreme finite t (-3e38 fp32, -2e37 bf16) must not leak NaN into
+            # unselected-row 1st/2nd-order backward or JVP.
+            for extreme_val, dt in ((-3e38, torch.float32), (-2e37, torch.bfloat16)):
+                with self.subTest(
+                    case="extreme_finite_unselected", device=dev, dtype=dt
+                ):
+                    t_ext = torch.tensor(
+                        [extreme_val, 0.5], device=dev, dtype=dt, requires_grad=True
+                    )
+                    out_ext = sched(t_ext)
+                    self.assertEqual(out_ext.alpha_t[0].item(), 0.0)
+                    self.assertEqual(out_ext.sigma_t[0].item(), 1.0)
+                    (g1,) = torch.autograd.grad(
+                        out_ext.alpha_t[1], (t_ext,), create_graph=True
+                    )
+                    self.assertTrue(torch.isfinite(g1).all())
+                    self.assertEqual(g1[0].item(), 0.0)
+                    (g2,) = torch.autograd.grad(g1[1], (t_ext,))
+                    self.assertTrue(torch.isfinite(g2).all())
+                    self.assertEqual(g2[0].item(), 0.0)
+                    jvp_ext = torch.func.jvp(
+                        lambda z: sched(z).alpha_t,
+                        (t_ext.detach(),),
+                        (torch.tensor([1.0, 0.0], device=dev, dtype=dt),),
+                    )
+                    self.assertEqual(jvp_ext[1][0].item(), 0.0)
+
     def test_complex_and_bool_time_fall_through_to_standard_path(self) -> None:
         sched = VPScheduler(beta_min=0.0, beta_max=20.0)
         z = torch.tensor([0.25 + 0.5j], dtype=torch.complex128)

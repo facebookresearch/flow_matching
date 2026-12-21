@@ -165,9 +165,12 @@ class VPScheduler(Scheduler):
             )
             acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
             t_acc = t.to(dtype=acc_dtype)
-            # Mask +/-inf times before squaring so unselected infinite rows do
-            # not produce 0 * inf = NaN in reverse-mode backward.
-            is_inf_t = torch.isinf(t_acc)
+            # Mask +/-inf and extreme finite times where exp(-0.5 * T) underflows
+            # identically to 0 (T >= 1600, even in float64) before squaring so
+            # unselected rows cannot overflow (1 - t) * B and leak NaN into
+            # 1st/2nd-order backward or JVP.
+            tail_thresh = (3200.0 / B) ** 0.5
+            is_inf_t = torch.isinf(t_acc) | (torch.abs(t_acc - 1.0) >= tail_thresh)
             safe_t = torch.where(is_inf_t, torch.zeros_like(t_acc), t_acc)
             T = 0.5 * (1 - safe_t) ** 2 * B
             dT = -(1 - safe_t) * B
