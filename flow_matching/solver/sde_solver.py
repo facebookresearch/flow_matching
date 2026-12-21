@@ -115,13 +115,22 @@ def _scheduler_score_terms(
 
 
 def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
-    """Compute ``1 - t^n`` without rounding to 0 whenever ``n * log(t)`` is near 0."""
-    is_zero = t_safe == 0.0
+    """Compute ``1 - t^n`` accurately everywhere while preserving derivatives at ``t = 0``.
+
+    For ``n == 1``, returns ``1 - t`` directly. Otherwise keeps direct ``1 - t^n``
+    on the non-cancelling small-power side (``t^n <= 0.5``, preserving exact
+    derivatives at ``t = 0`` for ``n >= 1``) and switches to ``-expm1(n * log(t))``
+    when ``t^n > 0.5`` (avoiding cancellation both near ``t = 1`` and for tiny ``n``).
+    """
+    if n == 1.0:
+        return 1.0 - t_safe
+    t_pow = t_safe.pow(n)
+    use_expm1 = t_pow > 0.5
     near_one = t_safe > 0.5
-    delta = torch.where(near_one, t_safe - 1.0, torch.zeros_like(t_safe))
-    t_pos = torch.where(is_zero | near_one, torch.ones_like(t_safe), t_safe)
+    delta = torch.where(use_expm1 & near_one, t_safe - 1.0, torch.zeros_like(t_safe))
+    t_pos = torch.where(use_expm1 & ~near_one, t_safe, torch.ones_like(t_safe))
     log_t = torch.where(near_one, torch.log1p(delta), torch.log(t_pos))
-    return torch.where(is_zero, torch.ones_like(t_safe), -torch.expm1(n * log_t))
+    return torch.where(use_expm1, -torch.expm1(n * log_t), 1.0 - t_pow)
 
 
 def velocity_to_score(

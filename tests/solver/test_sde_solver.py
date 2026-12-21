@@ -155,6 +155,29 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
+            # PolynomialConvex(1.0) at t=0 matches CondOT exact ds/dt = 1.0 in reverse & JVP!
+            t_p1 = torch.zeros(
+                (1,), dtype=torch.float64, device=dev, requires_grad=True
+            )
+            s_p1 = velocity_to_score(
+                torch.full((1, 1), 2.0, dtype=torch.float64, device=dev),
+                torch.ones((1, 1), dtype=torch.float64, device=dev),
+                t_p1,
+                PolynomialConvexScheduler(n=1.0),
+            )
+            (gt_p1,) = torch.autograd.grad(s_p1.sum(), (t_p1,))
+            self.assertAlmostEqual(float(gt_p1.item()), 1.0, delta=1e-12)
+            jvp_p1 = torch.func.jvp(
+                lambda tt: velocity_to_score(
+                    torch.full((1, 1), 2.0, dtype=torch.float64, device=dev),
+                    torch.ones((1, 1), dtype=torch.float64, device=dev),
+                    tt,
+                    PolynomialConvexScheduler(n=1.0),
+                ).sum(),
+                (torch.zeros((1,), dtype=torch.float64, device=dev),),
+                (torch.ones((1,), dtype=torch.float64, device=dev),),
+            )
+            self.assertAlmostEqual(float(jvp_p1[1].item()), 1.0, delta=1e-12)
             # PolynomialConvex(2.0) at t=0 has exact ds/dt = u / n = 1.0;
             # PolynomialConvex(0.5) on t=[0, 0.5, 1] isolates interior y[1] grad cleanly!
             t_p2 = torch.tensor(
