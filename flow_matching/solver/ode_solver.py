@@ -373,7 +373,7 @@ class ODESolver(Solver):
 
         Args:
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].
-            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.
+            step_size (Optional[float]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
@@ -389,8 +389,9 @@ class ODESolver(Solver):
         Raises:
             TypeError: If ``return_intermediates``, ``enable_grad``,
                 ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
-                is not a ``bool``, ``step_size`` is a ``bool`` or non-real value,
-                or ``time_grid`` does not have a floating-point dtype.
+                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
+                empty/multi-element tensor or array, or ``time_grid`` does not have
+                a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, or
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1).
@@ -506,7 +507,7 @@ class ODESolver(Solver):
         Args:
             x_1 (Tensor): target sample (e.g., samples :math:`X_1 \sim p_1`).
             log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.
-            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.
+            step_size (Optional[float]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
@@ -521,8 +522,9 @@ class ODESolver(Solver):
         Raises:
             TypeError: If ``return_intermediates``, ``enable_grad``,
                 ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
-                is not a ``bool``, ``step_size`` is a ``bool`` or non-real value,
-                or ``time_grid`` does not have a floating-point dtype.
+                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
+                empty/multi-element tensor or array, or ``time_grid`` does not have
+                a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, or
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1).
