@@ -450,6 +450,24 @@
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.VPScheduler">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.scheduler.</span></span><span class="sig-name descname"><span class="pre">VPScheduler</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">beta_min</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0.1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">beta_max</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">float</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">20.0</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/scheduler.html#VPScheduler"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.VPScheduler" title="Link to this definition">#</a></dt>
 <dd><p>Variance Preserving Scheduler.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>beta_min</strong> (<em>float</em>) – Minimum noise rate parameter (must be real, finite,
+and non-negative).</p></li>
+<li><p><strong>beta_max</strong> (<em>float</em>) – Maximum noise rate parameter (must be real, finite,
+and non-negative, with <code class="docutils literal notranslate"><span class="pre">beta_min</span> <span class="pre">+</span> <span class="pre">beta_max</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><ul class="simple">
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">beta_min</span></code> or <code class="docutils literal notranslate"><span class="pre">beta_max</span></code> is a <code class="docutils literal notranslate"><span class="pre">bool</span></code> or not a real
+    scalar (<code class="docutils literal notranslate"><span class="pre">numbers.Real</span></code>).</p></li>
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">beta_min</span></code> or <code class="docutils literal notranslate"><span class="pre">beta_max</span></code> is non-finite, negative,
+    or both are zero.</p></li>
+</ul>
+</dd>
+</dl>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.VPScheduler.snr_inverse">
 <span class="sig-name descname"><span class="pre">snr_inverse</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">snr</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/scheduler.html#VPScheduler.snr_inverse"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.VPScheduler.snr_inverse" title="Link to this definition">#</a></dt>
