@@ -349,6 +349,117 @@ class TestImageUNetSDPA(unittest.TestCase):
                                         tangent_y.double(), dy_ref, rtol=tol, atol=tol
                                     )
 
+            # 5. Composed torch.compile(..., fullgraph=True) + torch.func.jvp works
+            # cleanly on CPU and CUDA for both attention layouts.
+            for dev in devices:
+                for cls in (unet_mod.QKVAttentionLegacy, unet_mod.QKVAttention):
+                    with self.subTest(compile_jvp_dev=dev, cls=cls.__name__):
+                        try:
+                            torch._dynamo.reset()
+                            attn_cj = cls(n_heads=2).to(dev)
+                            compiled_jvp = torch.compile(
+                                lambda a, da, _m=attn_cj: torch.func.jvp(
+                                    _m, (a,), (da,)
+                                ),
+                                backend="aot_eager",
+                                fullgraph=True,
+                            )
+                            x_cj = (
+                                torch.linspace(-0.5, 0.5, 2 * 96 * 32, device=dev)
+                                .reshape(2, 96, 32)
+                                .requires_grad_(True)
+                            )
+                            dx_cj = torch.ones_like(x_cj)
+                            eager_res = torch.func.jvp(attn_cj, (x_cj,), (dx_cj,))
+                            comp_res = compiled_jvp(x_cj, dx_cj)
+                            torch.testing.assert_close(
+                                comp_res[0], eager_res[0], rtol=1e-5, atol=1e-5
+                            )
+                            torch.testing.assert_close(
+                                comp_res[1], eager_res[1], rtol=1e-5, atol=1e-5
+                            )
+                        finally:
+                            torch._dynamo.reset()
+
+    def test_first_order_backward_preserves_forward_autocast_and_pinned_backend(
+        self,
+    ) -> None:
+        import torch.nn.functional as F
+
+        def _native_sdpa(x: torch.Tensor, legacy: bool) -> torch.Tensor:
+            bs, width, length = x.shape
+            ch = width // 6
+            if legacy:
+                q, k, v = (
+                    x.reshape(bs, 2, 3, ch, length)
+                    .permute(2, 0, 1, 4, 3)
+                    .contiguous()
+                    .unbind(0)
+                )
+            else:
+                q, k, v = (
+                    x.reshape(bs, 3, 2, ch, length)
+                    .permute(1, 0, 2, 4, 3)
+                    .contiguous()
+                    .unbind(0)
+                )
+            out = F.scaled_dot_product_attention(q, k, v)
+            return out.transpose(-2, -1).reshape(bs, 2 * ch, length)
+
+        with _scoped_image_path():
+            unet_mod = importlib.import_module("models.unet")
+            devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+            for dev in devices:
+                rng_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+                with torch.random.fork_rng(devices=rng_devs):
+                    torch.default_generator.manual_seed(807)
+                    if dev == "cuda":
+                        torch.cuda.manual_seed(807)
+                    qkv = torch.randn(
+                        2, 3 * 2 * 32, 64, device=dev, dtype=torch.float32
+                    )
+                    grad_out = torch.randn(
+                        2, 2 * 32, 64, device=dev, dtype=torch.float32
+                    )
+
+                # 1. Forward-only torch.autocast (bfloat16) with backward outside
+                # autocast must match native SDPA autograd bitwise.
+                for legacy, cls in (
+                    (True, unet_mod.QKVAttentionLegacy),
+                    (False, unet_mod.QKVAttention),
+                ):
+                    with self.subTest(autocast_dev=dev, legacy=legacy):
+                        x_ref = qkv.clone().requires_grad_(True)
+                        with torch.amp.autocast(device_type=dev, dtype=torch.bfloat16):
+                            y_ref = _native_sdpa(x_ref, legacy=legacy)
+                        (g_ref,) = torch.autograd.grad(
+                            y_ref, (x_ref,), grad_out.bfloat16()
+                        )
+
+                        x_act = qkv.clone().requires_grad_(True)
+                        with torch.amp.autocast(device_type=dev, dtype=torch.bfloat16):
+                            y_act = cls(n_heads=2)(x_act)
+                        (g_act,) = torch.autograd.grad(
+                            y_act, (x_act,), grad_out.bfloat16()
+                        )
+                        torch.testing.assert_close(y_act, y_ref, rtol=0.0, atol=0.0)
+                        torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
+
+                # 2. Forward-only pinned MATH backend with backward outside must
+                # match native SDPA autograd bitwise.
+                dt_pin = torch.float16 if dev == "cuda" else torch.float32
+                with self.subTest(pinned_math_dev=dev):
+                    x_ref = qkv.to(dt_pin).clone().requires_grad_(True)
+                    with unet_mod._math_sdp_context():
+                        y_ref = _native_sdpa(x_ref, legacy=False)
+                    (g_ref,) = torch.autograd.grad(y_ref, (x_ref,), grad_out.to(dt_pin))
+
+                    x_act = qkv.to(dt_pin).clone().requires_grad_(True)
+                    with unet_mod._math_sdp_context():
+                        y_act = unet_mod.QKVAttention(n_heads=2)(x_act)
+                    (g_act,) = torch.autograd.grad(y_act, (x_act,), grad_out.to(dt_pin))
+                    torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

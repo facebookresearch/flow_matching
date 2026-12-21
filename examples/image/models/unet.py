@@ -46,22 +46,65 @@ def _math_sdp_context():
     )
 
 
+def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
+    if device_type == "cpu":
+        return (
+            "cpu",
+            bool(torch.is_autocast_cpu_enabled()),
+            torch.get_autocast_cpu_dtype(),
+        )
+    if device_type == "cuda":
+        return (
+            "cuda",
+            bool(torch.is_autocast_enabled()),
+            torch.get_autocast_gpu_dtype(),
+        )
+    is_enabled = getattr(torch, "is_autocast_enabled", None)
+    get_dt = getattr(torch, "get_autocast_dtype", None)
+    try:
+        enabled = bool(is_enabled(device_type)) if is_enabled is not None else False
+    except TypeError:
+        enabled = False
+    dtype = get_dt(device_type) if get_dt is not None else torch.float32
+    return (device_type, enabled, dtype)
+
+
 class _DoubleBackwardSafeSDPA(torch.autograd.Function):
-    """Run fast SDPA in forward/1st-order backward, falling back to MATH SDPA on create_graph=True."""
+    """Record fused SDPA once for 1st-order backward; route create_graph=True through MATH SDPA."""
 
     @staticmethod
     def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(q, k, v)
-        return F.scaled_dot_product_attention(q, k, v)
+        ctx.autocast_state = _capture_autocast_state(q.device.type)
+        # Record the SDPA graph once under the caller's exact autocast and
+        # sdpa_kernel backend settings so 1st-order backward executes a single
+        # forward pass and matches native SDPA autograd bitwise.
+        with torch.enable_grad():
+            inputs = tuple(
+                t.detach().requires_grad_(need)
+                for t, need in zip((q, k, v), ctx.needs_input_grad)
+            )
+            out = F.scaled_dot_product_attention(*inputs)
+        ctx.forward_graph = (inputs, out)
+        return out.detach()
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         q, k, v = ctx.saved_tensors
+        dev_type, ac_enabled, ac_dtype = ctx.autocast_state
         if torch.is_grad_enabled():
+            ctx.forward_graph = None
             # Double backward (e.g. ODESolver.compute_likelihood(enable_grad=True)
             # or GradScaler create_graph=True): keep q/k/v attached to the outer
-            # autograd graph and compute exact VJP under MATH SDPA.
-            with torch.enable_grad(), _math_sdp_context():
+            # autograd graph and compute exact VJP under MATH SDPA with the
+            # saved forward autocast state restored.
+            with (
+                torch.enable_grad(),
+                torch.amp.autocast(
+                    device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                ),
+                _math_sdp_context(),
+            ):
                 out = F.scaled_dot_product_attention(q, k, v)
                 grads = torch.autograd.grad(
                     out,
@@ -72,16 +115,27 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
                 )
             return grads
         req = ctx.needs_input_grad
+        forward_graph, ctx.forward_graph = ctx.forward_graph, None
         if not any(req):
             return None, None, None
-        with torch.enable_grad():
-            q_ = q.detach().requires_grad_(req[0])
-            k_ = k.detach().requires_grad_(req[1])
-            v_ = v.detach().requires_grad_(req[2])
-            out = F.scaled_dot_product_attention(q_, k_, v_)
-            req_inputs = [t for t, need in zip((q_, k_, v_), req) if need]
-            req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
-            return tuple(next(req_grads) if need else None for need in req)
+        if forward_graph is None:
+            # Second backward through a retained graph: recompute under the
+            # forward's autocast state.
+            with (
+                torch.enable_grad(),
+                torch.amp.autocast(
+                    device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                ),
+            ):
+                inputs = tuple(
+                    t.detach().requires_grad_(need) for t, need in zip((q, k, v), req)
+                )
+                out = F.scaled_dot_product_attention(*inputs)
+        else:
+            inputs, out = forward_graph
+        req_inputs = [t for t, need in zip(inputs, req) if need]
+        req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
+        return tuple(next(req_grads) if need else None for need in req)
 
 
 def _has_forward_ad_or_functorch(
@@ -96,9 +150,16 @@ def _has_forward_ad_or_functorch(
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    if _is_compiling() or torch.jit.is_tracing():
+    if _is_compiling():
+        if torch._C._are_functorch_transforms_active():
+            with _math_sdp_context():
+                return F.scaled_dot_product_attention(q, k, v)
         return F.scaled_dot_product_attention(q, k, v)
-    if _has_forward_ad_or_functorch(q, k, v):
+    if torch.jit.is_tracing():
+        return F.scaled_dot_product_attention(q, k, v)
+    if torch._C._are_functorch_transforms_active() or _has_forward_ad_or_functorch(
+        q, k, v
+    ):
         with _math_sdp_context():
             return F.scaled_dot_product_attention(q, k, v)
     if not torch.is_grad_enabled():
