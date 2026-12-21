@@ -1,0 +1,237 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import hashlib
+import importlib
+import io
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+import urllib.request
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import torch
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
+
+
+@contextmanager
+def _scoped_image_path():
+    added = _IMAGE_DIR not in sys.path
+    if added:
+        sys.path.insert(0, _IMAGE_DIR)
+    saved = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k in ("training", "models") or k.startswith(("training.", "models."))
+    }
+    try:
+        for k in list(saved):
+            sys.modules.pop(k, None)
+        yield
+    finally:
+        for k in [
+            k
+            for k in list(sys.modules)
+            if k in ("training", "models") or k.startswith(("training.", "models."))
+        ]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved)
+        if added and _IMAGE_DIR in sys.path:
+            sys.path.remove(_IMAGE_DIR)
+
+
+class TestCheckpointDownloadSecurity(unittest.TestCase):
+    def test_redirect_handler_blocks_downgrade_ssrf_loops_and_closes_fp(self) -> None:
+        with _scoped_image_path():
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            for bad_target in (
+                "http://example.com/ckpt.pth",
+                "https://169.254.169.254/latest/meta-data/",
+                "https://127.0.0.1/ckpt.pth",
+                "https://localhost./ckpt.pth",
+                "file:///etc/passwd",
+            ):
+                with self.subTest(redirect_target=bad_target):
+                    handler = cd_mod.HTTPSOnlyRedirectHandler(
+                        url_validator=ls_mod._validate_checkpoint_url
+                    )
+                    req = urllib.request.Request("https://example.com/start.pth")
+                    fp = io.BytesIO()
+                    with self.assertRaises(ValueError):
+                        handler.redirect_request(req, fp, 302, "Found", {}, bad_target)
+                    self.assertTrue(fp.closed)
+
+            loop_handler = cd_mod.HTTPSOnlyRedirectHandler(
+                url_validator=ls_mod._validate_checkpoint_url, max_redirects=2
+            )
+            req = urllib.request.Request("https://example.com/a.pth")
+            for _ in range(2):
+                req = loop_handler.redirect_request(
+                    req, io.BytesIO(), 302, "Found", {}, "https://example.com/b.pth"
+                )
+            loop_fp = io.BytesIO()
+            with self.assertRaises(ValueError):
+                loop_handler.redirect_request(
+                    req, loop_fp, 302, "Found", {}, "https://example.com/c.pth"
+                )
+            self.assertTrue(loop_fp.closed)
+
+            # Reusing the same handler on a fresh request starts at redirect count 0.
+            fresh_req = urllib.request.Request("https://example.com/fresh.pth")
+            redirected = loop_handler.redirect_request(
+                fresh_req,
+                io.BytesIO(),
+                302,
+                "Found",
+                {},
+                "https://example.com/next.pth",
+            )
+            self.assertEqual(redirected.full_url, "https://example.com/next.pth")
+
+    def test_download_https_checkpoint_sha256_fd_cleanup_and_schema_validation(
+        self,
+    ) -> None:
+        with _scoped_image_path(), tempfile.TemporaryDirectory() as tmpdir:
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            buf = io.BytesIO()
+            torch.save({"model": {"w": torch.ones(2)}}, buf)
+            payload = buf.getvalue()
+            good_prefix = hashlib.sha256(payload).hexdigest()[:8]
+
+            class _FakeResp(io.BytesIO):
+                def __init__(self, data: bytes, final_url: str) -> None:
+                    super().__init__(data)
+                    self._final_url = final_url
+
+                def geturl(self) -> str:
+                    return self._final_url
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    self.close()
+
+            class _FakeOpener:
+                def __init__(self, data: bytes, final_url: str) -> None:
+                    self._data = data
+                    self._final_url = final_url
+                    self.timeouts: list[object] = []
+
+                def open(self, request, timeout=None):
+                    self.timeouts.append(timeout)
+                    return _FakeResp(self._data, self._final_url)
+
+            ok_url = f"https://example.com/ckpt-{good_prefix}.pth"
+            ok_opener = _FakeOpener(payload, ok_url)
+            cached = cd_mod.download_https_checkpoint(
+                ok_url,
+                url_validator=ls_mod._validate_checkpoint_url,
+                model_dir=tmpdir,
+                opener=ok_opener,
+            )
+            self.assertEqual(
+                ok_opener.timeouts, [cd_mod.CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS]
+            )
+            self.assertTrue(cached.is_file())
+            loaded = torch.load(cached, map_location="cpu", weights_only=True)
+            torch.testing.assert_close(
+                loaded["model"]["w"], torch.ones(2), rtol=0.0, atol=0.0
+            )
+
+            # Bad SHA256 prefix must fail loud and leave no cached file behind.
+            bad_hash_url = (
+                "https://example.com/ckpt-ffffffff.pth"
+                if good_prefix == "00000000"
+                else "https://example.com/ckpt-00000000.pth"
+            )
+            bad_opener = _FakeOpener(payload, bad_hash_url)
+            with self.assertRaises(RuntimeError):
+                cd_mod.download_https_checkpoint(
+                    bad_hash_url,
+                    url_validator=ls_mod._validate_checkpoint_url,
+                    model_dir=tmpdir,
+                    opener=bad_opener,
+                )
+            self.assertFalse(
+                (pathlib.Path(tmpdir) / os.path.basename(bad_hash_url)).exists()
+            )
+
+            # Final URL downgrade or empty final URL rejected cleanly.
+            for bad_final in ("http://example.com/downgrade.pth", ""):
+                downgrade_opener = _FakeOpener(payload, bad_final)
+                with self.assertRaises(ValueError):
+                    cd_mod.download_https_checkpoint(
+                        "https://example.com/downgrade.pth",
+                        url_validator=ls_mod._validate_checkpoint_url,
+                        model_dir=tmpdir,
+                        opener=downgrade_opener,
+                    )
+                self.assertFalse((pathlib.Path(tmpdir) / "downgrade.pth").exists())
+
+            # Failing opener.open() leaks zero FDs and leaves zero .partial files.
+            class _FailingOpener:
+                def open(self, request, timeout=None):
+                    raise ValueError("blocked redirect")
+
+            fd_dir = pathlib.Path("/proc/self/fd")
+            fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+            for i in range(5):
+                with self.assertRaises(ValueError):
+                    cd_mod.download_https_checkpoint(
+                        f"https://example.com/fail-{i}.pth",
+                        url_validator=ls_mod._validate_checkpoint_url,
+                        model_dir=tmpdir,
+                        opener=_FailingOpener(),
+                    )
+            self.assertEqual(list(pathlib.Path(tmpdir).glob("*.partial")), [])
+            if fds_before is not None:
+                self.assertEqual(len(list(fd_dir.iterdir())), fds_before)
+
+            # load_model rejects non-dict checkpoints and non-int epoch values.
+            bad_schema_path = pathlib.Path(tmpdir) / "not_a_dict.pth"
+            torch.save([1, 2, 3], bad_schema_path)
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(166)
+                dummy_model = torch.nn.Linear(2, 2)
+            with self.assertRaises(ValueError):
+                ls_mod.load_model(
+                    SimpleNamespace(resume=str(bad_schema_path), eval_only=True),
+                    dummy_model,
+                )
+
+            bad_epoch_path = pathlib.Path(tmpdir) / "bad_epoch.pth"
+            torch.save(
+                {
+                    "model": dummy_model.state_dict(),
+                    "optimizer": torch.optim.SGD(
+                        dummy_model.parameters(), lr=0.1
+                    ).state_dict(),
+                    "epoch": "7",
+                },
+                bad_epoch_path,
+            )
+            with self.assertRaises(ValueError):
+                ls_mod.load_model(
+                    SimpleNamespace(
+                        resume=str(bad_epoch_path), eval_only=False, start_epoch=0
+                    ),
+                    dummy_model,
+                    optimizer=torch.optim.SGD(dummy_model.parameters(), lr=0.1),
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

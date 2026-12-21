@@ -1,0 +1,149 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import hashlib
+import os
+import re
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import Callable, Optional, Union
+from urllib.parse import urljoin, urlparse
+
+import torch
+
+CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
+MAX_CHECKPOINT_REDIRECTS = 5
+_DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_HASH_REGEX = re.compile(r"-([a-f0-9]{8,})\.")
+
+
+class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-validates every hop against HTTPS and SSRF rules."""
+
+    def __init__(
+        self,
+        url_validator: Callable[[str], str],
+        max_redirects: int = MAX_CHECKPOINT_REDIRECTS,
+    ) -> None:
+        super().__init__()
+        self._url_validator = url_validator
+        self._max_redirects = max_redirects
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirect_count = getattr(req, "_fm_redirect_count", 0) + 1
+        try:
+            if redirect_count > self._max_redirects:
+                raise ValueError(
+                    f"Checkpoint download exceeded maximum redirects ({self._max_redirects})."
+                )
+            resolved = urljoin(req.full_url, newurl)
+            validated = self._url_validator(resolved)
+            new_req = super().redirect_request(req, fp, code, msg, headers, validated)
+        except BaseException:
+            if fp is not None:
+                fp.close()
+            raise
+        if new_req is not None:
+            new_req._fm_redirect_count = redirect_count
+        return new_req
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(_DOWNLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_https_checkpoint(
+    url: str,
+    *,
+    url_validator: Callable[[str], str],
+    model_dir: Optional[Union[str, os.PathLike]] = None,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> Path:
+    """Download an HTTPS checkpoint with per-hop redirect validation and SHA256 checks."""
+    validated = url_validator(url)
+    filename = os.path.basename(urlparse(validated).path)
+    if not filename or filename in (".", ".."):
+        raise ValueError(f"Checkpoint URL must end with a valid filename: {url!r}")
+
+    cache_dir = (
+        Path(model_dir)
+        if model_dir is not None
+        else Path(torch.hub.get_dir()) / "checkpoints"
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cached_file = cache_dir / filename
+
+    hash_match = _HASH_REGEX.search(filename)
+    hash_prefix = hash_match.group(1) if hash_match else None
+
+    if cached_file.is_file():
+        if hash_prefix is not None:
+            actual = _sha256_file(cached_file)
+            if not actual.startswith(hash_prefix):
+                raise RuntimeError(
+                    f"Cached checkpoint {cached_file} failed SHA256 check "
+                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                )
+        return cached_file
+
+    active_opener = (
+        opener
+        if opener is not None
+        else urllib.request.build_opener(
+            HTTPSOnlyRedirectHandler(url_validator=url_validator)
+        )
+    )
+    req = urllib.request.Request(validated, headers={"User-Agent": "flow_matching"})
+
+    tmp_name: Optional[str] = None
+    try:
+        digest = hashlib.sha256() if hash_prefix is not None else None
+        with active_opener.open(
+            req, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS
+        ) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else None
+            if not isinstance(final_url, str) or not final_url:
+                raise ValueError("Checkpoint download response missing final URL.")
+            url_validator(final_url)
+
+            fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), suffix=".partial")
+            try:
+                tmp_file = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with tmp_file:
+                while True:
+                    chunk = resp.read(_DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    tmp_file.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
+
+        if digest is not None and hash_prefix is not None:
+            actual = digest.hexdigest()
+            if not actual.startswith(hash_prefix):
+                raise RuntimeError(
+                    f"Downloaded checkpoint from {validated!r} failed SHA256 check "
+                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                )
+        assert tmp_name is not None
+        os.replace(tmp_name, cached_file)
+    except BaseException:
+        if tmp_name is not None and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+    return cached_file
