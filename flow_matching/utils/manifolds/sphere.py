@@ -10,7 +10,7 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
-from flow_matching.utils.manifolds.manifold import _promoted_float_dtype
+from flow_matching.utils.manifolds.manifold import _is_compiling, _promoted_float_dtype
 
 
 class Sphere(Manifold):
@@ -24,30 +24,78 @@ class Sphere(Manifold):
     }
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
-        norm_u = u.norm(dim=-1, keepdim=True)
-        exp = x * torch.cos(norm_u) + u * torch.sinc(norm_u / torch.pi)
-        retr = self.projx(x + u)
-        cond = norm_u > self.EPS[norm_u.dtype]
+        if u.shape[-1] == 0:
+            return x + u
+        eps = self._eps_for_dtype(u.dtype) if _is_compiling() else self.EPS[u.dtype]
+        # Scale-safe detached norm avoids both sqrt(0) second-order NaNs at u=0
+        # and squaring overflow on large finite tangents (e.g. fp16 or 1e25 fp32).
+        u_det = u.detach()
+        s_det = u_det.abs().amax(dim=-1, keepdim=True)
+        safe_sd = torch.where(
+            (s_det > 0) & torch.isfinite(s_det), s_det, torch.ones_like(s_det)
+        )
+        norm_det = safe_sd * (u_det / safe_sd).norm(dim=-1, keepdim=True)
+        cond = norm_det > eps
+
+        u_safe = torch.where(cond, u, torch.ones_like(u))
+        s = u_safe.abs().amax(dim=-1, keepdim=True)
+        safe_s = torch.where(
+            (s > 0) & torch.isfinite(s), s.detach(), torch.ones_like(s)
+        )
+        norm_u = safe_s * (u_safe / safe_s).norm(dim=-1, keepdim=True)
+        # On the nonzero branch (norm_u > eps), use sin(norm_u) directly on norm_u
+        # rather than sinc(norm_u / pi) to avoid phase drift on huge tangents.
+        exp = x * torch.cos(norm_u) + (u / norm_u) * torch.sin(norm_u)
+        # Guard unselected retraction against x + u == 0 dividing 0 / 0 in backward.
+        x_plus_u = torch.where(cond, x, x + u)
+        retr = self.projx(x_plus_u)
 
         return torch.where(cond, exp, retr)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
-        x_acc = x.to(dtype=acc_dtype)
-        y_acc = y.to(dtype=acc_dtype)
+        x_acc, y_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
+        )
+
+        # Detect non-finite inputs and intermediate overflows on detached values
+        # BEFORE the differentiable graph so neither inf/nan nor overflowing finite
+        # rows return silent zeros or poison shared broadcast gradients.
+        x_d, y_d = x_acc.detach(), y_acc.detach()
+        non_finite = (~torch.isfinite(x_d)).any(dim=-1, keepdim=True) | (
+            ~torch.isfinite(y_d)
+        ).any(dim=-1, keepdim=True)
+        xd_s = torch.where(non_finite, torch.zeros_like(x_d), x_d)
+        yd_s = torch.where(non_finite, torch.zeros_like(y_d), y_d)
+        inner_d = (xd_s * yd_s).sum(dim=-1, keepdim=True)
+        raw_d = torch.where(inner_d >= 0, yd_s - xd_s, yd_s + xd_s)
+        u_d = self.proju(xd_s, raw_d)
+        u_norm_sq_d = (u_d * u_d).sum(dim=-1, keepdim=True)
+        diff_sq_d = (xd_s - yd_s).square().sum(dim=-1, keepdim=True)
+        sum_sq_d = (xd_s + yd_s).square().sum(dim=-1, keepdim=True)
+        bad = (
+            non_finite
+            | (~torch.isfinite(inner_d))
+            | (~torch.isfinite(u_norm_sq_d))
+            | (~torch.isfinite(diff_sq_d))
+            | (~torch.isfinite(sum_sq_d))
+        )
+
+        safe_x = torch.where(bad, torch.zeros_like(x_acc), x_acc)
+        safe_y = torch.where(bad, torch.zeros_like(y_acc), y_acc)
 
         # Use y + x near the opposite pole to avoid cancellation in y - x while
         # preserving proju(x, y - x) == proju(x, y + x) mathematically.
-        inner = (x_acc * y_acc).sum(dim=-1, keepdim=True)
-        raw = torch.where(inner >= 0, y_acc - x_acc, y_acc + x_acc)
-        u = self.proju(x_acc, raw)
+        inner = (safe_x * safe_y).sum(dim=-1, keepdim=True)
+        raw = torch.where(inner >= 0, safe_y - safe_x, safe_y + safe_x)
+        u = self.proju(safe_x, raw)
         u_norm_sq = (u * u).sum(dim=-1, keepdim=True)
-        dist = self._angle(x_acc, y_acc, keepdim=True)
+        dist = self._angle(safe_x, safe_y, keepdim=True)
 
         eps = self._eps_for_dtype(orig_dtype)
-        is_coincident = dist <= eps
-        has_dir = u_norm_sq > 0
+        is_coincident = (~bad) & (dist <= eps)
+        has_dir = (~bad) & (u_norm_sq > 0)
         scale_mask = (~is_coincident) & has_dir
         safe_u_norm = torch.sqrt(
             torch.where(scale_mask, u_norm_sq, torch.ones_like(u_norm_sq))
@@ -55,14 +103,27 @@ class Sphere(Manifold):
         scaled = u * dist / safe_u_norm
         # Coincident points use u (~ y - x tangent, exact Jacobian proju(x, I));
         # exact antipodes (has_dir == False) have non-unique log and return 0;
-        # NaN inputs propagate NaN via u (since dist == 0 takes the coincident branch).
+        # non-finite or overflowing inputs return NaN instead of silent zeros.
         result = torch.where(
-            scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
+            bad,
+            torch.full_like(u, float("nan")),
+            torch.where(
+                scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
+            ),
         )
         return result.to(dtype=orig_dtype)
 
     def projx(self, x: Tensor) -> Tensor:
-        return x / x.norm(dim=-1, keepdim=True)
+        if x.shape[-1] == 0:
+            return x.clone()
+        scale = x.abs().amax(dim=-1, keepdim=True)
+        safe_s = torch.where(
+            (scale > 0) & torch.isfinite(scale),
+            scale.detach(),
+            torch.ones_like(scale),
+        )
+        x_scaled = x / safe_s
+        return x_scaled / x_scaled.norm(dim=-1, keepdim=True)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u - (x * u).sum(dim=-1, keepdim=True) * x

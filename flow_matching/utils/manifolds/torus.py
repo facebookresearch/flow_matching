@@ -11,20 +11,47 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
-from flow_matching.utils.manifolds.manifold import _promoted_float_dtype
+from flow_matching.utils.manifolds.manifold import (
+    _exact_int_diff_to_float64,
+    _exact_mixed_diff_to_float64,
+    _promoted_float_dtype,
+)
 
 
 class FlatTorus(Manifold):
     r"""Represents a flat torus on the :math:`[0, 2\pi]^D` subspace. Isometric to the product of 1-D spheres."""
 
+    @staticmethod
+    def _wrap_to_half_open(val: Tensor) -> Tensor:
+        two_pi = 2.0 * math.pi
+        wrapped = val % two_pi
+        # Match IEEE-754 tie-to-even thresholds for fp16/bf16 so TorchInductor
+        # fp32-fused comparisons also wrap values that round up to dtype(2*pi),
+        # and subtract wrapped.detach() to yield exact 0.0 with unit derivative.
+        if wrapped.dtype == torch.float16:
+            at_limit = wrapped.float() >= 6.279296875
+        elif wrapped.dtype == torch.bfloat16:
+            at_limit = wrapped.float() > 6.265625
+        else:
+            at_limit = wrapped >= wrapped.new_full((), two_pi)
+        return torch.where(at_limit, wrapped - wrapped.detach(), wrapped)
+
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
-        return (x + u) % (2 * math.pi)
+        return self._wrap_to_half_open(x + u)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        if not x.is_floating_point() and not y.is_floating_point():
+            out_dtype = _promoted_float_dtype(x, y)
+            diff = _exact_int_diff_to_float64(x, y)
+            return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=out_dtype)
+        if not x.is_floating_point() or not y.is_floating_point():
+            out_dtype = _promoted_float_dtype(x, y)
+            diff = _exact_mixed_diff_to_float64(x, y)
+            return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=out_dtype)
         return torch.atan2(torch.sin(y - x), torch.cos(y - x))
 
     def projx(self, x: Tensor) -> Tensor:
-        return x % (2 * math.pi)
+        return self._wrap_to_half_open(x)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u

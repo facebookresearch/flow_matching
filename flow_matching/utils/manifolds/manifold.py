@@ -19,11 +19,11 @@ _COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
 
 
 def _is_compiling() -> bool:
-    if callable(_COMPILER_IS_COMPILING):
+    if _COMPILER_IS_COMPILING is not None:
         return bool(_COMPILER_IS_COMPILING())
-    dynamo = sys.modules.get("torch._dynamo")
-    dyn_fn = getattr(dynamo, "is_compiling", None)
-    return bool(dyn_fn()) if callable(dyn_fn) else False
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
 
 
 def _split_int_exact(z: Tensor) -> tuple[Tensor, Tensor]:
@@ -351,6 +351,13 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         return _jvp_single(x_0_b, x_1_b, alpha_b, d_alpha_b)
 
 
+_UNSIGNED_INT_DTYPES = tuple(
+    dt
+    for name in ("uint8", "uint16", "uint32", "uint64")
+    if (dt := getattr(torch, name, None)) is not None
+)
+
+
 class Euclidean(Manifold):
     """The Euclidean manifold."""
 
@@ -358,6 +365,11 @@ class Euclidean(Manifold):
         return x + u
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        if x.dtype in _UNSIGNED_INT_DTYPES or y.dtype in _UNSIGNED_INT_DTYPES:
+            out_dtype = _promoted_float_dtype(x, y)
+            if not x.is_floating_point() and not y.is_floating_point():
+                return _exact_int_diff_to_float64(x, y).to(dtype=out_dtype)
+            return _exact_mixed_diff_to_float64(x, y).to(dtype=out_dtype)
         return y - x
 
     def projx(self, x: Tensor) -> Tensor:
@@ -392,8 +404,9 @@ class Euclidean(Manifold):
         if type(self) is not Euclidean:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        u = x_1 - x_0
-        x_t = x_0 + alpha_t * u
+        u = self.logmap(x_0, x_1)
+        x_0_base = x_0.to(dtype=u.dtype) if x_0.dtype in _UNSIGNED_INT_DTYPES else x_0
+        x_t = x_0_base + alpha_t * u
         dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
