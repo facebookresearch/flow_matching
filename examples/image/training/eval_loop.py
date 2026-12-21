@@ -217,6 +217,10 @@ def eval_model(
     last_sample_shape = None
     last_labels = None
     last_step = -1
+    try:
+        num_batches = len(data_loader)
+    except TypeError:
+        num_batches = None
     if args.output_dir and distributed_mode.is_main_process():
         (Path(args.output_dir) / "snapshots").mkdir(parents=True, exist_ok=True)
 
@@ -278,9 +282,9 @@ def eval_model(
         if data_iter_step % PRINT_FREQUENCY == 0:
             gc.collect()
             logger.info(
-                "Evaluating [%d/%d] samples generated [%d/%d]",
+                "Evaluating [%d/%s] samples generated [%d/%d]",
                 data_iter_step,
-                len(data_loader),
+                num_batches if num_batches is not None else "?",
                 num_synthetic,
                 fid_samples,
             )

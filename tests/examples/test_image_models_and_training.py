@@ -544,6 +544,22 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                 ema_dst.load_state_dict(unexp_sd, strict=True)
             self.assertEqual(int(ema_dst.num_updates.item()), 1)
 
+            # Direct bare UNetModel strict missing legacy _time_factor ALSO fails atomically!
+            u_bare_dst = unet_mod.UNetModel(**kw)
+            with torch.no_grad():
+                for p in u_bare_dst.parameters():
+                    p.fill_(3.0)
+            bare_snap = {
+                k: v.detach().clone() for k, v in u_bare_dst.named_parameters()
+            }
+            bare_legacy_sd = {
+                k: v for k, v in u_src.state_dict().items() if k != "_time_factor"
+            }
+            with self.assertRaises(RuntimeError):
+                u_bare_dst.load_state_dict(bare_legacy_sd, strict=True)
+            for pname, pval in u_bare_dst.named_parameters():
+                self.assertTrue(bool(torch.equal(pval, bare_snap[pname])))
+
             # Legacy parameter-only strict=False load still succeeds cleanly.
             legacy_sd = {k: v for k, v in base_sd.items() if k != tf_key}
             ema_dst.load_state_dict(legacy_sd, strict=False)
@@ -947,6 +963,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             self.assertEqual(overflow_labels, [0, 1, 2, 3, 999, 0, 1, 2, 3, 999, 0, 1])
 
             # 5. --compute_fid with batch_size=1 (4 batches) computes FID cleanly without step-0 crash;
+            #    unsized single-pass iter(list) with compute_fid=True also reaches fallback (4 real, 6 fake);
             #    global count < 2 raises ValueError loudly.
             fid_args = argparse.Namespace(**vars(save_args))
             fid_args.compute_fid = True
@@ -960,6 +977,18 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             )
             self.assertAlmostEqual(fid_res["fid"], 1.23, places=5)
             self.assertEqual(fid_compute_counts, [(4, 4)])
+
+            fid_compute_counts.clear()
+            for label_dl, loader_obj in (
+                ("sized_list", dl_2x2),
+                ("single_pass_iter", iter(dl_2x2)),
+            ):
+                with self.subTest(fid_overflow_loader=label_dl):
+                    fid_res_ov = el_mod.eval_model(
+                        uncond, loader_obj, torch.device("cpu"), 0, 6, fid_args
+                    )
+                    self.assertAlmostEqual(fid_res_ov["fid"], 1.23, places=5)
+            self.assertEqual(fid_compute_counts, [(4, 6), (4, 6)])
 
             with self.assertRaises(ValueError):
                 el_mod.eval_model(
@@ -1180,13 +1209,17 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                     ):
                         train_mod._run(_make_args(**bad_kw))
 
-            # 2. Legacy --use_ema checkpoint saved with all model.parameters() (live + frozen shadow)
+            # 2. Legacy --use_ema checkpoint saved with main's AdamW(model.parameters())
+            #    (all live + frozen shadow params, built independently of the function under test!)
             #    resumes cleanly into _build_optimizer_and_scheduler and steps identically.
             with torch.random.fork_rng(devices=[]):
                 torch.default_generator.manual_seed(111)
                 ema_old = ema_mod.EMA(_TinyImgModel())
-                opt_old, sched_old = train_mod._build_optimizer_and_scheduler(
-                    ema_old, _make_args()
+                opt_old = torch.optim.AdamW(
+                    ema_old.parameters(), lr=1e-3, betas=(0.9, 0.95)
+                )
+                sched_old = torch.optim.lr_scheduler.ConstantLR(
+                    opt_old, factor=1.0, total_iters=1
                 )
                 # Simulate 1 training step on main-format checkpoint.
                 ema_old(
@@ -1380,26 +1413,25 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                 channel_mult=(1,),
             )
 
-            # Case 1: ImageNet-32 under a parent folder containing "64" + EDM schedule
-            #         must choose sample_resolution=32, modulo labels % 1000, and run cleanly!
+            # Case 1: ImageNet-32 under a parent folder containing "64" + EDM schedule:
+            #         must choose sample_resolution=32, modulo labels % 1000 (tested with batch_size=1005),
+            #         reject invalid EDM options (step_size with edm_schedule), and run cleanly!
             ckpt1 = pathlib.Path(tmpdir) / "ckpt1.pth"
             torch.save({"model": tiny_cont.state_dict()}, ckpt1)
+            base_in32_args: Dict[str, Any] = {
+                "dataset": "imagenet",
+                "discrete_flow_matching": False,
+                "use_ema": False,
+                "time_factor": 1.0,
+                "data_path": "/home/user64/train_blurred_32/box/",
+                "batch_size": 2,
+                "edm_schedule": True,
+                "ode_method": "midpoint",
+                "ode_options": {"nfe": 3},
+                "cfg_scale": 0.0,
+            }
             (pathlib.Path(tmpdir) / "args.json").write_text(
-                json.dumps(
-                    {
-                        "dataset": "imagenet",
-                        "discrete_flow_matching": False,
-                        "use_ema": False,
-                        "time_factor": 1.0,
-                        "data_path": "/home/user64/train_blurred_32/box/",
-                        "batch_size": 2,
-                        "edm_schedule": True,
-                        "ode_method": "midpoint",
-                        "ode_options": {"nfe": 3},
-                        "cfg_scale": 0.0,
-                    }
-                ),
-                encoding="utf-8",
+                json.dumps(base_in32_args), encoding="utf-8"
             )
             ns1: Dict[str, Any] = {}
             with (
@@ -1420,6 +1452,31 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                 self.assertEqual(ns1["sample_resolution"], 32)
                 exec(compile(cell_sample, "<nb-sample>", "exec"), ns1)
             self.assertEqual(tuple(ns1["synthetic_samples"].shape), (2, 3, 32, 32))
+
+            # Verify labels % 1000 for batch_size=1005 and validate_edm_options rejects step_size!
+            captured_in_labels: List[torch.Tensor] = []
+
+            def _spy_ode_sample(*_a: Any, **kw: Any) -> torch.Tensor:
+                captured_in_labels.append(kw["label"])
+                return torch.zeros(kw["x_init"].shape)
+
+            ns1_big = dict(ns1)
+            ns1_big["batch_size"] = 1005
+            with patch.object(
+                ns1_big["ODESolver"], "sample", side_effect=_spy_ode_sample
+            ):
+                exec(compile(cell_sample, "<nb-sample-1005>", "exec"), ns1_big)
+            self.assertEqual(len(captured_in_labels), 1)
+            self.assertEqual(int(captured_in_labels[0].max().item()), 999)
+            self.assertEqual(int(captured_in_labels[0][-1].item()), 4)
+
+            ns1_bad_edm = dict(ns1)
+            ns1_bad_edm["args_dict"] = {
+                **base_in32_args,
+                "ode_options": {"nfe": 3, "step_size": 0.01},
+            }
+            with self.assertRaises(ValueError):
+                exec(compile(cell_sample, "<nb-sample-bad-edm>", "exec"), ns1_bad_edm)
 
             # Case 2: Discrete checkpoint with sampling_dtype="float64" uses torch.float64!
             ckpt2 = pathlib.Path(tmpdir) / "ckpt2.pth"
