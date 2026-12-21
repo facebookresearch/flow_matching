@@ -405,25 +405,60 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     self.assertTrue(torch.isfinite(p_out).all())
                     self.assertTrue(torch.isfinite(t_out).all())
 
-            with self.subTest(device=dev, case="extreme_vp_beta_scales"):
-                t_hi = torch.tensor(
-                    0.5, dtype=torch.float64, device=dev, requires_grad=True
-                )
-                (g_hi,) = torch.autograd.grad(
-                    VPScheduler(1e20, 1e20)(t_hi).d_sigma_t, (t_hi,)
-                )
-                self.assertEqual(g_hi.item(), 0.0)
-                t_lo = torch.tensor(
-                    0.5, dtype=torch.float64, device=dev, requires_grad=True
-                )
-                (g_lo,) = torch.autograd.grad(
-                    VPScheduler(1e-23, 1e-23)(t_lo).d_sigma_t, (t_lo,)
-                )
+            for dt_ext in (torch.float32, torch.float64):
+                with self.subTest(
+                    device=dev, dtype=dt_ext, case="extreme_vp_beta_scales"
+                ):
+                    t_hi = torch.tensor(
+                        0.5, dtype=dt_ext, device=dev, requires_grad=True
+                    )
+                    (g_hi,) = torch.autograd.grad(
+                        VPScheduler(1e20, 1e20)(t_hi).d_sigma_t, (t_hi,)
+                    )
+                    self.assertEqual(g_hi.item(), 0.0)
+                    t_lo = torch.tensor(
+                        0.5, dtype=dt_ext, device=dev, requires_grad=True
+                    )
+                    (g_lo,) = torch.autograd.grad(
+                        VPScheduler(1e-23, 1e-23)(t_lo).d_sigma_t, (t_lo,)
+                    )
+                    torch.testing.assert_close(
+                        g_lo.double().item(),
+                        -0.25 * math.sqrt(2.0 * 1e-23) / 0.5,
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+
+            with self.subTest(
+                device=dev, case="non_integer_poly_higher_order_hessians"
+            ):
+                z0 = torch.zeros((), dtype=torch.float64, device=dev)
+                h_p15 = torch.func.hessian(
+                    lambda q: PolynomialConvexScheduler(1.5)(
+                        torch.stack((q.square(), 0.5 + q))
+                    ).alpha_t[1]
+                )(z0)
                 torch.testing.assert_close(
-                    g_lo.item(),
-                    -0.25 * math.sqrt(2.0 * 1e-23) / 0.5,
-                    rtol=1e-6,
-                    atol=0.0,
+                    h_p15.item(), 1.5 * 0.5 * (0.5**-0.5), rtol=1e-12, atol=1e-12
+                )
+                h_p25 = torch.func.hessian(
+                    lambda q: PolynomialConvexScheduler(2.5)(
+                        torch.stack((q.square(), 0.5 + q))
+                    ).d_alpha_t[1]
+                )(z0)
+                torch.testing.assert_close(
+                    h_p25.item(),
+                    2.5 * 1.5 * 0.5 * (0.5**-0.5),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                h_k23 = torch.func.hessian(
+                    lambda q: PolynomialConvexScheduler(2.0 / 3.0).kappa_inverse(
+                        torch.stack((q.square(), 0.5 + q))
+                    )[1]
+                )(z0)
+                torch.testing.assert_close(
+                    h_k23.item(), 1.5 * 0.5 * (0.5**-0.5), rtol=1e-12, atol=1e-12
                 )
 
             with self.subTest(device=dev, case="mixed_third_derivatives"):

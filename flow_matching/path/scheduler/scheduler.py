@@ -208,16 +208,15 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         n = float(self.n)
-        if n < 1.0:
+        if not n.is_integer():
             alpha_t = _zero_safe_pow(t, n)
             sigma_t = 1 - _zero_safe_pow(t, n)
-            d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
-            d_sigma_t = _zero_safe_neg_pow(t, -n, n - 1.0)
-        elif n < 2.0 and n != 1.0:
-            alpha_t = t**n
-            sigma_t = 1 - t**n
-            d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
-            d_sigma_t = -n * _zero_safe_pow(t, n - 1.0)
+            if n < 1.0:
+                d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
+                d_sigma_t = _zero_safe_neg_pow(t, -n, n - 1.0)
+            else:
+                d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
+                d_sigma_t = -n * _zero_safe_pow(t, n - 1.0)
         else:
             alpha_t = t**n
             sigma_t = 1 - t**n
@@ -232,7 +231,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def kappa_inverse(self, kappa: Tensor) -> Tensor:
         inv_n = 1.0 / float(self.n)
-        if inv_n < 1.0:
+        if not inv_n.is_integer():
             return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
 
@@ -251,6 +250,13 @@ class VPScheduler(Scheduler):
             scalar (``numbers.Real``).
         ValueError: If ``beta_min`` or ``beta_max`` is non-finite, negative,
             or both are zero.
+
+    Note:
+        When ``beta_min > 0``, ``sigma_t`` and ``d_sigma_t`` have a singular
+        derivative at ``t = 1``; autograd uses a finite ``0.0`` subgradient
+        surrogate at ``variance == 0`` so unselected endpoint rows do not
+        contaminate sibling gradients across reverse AD, JVP, ``vmap``,
+        ``torch.compile``, or ``torch.jit.trace``.
     """
 
     def __init__(self, beta_min: float = 0.1, beta_max: float = 20.0) -> None:
@@ -479,7 +485,15 @@ class VPScheduler(Scheduler):
 
 
 class LinearVPScheduler(Scheduler):
-    """Linear Variance Preserving Scheduler."""
+    """Linear Variance Preserving Scheduler.
+
+    Note:
+        At the singular endpoints ``t = +-1`` (``1 - t**2 == 0``), autograd
+        uses a finite ``0.0`` subgradient surrogate for ``sigma_t`` and
+        ``d_sigma_t`` so unselected endpoint rows do not contaminate sibling
+        gradients across reverse AD, JVP, ``vmap``, ``torch.compile``, or
+        ``torch.jit.trace``.
+    """
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         if t.dtype.is_complex or not t.dtype.is_floating_point:
