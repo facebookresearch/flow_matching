@@ -404,6 +404,51 @@ class TestDiscreteSolverStrict(unittest.TestCase):
         outflow = (states[2] != 2).float().mean().item()
         self.assertAlmostEqual(outflow, -math.expm1(-0.25 * 1.2), delta=0.025)
 
+        # 3. Singular initial derivative (PolynomialConvexScheduler(n=0.5) at t=0)
+        # must match the exact integrated conditional probability kappa(0.01) = 0.1.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(515)
+            poly_half_solver = MixtureDiscreteEulerSolver(
+                model=model,
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(0.5)),
+                vocabulary_size=3,
+            )
+            half_states = poly_half_solver.sample(
+                x_init=torch.zeros((16384, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.0,
+                time_grid=torch.tensor([0.0, 0.01, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            half_jump = (half_states[1] == 2).float().mean().item()
+            self.assertAlmostEqual(half_jump, 0.1, delta=0.02)
+
+        # 4. Near-t=1 small complement in fp32 (PolynomialConvexScheduler(0.125)
+        # at u = 1 - 2^-23, h = 2^-24) must preserve 1 - kappa via -expm1(n*log(u)).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(516)
+            u = 1.0 - 2.0**-23
+            h = 2.0**-24
+            expected_p = -math.expm1(
+                -h * (0.125 * (u**-0.875)) / (-math.expm1(0.125 * math.log(u)))
+            )
+            poly_eighth_solver = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(0.125)
+                ),
+                vocabulary_size=3,
+            )
+            eighth_states = poly_eighth_solver.sample(
+                x_init=torch.zeros((65536, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.0,
+                time_grid=torch.tensor([u, u + h, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            eighth_jump = (eighth_states[1] == 1).float().mean().item()
+            self.assertAlmostEqual(eighth_jump, expected_p, delta=0.015)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_zero_div_free_cuda_zero_host_syncs_and_low_peak_memory(self) -> None:
         device = torch.device("cuda")
