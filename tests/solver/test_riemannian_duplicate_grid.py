@@ -1104,6 +1104,68 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     out_ft_vmap.flatten(), exp_ft_dup, rtol=0.0, atol=1e-5
                 )
 
+                # Final-only and return_intermediates=True must agree with the non-duplicate
+                # grid on FP16 FlatTorus [0, 0, 1] with smooth periodic a * sin(x) across all methods.
+                class PeriodicField(ModelWrapper):
+                    def __init__(self, device_str: str) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.a = torch.nn.Parameter(
+                            torch.tensor(8.0, device=device_str, dtype=torch.float16)
+                        )
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return self.a * torch.sin(x)
+
+                for method in ("euler", "midpoint", "rk4"):
+                    f_per = PeriodicField(dev)
+                    s_per = RiemannianODESolver(FlatTorus(), f_per)
+                    x_ref = torch.tensor(
+                        [[6.28125]],
+                        device=dev,
+                        dtype=torch.float16,
+                        requires_grad=True,
+                    )
+                    y_nodup = s_per.sample(
+                        x_ref,
+                        None,
+                        method=method,
+                        time_grid=torch.tensor(
+                            [0.0, 1.0], device=dev, dtype=torch.float32
+                        ),
+                        return_intermediates=False,
+                        enable_grad=True,
+                    ).flatten()[-1]
+                    dx_ref, da_ref = torch.autograd.grad(y_nodup, (x_ref, f_per.a))
+                    g_dup_per = torch.tensor(
+                        [0.0, 0.0, 1.0], device=dev, dtype=torch.float32
+                    )
+                    for ret_inter in (False, True):
+                        x_in = torch.tensor(
+                            [[6.28125]],
+                            device=dev,
+                            dtype=torch.float16,
+                            requires_grad=True,
+                        )
+                        y_dup = s_per.sample(
+                            x_in,
+                            None,
+                            method=method,
+                            time_grid=g_dup_per,
+                            return_intermediates=ret_inter,
+                            enable_grad=True,
+                        ).flatten()[-1]
+                        dx_d, da_d = torch.autograd.grad(y_dup, (x_in, f_per.a))
+                        torch.testing.assert_close(
+                            y_dup.to(dtype=torch.float32),
+                            y_nodup.to(dtype=torch.float32),
+                            rtol=0.0,
+                            atol=1e-5,
+                        )
+                        torch.testing.assert_close(dx_d, dx_ref, rtol=0.0, atol=1e-3)
+                        torch.testing.assert_close(da_d, da_ref, rtol=0.0, atol=1e-4)
+
                 # Mixed-dtype trainable Euclidean (FP16 x, FP32 grid) must not double dx/dg/param grad.
                 class ScaledOneField(ModelWrapper):
                     def __init__(self, device_str: str) -> None:

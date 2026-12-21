@@ -236,7 +236,13 @@ class RiemannianODESolver(Solver):
                     t_discretization[:1] / torch.ones_like(t_discretization[:1])
                 ).dtype,
             )
-            if return_intermediates and projx and step_size is None
+            if projx
+            and step_size is None
+            and (
+                return_intermediates
+                or x_init.dtype != t_discretization.dtype
+                or not t_discretization.dtype.is_floating_point
+            )
             else None
         )
 
@@ -291,7 +297,7 @@ class RiemannianODESolver(Solver):
                         projx=projx,
                         proju=proju,
                     )
-                    if return_intermediates and step_size is None and projx:
+                    if frac_zero is not None:
                         assert frac_zero is not None
                         snap_dtype = (
                             xt_next.new_empty(1) + frac_zero
