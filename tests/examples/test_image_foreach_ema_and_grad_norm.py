@@ -81,15 +81,21 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                         p.detach().double().clone() for p in model.parameters()
                     ]
 
-                    orig_lerp = torch._foreach_lerp_
+                    orig_mul = torch._foreach_mul_
+                    orig_addcmul = torch._foreach_addcmul_
                     foreach_calls = 0
 
-                    def spy_lerp(*args, **kwargs):
+                    def spy_mul(*args, **kwargs):
                         nonlocal foreach_calls
                         foreach_calls += 1
-                        return orig_lerp(*args, **kwargs)
+                        return orig_mul(*args, **kwargs)
 
-                    with patch("torch._foreach_lerp_", side_effect=spy_lerp):
+                    with (
+                        patch("torch._foreach_mul_", side_effect=spy_mul),
+                        patch(
+                            "torch._foreach_addcmul_", side_effect=orig_addcmul
+                        ) as spy_addcmul,
+                    ):
                         for step in range(1, 5):
                             with torch.no_grad():
                                 for idx, p in enumerate(model.parameters()):
@@ -100,6 +106,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                                 rs.sub_((1.0 - decay) * (rs - p.detach().double()))
 
                     self.assertEqual(foreach_calls, 4)
+                    self.assertEqual(spy_addcmul.call_count, 4)
                     self.assertEqual(int(ema.num_updates.item()), 4)
                     for sh, rs in zip(ema.shadow_params, ref_shadows):
                         torch.testing.assert_close(

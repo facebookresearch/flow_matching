@@ -397,10 +397,20 @@ class EMA(Module):
             if foreach_groups:
                 with torch.inference_mode(False), torch.no_grad():
                     for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
+                        d_grp = decay_t.to(device=dev, dtype=dt)
                         w_grp = weight_t.to(device=dev, dtype=dt)
-                        torch._foreach_lerp_(
-                            shadows_grp, params_grp, [w_grp] * len(shadows_grp)
-                        )
+                        try:
+                            # Fused multi-tensor kernels (~3 CUDA launches total
+                            # vs O(#params)) with zero GPU-CPU host syncs.
+                            torch._foreach_mul_(shadows_grp, d_grp)
+                            torch._foreach_addcmul_(
+                                shadows_grp, params_grp, [w_grp] * len(shadows_grp)
+                            )
+                        except TypeError:
+                            # PyTorch 2.1 fallback when _foreach_mul_ lacks Tensor overload.
+                            torch._foreach_lerp_(
+                                shadows_grp, params_grp, [w_grp] * len(shadows_grp)
+                            )
         else:
             fallback_pairs = pairs
 
