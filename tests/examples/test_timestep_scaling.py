@@ -150,6 +150,7 @@ def _import_image_train():
         "PIL",
         "PIL.Image",
     )
+    saved_parser = sys.modules.pop("train_arg_parser", None)
     injected = []
     with _import_image_unet():
         try:
@@ -181,6 +182,9 @@ def _import_image_train():
             train_mod = _load_module("examples/image/train.py", "_test_image_train")
             yield train_mod
         finally:
+            sys.modules.pop("train_arg_parser", None)
+            if saved_parser is not None:
+                sys.modules["train_arg_parser"] = saved_parser
             for mod_name in injected:
                 sys.modules.pop(mod_name, None)
 
@@ -735,7 +739,14 @@ class TestTimestepScaling(unittest.TestCase):
 
         np_state = np.random.get_state()
         try:
-            with _import_image_train() as train_mod, torch.random.fork_rng(devices=[]):
+            cuda_devices = (
+                list(range(torch.cuda.device_count()))
+                if torch.cuda.is_available()
+                else []
+            )
+            with _import_image_train() as train_mod, torch.random.fork_rng(
+                devices=cuda_devices
+            ):
                 torch.default_generator.manual_seed(173)
                 parser_mod = _load_module(
                     "examples/image/train_arg_parser.py", "_test_image_parser_resume"
