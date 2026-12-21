@@ -169,7 +169,7 @@ class RiemannianODESolver(Solver):
             if is_compiling:
                 in_functorch = (
                     _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
-                    and torch._C._functorch.get_dynamic_layer_stack_depth() > 0
+                    and torch._C._are_functorch_transforms_active()
                 )
                 time_diff_active = (
                     in_functorch
