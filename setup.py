@@ -102,7 +102,7 @@ setuptools.setup(
             "tqdm",
         ],
     },
-    install_requires=["numpy", "torch>=2.1.0", "torchdiffeq>=0.2.4"],
+    install_requires=["numpy", "torch>=2.1.2", "torchdiffeq>=0.2.4"],
     license="CC-by-NC",
     classifiers=[
         # Trove classifiers

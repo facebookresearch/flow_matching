@@ -52,7 +52,7 @@ class TestPackagingAndManifest(unittest.TestCase):
         }
 
         install_requires = kw["install_requires"]
-        self.assertIn("torch>=2.1.0", install_requires)
+        self.assertIn("torch>=2.1.2", install_requires)
         self.assertIn("torchdiffeq>=0.2.4", install_requires)
         self.assertIn("numpy", install_requires)
 

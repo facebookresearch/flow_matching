@@ -194,7 +194,7 @@ jobs:
                   for req in requirements
                   if not req.marker or req.marker.evaluate({"extra": ""})
               }
-              assert core_reqs.get("torch") == ">=2.1.0", core_reqs
+              assert core_reqs.get("torch") == ">=2.1.2", core_reqs
               dev_only = {
                   canonicalize_name(req.name) for req in requirements
                   if req.marker and req.marker.evaluate({"extra": "dev"})
@@ -285,6 +285,7 @@ jobs:
         run: SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
       - name: Generate HTML coverage report and badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           coverage run --source=flow_matching --branch -m unittest discover tests -q
           coverage html -d docs/build/html/coverage
