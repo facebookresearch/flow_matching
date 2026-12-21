@@ -14,10 +14,14 @@ All paths and solvers share the same time convention over :math:`t \in [0, 1]`:
 - Forward sampling integrates from :math:`t = 0` to :math:`t = 1`.
 - Exact and Hutchinson likelihood evaluation (:meth:`~flow_matching.solver.ODESolver.compute_likelihood`) integrates **backward** from :math:`t = 1` to :math:`t = 0`.
 
+With finite noise rates, ``VPScheduler`` only approximates the source endpoint:
+:math:`\alpha_0 > 0`, so the state at :math:`t = 0` still contains some target signal.
+
 Core Abstractions
 -----------------
 
-Every workflow composes four pieces:
+The examples below use four components. Each shows one optimizer update on synthetic data.
+Train on many batches of real data before you use the model to generate samples.
 
 1. **Scheduler** (:doc:`flow_matching.path.scheduler`) defines :math:`(\alpha_t, \sigma_t)` and their time derivatives.
 2. **Probability Path** (:doc:`flow_matching.path`) samples conditional bridges :math:`X_t \sim p_t(\cdot \mid X_0, X_1)` and computes training targets.
@@ -80,9 +84,12 @@ For Euclidean states :math:`X_t = \alpha_t X_1 + \sigma_t X_0`, train a velocity
 
     path = CondOTProbPath()
     model = VelocityNet(dim=2)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer.zero_grad()
     sample = path.sample(x_0=torch.randn(16, 2), x_1=torch.randn(16, 2), t=torch.rand(16))
     loss = torch.nn.functional.mse_loss(model(sample.x_t, sample.t), sample.dx_t)
     loss.backward()
+    optimizer.step()
 
     solver = ODESolver(velocity_model=model)
     with torch.no_grad():
@@ -131,6 +138,8 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
     vocab_size = 8
     path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
     logits_model = TokenLogitsNet(vocab_size=vocab_size)
+    optimizer = torch.optim.Adam(logits_model.parameters(), lr=1e-3)
+    optimizer.zero_grad()
     loss_fn = MixturePathGeneralizedKL(path=path)
 
     x_0 = torch.randint(0, vocab_size, (4, 6))
@@ -142,6 +151,7 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
     logits = logits_model(sample.x_t, sample.t)
     loss = loss_fn(logits=logits.float(), x_1=sample.x_1, x_t=sample.x_t, t=sample.t)
     loss.backward()
+    optimizer.step()
 
     # MixtureDiscreteEulerSolver expects post-softmax probabilities.
     solver = MixtureDiscreteEulerSolver(
@@ -186,6 +196,8 @@ For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class
     manifold = Sphere()
     path = GeodesicProbPath(scheduler=CondOTScheduler(), manifold=manifold)
     model = TangentVelocityNet(manifold=manifold, dim=3)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer.zero_grad()
 
     x_0 = manifold.projx(torch.randn(16, 3))
     x_1 = manifold.projx(torch.randn(16, 3))
@@ -193,6 +205,7 @@ For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class
     sample = path.sample(x_0=x_0, x_1=x_1, t=t)
     loss = torch.nn.functional.mse_loss(model(sample.x_t, sample.t), sample.dx_t)
     loss.backward()
+    optimizer.step()
 
     solver = RiemannianODESolver(manifold=manifold, velocity_model=model)
     with torch.no_grad():
@@ -227,4 +240,4 @@ Keep these contracts in mind when writing custom models:
    * - ``MixturePathGeneralizedKL``
      - 1-D vector ``(B,)``
      - **Raw logits**, shape ``(*x.shape, V)``
-     - Cast logits to ``float32`` under ``bfloat16`` autocast so near-one probabilities do not round to ``1.0``.
+     - Under ``bfloat16`` autocast, cast logits to ``float32`` before the loss to reduce rounding near ``1.0``.

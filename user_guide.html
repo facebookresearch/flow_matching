@@ -396,10 +396,13 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <li><p>Forward sampling integrates from <span class="math">\(t = 0\)</span> to <span class="math">\(t = 1\)</span>.</p></li>
 <li><p>Exact and Hutchinson likelihood evaluation (<a class="reference internal" href="generated/flow_matching.solver.ODESolver.html#flow_matching.solver.ODESolver.compute_likelihood" title="flow_matching.solver.ODESolver.compute_likelihood"><code class="xref py py-meth docutils literal notranslate"><span class="pre">compute_likelihood()</span></code></a>) integrates <strong>backward</strong> from <span class="math">\(t = 1\)</span> to <span class="math">\(t = 0\)</span>.</p></li>
 </ul>
+<p>With finite noise rates, <code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> only approximates the source endpoint:
+<span class="math">\(\alpha_0 &gt; 0\)</span>, so the state at <span class="math">\(t = 0\)</span> still contains some target signal.</p>
 </section>
 <section id="core-abstractions">
 <h2>Core Abstractions<a class="headerlink" href="#core-abstractions" title="Link to this heading">#</a></h2>
-<p>Every workflow composes four pieces:</p>
+<p>The examples below use four components. Each shows one optimizer update on synthetic data.
+Train on many batches of real data before you use the model to generate samples.</p>
 <ol class="arabic simple">
 <li><p><strong>Scheduler</strong> (<a class="reference internal" href="flow_matching.path.scheduler.html"><span class="doc">flow_matching.path.scheduler</span></a>) defines <span class="math">\((\alpha_t, \sigma_t)\)</span> and their time derivatives.</p></li>
 <li><p><strong>Probability Path</strong> (<a class="reference internal" href="flow_matching.path.html"><span class="doc">flow_matching.path</span></a>) samples conditional bridges <span class="math">\(X_t \sim p_t(\cdot \mid X_0, X_1)\)</span> and computes training targets.</p></li>
@@ -467,9 +470,12 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 
 <span class="n">path</span> <span class="o">=</span> <span class="n">CondOTProbPath</span><span class="p">()</span>
 <span class="n">model</span> <span class="o">=</span> <span class="n">VelocityNet</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+<span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">zero_grad</span><span class="p">()</span>
 <span class="n">sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">x_1</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="mi">16</span><span class="p">))</span>
 <span class="n">loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">functional</span><span class="o">.</span><span class="n">mse_loss</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">),</span> <span class="n">sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">)</span>
 <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
 
 <span class="n">solver</span> <span class="o">=</span> <span class="n">ODESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">model</span><span class="p">)</span>
 <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
@@ -516,6 +522,8 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <span class="n">vocab_size</span> <span class="o">=</span> <span class="mi">8</span>
 <span class="n">path</span> <span class="o">=</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">n</span><span class="o">=</span><span class="mf">2.0</span><span class="p">))</span>
 <span class="n">logits_model</span> <span class="o">=</span> <span class="n">TokenLogitsNet</span><span class="p">(</span><span class="n">vocab_size</span><span class="o">=</span><span class="n">vocab_size</span><span class="p">)</span>
+<span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">logits_model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">zero_grad</span><span class="p">()</span>
 <span class="n">loss_fn</span> <span class="o">=</span> <span class="n">MixturePathGeneralizedKL</span><span class="p">(</span><span class="n">path</span><span class="o">=</span><span class="n">path</span><span class="p">)</span>
 
 <span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">vocab_size</span><span class="p">,</span> <span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">6</span><span class="p">))</span>
@@ -527,6 +535,7 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <span class="n">logits</span> <span class="o">=</span> <span class="n">logits_model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">)</span>
 <span class="n">loss</span> <span class="o">=</span> <span class="n">loss_fn</span><span class="p">(</span><span class="n">logits</span><span class="o">=</span><span class="n">logits</span><span class="o">.</span><span class="n">float</span><span class="p">(),</span> <span class="n">x_1</span><span class="o">=</span><span class="n">sample</span><span class="o">.</span><span class="n">x_1</span><span class="p">,</span> <span class="n">x_t</span><span class="o">=</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">)</span>
 <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
 
 <span class="c1"># MixtureDiscreteEulerSolver expects post-softmax probabilities.</span>
 <span class="n">solver</span> <span class="o">=</span> <span class="n">MixtureDiscreteEulerSolver</span><span class="p">(</span>
@@ -569,6 +578,8 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <span class="n">manifold</span> <span class="o">=</span> <span class="n">Sphere</span><span class="p">()</span>
 <span class="n">path</span> <span class="o">=</span> <span class="n">GeodesicProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">(),</span> <span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">)</span>
 <span class="n">model</span> <span class="o">=</span> <span class="n">TangentVelocityNet</span><span class="p">(</span><span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">3</span><span class="p">)</span>
+<span class="n">optimizer</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">optim</span><span class="o">.</span><span class="n">Adam</span><span class="p">(</span><span class="n">model</span><span class="o">.</span><span class="n">parameters</span><span class="p">(),</span> <span class="n">lr</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">zero_grad</span><span class="p">()</span>
 
 <span class="n">x_0</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="mi">3</span><span class="p">))</span>
 <span class="n">x_1</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="mi">16</span><span class="p">,</span> <span class="mi">3</span><span class="p">))</span>
@@ -576,6 +587,7 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <span class="n">sample</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 <span class="n">loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">functional</span><span class="o">.</span><span class="n">mse_loss</span><span class="p">(</span><span class="n">model</span><span class="p">(</span><span class="n">sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">sample</span><span class="o">.</span><span class="n">t</span><span class="p">),</span> <span class="n">sample</span><span class="o">.</span><span class="n">dx_t</span><span class="p">)</span>
 <span class="n">loss</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+<span class="n">optimizer</span><span class="o">.</span><span class="n">step</span><span class="p">()</span>
 
 <span class="n">solver</span> <span class="o">=</span> <span class="n">RiemannianODESolver</span><span class="p">(</span><span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">,</span> <span class="n">velocity_model</span><span class="o">=</span><span class="n">model</span><span class="p">)</span>
 <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
@@ -616,7 +628,7 @@ framework in <em>Flow Matching Guide and Code</em> (<a class="reference external
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></p></td>
 <td><p>1-D vector <code class="docutils literal notranslate"><span class="pre">(B,)</span></code></p></td>
 <td><p><strong>Raw logits</strong>, shape <code class="docutils literal notranslate"><span class="pre">(*x.shape,</span> <span class="pre">V)</span></code></p></td>
-<td><p>Cast logits to <code class="docutils literal notranslate"><span class="pre">float32</span></code> under <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> autocast so near-one probabilities do not round to <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></td>
+<td><p>Under <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> autocast, cast logits to <code class="docutils literal notranslate"><span class="pre">float32</span></code> before the loss to reduce rounding near <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
