@@ -5,9 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import numbers
 import sys
 from typing import Callable, cast, List, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -144,6 +146,9 @@ class RiemannianODESolver(Solver):
             raise ValueError(
                 f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
             )
+        time_grid_cpu_orig = (
+            time_grid.detach().reshape(-1) if time_grid.device.type == "cpu" else None
+        )
         with torch.set_grad_enabled(enable_grad):
             if time_grid.ndim > 1:
                 time_grid = time_grid.reshape(-1)
@@ -181,16 +186,47 @@ class RiemannianODESolver(Solver):
             n_steps = len(time_grid) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
-            if isinstance(step_size, bool) or not isinstance(step_size, (int, float)):
+            if isinstance(step_size, Tensor):
+                if step_size.ndim != 0:
+                    raise ValueError(
+                        f"step_size tensor must be 0-D, got shape {tuple(step_size.shape)}."
+                    )
+                if step_size.dtype == torch.bool or step_size.is_complex():
+                    raise TypeError(
+                        f"step_size must be a real number or None, got tensor dtype {step_size.dtype}."
+                    )
+                step_size = float(step_size.detach().item())
+            elif isinstance(step_size, np.ndarray):
+                if step_size.ndim != 0:
+                    raise ValueError(
+                        f"step_size array must be 0-D, got shape {step_size.shape}."
+                    )
+                if step_size.dtype.kind in ("b", "c") or not np.issubdtype(
+                    step_size.dtype, np.number
+                ):
+                    raise TypeError(
+                        f"step_size must be a real number or None, got array dtype {step_size.dtype}."
+                    )
+                step_size = float(step_size.item())
+            elif isinstance(step_size, (bool, np.bool_)) or not isinstance(
+                step_size, numbers.Real
+            ):
                 raise TypeError(
                     f"step_size must be a real number or None, got {type(step_size).__name__}."
                 )
+            else:
+                step_size = float(step_size)
             if not math.isfinite(step_size) or not step_size > 0:
                 raise ValueError(
                     f"step_size must be finite and positive, got {step_size}."
                 )
-            t_init = time_grid[0].item()
-            t_final = time_grid[-1].item()
+            if time_grid_cpu_orig is not None:
+                tg_sorted_cpu = torch.sort(time_grid_cpu_orig, stable=True).values
+                t_init = float(tg_sorted_cpu[0].item())
+                t_final = float(tg_sorted_cpu[-1].item())
+            else:
+                t_init = float(time_grid[0].detach().item())
+                t_final = float(time_grid[-1].detach().item())
             if not (math.isfinite(t_init) and math.isfinite(t_final)):
                 raise ValueError(
                     f"time_grid must contain finite values when step_size is provided, got [{t_init}, {t_final}]."
@@ -374,7 +410,14 @@ class RiemannianODESolver(Solver):
                         and (q_t != b or i_plan == 0)
                     ):
                         kind = 0
-                    elif allow_boundary_fast_path and q_t == b:
+                    elif q_t == b and (
+                        allow_boundary_fast_path
+                        or (
+                            projx
+                            and plan_idx == len(td_cpu) - 2
+                            and i_plan == n_query - 1
+                        )
+                    ):
                         kind = 1
                     else:
                         kind = 2
@@ -520,7 +563,13 @@ class RiemannianODESolver(Solver):
                             and t0 <= time_grid[i_ret]
                             and time_grid[i_ret] <= t1
                         ):
-                            if step_size is None and projx:
+                            if projx and (
+                                step_size is None
+                                or (
+                                    step_idx == len(t0s) - 1
+                                    and i_ret == len(time_grid) - 1
+                                )
+                            ):
                                 frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
                                     xt_next.new_empty(1) + frac_zero_t
