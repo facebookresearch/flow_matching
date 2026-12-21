@@ -328,7 +328,8 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``exact_divergence`` or ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``return_intermediates``, ``exact_divergence``, or
+                ``batched_divergence`` is not a ``bool``.
             ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
@@ -336,6 +337,10 @@ class ODESolver(Solver):
         Returns:
             Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if type(return_intermediates) is not bool:
+            raise TypeError(
+                f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
+            )
         if type(exact_divergence) is not bool:
             raise TypeError(
                 f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
@@ -441,13 +446,18 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``exact_divergence`` or ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``return_intermediates``, ``exact_divergence``, or
+                ``batched_divergence`` is not a ``bool``.
             ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if type(return_intermediates) is not bool:
+            raise TypeError(
+                f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
+            )
         if type(exact_divergence) is not bool:
             raise TypeError(
                 f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
