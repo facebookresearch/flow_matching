@@ -365,19 +365,40 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
             torch.testing.assert_close(dxt_c, sample_ref.dx_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(d_c, pm.dist(x0, x1), rtol=1e-5, atol=1e-6)
 
-            # Mutating a factor's EPS after warmup on the same compiled callable
-            # must stay in sync with eager dispatch.
-            pm_mut_c = ProductManifold((Sphere(), 3), (Sphere(), 3))
-            xc_m = torch.tensor([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
-            uc_m = torch.tensor([[0.0, 0.2, 0.0, 0.0, 0.2, 0.0]])
-            comp_exp = torch.compile(
-                pm_mut_c.expmap, backend="aot_eager", fullgraph=True, dynamic=True
-            )
-            _ = comp_exp(xc_m, uc_m)
-            setattr(pm_mut_c.manifolds[1], "EPS", {torch.float32: 0.5})
-            torch.testing.assert_close(
-                comp_exp(xc_m, uc_m), pm_mut_c.expmap(xc_m, uc_m), rtol=1e-5, atol=1e-6
-            )
+            if (
+                getattr(getattr(torch, "compiler", None), "is_compiling", None)
+                is not None
+            ):
+                # Post-warmup factor swap and EPS mutation on the same compiled
+                # callable must stay in sync with eager dispatch (PyTorch 2.3+
+                # guards ModuleList/attribute mutations and Sphere.expmap EPS).
+                pm_swap = ProductManifold((Sphere(), 3), (Sphere(), 3))
+                x_swap = torch.tensor([[1.0, 2.0, 0.0, -0.5, 7.0, 1.0]])
+                comp_proj = torch.compile(
+                    pm_swap.projx, backend="aot_eager", fullgraph=True, dynamic=True
+                )
+                torch.testing.assert_close(
+                    comp_proj(x_swap), pm_swap.projx(x_swap), rtol=1e-5, atol=1e-6
+                )
+                pm_swap.manifolds[1] = FlatTorus()
+                torch.testing.assert_close(
+                    comp_proj(x_swap), pm_swap.projx(x_swap), rtol=1e-5, atol=1e-6
+                )
+
+                pm_mut_c = ProductManifold((Sphere(), 3), (Sphere(), 3))
+                xc_m = torch.tensor([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]])
+                uc_m = torch.tensor([[0.0, 0.2, 0.0, 0.0, 0.2, 0.0]])
+                comp_exp = torch.compile(
+                    pm_mut_c.expmap, backend="aot_eager", fullgraph=True, dynamic=True
+                )
+                _ = comp_exp(xc_m, uc_m)
+                setattr(pm_mut_c.manifolds[1], "EPS", {torch.float32: 0.5})
+                torch.testing.assert_close(
+                    comp_exp(xc_m, uc_m),
+                    pm_mut_c.expmap(xc_m, uc_m),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
         finally:
             torch._dynamo.reset()
 
