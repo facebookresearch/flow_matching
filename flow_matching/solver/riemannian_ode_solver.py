@@ -533,34 +533,33 @@ class RiemannianODESolver(Solver):
                                     else xt_next.clone()
                                 )
                             elif kind == 3:
-                                interp_val = interp(
+                                # Keep integrated-state and parameter derivatives on
+                                # snap while isolating the interpolation correction
+                                # strictly to the query-time fraction time_grid[q_idx].
+                                t_only = interp(
                                     self.manifold,
-                                    xt,
-                                    xt_next,
+                                    xt.detach(),
+                                    xt_next.detach(),
                                     t0,
                                     t1,
                                     time_grid[q_idx],
                                 )
-                                snap = xt_next.to(dtype=interp_val.dtype)
-                                xts.append(
-                                    snap.detach() + (interp_val - interp_val.detach())
-                                )
+                                snap = xt_next.to(dtype=t_only.dtype)
+                                xts.append(snap + (t_only - t_only.detach()))
                             elif kind == 4:
-                                interp_val = interp(
+                                t_only = interp(
                                     self.manifold,
-                                    xt,
-                                    xt_next,
+                                    xt.detach(),
+                                    xt_next.detach(),
                                     t0,
                                     t1,
                                     time_grid[q_idx],
                                 )
-                                base = xt.to(dtype=interp_val.dtype)
+                                base = xt.to(dtype=t_only.dtype)
                                 snap = (
                                     self.manifold.projx(base) if step_idx == 0 else base
                                 )
-                                xts.append(
-                                    snap.detach() + (interp_val - interp_val.detach())
-                                )
+                                xts.append(snap + (t_only - t_only.detach()))
                             else:
                                 xts.append(
                                     interp(
@@ -625,19 +624,24 @@ class RiemannianODESolver(Solver):
                                     time_grid[i_ret],
                                 )
                                 if projx:
-                                    snap_r = xt_next.to(dtype=interp_val.dtype)
-                                    st_r = snap_r.detach() + (
-                                        interp_val - interp_val.detach()
+                                    t_only = interp(
+                                        self.manifold,
+                                        xt.detach(),
+                                        xt_next.detach(),
+                                        t0,
+                                        t1,
+                                        time_grid[i_ret],
                                     )
+                                    t_corr = t_only - t_only.detach()
+                                    snap_r = xt_next.to(dtype=interp_val.dtype)
+                                    st_r = snap_r + t_corr
                                     base_l = xt.to(dtype=interp_val.dtype)
                                     snap_l = (
                                         self.manifold.projx(base_l)
                                         if step_idx == 0
                                         else base_l
                                     )
-                                    st_l = snap_l.detach() + (
-                                        interp_val - interp_val.detach()
-                                    )
+                                    st_l = snap_l + t_corr
                                     interp_val = torch.where(
                                         time_grid[i_ret] == t1,
                                         st_r,

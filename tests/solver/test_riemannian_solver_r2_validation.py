@@ -6,6 +6,8 @@
 
 import unittest
 
+import numpy as np
+
 import torch
 
 from flow_matching.solver import RiemannianODESolver
@@ -234,7 +236,6 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 torch.testing.assert_close(out_f, out_i[-1], rtol=0.0, atol=1e-6)
 
     def test_step_size_accepts_numpy_and_0d_tensor_scalars(self) -> None:
-        import numpy as np
 
         class _ConstTwo(ModelWrapper):
             def __init__(self) -> None:
@@ -291,7 +292,6 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
     def test_fixed_step_antipodal_sphere_terminal_checkpoint_matches_final_and_ad(
         self,
     ) -> None:
-        from flow_matching.utils.manifolds import Sphere
 
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
@@ -438,3 +438,98 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 )
                 (ge_penult,) = torch.autograd.grad(y_e[-2].sum(), (g_e,))
                 self.assertAlmostEqual(ge_penult[-2].item(), 2.0, places=12)
+
+    def test_duplicate_antipodal_terminal_preserves_parameter_grad(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev, case="antipodal_dup_param_grad"):
+                v_base = torch.tensor(
+                    [[0.0, 0.0], [0.0, 4.0], [-8.0, 8.0], [-36.0, -36.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                x0 = torch.tensor([[1.0, 0.0]], dtype=torch.float64, device=dev)
+
+                def _solve(p_val: torch.Tensor, g_val: torch.Tensor) -> torch.Tensor:
+                    class _PerturbedAntipodalVel(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            idx = (12.0 * t - 6.0).round().long().clamp(0, 3)
+                            base = v_base[idx].unsqueeze(0)
+                            pert = torch.where(
+                                idx == 3,
+                                torch.stack([torch.zeros_like(p_val), p_val]),
+                                torch.zeros(2, dtype=p_val.dtype, device=p_val.device),
+                            ).unsqueeze(0)
+                            return base + pert
+
+                    solver = RiemannianODESolver(Sphere(), _PerturbedAntipodalVel())
+                    return solver.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=g_val,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+
+                p_param = torch.zeros(
+                    (), dtype=torch.float64, device=dev, requires_grad=True
+                )
+                g_dup = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                sol = _solve(p_param, g_dup)
+                antipode = torch.tensor([-1.0, 0.0], dtype=torch.float64, device=dev)
+                torch.testing.assert_close(sol[-2, 0], antipode, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(sol[-1, 0], antipode, rtol=0.0, atol=1e-12)
+
+                # Reverse-mode parameter gradients on BOTH duplicate terminal
+                # checkpoints equal exact 1/56 and match central differences.
+                (gp_pen,) = torch.autograd.grad(
+                    sol[-2, 0, 1], (p_param,), retain_graph=True
+                )
+                (gp_fin,) = torch.autograd.grad(sol[-1, 0, 1], (p_param,))
+                eps = 1e-5
+                with torch.no_grad():
+                    fd = (
+                        _solve(
+                            torch.tensor(eps, dtype=torch.float64, device=dev),
+                            g_dup.detach(),
+                        )[-2, 0, 1]
+                        - _solve(
+                            torch.tensor(-eps, dtype=torch.float64, device=dev),
+                            g_dup.detach(),
+                        )[-2, 0, 1]
+                    ) / (2.0 * eps)
+                expected_gp = 1.0 / 56.0
+                torch.testing.assert_close(
+                    gp_pen.item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    gp_fin.item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(fd.item(), expected_gp, rtol=1e-6, atol=1e-8)
+
+                # Forward-mode joint JVP over (p_param, g_dup) (exercising use_eager_while).
+                jvp_res = torch.func.jvp(
+                    _solve,
+                    (p_param.detach(), g_dup.detach()),
+                    (
+                        torch.ones_like(p_param),
+                        torch.zeros_like(g_dup),
+                    ),
+                )
+                torch.testing.assert_close(
+                    jvp_res[1][-2, 0, 1].item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    jvp_res[1][-1, 0, 1].item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
