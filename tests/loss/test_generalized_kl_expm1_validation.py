@@ -752,36 +752,68 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
             )
             self.assertEqual(out.dtype, expected_dt)
 
-        # BF16 eager & compiled CUDA no_grad peak memory stays <= 1.25x logits size.
+        # Eager BF16 & FP32 CUDA peak memory stays <= 1.25x logits bytes for BOTH
+        # no_grad forward and full fwd+backward (zero full-vocab saved/scratch copies).
         if torch.cuda.is_available():
             loss_fn = MixturePathGeneralizedKL(path, reduction="mean")
-            with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
-                torch.cuda.manual_seed(0)
-                logits = torch.randn(
-                    (8, 512, 16384), device="cuda", dtype=torch.bfloat16
-                )
             x_1 = torch.zeros((8, 512), device="cuda", dtype=torch.long)
             x_t = torch.ones((8, 512), device="cuda", dtype=torch.long)
-            t = torch.full((8,), 0.5, device="cuda", dtype=torch.bfloat16)
-            logits_bytes = logits.numel() * logits.element_size()
-            for compiled in (False, True):
-                fn = torch.compile(loss_fn, fullgraph=True) if compiled else loss_fn
+            for dt_mem in (torch.bfloat16, torch.float32):
+                with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                    torch.cuda.manual_seed(0)
+                    logits = torch.randn((8, 512, 16384), device="cuda", dtype=dt_mem)
+                t = torch.full((8,), 0.5, device="cuda", dtype=dt_mem)
+                logits_bytes = logits.numel() * logits.element_size()
+                # Warm up + measure eager no_grad forward
+                with torch.no_grad():
+                    _ = loss_fn(logits, x_1, x_t, t)
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base = torch.cuda.memory_allocated()
+                with torch.no_grad():
+                    _ = loss_fn(logits, x_1, x_t, t)
+                torch.cuda.synchronize()
+                self.assertLessEqual(
+                    (torch.cuda.max_memory_allocated() - base) / logits_bytes, 1.25
+                )
+                # Warm up + measure eager fwd+autograd.grad (catches extra backward buffers)
+                lg_req = logits.detach().clone().requires_grad_(True)
+                (g0,) = torch.autograd.grad(loss_fn(lg_req, x_1, x_t, t), (lg_req,))
+                del g0
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base_bwd = torch.cuda.memory_allocated()
+                (g1,) = torch.autograd.grad(loss_fn(lg_req, x_1, x_t, t), (lg_req,))
+                del g1
+                torch.cuda.synchronize()
+                self.assertLessEqual(
+                    (torch.cuda.max_memory_allocated() - base_bwd) / logits_bytes, 1.25
+                )
+            # Compiled no_grad forward stays <= 1.25x for BOTH float32 and bfloat16
+            # on all GPUs (Ampere+ fuses via Inductor; Turing skips bf16 compilation
+            # and falls back to the 1.00x eager _OnePassSoftmaxKLBracketFn).
+            for dt_c in (torch.float32, torch.bfloat16):
+                with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                    torch.cuda.manual_seed(0)
+                    logits_c = torch.randn((8, 512, 16384), device="cuda", dtype=dt_c)
+                t_c = torch.full((8,), 0.5, device="cuda", dtype=dt_c)
+                logits_c_bytes = logits_c.numel() * logits_c.element_size()
+                fn_c = torch.compile(loss_fn, fullgraph=True)
                 try:
                     with torch.no_grad():
-                        _ = fn(logits, x_1, x_t, t)
+                        _ = fn_c(logits_c, x_1, x_t, t_c)
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
-                    base = torch.cuda.memory_allocated()
+                    base_c = torch.cuda.memory_allocated()
                     with torch.no_grad():
-                        _ = fn(logits, x_1, x_t, t)
+                        _ = fn_c(logits_c, x_1, x_t, t_c)
                     torch.cuda.synchronize()
-                    peak_ratio = (
-                        torch.cuda.max_memory_allocated() - base
-                    ) / logits_bytes
-                    self.assertLessEqual(peak_ratio, 1.25)
+                    comp_ratio = (
+                        torch.cuda.max_memory_allocated() - base_c
+                    ) / logits_c_bytes
+                    self.assertLessEqual(comp_ratio, 1.25)
                 finally:
-                    if compiled:
-                        torch._dynamo.reset()
+                    torch._dynamo.reset()
 
     def test_dominant_tail_nonnegativity_and_fp16_near_one_grad(self) -> None:
         path = MixtureDiscreteProbPath(CondOTScheduler())
@@ -912,3 +944,244 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     rtol=5e-3,
                     atol=0.0,
                 )
+
+            # 5. Forward-mode JVP and native dual_level with requires_grad=False
+            #    propagate NaN to invalid rows without contaminating valid/masked rows.
+            with self.subTest(device=dev, case="jvp_nonfinite_requires_grad_false"):
+                z_nf = torch.tensor(
+                    [
+                        [0.0, float("inf")],
+                        [float("-inf"), float("-inf")],
+                        [0.0, float("nan")],
+                        [0.0, 0.0],
+                        [0.0, float("-inf")],
+                    ],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                dz_nf = torch.tensor([[0.0, 1.0]] * 5, device=dev, dtype=torch.float32)
+                x_nf = torch.zeros(5, device=dev, dtype=torch.long)
+                t_nf = torch.full((5,), 0.5, device=dev, dtype=torch.float32)
+                jv_nf = torch.func.jvp(
+                    lambda zz: loss_fn(zz, x_nf, x_nf, t_nf), (z_nf,), (dz_nf,)
+                )
+                self.assertTrue(torch.isnan(jv_nf[1][:3]).all())
+                torch.testing.assert_close(
+                    jv_nf[1][3].item(), 0.5, rtol=1e-6, atol=1e-6
+                )
+                self.assertEqual(jv_nf[1][4].item(), 0.0)
+                with torch.autograd.forward_ad.dual_level():
+                    dual_out = loss_fn(
+                        torch.autograd.forward_ad.make_dual(z_nf, dz_nf),
+                        x_nf,
+                        x_nf,
+                        t_nf,
+                    )
+                    tang = torch.autograd.forward_ad.unpack_dual(dual_out).tangent
+                    self.assertIsNotNone(tang)
+                    assert tang is not None
+                    self.assertTrue(torch.isnan(tang[:3]).all())
+                    torch.testing.assert_close(
+                        tang[3].item(), 0.5, rtol=1e-6, atol=1e-6
+                    )
+                    self.assertEqual(tang[4].item(), 0.0)
+
+            # 6. Non-dominant BF16 uniform V=50257 does not dump BF16 sum rounding onto argmax.
+            with self.subTest(device=dev, case="bf16_uniform_v50257_argmax_grad"):
+                v_u = 50257
+                lg_u = torch.zeros(
+                    (1, 1, v_u), device=dev, dtype=torch.bfloat16, requires_grad=True
+                )
+                x1_u = torch.ones((1, 1), device=dev, dtype=torch.long)
+                xt_u = torch.full((1, 1), 2, device=dev, dtype=torch.long)
+                t_u = torch.tensor([0.5], device=dev, dtype=torch.bfloat16)
+                out_u = loss_fn(lg_u, x1_u, xt_u, t_u)
+                (g_u,) = torch.autograd.grad(out_u.sum(), (lg_u,))
+                expected_g0 = 2.0 * (1.0 + 1.0 / v_u) / v_u
+                self.assertGreater(g_u[0, 0, 0].float().item(), 0.0)
+                torch.testing.assert_close(
+                    g_u[0, 0, 0].float().item(), expected_g0, rtol=5e-2, atol=0.0
+                )
+                # Also when xt == 0 == argmax (unaligned): exact +2 / V^2 = +7.918e-10.
+                lg_u2 = torch.zeros(
+                    (1, 1, v_u), device=dev, dtype=torch.bfloat16, requires_grad=True
+                )
+                xt_u0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                out_u2 = loss_fn(lg_u2, x1_u, xt_u0, t_u)
+                (g_u2,) = torch.autograd.grad(out_u2.sum(), (lg_u2,))
+                self.assertGreater(g_u2[0, 0, 0].float().item(), 0.0)
+                torch.testing.assert_close(
+                    g_u2[0, 0, 0].float().item(), 2.0 / (v_u * v_u), rtol=5e-2, atol=0.0
+                )
+
+            # 7. Unaligned FP16 [0, 0], x1=1, xt=0, FP32 t = 1 - 2^-17 stays finite across
+            #    create_graph=True, torch.func.grad, and torch.compile(aot_eager).
+            with self.subTest(device=dev, case="fp16_unaligned_near_one_pure_paths"):
+                lg_p = torch.zeros(
+                    (1, 1, 2), device=dev, dtype=torch.float16, requires_grad=True
+                )
+                x1_p = torch.ones((1, 1), device=dev, dtype=torch.long)
+                xt_p = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                t_p = torch.tensor([1.0 - 2.0**-17], device=dev, dtype=torch.float32)
+                # create_graph=True
+                out_cg = loss_fn(lg_p, x1_p, xt_p, t_p)
+                (g_cg,) = torch.autograd.grad(out_cg.sum(), (lg_p,), create_graph=True)
+                self.assertTrue(torch.isfinite(g_cg).all())
+                torch.testing.assert_close(
+                    g_cg.reshape(-1).float(),
+                    torch.tensor([32768.0, -32768.0], device=dev),
+                    rtol=1e-2,
+                    atol=1.0,
+                )
+                # torch.func.grad
+                g_fg = torch.func.grad(lambda z: loss_fn(z, x1_p, xt_p, t_p).sum())(
+                    lg_p.detach()
+                )
+                self.assertTrue(torch.isfinite(g_fg).all())
+                torch.testing.assert_close(
+                    g_fg.reshape(-1).float(),
+                    torch.tensor([32768.0, -32768.0], device=dev),
+                    rtol=1e-2,
+                    atol=1.0,
+                )
+                # torch.compile(aot_eager)
+                try:
+                    fn_ae = torch.compile(
+                        lambda z: loss_fn(z, x1_p, xt_p, t_p).sum(),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    lg_ae = lg_p.detach().clone().requires_grad_(True)
+                    (g_ae,) = torch.autograd.grad(fn_ae(lg_ae), (lg_ae,))
+                    self.assertTrue(torch.isfinite(g_ae).all())
+                    torch.testing.assert_close(
+                        g_ae.reshape(-1).float(),
+                        torch.tensor([32768.0, -32768.0], device=dev),
+                        rtol=1e-2,
+                        atol=1.0,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+            # 8. Large-V uniform FP32 pure-path gradients (create_graph, func.grad,
+            #    aot_eager) avoid V-term max-shift cancellation on argmax.
+            with self.subTest(
+                device=dev, case="fp32_large_v_pure_path_no_max_shift_residual"
+            ):
+                for v_lv in (32000, 50257):
+                    z_lv = torch.zeros(
+                        (1, v_lv), device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    x1_lv = torch.ones(1, device=dev, dtype=torch.long)
+                    xt_lv = torch.zeros(1, device=dev, dtype=torch.long)
+                    t_lv = torch.tensor(
+                        [1.0 - 2.0**-24], device=dev, dtype=torch.float32
+                    )
+                    exact_g0 = (2.0**24) / (v_lv * v_lv)
+                    (g_lv_cg,) = torch.autograd.grad(
+                        loss_fn(z_lv, x1_lv, xt_lv, t_lv).sum(),
+                        (z_lv,),
+                        create_graph=True,
+                    )
+                    g_lv_fg = torch.func.grad(
+                        lambda zz: loss_fn(zz, x1_lv, xt_lv, t_lv).sum()
+                    )(z_lv.detach())
+                    torch.testing.assert_close(
+                        g_lv_cg[0, 0].item(), exact_g0, rtol=1e-2, atol=0.0
+                    )
+                    torch.testing.assert_close(
+                        g_lv_fg[0, 0].item(), exact_g0, rtol=1e-2, atol=0.0
+                    )
+
+    def test_dominant_target_tail_and_compiled_dominant_aligned_bracket(self) -> None:
+        """Cover intermediate dominant-target BF16 tails, pure-path [17, 0], and SkipFrame fallback."""
+        import sys
+
+        from torch._dynamo.exc import SkipFrame
+
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # BF16 eager: x_1 is argmax, x_t is not; 1 - p_max in (1e-2, 0.5).
+            for gap in (2.0, 3.0, 4.0):
+                with self.subTest(
+                    device=dev, case="bf16_dominant_target_tail", gap=gap
+                ):
+                    logits = torch.tensor(
+                        [[gap, 0.0]], device=dev, dtype=torch.bfloat16
+                    )
+                    out = loss_fn(
+                        logits,
+                        torch.tensor([0], device=dev),
+                        torch.tensor([1], device=dev),
+                        torch.tensor([0.5], device=dev),
+                    )
+                    a = math.exp(-gap)
+                    exact = 2.0 * (math.log1p(a) - a / (1.0 + a))
+                    self.assertLess(abs(out.item() - exact) / exact, 2e-2)
+            # FP32 aligned dominant class through pure (compile / functorch) path.
+            with self.subTest(device=dev, case="pure_path_dominant_aligned"):
+                t = torch.nextafter(
+                    torch.tensor([1.0], device=dev), torch.tensor([0.0], device=dev)
+                )
+                x = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                logits = torch.tensor([[[17.0, 0.0]]], device=dev)
+                compiled = torch.compile(loss_fn, backend="aot_eager", fullgraph=True)
+                try:
+                    for out in (
+                        compiled(logits, x, x, t),
+                        torch.func.vmap(lambda z: loss_fn(z[None], x, x, t))(logits),
+                    ):
+                        torch.testing.assert_close(
+                            out.double().item(), 0.6945662, rtol=1e-5, atol=0.0
+                        )
+                finally:
+                    torch._dynamo.reset()
+
+        # When a compile backend skips a BF16 frame (as Inductor does on Turing T4),
+        # the eager fallback must execute _OnePassSoftmaxKLBracketFn, not _kl_bracket_pure.
+        # PyTorch 2.1 wraps backend-raised SkipFrame in BackendCompilerFailed; explicit
+        # SkipFrame passthrough begins in PyTorch 2.2.
+        torch_mm = tuple(
+            int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+        )
+        if torch_mm >= (2, 2):
+
+            def _skip_bf16_backend(gm: object, example_inputs: list[object]) -> object:
+                if any(
+                    isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16
+                    for x in example_inputs
+                ):
+                    raise SkipFrame("BF16 is not supported")
+                return getattr(gm, "forward")
+
+            compiled_skip = torch.compile(
+                loss_fn, backend=_skip_bf16_backend, fullgraph=True
+            )
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(0)
+                skip_logits = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+            args = (
+                skip_logits,
+                torch.zeros(2, 3, dtype=torch.long),
+                torch.ones(2, 3, dtype=torch.long),
+                torch.full((2,), 0.5, dtype=torch.bfloat16),
+            )
+            try:
+                with torch.no_grad():
+                    _ = compiled_skip(*args)
+                called: set[str] = set()
+                sys.setprofile(
+                    lambda frame, event, arg: (
+                        called.add(frame.f_code.co_name) if event == "call" else None
+                    )
+                )
+                try:
+                    with torch.no_grad():
+                        _ = compiled_skip(*args)
+                finally:
+                    sys.setprofile(None)
+                self.assertNotIn("_kl_bracket_pure", called)
+            finally:
+                torch._dynamo.reset()

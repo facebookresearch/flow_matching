@@ -28,13 +28,6 @@ _FLOAT_DTYPE_RANK = {
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
-def _is_compiling() -> bool:
-    """Return True when inside ``torch.compile`` tracing (PyTorch 2.1+ safe)."""
-    if _TORCH_IS_COMPILING is not None:
-        return bool(_TORCH_IS_COMPILING())
-    return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
-
-
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
     """Promote two floating dtypes without calling ``torch.promote_types`` (Dynamo-safe)."""
     if a == b:
@@ -49,76 +42,90 @@ def _kl_bracket_pure(
 ) -> Tensor:
     """Pure-PyTorch exact generalized-KL bracket for compile, functorch, forward AD, and 2nd-order AD.
 
-    Avoids ``scatter`` full-vocab copies by using ``torch.arange`` masks so
-    Inductor fuses ``exp(logits - z_max)`` and both tail sums with low HBM.
+    Promotes ``logits`` once before ``max``/``gather``/``sum``, detaches only the
+    shift constant ``c = z_max.detach()`` while keeping ``e_max = exp(z[argmax] - c)``
+    live (preventing V-term rounding residuals from accumulating on ``argmax`` in
+    backward), and uses ``torch.arange`` masks so Inductor fuses the reductions.
     """
     vocab_size = logits.shape[-1]
-    z_max, argmax = logits.max(dim=-1, keepdim=True)
-    z_max_acc = z_max.to(dtype=acc_dtype)
+    # Single shared promotion before max/gather/sum keeps backward in acc_dtype
+    # (prevents fp16 inf - inf = NaN when |coeff| > 65504 near t = 1).
+    logits_acc = logits.to(dtype=acc_dtype)
+    z_max_acc, argmax = logits_acc.max(dim=-1, keepdim=True)
     all_neg_inf = torch.isneginf(z_max_acc)
     has_pos_inf = torch.isposinf(z_max_acc)
     has_nan = torch.isnan(z_max_acc)
     an = all_neg_inf | has_pos_inf | has_nan
-    safe_z_max = torch.where(an, torch.zeros_like(z_max_acc), z_max_acc)
-    z_shift = safe_z_max.squeeze(-1)
+    # Detach shift constant c so backward never dumps a V-term sum residual onto
+    # argmax, while keeping e_max = exp(z[argmax] - c) live in the graph.
+    c_shift = torch.where(an, 0.0, z_max_acc.detach())
+    c_s = c_shift.squeeze(-1)
+    an_s = an.squeeze(-1)
 
     x1_idx = x_1.unsqueeze(-1)
     xt_idx = x_t.unsqueeze(-1)
-    dz_x1 = (
-        torch.gather(logits, dim=-1, index=x1_idx).to(dtype=acc_dtype).squeeze(-1)
-        - z_shift
+    dz_max = torch.where(
+        an_s, 0.0, torch.gather(logits_acc, dim=-1, index=argmax).squeeze(-1) - c_s
     )
-    dz_xt = (
-        torch.gather(logits, dim=-1, index=xt_idx).to(dtype=acc_dtype).squeeze(-1)
-        - z_shift
+    dz_x1 = torch.where(
+        an_s, 0.0, torch.gather(logits_acc, dim=-1, index=x1_idx).squeeze(-1) - c_s
     )
+    dz_xt = torch.where(
+        an_s, 0.0, torch.gather(logits_acc, dim=-1, index=xt_idx).squeeze(-1) - c_s
+    )
+    e_max = torch.exp(dz_max)
 
-    logits_acc = logits.to(dtype=acc_dtype)
-    safe_logits = torch.where(an, torch.zeros_like(logits_acc), logits_acc)
-    shifted = safe_logits - safe_z_max
-    exp_s = torch.exp(shifted)
+    # Keep at most one full-vocabulary temporary alive besides logits_acc and exp_s
+    # so unfused execution (functorch, forward AD, aot_eager) stays memory-bounded.
+    exp_s = torch.exp(torch.where(an, 0.0, logits_acc - c_shift))
     vocab_idx = torch.arange(vocab_size, device=logits.device)
     is_max = vocab_idx == argmax
-    is_xt = vocab_idx == xt_idx
-    s_other = torch.where(is_max, torch.zeros_like(exp_s), exp_s).sum(dim=-1)
-    s_rest = torch.where(is_max | is_xt, torch.zeros_like(exp_s), exp_s).sum(dim=-1)
+    s_other = torch.where(is_max, 0.0, exp_s).sum(dim=-1)
+    s_rest = torch.where(is_max | (vocab_idx == xt_idx), 0.0, exp_s).sum(dim=-1)
+    del exp_s, is_max
 
-    inv_z = 1.0 / (1.0 + s_other)
-    log1p_s = torch.log1p(s_other)
+    z_tot = e_max + s_other
+    inv_z = 1.0 / z_tot
+    u = s_other / e_max
+    log1p_u = torch.log1p(u)
+    # Dominant (s_other < 0.5): dz_max + log1p(u) avoids log(1 + tiny) cancellation.
+    # Non-dominant (s_other >= 0.5): log(e_max + s_other) avoids -1 + 1 cancellation
+    # in d/dz[argmax] on large-V uniform rows.
+    log_z = torch.where(s_other < 0.5, dz_max + log1p_u, torch.log(z_tot))
+
     aligned = x_1 == x_t
     am_s = argmax.squeeze(-1)
     xt_is_max = x_t == am_s
     x1_is_max = x_1 == am_s
 
-    p_xt = torch.where(xt_is_max, inv_z, torch.exp(dz_xt) * inv_z)
+    e_xt = torch.where(xt_is_max, e_max, torch.exp(dz_xt))
+    p_xt = e_xt * inv_z
     al_val = torch.where(xt_is_max, -s_other * inv_z, p_xt - 1.0)
 
     # For unaligned x_1 == argmax & x_t != argmax:
-    # p_xt - log1p(s) = -s_rest / (1 + s) + [s / (1 + s) - log1p(s)] <= 0 always.
+    # p_xt + log(p_max) = -s_rest / (e_max + s_other) + [u / (1 + u) - log1p(u)] <= 0.
     tail_thresh = 1e-3 if acc_dtype == torch.float64 else 1e-2
-    small_s = s_other < tail_thresh
-    s_t = torch.where(small_s, s_other, torch.zeros_like(s_other))
-    s_term = torch.where(
-        small_s,
-        -(s_t * s_t) * (0.5 - s_t * (2.0 / 3.0 - s_t * (0.75 - 0.8 * s_t))),
-        s_other * inv_z - log1p_s,
+    small_u = u < tail_thresh
+    u_t = torch.where(small_u, u, 0.0)
+    u_term = torch.where(
+        small_u,
+        -(u_t * u_t) * (0.5 - u_t * (2.0 / 3.0 - u_t * (0.75 - 0.8 * u_t))),
+        u / (1.0 + u) - log1p_u,
     )
-    un_x1_max = -s_rest * inv_z + s_term
-    un_other = p_xt + (dz_x1 - log1p_s)
+    un_x1_max = -s_rest * inv_z + u_term
+    un_other = p_xt + (dz_x1 - log_z)
     un_val = torch.where(x1_is_max & (~xt_is_max), un_x1_max, un_other)
     bracket = torch.where(aligned, al_val, un_val)
 
-    # Propagate NaN to both value and every logit gradient on all--inf/+inf/NaN rows
-    # without leaking 0 * nan into valid rows or Hessians.
-    an_s = an.squeeze(-1)
     nan_scale = torch.where(
         an_s, torch.full_like(bracket, float("nan")), torch.zeros_like(bracket)
     )
-    # Gate raw logits_acc by `an` so valid rows see 0 * 0 (no NaN leak even with -inf
-    # masked classes) while invalid rows propagate NaN to every logit gradient.
-    nan_logits = torch.where(an, logits_acc, torch.zeros_like(logits_acc))
-    nan_term = nan_scale * nan_logits.sum(dim=-1)
-    return torch.where(an_s, torch.full_like(bracket, float("nan")), bracket) + nan_term
+    out = torch.where(an_s, float("nan"), bracket)
+    # Gate the reduced scalar (not the full vocabulary) so JVP, native forward_ad
+    # dual tensors, and torch.func.grad with requires_grad=False all propagate NaN
+    # to every logit on invalid rows without allocating a full-vocab buffer.
+    nan_term = nan_scale * torch.where(an_s, logits_acc.sum(dim=-1), 0.0)
+    return out + nan_term
 
 
 class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
@@ -196,7 +203,9 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         bracket = torch.where(aligned, al_val, un_val)
         bracket = torch.where(an_s, torch.full_like(bracket, float("nan")), bracket)
 
-        ctx.save_for_backward(logits, x_1, x_t, argmax, p_xt, p_x1, an_s)
+        ctx.save_for_backward(
+            logits, x_1, x_t, argmax, p_xt, p_x1, s_other, s_rest, an_s
+        )
         ctx.acc_dtype = acc_dtype
         return bracket
 
@@ -205,7 +214,7 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         ctx: Any, *grad_outputs: Tensor
     ) -> tuple[Tensor | None, None, None, None]:
         grad_out = grad_outputs[0]
-        logits, x_1, x_t, argmax, p_xt, p_x1, an_s = ctx.saved_tensors
+        logits, x_1, x_t, argmax, p_xt, p_x1, s_other, s_rest, an_s = ctx.saved_tensors
         acc_dtype: torch.dtype = ctx.acc_dtype
 
         # Higher-order AD (create_graph=True) or batched VJP (legacy _vmap_internals /
@@ -234,6 +243,9 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         x1_idx = x_1.unsqueeze(-1)
         xt_idx = x_t.unsqueeze(-1)
         aligned = x_1 == x_t
+        am_s = argmax.squeeze(-1)
+        xt_is_max = x_t == am_s
+        x1_is_max = x_1 == am_s
         g = grad_out.to(dtype=acc_dtype)
         # Recompute single fused softmax (float32 for float16 so exp(-20) tails
         # do not underflow fp16's 6e-8 floor or overflow 65504; native dtype for
@@ -244,24 +256,27 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         scale = -(p_xt + unaligned_f) * g
         p.mul_(scale.to(dtype=p_dtype).unsqueeze(-1))
 
-        # Exact cancellation-free closed forms at k = x_t and k = x_1 (when != argmax):
-        # - aligned at x_t: g * p_xt * (1 - p_xt)
-        # - unaligned at x_t: -g * p_xt^2  (avoids g*p_xt - g*p_xt cancellation!)
-        # - unaligned at x_1: g * (1 - (p_xt + 1) * p_x1)
-        val_xt = torch.where(aligned, g * p_xt * (1.0 - p_xt), -g * (p_xt * p_xt))
+        # Exact cancellation-free closed forms at k = x_t and k = x_1 without any
+        # full-vocab sum pass (also avoids dumping V-term bf16 rounding onto argmax):
+        # - aligned at x_t: g * p_xt * s_other (when x_t == argmax) or g * p_xt * (1 - p_xt)
+        # - unaligned at x_t: -g * p_xt^2 (exact even when x_t == argmax)
+        # - unaligned at x_1: g * (s_rest + p_xt * s_other) when x_1 == argmax,
+        #   else g * (1 - (1 + p_xt) * p_x1)
+        al_xt = g * p_xt * torch.where(xt_is_max, s_other, 1.0 - p_xt)
+        val_xt = torch.where(aligned, al_xt, -g * (p_xt * p_xt))
         p.scatter_(-1, xt_idx, val_xt.to(dtype=p_dtype).unsqueeze(-1))
-        val_x1 = g * (1.0 - (p_xt + 1.0) * p_x1)
+
+        val_x1 = torch.where(
+            x1_is_max,
+            g * (s_rest + p_xt * s_other),
+            g * (1.0 - (1.0 + p_xt) * p_x1),
+        )
         cur_x1 = p.gather(-1, x1_idx).squeeze(-1)
         p.scatter_(
             -1,
             x1_idx,
             torch.where(aligned, cur_x1, val_x1.to(dtype=p_dtype)).unsqueeze(-1),
         )
-
-        # Exact zero-sum override at k = argmax: sum_k dB/dz_k == 0 identically.
-        p.scatter_(-1, argmax, 0.0)
-        neg_sum = -p.sum(dim=-1, dtype=acc_dtype, keepdim=True)
-        p.scatter_(-1, argmax, neg_sum.to(dtype=p_dtype))
 
         # Propagate NaN to every logit on non-finite rows in-place on private scratch p
         # (avoids allocating two extra full-vocabulary buffers for full_like + where).
@@ -404,8 +419,16 @@ class MixturePathGeneralizedKL(_Loss):
 
         x_1_long = x_1.to(dtype=torch.long)
         x_t_long = x_t.to(dtype=torch.long)
+        # Inline check: a separate helper frame can be compiled on its own by Dynamo
+        # (for example after Inductor skips a bf16 frame on Turing GPUs) and then
+        # erroneously return True during eager execution.
+        compiling = (
+            _TORCH_IS_COMPILING()
+            if _TORCH_IS_COMPILING is not None
+            else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+        )
         use_pure = (
-            _is_compiling()
+            compiling
             or torch._C._are_functorch_transforms_active()
             or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
         )
