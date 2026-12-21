@@ -337,7 +337,7 @@ class PoincareBall(Manifold):
         return torch.where(non_finite, torch.full_like(comp, float("nan")), comp)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        if type(self).dist is not PoincareBall.dist:
+        if type(self).dist is not PoincareBall.dist or "dist" in self.__dict__:
             return self.dist(x, y, keepdim=True)
         return self._base_dist_components(x, y)
 

@@ -998,6 +998,33 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     rtol=1e-12,
                     atol=1e-12,
                 )
+                # Instance-level dist overrides are also honored by ProductManifold!
+                inst_ball = PoincareBall(c=1.0)
+                base_b_dist = inst_ball.dist
+                inst_ball.dist = (  # type: ignore[method-assign]
+                    lambda x, y, *, keepdim=False: 2.0
+                    * base_b_dist(x, y, keepdim=keepdim)
+                )
+                torch.testing.assert_close(
+                    ProductManifold((inst_ball, 2)).dist(
+                        xm.unsqueeze(0), ym.unsqueeze(0)
+                    ),
+                    inst_ball.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                inst_so3 = SO3()
+                base_s_dist = inst_so3.dist
+                inst_so3.dist = (  # type: ignore[method-assign]
+                    lambda x, y, *, keepdim=False: 2.0
+                    * base_s_dist(x, y, keepdim=keepdim)
+                )
+                torch.testing.assert_close(
+                    ProductManifold((inst_so3, 9)).dist(rz_a, rz_b),
+                    inst_so3.dist(rz_a, rz_b),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
                 # 9. Small-step PoincareBall expmap Möbius oracle (kills Möbius sign/denom/conformal mutants)
                 #    + small-angle SO3 Rodrigues & near-pi axis accuracy + small-theta geodesic branch!
