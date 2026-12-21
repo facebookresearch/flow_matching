@@ -3,6 +3,10 @@ name: Notebooks
 on:
   push:
     branches: [main]
+    paths:
+      - "flow_matching/**"
+      - "examples/*.ipynb"
+      - ".github/workflows/notebooks.yaml"
   pull_request:
     paths:
       - "flow_matching/**"
@@ -33,7 +37,7 @@ jobs:
       - name: Install CUDA PyTorch and notebook dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch
+          python -m pip install --index-url https://download.pytorch.org/whl/cu126 torch
           python -m pip install \
             numpy \
             "torchdiffeq>=0.2.4" \
