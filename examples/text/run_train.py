@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import hydra
 import torch.multiprocessing as mp
 from hydra.core.hydra_config import HydraConfig
+from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.types import RunMode
 from omegaconf import OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
@@ -233,29 +234,24 @@ def main(cfg: DictConfig):
         task_overrides: Optional[Sequence[str]],
     ) -> list:
         cli_optim_overrides: list = []
-        if not task_overrides:
-            return cli_optim_overrides
-        for item in task_overrides:
-            if item.startswith("~") or "=" not in item:
+        parser = OverridesParser.create()
+        for override in parser.parse_overrides([str(o) for o in task_overrides or []]):
+            if override.is_delete():
                 continue
-            clean_item = item.lstrip("+")
-            if not (clean_item.startswith("optim.") or clean_item.startswith("optim=")):
+            key = override.key_or_group
+            if key == "optim":
+                value = override.value()
+                fields = [str(k) for k in value] if isinstance(value, dict) else []
+            elif key.startswith("optim."):
+                fields = [key.split(".")[1]]
+            else:
                 continue
-            optim_sub = OmegaConf.from_dotlist([clean_item]).get("optim")
-            if isinstance(optim_sub, DictConfig):
-                for key in optim_sub.keys():
-                    opt_field = str(key)
-                    if ":" in opt_field:
-                        raise ValueError(
-                            f"Unrecognized or malformed optim override key "
-                            f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') "
-                            "or add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
-                        )
-                    if (
-                        opt_field in _OPTIM_OVERRIDE_FIELDS
-                        and opt_field not in cli_optim_overrides
-                    ):
-                        cli_optim_overrides.append(opt_field)
+            for opt_field in fields:
+                if (
+                    opt_field in _OPTIM_OVERRIDE_FIELDS
+                    and opt_field not in cli_optim_overrides
+                ):
+                    cli_optim_overrides.append(opt_field)
         return cli_optim_overrides
 
     hydra_cfg = HydraConfig.get()

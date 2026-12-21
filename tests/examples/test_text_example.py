@@ -100,6 +100,53 @@ def _scoped_text_env(stub_modules: Optional[dict] = None) -> Iterator[None]:
             sys.modules[name] = mod
 
 
+def _make_hydra_override_parser_stubs() -> dict:
+    """Minimal Hydra OverridesParser stub supporting dotted and unspaced/spaced dict syntax."""
+
+    class _StubOverride:
+        def __init__(self, raw: str) -> None:
+            self._delete = raw.startswith("~")
+            body = raw.lstrip("+~")
+            key, _, val_raw = body.partition("=")
+            self.key_or_group = key.strip()
+            self._val_raw = val_raw.strip()
+
+        def is_delete(self) -> bool:
+            return self._delete
+
+        def value(self) -> Any:
+            s = self._val_raw
+            if s.startswith("{") and s.endswith("}"):
+                inner = s[1:-1].strip()
+                out: dict = {}
+                for part in inner.split(",") if inner else []:
+                    mk, _, mv = part.partition(":")
+                    out[mk.strip()] = mv.strip()
+                return out
+            return s
+
+    class _StubOverridesParser:
+        @classmethod
+        def create(cls) -> "_StubOverridesParser":
+            return cls()
+
+        def parse_overrides(self, overrides: List[str]) -> List[_StubOverride]:
+            return [_StubOverride(str(o)) for o in overrides]
+
+    pkg = types.ModuleType("hydra.core.override_parser")
+    pkg.__spec__ = importlib.util.spec_from_loader("hydra.core.override_parser", None)
+    mod = types.ModuleType("hydra.core.override_parser.overrides_parser")
+    mod.__spec__ = importlib.util.spec_from_loader(
+        "hydra.core.override_parser.overrides_parser", None
+    )
+    mod.OverridesParser = _StubOverridesParser  # type: ignore[attr-defined]
+    pkg.overrides_parser = mod  # type: ignore[attr-defined]
+    return {
+        "hydra.core.override_parser": pkg,
+        "hydra.core.override_parser.overrides_parser": mod,
+    }
+
+
 class TestTextExampleFixes(unittest.TestCase):
     def test_train_state_save_and_restore_preserves_both_samplers(self) -> None:
         data_utils = _load_module_from_file(
@@ -714,6 +761,7 @@ class TestTextExampleFixes(unittest.TestCase):
                 "hydra.types": ht_stub,
                 "train": train_stub,
                 "model": model_stub,
+                **_make_hydra_override_parser_stubs(),
             }
         ), tempfile.TemporaryDirectory() as tmpdir:
             hydra_dir = Path(tmpdir) / ".hydra"
@@ -918,34 +966,39 @@ class TestTextExampleFixes(unittest.TestCase):
                     },
                 }
             )
-            with patch.object(
-                run_mod,
-                "HydraConfig",
-                types.SimpleNamespace(
-                    get=lambda: types.SimpleNamespace(
-                        mode="RUN",
-                        run=types.SimpleNamespace(dir=tmpdir),
-                        overrides=types.SimpleNamespace(
-                            task=["optim={lr: 0.002, weight_decay: 0.5}"]
-                        ),
-                    )
-                ),
-            ), patch.object(
-                run_mod, "RunMode", types.SimpleNamespace(RUN="RUN")
-            ), patch.object(
-                run_mod,
-                "run_mp_training",
-                side_effect=lambda *a, **kw: captured_relaunch.append(kw["cfg"]),
+            # Same-dir relaunch via real run_train.main (WITHOUT load_dir) with real
+            # OmegaConf: both spaced and unspaced valid Hydra dict overrides must record
+            # _resume_optim_overrides, while invalid values must fail loud.
+            for grouped_task in (
+                ["optim={lr: 0.002, weight_decay: 0.5}"],
+                ["optim={lr:0.002,weight_decay:0.5}"],
             ):
-                run_mod.main(OmegaConf.create(relaunch_base))
-            self.assertEqual(len(captured_relaunch), 1)
-            self.assertEqual(
-                sorted(captured_relaunch[0]._resume_optim_overrides),
-                ["lr", "weight_decay"],
-            )
+                captured_relaunch.clear()
+                with self.subTest(grouped_relaunch=grouped_task), patch.object(
+                    run_mod,
+                    "HydraConfig",
+                    types.SimpleNamespace(
+                        get=lambda t=grouped_task: types.SimpleNamespace(
+                            mode="RUN",
+                            run=types.SimpleNamespace(dir=tmpdir),
+                            overrides=types.SimpleNamespace(task=t),
+                        )
+                    ),
+                ), patch.object(
+                    run_mod, "RunMode", types.SimpleNamespace(RUN="RUN")
+                ), patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda *a, **kw: captured_relaunch.append(kw["cfg"]),
+                ):
+                    run_mod.main(OmegaConf.create(relaunch_base))
+                self.assertEqual(len(captured_relaunch), 1)
+                self.assertEqual(
+                    sorted(captured_relaunch[0]._resume_optim_overrides),
+                    ["lr", "weight_decay"],
+                )
 
             for bad_task, bad_field_val in (
-                (["optim={lr:0.002,weight_decay:0.5}"], None),
                 (["optim.eta_min_ratio=1.5"], ("eta_min_ratio", 1.5)),
                 (["optim.beta1=false"], ("beta1", False)),
             ):
@@ -1118,6 +1171,7 @@ class TestTextExampleFixes(unittest.TestCase):
                 "hydra.types": ht_stub,
                 "train": train_stub,
                 "model": model_stub,
+                **_make_hydra_override_parser_stubs(),
             }
         ), tempfile.TemporaryDirectory() as tmpdir:
             ckpt_dir = Path(tmpdir) / "checkpoints"
@@ -1702,12 +1756,15 @@ class TestTextExampleFixes(unittest.TestCase):
                     hcore_stub.__spec__ = importlib.util.spec_from_loader(
                         "hydra.core", None
                     )
+                    op_stubs = _make_hydra_override_parser_stubs()
                     prev_h = {
                         k: sys.modules.get(k)
                         for k in (
                             "hydra",
                             "hydra.core",
                             "hydra.core.hydra_config",
+                            "hydra.core.override_parser",
+                            "hydra.core.override_parser.overrides_parser",
                             "hydra.types",
                             "run_train",
                         )
@@ -1715,6 +1772,7 @@ class TestTextExampleFixes(unittest.TestCase):
                     sys.modules["hydra"] = hydra_stub
                     sys.modules["hydra.core"] = hcore_stub
                     sys.modules["hydra.core.hydra_config"] = hc_stub
+                    sys.modules.update(op_stubs)
                     sys.modules["hydra.types"] = ht_stub
                     sys.modules.pop("run_train", None)
                     try:
