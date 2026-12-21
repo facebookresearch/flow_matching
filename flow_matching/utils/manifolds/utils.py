@@ -32,11 +32,23 @@ def geodesic(
         """Generate parameterized function for geodesic curve.
 
         Args:
-            t (Tensor): Times at which to compute points of the geodesics.
+            t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
+
+        Raises:
+            ValueError: If ``t`` has more than 1 dimension.
 
         Returns:
             Tensor: geodesic path evaluated at time t.
         """
+        if t.ndim == 0:
+            tangent_vecs = torch.einsum(
+                "i,...k->...ik", t.unsqueeze(0), shooting_tangent_vec
+            )
+            return manifold.expmap(start_point.unsqueeze(-2), tangent_vecs).squeeze(-2)
+        if t.ndim != 1:
+            raise ValueError(
+                f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
+            )
         tangent_vecs = torch.einsum("i,...k->...ik", t, shooting_tangent_vec)
         points_at_time_t = manifold.expmap(start_point.unsqueeze(-2), tangent_vecs)
 
