@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -18,6 +19,15 @@ from torch import Tensor
 
 class _InvalidSchedulerArgument(ValueError, AssertionError):
     """Validation error compatible with both ``ValueError`` and ``AssertionError``."""
+
+
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return bool(_TORCH_IS_COMPILING())
+    return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
 
 
 def _has_forward_ad_or_functorch(x: Tensor) -> bool:
@@ -99,9 +109,9 @@ class _ZeroSafePowJvpFn(_ZeroSafePowFn):
 
 
 def _zero_safe_pow(x: Tensor, p: float) -> Tensor:
-    if not x.is_floating_point():
+    if not x.dtype.is_floating_point:
         return torch.pow(x, p)
-    if _has_nested_forward_ad(x):
+    if _is_compiling() or _has_nested_forward_ad(x):
         is_zero = x == 0
         safe_x = torch.where(is_zero, torch.ones_like(x), x)
         return torch.where(is_zero, torch.zeros_like(safe_x), torch.pow(safe_x, p))
@@ -120,7 +130,9 @@ class _ZeroSafeNegPowFn(torch.autograd.Function):
         safe_x = torch.where(is_zero, torch.ones_like(x), x)
         return torch.where(
             is_zero,
-            torch.copysign(torch.full_like(safe_x, float("inf")), safe_x.new_tensor(c)),
+            torch.copysign(
+                torch.full_like(safe_x, float("inf")), torch.full_like(safe_x, c)
+            ),
             c * torch.pow(safe_x, p),
         )
 
@@ -168,14 +180,16 @@ class _ZeroSafeNegPowJvpFn(_ZeroSafeNegPowFn):
 
 
 def _zero_safe_neg_pow(x: Tensor, c: float, p: float) -> Tensor:
-    if not x.is_floating_point():
+    if not x.dtype.is_floating_point:
         return c * torch.pow(x, p)
-    if _has_nested_forward_ad(x):
+    if _is_compiling() or _has_nested_forward_ad(x):
         is_zero = x == 0
         safe_x = torch.where(is_zero, torch.ones_like(x), x)
         return torch.where(
             is_zero,
-            torch.copysign(torch.full_like(safe_x, float("inf")), safe_x.new_tensor(c)),
+            torch.copysign(
+                torch.full_like(safe_x, float("inf")), torch.full_like(safe_x, c)
+            ),
             c * torch.pow(safe_x, p),
         )
     fn = _ZeroSafeNegPowJvpFn if _has_forward_ad_or_functorch(x) else _ZeroSafeNegPowFn
@@ -321,12 +335,12 @@ class _VPDSigmaJvpFn(_VPDSigmaFn):
 
 
 def _vp_sigma_and_dsigma(t: Tensor, b: float, B: float) -> Tuple[Tensor, Tensor]:
-    if not t.is_floating_point():
+    if not t.dtype.is_floating_point:
         T, dT = _vp_t_and_dt(t, b, B)
         variance = -torch.expm1(-T)
         sigma = torch.sqrt(variance)
         return sigma, 0.5 * dT * torch.exp(-T) / sigma
-    if _has_nested_forward_ad(t):
+    if _is_compiling() or _has_nested_forward_ad(t):
         T, dT = _vp_t_and_dt(t, b, B)
         variance = -torch.expm1(-T)
         is_zero = variance == 0
@@ -847,7 +861,7 @@ class LinearVPScheduler(Scheduler):
     """Linear Variance Preserving Scheduler."""
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
-        if t.is_complex():
+        if t.dtype.is_complex:
             one_minus_t2 = 1 - t**2
             sigma_t = one_minus_t2**0.5
             return SchedulerOutput(
@@ -856,13 +870,13 @@ class LinearVPScheduler(Scheduler):
                 d_alpha_t=torch.ones_like(t),
                 d_sigma_t=-t / sigma_t,
             )
-        out_dtype = t.dtype if t.is_floating_point() else torch.get_default_dtype()
+        out_dtype = t.dtype if t.dtype.is_floating_point else torch.get_default_dtype()
         t_work = (
             t.to(dtype=torch.float32)
             if t.dtype in (torch.float16, torch.bfloat16)
             else t.to(dtype=out_dtype)
         )
-        if _has_nested_forward_ad(t_work):
+        if _is_compiling() or _has_nested_forward_ad(t_work):
             one_minus_t2 = torch.where(
                 t_work.abs() < 0.5,
                 1.0 - t_work * t_work,
