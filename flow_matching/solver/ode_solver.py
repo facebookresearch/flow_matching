@@ -13,6 +13,8 @@ from torchdiffeq import odeint
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import gradient, ModelWrapper
 
+_EXACT_DIVERGENCE_CHUNK_SIZE = 64
+
 
 class ODESolver(Solver):
     """A class to solve ordinary differential equations (ODEs) using a specified velocity model.
@@ -38,6 +40,7 @@ class ODESolver(Solver):
         exact_divergence: bool,
         enable_grad: bool,
         allow_unused_x: bool,
+        batched_divergence: bool,
         model_extras: dict,
     ) -> Tuple[Tensor, Tensor, torch.dtype]:
         if type(allow_unused_x) is not bool:
@@ -80,24 +83,63 @@ class ODESolver(Solver):
 
                 if exact_divergence:
                     # Compute exact divergence over the flattened non-batch dimensions
-                    div = torch.zeros(
-                        xt.shape[0], device=xt.device, dtype=compute_dtype
-                    )
                     ut_flat = ut.flatten(start_dim=1)
-                    n_coords = ut_flat.shape[1]
-                    for i in range(n_coords):
-                        need_retain = enable_grad or (i < n_coords - 1)
-                        g = gradient(
-                            ut_flat[:, i],
-                            xt,
-                            create_graph=enable_grad,
-                            retain_graph=need_retain,
-                            allow_unused=allow_unused_x,
-                        )
-                        g = g.flatten(start_dim=1)[:, i]
-                        if not enable_grad:
-                            g = g.detach()
-                        div += g
+                    bsz, n_coords = ut_flat.shape
+                    div = torch.zeros(bsz, device=xt.device, dtype=compute_dtype)
+                    if batched_divergence and n_coords > 1:
+                        if allow_unused_x and not ut_flat.requires_grad:
+                            pass
+                        else:
+                            for start in range(
+                                0, n_coords, _EXACT_DIVERGENCE_CHUNK_SIZE
+                            ):
+                                end = min(
+                                    start + _EXACT_DIVERGENCE_CHUNK_SIZE, n_coords
+                                )
+                                k = end - start
+                                row_idx = torch.arange(k, device=ut_flat.device)
+                                col_idx = torch.arange(
+                                    start, end, device=ut_flat.device
+                                )
+                                basis = torch.zeros(
+                                    k,
+                                    n_coords,
+                                    device=ut_flat.device,
+                                    dtype=compute_dtype,
+                                )
+                                basis[row_idx, col_idx] = 1.0
+                                grad_outputs = basis.unsqueeze(1).expand(
+                                    k, bsz, n_coords
+                                )
+                                grads = torch.autograd.grad(
+                                    ut_flat,
+                                    xt,
+                                    grad_outputs=grad_outputs,
+                                    retain_graph=enable_grad or (end < n_coords),
+                                    create_graph=enable_grad,
+                                    allow_unused=allow_unused_x,
+                                    is_grads_batched=True,
+                                )[0]
+                                if grads is None:
+                                    break
+                                diag = grads.flatten(start_dim=2)[row_idx, :, col_idx]
+                                if not enable_grad:
+                                    diag = diag.detach()
+                                div = div + diag.sum(dim=0)
+                    else:
+                        for i in range(n_coords):
+                            need_retain = enable_grad or (i < n_coords - 1)
+                            g = gradient(
+                                ut_flat[:, i],
+                                xt,
+                                create_graph=enable_grad,
+                                retain_graph=need_retain,
+                                allow_unused=allow_unused_x,
+                            )
+                            g = g.flatten(start_dim=1)[:, i]
+                            if not enable_grad:
+                                g = g.detach()
+                            div += g
                 else:
                     # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
                     ut_dot_z = torch.einsum(
@@ -169,6 +211,7 @@ class ODESolver(Solver):
         log_p0: Optional[Callable[[Tensor], Tensor]] = None,
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
+        batched_divergence: bool = False,
         **model_extras,
     ) -> Union[
         Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]
@@ -208,17 +251,23 @@ class ODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
-            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Defaults to False.
+            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
+            batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
             **model_extras: Additional input for the model.
 
         Raises:
+            TypeError: If ``batched_divergence`` is not a ``bool``.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
         Returns:
             Union[Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if type(batched_divergence) is not bool:
+            raise TypeError(
+                f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
+            )
         if log_p0 is not None:
             if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
                 raise AssertionError(
@@ -235,6 +284,7 @@ class ODESolver(Solver):
                 exact_divergence=exact_divergence,
                 enable_grad=enable_grad,
                 allow_unused_x=allow_unused_x,
+                batched_divergence=batched_divergence,
                 model_extras=model_extras,
             )
             with torch.set_grad_enabled(enable_grad):
@@ -287,6 +337,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         enable_grad: bool = False,
         allow_unused_x: bool = False,
+        batched_divergence: bool = False,
         **model_extras,
     ) -> Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]:
         r"""Solve for log likelihood given a target sample at :math:`t=1`.
@@ -303,17 +354,23 @@ class ODESolver(Solver):
             rtol (float): Relative tolerance, used for adaptive step solvers.
             time_grid (Tensor): If step_size is None then time discretization is set by the time grid. Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
-            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator.
+            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode).
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
+            batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
             **model_extras: Additional input for the model.
 
         Raises:
+            TypeError: If ``batched_divergence`` is not a ``bool``.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if type(batched_divergence) is not bool:
+            raise TypeError(
+                f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
+            )
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(
                 f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
@@ -330,6 +387,7 @@ class ODESolver(Solver):
             exact_divergence=exact_divergence,
             enable_grad=enable_grad,
             allow_unused_x=allow_unused_x,
+            batched_divergence=batched_divergence,
             model_extras=model_extras,
         )
 
