@@ -110,6 +110,28 @@ class RiemannianODESolver(Solver):
             time_grid = time_grid.reshape(-1)
         time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
 
+        is_compiling = False
+        if return_intermediates:
+            if _TORCH_IS_COMPILING is not None:
+                is_compiling = _TORCH_IS_COMPILING()
+            else:
+                # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
+                is_compiling = (
+                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+                )
+            is_eager_concrete = not (
+                is_compiling
+                or torch.jit.is_tracing()
+                or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+                or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
+            )
+            if (
+                is_eager_concrete
+                and time_grid.dtype.is_floating_point
+                and bool(torch.isnan(time_grid).any())
+            ):
+                raise ValueError("time_grid must not contain NaN values.")
+
         if step_size is None:
             # If step_size is None then set the t discretization to time_grid.
             t_discretization = time_grid
@@ -163,13 +185,6 @@ class RiemannianODESolver(Solver):
         use_eager_while = return_intermediates and step_size is not None
         mask_zero_width = False
         if return_intermediates and step_size is None and len(t_discretization) > 1:
-            if _TORCH_IS_COMPILING is not None:
-                is_compiling = _TORCH_IS_COMPILING()
-            else:
-                # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
-                is_compiling = (
-                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
-                )
             if is_compiling:
                 in_functorch = (
                     not _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
@@ -209,37 +224,6 @@ class RiemannianODESolver(Solver):
                 )
                 use_eager_while = not in_transform
                 mask_zero_width = in_transform
-
-        if (
-            return_intermediates
-            and time_grid.dtype.is_floating_point
-            and (
-                use_eager_while
-                or (
-                    len(t_discretization) == 1
-                    and not (
-                        (
-                            _TORCH_IS_COMPILING()
-                            if _TORCH_IS_COMPILING is not None
-                            else (
-                                "torch._dynamo" in sys.modules
-                                and torch._dynamo.is_compiling()
-                            )
-                        )
-                        or torch.jit.is_tracing()
-                        or torch._C._functorch.is_functorch_wrapped_tensor(
-                            t_discretization
-                        )
-                        or (
-                            t_discretization.is_cuda
-                            and torch.cuda.is_current_stream_capturing()
-                        )
-                    )
-                )
-            )
-            and bool(torch.isnan(time_grid).any())
-        ):
-            raise ValueError("time_grid must not contain NaN values.")
 
         # Precompute a 1-element true-division zero tensor once so direct
         # boundary snapshots match interp's dtype promotion without per-step
@@ -284,10 +268,19 @@ class RiemannianODESolver(Solver):
                         projx=projx,
                         proju=proju,
                     )
-                    proj_xt = (
-                        self.manifold.projx(xt.to(dtype=xt_next.dtype)) if projx else xt
-                    )
-                    xt_next = torch.where(is_zero, proj_xt, xt_next)
+                    if projx:
+                        assert frac_zero is not None
+                        snap_dtype = (
+                            xt_next.new_empty(1) + frac_zero
+                            if xt_next.dtype != frac_zero.dtype
+                            else frac_zero
+                        ).dtype
+                        proj_xt_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
+                            dtype=xt_next.dtype
+                        )
+                    else:
+                        proj_xt_step = xt
+                    xt_next = torch.where(is_zero, proj_xt_step, xt_next)
                 else:
                     xt_next = step_fn(
                         velocity_func,
@@ -298,6 +291,22 @@ class RiemannianODESolver(Solver):
                         projx=projx,
                         proju=proju,
                     )
+                    if return_intermediates and step_size is None and projx:
+                        assert frac_zero is not None
+                        snap_dtype = (
+                            xt_next.new_empty(1) + frac_zero
+                            if xt_next.dtype != frac_zero.dtype
+                            else frac_zero
+                        ).dtype
+                        if xt_next.dtype != snap_dtype:
+                            # Project zero-width steps in promoted snapshot precision
+                            # (avoiding FP16 FlatTorus 2*pi rounding on carried state
+                            # and snapshots) while preserving exact xt_next derivatives.
+                            is_zero_proj = dt == 0
+                            proj_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
+                                dtype=xt_next.dtype
+                            ).detach() + (xt_next - xt_next.detach())
+                            xt_next = torch.where(is_zero_proj, proj_step, xt_next)
                 if return_intermediates:
                     if not use_eager_while:
                         if projx:
@@ -348,7 +357,6 @@ class RiemannianODESolver(Solver):
                                     )
                                 )
                             i_ret += 1
-
                 xt = xt_next
 
         if return_intermediates:

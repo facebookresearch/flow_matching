@@ -1060,21 +1060,112 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     atol=1e-6,
                 )
 
-                # vmap on FP16 FlatTorus [[6.28125]] with float32 grid preserves 6.28125 seam.
+                # FP16 FlatTorus [[6.28125]] on triple [0.4, 0.4, 0.4] FP32 grid preserves
+                # 6.28125 in ALL snapshots (carried state + outputs) across eager, trainable eager, and vmap.
+                x_ft16 = torch.tensor([[6.28125]], device=dev, dtype=torch.float16)
+                g_ft_dup = torch.tensor(
+                    [0.4, 0.4, 0.4], device=dev, dtype=torch.float32
+                )
+                exp_ft_dup = torch.tensor(
+                    [6.28125, 6.28125, 6.28125], device=dev, dtype=torch.float32
+                )
+                out_ft_eager = s_ft.sample(
+                    x_ft16,
+                    None,
+                    projx=True,
+                    time_grid=g_ft_dup,
+                    return_intermediates=True,
+                )
+                torch.testing.assert_close(
+                    out_ft_eager.flatten(), exp_ft_dup, rtol=0.0, atol=1e-5
+                )
+                g_ft_req = g_ft_dup.clone().requires_grad_(True)
+                out_ft_req = s_ft.sample(
+                    x_ft16,
+                    None,
+                    projx=True,
+                    time_grid=g_ft_req,
+                    return_intermediates=True,
+                    enable_grad=True,
+                )
+                torch.testing.assert_close(
+                    out_ft_req.flatten(), exp_ft_dup, rtol=0.0, atol=1e-5
+                )
                 out_ft_vmap = torch.vmap(
                     lambda q: s_ft.sample(
-                        torch.tensor([[6.28125]], device=dev, dtype=torch.float16),
+                        x_ft16,
                         None,
                         projx=True,
                         time_grid=q,
                         return_intermediates=True,
                     )
-                )(torch.tensor([[0.0, 1.0]], device=dev, dtype=torch.float32))[0]
+                )(g_ft_dup.unsqueeze(0))[0]
                 torch.testing.assert_close(
-                    out_ft_vmap[0],
-                    torch.tensor([[6.28125]], device=dev, dtype=torch.float32),
+                    out_ft_vmap.flatten(), exp_ft_dup, rtol=0.0, atol=1e-5
+                )
+
+                # Mixed-dtype trainable Euclidean (FP16 x, FP32 grid) must not double dx/dg/param grad.
+                class ScaledOneField(ModelWrapper):
+                    def __init__(self, device_str: str) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.scale = torch.nn.Parameter(
+                            torch.tensor(1.0, device=device_str, dtype=torch.float16)
+                        )
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return self.scale * torch.ones_like(x)
+
+                f_sc = ScaledOneField(dev)
+                s_euc_sc = RiemannianODESolver(Euclidean(), f_sc)
+                x_h = torch.tensor(
+                    [[1.0]], device=dev, dtype=torch.float16, requires_grad=True
+                )
+                g_m = torch.tensor(
+                    [0.0, 0.5, 0.5], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                y_m = s_euc_sc.sample(
+                    x_h,
+                    None,
+                    time_grid=g_m,
+                    return_intermediates=True,
+                    enable_grad=True,
+                )
+                dx_m, dg_m, ds_m = torch.autograd.grad(
+                    y_m[-1].sum(), (x_h, g_m, f_sc.scale)
+                )
+                torch.testing.assert_close(
+                    dx_m, torch.ones_like(x_h), rtol=0.0, atol=1e-3
+                )
+                torch.testing.assert_close(
+                    dg_m,
+                    torch.tensor([-1.0, 0.0, 1.0], device=dev, dtype=torch.float32),
                     rtol=0.0,
-                    atol=1e-5,
+                    atol=1e-3,
+                )
+                torch.testing.assert_close(
+                    ds_m,
+                    torch.tensor(0.5, device=dev, dtype=torch.float16),
+                    rtol=0.0,
+                    atol=1e-3,
+                )
+                jvp_x = torch.func.jvp(
+                    lambda x_in: s_euc_sc.sample(
+                        x_in,
+                        None,
+                        time_grid=g_m.detach(),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )[-1].sum(),
+                    (x_h.detach(),),
+                    (torch.ones_like(x_h),),
+                )
+                torch.testing.assert_close(
+                    jvp_x[1],
+                    torch.tensor(1.0, device=dev, dtype=torch.float32),
+                    rtol=0.0,
+                    atol=1e-3,
                 )
 
                 # Off-manifold Sphere zero-width step under vmap matches eager projx=True.
@@ -1107,6 +1198,29 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                             ),
                             return_intermediates=True,
                         )
+                # Eager NaN raises ValueError regardless of requires_grad or step_size.
+                with self.assertRaises(ValueError):
+                    s_sp.sample(
+                        x_off,
+                        None,
+                        time_grid=torch.tensor(
+                            [0.0, float("nan"), 1.0],
+                            device=dev,
+                            dtype=torch.float32,
+                            requires_grad=True,
+                        ),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                with self.assertRaises(ValueError):
+                    s_sp.sample(
+                        x_off,
+                        0.25,
+                        time_grid=torch.tensor(
+                            [0.0, float("nan"), 1.0], device=dev, dtype=torch.float32
+                        ),
+                        return_intermediates=True,
+                    )
 
 
 if __name__ == "__main__":
