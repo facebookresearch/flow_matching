@@ -6,7 +6,6 @@
 
 import math
 import numbers
-import sys
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
@@ -19,19 +18,8 @@ from flow_matching.path.scheduler import (
     VPScheduler,
 )
 from flow_matching.solver.solver import Solver
+from flow_matching.solver.utils import _is_compiling
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
-
-_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
-    getattr(torch, "compiler", None), "is_compiling", None
-)
-
-
-def _is_compiling() -> bool:
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
-    if "torch._dynamo" not in sys.modules:
-        return False
-    return bool(torch._dynamo.is_compiling())
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
@@ -102,16 +90,24 @@ def _scheduler_score_terms(
     d_alpha_t = sched_out.d_alpha_t.to(dtype=acc_dtype)
     sigma_sq = sigma_t.square()
 
-    cls = type(scheduler)
+    cls = scheduler.__class__
     if cls is LinearVPScheduler:
         return alpha_t, sigma_sq, d_alpha_t, torch.ones_like(alpha_t)
     if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
-        # Exact identity for alpha_t^2 + sigma_t^2 = 1: denom == d_alpha_t!
         return alpha_t, sigma_sq, d_alpha_t, d_alpha_t
 
     d_sigma_t = sched_out.d_sigma_t.to(dtype=acc_dtype)
     denom = sigma_t * (d_alpha_t * sigma_t - alpha_t * d_sigma_t)
     return alpha_t, sigma_sq, d_alpha_t, denom
+
+
+def _is_terminal_nonsingular(scheduler: Scheduler) -> bool:
+    cls = scheduler.__class__
+    if cls is LinearVPScheduler:
+        return True
+    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
+        return float(scheduler.beta_min) > 0.0
+    return False
 
 
 def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
@@ -133,6 +129,73 @@ def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
     return torch.where(use_expm1, -torch.expm1(n * log_t), 1.0 - t_pow)
 
 
+def _compute_score_from_velocity(
+    u: Tensor,
+    x: Tensor,
+    t_b: Tensor,
+    scheduler: Scheduler,
+    acc_dtype: torch.dtype,
+    active_mask: Optional[Tensor] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Unified score-from-velocity computation shared by ``velocity_to_score`` and ``SDESolver._drift``.
+
+    Returns ``(score, singular_mask)`` where ``singular_mask`` flags active
+    elements at a singular schedule point (``denom == 0`` or non-finite).
+    Inactive elements (where ``active_mask`` is ``False``) are masked before
+    differentiation so vanishing ``g(t) == 0`` never introduces ``0 * inf`` NaN.
+    """
+    if (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and scheduler.__class__ is PolynomialConvexScheduler
+    ):
+        n = float(scheduler.n)
+        t_det = t_b.detach()
+        is_cusp_zero = (t_det == 0.0) & (n < 1.0)
+        is_sing_one = t_det == 1.0
+        skip = is_cusp_zero | is_sing_one
+        if active_mask is not None:
+            skip = skip | (~active_mask)
+            singular_mask = active_mask & is_sing_one
+        else:
+            singular_mask = is_sing_one
+        t_safe = torch.where(skip, torch.full_like(t_b, 0.5), t_b)
+        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
+        score_poly = ((t_safe / n) * u - x) / one_minus_t_pow
+        score_poly = torch.where(is_cusp_zero, -x, score_poly)
+        return score_poly, singular_mask
+
+    with torch.no_grad():
+        a_probe, _, da_probe, d_probe = _scheduler_score_terms(
+            scheduler, t_b.detach(), acc_dtype
+        )
+        needs_source = (a_probe == 0.0) & (
+            (d_probe == 0.0) | (~torch.isfinite(da_probe)) | (~torch.isfinite(d_probe))
+        )
+        singular_non_src = (~needs_source) & (
+            (d_probe == 0.0) | (~torch.isfinite(d_probe))
+        )
+
+    skip_non_src = needs_source | singular_non_src
+    src_active = needs_source
+    if active_mask is not None:
+        skip_non_src = skip_non_src | (~active_mask)
+        src_active = needs_source & active_mask
+        singular_mask = active_mask & singular_non_src
+    else:
+        singular_mask = singular_non_src
+
+    t_safe_non_src = torch.where(skip_non_src, torch.full_like(t_b, 0.5), t_b)
+    alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
+        scheduler, t_safe_non_src, acc_dtype
+    )
+    t_safe_src = torch.where(src_active, t_b, torch.full_like(t_b, 0.5))
+    sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
+    safe_sigma_sq = torch.where(src_active, sigma_sq_src, torch.ones_like(sigma_sq_src))
+    score_reg = (alpha_t * u - d_alpha_t * x) / denom
+    score = torch.where(needs_source, -x / safe_sigma_sq, score_reg)
+    return score, singular_mask
+
+
 def velocity_to_score(
     velocity: Tensor,
     x_t: Tensor,
@@ -152,12 +215,14 @@ def velocity_to_score(
         = \frac{\alpha_t \, u_t(x) - \dot{\alpha}_t \, x}{\sigma_t \, (\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)}.
 
     At :math:`\alpha_t = 0` (:math:`t = 0`), evaluates the exact Gaussian source
-    score :math:`-x / \sigma_t^2` without differentiating through singular
-    derivatives (such as ``PolynomialConvexScheduler(n < 1)`` at :math:`t = 0`).
-    For variance-preserving schedulers with non-vanishing terminal derivative
-    (``LinearVPScheduler`` and ``VPScheduler`` with ``beta_min > 0``), uses the
-    exact identity :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t) = \dot{\alpha}_t`
-    to remain finite at :math:`t = 1`.
+    score :math:`-x / \sigma_t^2` while preserving exact derivatives for
+    non-singular schedules (including ``CondOTScheduler``, ``LinearVPScheduler``,
+    ``PolynomialConvexScheduler(n >= 1)``). For variance-preserving schedulers
+    with non-vanishing terminal derivative (``LinearVPScheduler`` and
+    ``VPScheduler`` with ``beta_min > 0``), remains finite at :math:`t = 1`.
+    At singular terminal endpoints where the denominator vanishes (for example
+    :math:`t = 1` on non-VP schedulers), returns ``NaN`` on the affected rows
+    while isolating gradients of finite sibling rows.
 
     Args:
         velocity (Tensor): Marginal velocity :math:`u_t(x)`, shape ``(...,)``.
@@ -173,7 +238,8 @@ def velocity_to_score(
             broadcast to ``x_t.shape``.
 
     Returns:
-        Tensor: Score tensor :math:`\nabla \log p_t(x)` with shape ``x_t.shape``.
+        Tensor: Score tensor :math:`\nabla \log p_t(x)` with shape ``x_t.shape``
+        (``NaN`` at singular terminal points where the denominator vanishes).
     """
     _validate_real_tensor(velocity, "velocity")
     _validate_real_tensor(x_t, "x_t")
@@ -192,58 +258,8 @@ def velocity_to_score(
     x = x_t.to(dtype=acc_dtype)
     t_b = _align_time_to_state(t, x).to(dtype=acc_dtype)
 
-    # Analytic cancellation for PolynomialConvexScheduler(n):
-    # alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = n*t^(n-1) =>
-    # (alpha_t * u - d_alpha_t * x) / (sigma_t * d_alpha_t) = ((t/n)*u - x) / (1 - t^n).
-    # Eliminates 0/0 at t=0 for n > 1, interior alpha' underflow, and isolates cusp t=0 for n < 1.
-    if (
-        isinstance(scheduler, PolynomialConvexScheduler)
-        and scheduler.__class__ is PolynomialConvexScheduler
-    ):
-        n = float(scheduler.n)
-        t_det = t_b.detach()
-        is_cusp_zero = (t_det == 0.0) & (n < 1.0)
-        is_sing_one = t_det == 1.0
-        t_safe = torch.where(is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b)
-        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
-        score_poly = ((t_safe / n) * u - x) / one_minus_t_pow
-        score_poly = torch.where(is_cusp_zero, -x, score_poly)
-        score_poly = torch.where(
-            is_sing_one, torch.full_like(score_poly, float("nan")), score_poly
-        )
-        return score_poly.to(dtype=out_dtype)
-
-    # Probe schedule terms without autograd so we only route truly singular source
-    # endpoints (0/0 or inf/inf at alpha_t == 0, e.g. PolynomialConvex(n != 1)) to the
-    # source formula, keeping exact ds/dt at t = 0 for CondOT/Cosine/LinearVP/VP,
-    # and isolating singular terminal rows (denom == 0) from sibling backward gradients.
-    with torch.no_grad():
-        a_probe, _, da_probe, d_probe = _scheduler_score_terms(
-            scheduler, t_b.detach(), acc_dtype
-        )
-        needs_source = (a_probe == 0.0) & (
-            (d_probe == 0.0) | (~torch.isfinite(da_probe)) | (~torch.isfinite(d_probe))
-        )
-        singular_non_src = (~needs_source) & (
-            (d_probe == 0.0) | (~torch.isfinite(d_probe))
-        )
-
-    t_safe_non_src = torch.where(
-        needs_source | singular_non_src, torch.full_like(t_b, 0.5), t_b
-    )
-    alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
-        scheduler, t_safe_non_src, acc_dtype
-    )
-    t_safe_src = torch.where(needs_source, t_b, torch.full_like(t_b, 0.5))
-    sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
-    safe_sigma_sq = torch.where(
-        needs_source, sigma_sq_src, torch.ones_like(sigma_sq_src)
-    )
-    score_reg = (alpha_t * u - d_alpha_t * x) / denom
-    score_reg = torch.where(
-        singular_non_src, torch.full_like(score_reg, float("nan")), score_reg
-    )
-    score = torch.where(needs_source, -x / safe_sigma_sq, score_reg)
+    score, singular = _compute_score_from_velocity(u, x, t_b, scheduler, acc_dtype)
+    score = torch.where(singular, torch.full_like(score, float("nan")), score)
     return score.to(dtype=out_dtype)
 
 
@@ -265,6 +281,10 @@ def score_to_velocity(
         u_t(x)
         = \frac{\dot{\alpha}_t \, x + \sigma_t \, (\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t) \, \nabla \log p_t(x)}{\alpha_t}.
 
+    At singular source points where :math:`\alpha_t = 0` (:math:`t = 0`),
+    velocity is not uniquely identifiable from the source score alone; returns
+    ``NaN`` on those rows while isolating gradients of finite sibling rows.
+
     Args:
         score (Tensor): Score :math:`\nabla \log p_t(x)`, shape ``(...,)``.
         x_t (Tensor): State tensor :math:`x_t`, matching ``score.shape``.
@@ -279,7 +299,8 @@ def score_to_velocity(
             to ``x_t.shape``.
 
     Returns:
-        Tensor: Marginal velocity :math:`u_t(x)` with shape ``x_t.shape``.
+        Tensor: Marginal velocity :math:`u_t(x)` with shape ``x_t.shape``
+        (``NaN`` at singular source points where :math:`\alpha_t = 0`).
     """
     _validate_real_tensor(score, "score")
     _validate_real_tensor(x_t, "x_t")
@@ -306,8 +327,6 @@ def score_to_velocity(
         t_safe = torch.where(is_zero, torch.full_like(t_b, 0.5), t_b)
         t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
-        # On the small-power side (t^n < 0.5), form (x + s) - t^n * s to avoid
-        # rounding (1 - t^n) to 1 and cancelling x + s (e.g. x=1, s=-1, t=2^-26).
         small_pow = t_pow < 0.5
         numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
         vel_poly = (n / t_safe) * numer
@@ -334,12 +353,7 @@ def _subdivide_time_grid(
     step_size: float,
     acc_dtype: torch.dtype,
 ) -> Tuple[Tensor, List[int]]:
-    """Differentiably subdivide each requested interval so every ``0 < dt <= step_size``.
-
-    Preserves exact ``raw_grid_dev`` endpoints, avoids floating-point duplicate
-    ``dt == 0`` points after casting to ``acc_dtype``, and keeps ``raw_grid_dev``
-    connected to the autograd graph when ``requires_grad=True``.
-    """
+    """Differentiably subdivide each requested interval so every ``0 < dt <= step_size``."""
     pieces: List[Tensor] = []
     snap_indices: List[int] = [0]
     cursor = 0
@@ -370,11 +384,30 @@ def _subdivide_time_grid(
     return t_steps, snap_indices
 
 
+def _has_singular_times_eager(
+    scheduler: Scheduler, eval_times: Tensor, acc_dtype: torch.dtype
+) -> bool:
+    """Fast pre-flight check (0 model evaluations) for singular endpoints on ``eval_times``."""
+    t_det = eval_times.detach().to(dtype=acc_dtype)
+    if (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and scheduler.__class__ is PolynomialConvexScheduler
+    ):
+        return bool((t_det == 1.0).any().item())
+    with torch.no_grad():
+        a_p, _, da_p, d_p = _scheduler_score_terms(scheduler, t_det, acc_dtype)
+        needs_src = (a_p == 0.0) & (
+            (d_p == 0.0) | (~torch.isfinite(da_p)) | (~torch.isfinite(d_p))
+        )
+        sing = (~needs_src) & ((d_p == 0.0) | (~torch.isfinite(d_p)))
+        return bool(sing.any().item())
+
+
 class SDESolver(Solver):
     r"""Continuous-time stochastic differential equation (SDE) solver for affine flows.
 
     Integrates the marginal-preserving stochastic flow SDE (Flow Matching Guide
-    §4.8):
+    §9.7 Eq. 9.38 and §10.4 Eqs. 10.14–10.15):
 
     .. math::
 
@@ -391,16 +424,23 @@ class SDESolver(Solver):
 
     Supports ``method="euler_maruyama"`` (1st-order Euler-Maruyama) and
     ``method="heun"`` (2nd-order stochastic Heun predictor-corrector for
-    additive noise). Setting ``diffusion_coeff=0.0`` recovers the deterministic
-    ODE without consuming RNG or evaluating the score.
+    additive noise). Every interval integrates the SDE with its diffusion
+    coefficient ``g(t)`` (including the final interval; pass a vanishing
+    ``g(t)`` schedule or run ``diffusion_coeff=0.0`` if a noise-free final step
+    is desired). Setting ``diffusion_coeff=0.0`` recovers the deterministic ODE
+    without consuming RNG or evaluating the score.
 
     Note:
-        When inferring the score from ``velocity_model`` and a non-VP scheduler
-        whose denominator :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)`
-        vanishes at :math:`t = 1` (such as ``CondOTScheduler``), evaluating with
-        :math:`g(1) > 0` raises ``ValueError`` in eager mode: supply an explicit
-        ``score_model``, use a diffusion schedule vanishing at :math:`t = 1`
-        (for example ``g(t) = c * (1 - t)``), or end ``time_grid`` before 1.
+        When inferring the score from ``velocity_model`` and a terminal-singular
+        scheduler whose denominator :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)`
+        vanishes at :math:`t = 1` (such as ``CondOTScheduler`` or
+        ``PolynomialConvexScheduler``), evaluating with :math:`g(1) > 0` raises
+        ``ValueError`` before running the integration loop (0 model evaluations
+        for constant ``diffusion_coeff``). Under ``torch.compile``, constant
+        non-zero ``diffusion_coeff`` with a terminal-singular scheduler is
+        rejected loudly because runtime grid endpoints cannot be checked without
+        a graph break; use a vanishing callable ``g(t)``, supply an explicit
+        ``score_model``, or use ``LinearVPScheduler`` / ``VPScheduler(beta_min > 0)``.
 
     Args:
         velocity_model (Union[ModelWrapper, Callable[..., Tensor]]): Velocity
@@ -492,42 +532,11 @@ class SDESolver(Solver):
                 "Either scheduler or score_model must be provided when diffusion_coeff is non-zero."
             )
         t_b = _align_time_to_state(t, u_t).to(dtype=acc_dtype)
-        if (
-            isinstance(sched, PolynomialConvexScheduler)
-            and sched.__class__ is PolynomialConvexScheduler
-        ):
-            n = float(sched.n)
-            t_det = t_b.detach()
-            is_cusp_zero = (t_det == 0.0) & (n < 1.0)
-            is_sing_one = t_det == 1.0
-            singular_flag = (has_g & is_sing_one).any()
-            t_safe = torch.where(
-                (~has_g) | is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b
-            )
-            score_poly = ((t_safe / n) * u_t - x) / _poly_one_minus_t_pow(t_safe, n)
-            score_t = torch.where(is_cusp_zero, -x, score_poly)
-            score_term = torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t))
-            return u_t + score_term, singular_flag
-        with torch.no_grad():
-            is_source = sched(t_b.detach()).alpha_t == 0.0
-
-        # Mask inactive or source times before evaluating derivatives to prevent 0 * inf backward NaN.
-        skip_non_src = (~has_g) | is_source
-        t_safe_non_src = torch.where(skip_non_src, torch.full_like(t_b, 0.5), t_b)
-        alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
-            sched, t_safe_non_src, acc_dtype
+        score_t, singular_mask = _compute_score_from_velocity(
+            u_t, x, t_b, sched, acc_dtype, active_mask=has_g
         )
-        singular_flag = (has_g & ~is_source & (denom == 0.0)).any()
-
-        t_safe_src = torch.where(has_g & is_source, t_b, torch.full_like(t_b, 0.5))
-        sigma_sq_src = sched(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
-        safe_sigma_sq = torch.where(
-            has_g & is_source, sigma_sq_src, torch.ones_like(sigma_sq_src)
-        )
-        score_non_src = (alpha_t * u_t - d_alpha_t * x) / denom
-        score_t = torch.where(is_source, -x / safe_sigma_sq, score_non_src)
         score_term = torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t))
-        return u_t + score_term, singular_flag
+        return u_t + score_term, singular_mask.any()
 
     def sample(
         self,
@@ -543,10 +552,10 @@ class SDESolver(Solver):
     ) -> Tensor:
         r"""Sample from the stochastic flow SDE along ``time_grid``.
 
-        When ``step_size=None``, steps directly along ``time_grid`` with zero
-        per-step CUDA host-device synchronizations (and zero total CUDA syncs
-        under ``torch.compile(..., fullgraph=True)`` or with a CPU ``time_grid``
-        and constant ``diffusion_coeff``). Under ``torch.compile``, runtime
+        When ``step_size=None``, the integration loop performs zero per-step
+        CUDA host-device synchronizations (and zero total CUDA syncs when using
+        ``torch.compile(..., fullgraph=True)`` or default ``time_grid=None``
+        with ``diffusion_coeff=0.0``). Under ``torch.compile``, runtime
         validation of ``time_grid`` and callable ``diffusion_coeff(t)`` values
         is skipped to avoid graph breaks.
 
@@ -578,7 +587,9 @@ class SDESolver(Solver):
                 ``diffusion_coeff < 0``, ``time_grid`` is not 1-D strictly
                 increasing finite with length ``>= 2``, non-zero diffusion
                 lacks both ``scheduler`` and ``score_model``, or score
-                inference hits a singular endpoint with ``g(t) > 0``.
+                inference hits a singular endpoint with ``g(t) > 0`` (or uses
+                constant ``g > 0`` with a terminal-singular scheduler under
+                ``torch.compile``).
             RuntimeError: If ``generator`` lives on a different device than
                 ``x_init``.
 
@@ -623,6 +634,22 @@ class SDESolver(Solver):
                 "Either scheduler or score_model must be provided to SDESolver when diffusion_coeff is non-zero."
             )
 
+        compiling = _is_compiling()
+        if (
+            compiling
+            and not is_zero_diffusion
+            and not callable(diffusion_arg)
+            and self.score_model is None
+            and self.scheduler is not None
+            and not _is_terminal_nonsingular(self.scheduler)
+        ):
+            raise ValueError(
+                "Under torch.compile, constant non-zero diffusion_coeff with a terminal-singular "
+                "scheduler cannot verify that time_grid avoids singular endpoints without a graph break. "
+                "Use a vanishing diffusion_coeff(t) schedule, provide an explicit score_model, or use "
+                "LinearVPScheduler / VPScheduler(beta_min > 0)."
+            )
+
         if generator is not None:
             if not isinstance(generator, torch.Generator):
                 raise TypeError(
@@ -664,8 +691,7 @@ class SDESolver(Solver):
 
         with torch.set_grad_enabled(enable_grad):
             if step_size_f is None:
-                if not skip_grid_check and not _is_compiling():
-                    # Validate CPU grids on CPU before moving to CUDA (zero CUDA sync!).
+                if not skip_grid_check and not compiling:
                     grid_to_check = raw_grid.detach().to(dtype=acc_dtype)
                     valid_grid = (
                         torch.isfinite(grid_to_check).all()
@@ -692,12 +718,27 @@ class SDESolver(Solver):
                 )
                 snap_set = set(snap_indices)
 
+            # Fail fast BEFORE any model evaluations or RNG draws for constant g > 0 hitting a singular point!
+            if (
+                not compiling
+                and not is_zero_diffusion
+                and not callable(diffusion_arg)
+                and self.score_model is None
+                and self.scheduler is not None
+            ):
+                eval_times = t_steps if method == "heun" else t_steps[:-1]
+                if _has_singular_times_eager(self.scheduler, eval_times, acc_dtype):
+                    raise ValueError(
+                        "Score cannot be inferred from velocity at a singular schedule endpoint "
+                        "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                        "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
+                    )
+
             x = x_init.to(dtype=acc_dtype)
             snapshots: List[Tensor] = []
             if return_intermediates and 0 in snap_set:
                 snapshots.append(x.to(dtype=state_dtype))
 
-            compiling = _is_compiling()
             track_g_valid = callable(diffusion_arg) and not compiling
             bad_g: Optional[Tensor] = None
             singular_hit: Optional[Tensor] = None
@@ -768,7 +809,6 @@ class SDESolver(Solver):
                                 if singular_hit is None
                                 else (singular_hit | sing1)
                             )
-                        # Double-where safe trapezoidal RMS diffusion (finite grad at g0=g1=0).
                         g_sq_avg = 0.5 * (g0_a.square() + g1_a.square())
                         pos_g = g_sq_avg > 0.0
                         g_rms = torch.where(

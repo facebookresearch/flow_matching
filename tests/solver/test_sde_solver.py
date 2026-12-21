@@ -462,20 +462,177 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     all(seen_t[i + 1] > seen_t[i] for i in range(len(seen_t) - 1))
                 )
 
-                # 5. CondOT with constant g > 0 at singular t = 1.0 raises ValueError (never silent 0!).
+                # 5. CondOT with constant g > 0 at singular t = 1.0 fails FAST (0 velocity calls)!
+                n_calls = 0
+
+                def _fail_fast_vel(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    nonlocal n_calls
+                    n_calls += 1
+                    return 2.0 * x
+
                 condot_solver = SDESolver(
-                    velocity_model=lambda x, t, **kw: 2.0 * x,
+                    velocity_model=_fail_fast_vel,
                     scheduler=CondOTScheduler(),
                 )
                 with self.assertRaisesRegex(ValueError, "singular"):
                     condot_solver.sample(
                         x_init=torch.ones(2, 2, device=dev),
-                        step_size=None,
+                        step_size=0.01,
                         method="heun",
                         diffusion_coeff=0.3,
-                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                        time_grid=torch.tensor([0.0, 1.0], device=dev),
                         generator=torch.Generator(device=dev).manual_seed(5),
                     )
+                self.assertEqual(n_calls, 0)
+
+                # 6. Single-step hand-computed oracles killing all 5 SDE + 7 polynomial/endpoint mutants!
+                m1 = torch.tensor([2.0, -1.0], dtype=torch.float64, device=dev)
+                v1, n_p = 0.25, 2.0
+
+                def _p_coef(t: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                    a = t.pow(n_p)
+                    da = n_p * t.pow(n_p - 1.0)
+                    return a, 1.0 - a, da, -da
+
+                def _p_vel(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    a, s, da, ds = _p_coef(t)
+                    return da * m1 + (a * da * v1 + s * ds) / (a * a * v1 + s * s) * (
+                        x - a * m1
+                    )
+
+                def _p_score(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    a, s, _, _ = _p_coef(t)
+                    return -(x - a * m1) / (a * a * v1 + s * s)
+
+                x0_m = torch.tensor(
+                    [[0.3, -1.1], [-0.8, 0.5]], dtype=torch.float64, device=dev
+                )
+                t0_m, t1_m, g_m = 0.4, 0.5, 0.7
+                T0 = torch.tensor(t0_m, dtype=torch.float64, device=dev)
+                T1 = torch.tensor(t1_m, dtype=torch.float64, device=dev)
+                dt_m = t1_m - t0_m
+                eps_m = torch.randn(
+                    x0_m.shape,
+                    generator=torch.Generator(device=dev).manual_seed(9),
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                # (a) Polynomial Euler-Maruyama drift branch matches exact hand formula!
+                exp_poly = (
+                    x0_m
+                    + dt_m * (_p_vel(x0_m, T0) + 0.5 * g_m * g_m * _p_score(x0_m, T0))
+                    + g_m * math.sqrt(dt_m) * eps_m
+                )
+                poly_solver = SDESolver(
+                    _p_vel, scheduler=PolynomialConvexScheduler(n=n_p)
+                )
+                out_poly = poly_solver.sample(
+                    x0_m,
+                    None,
+                    diffusion_coeff=g_m,
+                    time_grid=torch.tensor(
+                        [t0_m, t1_m], dtype=torch.float64, device=dev
+                    ),
+                    generator=torch.Generator(device=dev).manual_seed(9),
+                )
+                torch.testing.assert_close(out_poly, exp_poly, rtol=0.0, atol=1e-12)
+                # (b) Explicit score_model drift sign + noise scaling + Heun time-varying g_rms oracle!
+                score_solver = SDESolver(_p_vel, score_model=_p_score)
+                g_fn = lambda tt: 0.4 + 1.2 * tt  # noqa: E731
+                g0_v, g1_v = g_fn(T0), g_fn(T1)
+                b0_h = _p_vel(x0_m, T0) + 0.5 * g0_v * g0_v * _p_score(x0_m, T0)
+                x_pred_h = x0_m + dt_m * b0_h + g0_v * math.sqrt(dt_m) * eps_m
+                b1_h = _p_vel(x_pred_h, T1) + 0.5 * g1_v * g1_v * _p_score(x_pred_h, T1)
+                g_rms_h = torch.sqrt(0.5 * (g0_v * g0_v + g1_v * g1_v))
+                exp_heun = (
+                    x0_m
+                    + 0.5 * dt_m * (b0_h + b1_h)
+                    + g_rms_h * math.sqrt(dt_m) * eps_m
+                )
+                out_heun = score_solver.sample(
+                    x0_m,
+                    None,
+                    method="heun",
+                    diffusion_coeff=g_fn,
+                    time_grid=torch.tensor(
+                        [t0_m, t1_m], dtype=torch.float64, device=dev
+                    ),
+                    generator=torch.Generator(device=dev).manual_seed(9),
+                )
+                torch.testing.assert_close(out_heun, exp_heun, rtol=0.0, atol=1e-12)
+                # (c) Source t=0 step on CosineScheduler (needs_source branch, alpha_0=0, d_alpha_0=0)!
+                cos_solver = SDESolver(
+                    lambda x, t, **kw: torch.ones_like(x),
+                    scheduler=CosineScheduler(),
+                )
+                out_cos0 = cos_solver.sample(
+                    x0_m,
+                    None,
+                    method="euler_maruyama",
+                    diffusion_coeff=g_m,
+                    time_grid=torch.tensor([0.0, 0.1], dtype=torch.float64, device=dev),
+                    generator=torch.Generator(device=dev).manual_seed(9),
+                )
+                exp_cos0 = (
+                    x0_m
+                    + 0.1 * (torch.ones_like(x0_m) + 0.5 * g_m * g_m * (-x0_m))
+                    + g_m * math.sqrt(0.1) * eps_m
+                )
+                torch.testing.assert_close(out_cos0, exp_cos0, rtol=0.0, atol=1e-12)
+                # (d) Singular polynomial endpoint with g(1) > 0 fails loud!
+                with self.assertRaisesRegex(ValueError, "singular"):
+                    poly_solver.sample(
+                        x0_m,
+                        None,
+                        method="heun",
+                        diffusion_coeff=g_m,
+                        time_grid=torch.tensor(
+                            [0.5, 1.0], dtype=torch.float64, device=dev
+                        ),
+                        generator=torch.Generator(device=dev).manual_seed(9),
+                    )
+                # (e) Undefined endpoints return NaN (not masked t=0.5 value)!
+                ones2 = torch.ones((2, 1), dtype=torch.float64, device=dev)
+                for s_chk in (CondOTScheduler(), PolynomialConvexScheduler(n=n_p)):
+                    sc = velocity_to_score(
+                        2.0 * ones2,
+                        ones2,
+                        torch.tensor([0.5, 1.0], dtype=torch.float64, device=dev),
+                        s_chk,
+                    )
+                    self.assertTrue(torch.isnan(sc[1]).all())
+                    vv = score_to_velocity(
+                        -ones2,
+                        ones2,
+                        torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev),
+                        s_chk,
+                    )
+                    self.assertTrue(torch.isnan(vv[0]).all())
+                # (f) CondOT Euler-Maruyama d x_end / d t0 at t0=0 matches t0=1e-12 continuously!
+                const5_solver = SDESolver(
+                    lambda x, t, **kw: torch.full_like(x, 5.0),
+                    scheduler=CondOTScheduler(),
+                )
+                grads_t0: list[float] = []
+                for t0_start in (0.0, 1e-12):
+                    tg_c = torch.tensor(
+                        [t0_start, 0.1],
+                        dtype=torch.float64,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    x_end_c = const5_solver.sample(
+                        torch.full((1, 1), 2.0, dtype=torch.float64, device=dev),
+                        None,
+                        method="euler_maruyama",
+                        diffusion_coeff=1.0,
+                        time_grid=tg_c,
+                        enable_grad=True,
+                        generator=torch.Generator(device=dev).manual_seed(0),
+                    )
+                    (gt_c,) = torch.autograd.grad(x_end_c.sum(), (tg_c,))
+                    grads_t0.append(float(gt_c[0].item()))
+                self.assertAlmostEqual(grads_t0[0], grads_t0[1], delta=1e-6)
 
     def test_enable_grad_inside_no_grad_compile_fp16_and_zero_cuda_syncs(self) -> None:
         all_cuda = (
@@ -600,6 +757,22 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                         torch.manual_seed(21)
                         out_c = compiled(x0.detach(), t_dev)
                     self.assertEqual(out_c.shape, x0.shape)
+                    self.assertTrue(torch.isfinite(out_c).all())
+
+                    # Compiled constant non-zero g on terminal-singular CondOT MUST fail loud (never -inf)!
+                    bad_compiled = torch.compile(
+                        lambda x_in, tg: solver.sample(
+                            x_init=x_in,
+                            step_size=None,
+                            method="heun",
+                            diffusion_coeff=0.1,
+                            time_grid=tg,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with self.assertRaises((ValueError, torch._dynamo.exc.Unsupported)):
+                        bad_compiled(x0.detach(), t_dev)
 
                     if dev == "cuda":
                         # Compiled graph runs with 0 CUDA syncs; eager default grid + const g=0 also 0 syncs!
