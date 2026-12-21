@@ -131,6 +131,51 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                 ):
                     parser.parse_args(bad_args)
 
+    def test_submitit_parse_args_shares_cfg_scale_defaults_and_cross_flag_validation(
+        self,
+    ) -> None:
+        submitit_stub = types.ModuleType("submitit")
+        prev_submitit = sys.modules.get("submitit")
+        prev_argv = list(sys.argv)
+        sys.modules["submitit"] = submitit_stub
+        try:
+            with _scoped_sys_path(
+                _IMAGE_DIR, ("models", "train_arg_parser", "train", "submitit_train")
+            ):
+                parser_mod = importlib.import_module("train_arg_parser")
+                train_stub = types.ModuleType("train")
+                train_stub.get_args_parser = parser_mod.get_args_parser  # type: ignore[attr-defined]
+                sys.modules["train"] = train_stub
+                submitit_mod = importlib.import_module("submitit_train")
+
+                sys.argv = ["submitit_train.py", "--dataset", "cifar10"]
+                cont_args = submitit_mod.parse_args()
+                self.assertEqual(cont_args.cfg_scale, 0.2)
+
+                sys.argv = [
+                    "submitit_train.py",
+                    "--dataset",
+                    "cifar10",
+                    "--discrete_flow_matching",
+                ]
+                disc_args = submitit_mod.parse_args()
+                self.assertEqual(disc_args.cfg_scale, 0.0)
+
+                sys.argv = [
+                    "submitit_train.py",
+                    "--discrete_flow_matching",
+                    "--cfg_scale",
+                    "1.0",
+                ]
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    submitit_mod.parse_args()
+        finally:
+            sys.argv[:] = prev_argv
+            if prev_submitit is None:
+                sys.modules.pop("submitit", None)
+            else:
+                sys.modules["submitit"] = prev_submitit
+
     def test_text_get_logger_closes_previous_file_handlers_without_fd_leak(
         self,
     ) -> None:
