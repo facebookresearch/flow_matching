@@ -536,6 +536,14 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
             solver.sample(x, step_size=None, time_grid=torch.tensor([False, True]))
         with self.assertRaises(TypeError):
             solver.sample(x, step_size=None, time_grid=torch.tensor([0.0 + 1j, 1.0]))
+        # Unrepresentable FP32 subdivision raises ValueError BEFORE consuming RNG!
+        with self.assertRaisesRegex(ValueError, "non-representable"):
+            solver.sample(
+                torch.zeros(2, 2, dtype=torch.float32),
+                step_size=2.0**-25,
+                diffusion_coeff=0.2,
+                time_grid=torch.tensor([0.5, 0.5 + 2.0**-24], dtype=torch.float32),
+            )
         with self.assertRaises(ValueError):
             solver.sample(x, step_size=None, time_grid=torch.tensor([0.5]))
         with self.assertRaises(ValueError):

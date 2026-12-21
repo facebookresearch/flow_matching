@@ -15,13 +15,13 @@ from flow_matching.path.scheduler import LinearVPScheduler, Scheduler, VPSchedul
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
+_IS_COMPILING_FN = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+
 
 def _is_compiling() -> bool:
-    compiler = getattr(torch, "compiler", None)
-    if compiler is not None and hasattr(compiler, "is_compiling"):
-        return bool(compiler.is_compiling())
-    dynamo = getattr(torch, "_dynamo", None)
-    return bool(dynamo is not None and dynamo.is_compiling())
+    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
@@ -113,7 +113,9 @@ def velocity_to_score(
     r"""Convert a marginal velocity field :math:`u_t(x)` to the score :math:`\nabla \log p_t(x)`.
 
     Valid for any affine Gaussian probability path
-    :math:`X_t = \alpha_t X_1 + \sigma_t X_0` with :math:`X_0 \sim \mathcal{N}(0, I)`:
+    :math:`X_t = \alpha_t X_1 + \sigma_t X_0` with standard Gaussian source
+    :math:`X_0 \sim \mathcal{N}(0, I)` **independent of** :math:`X_1` (Flow
+    Matching Guide §4.8.3; dependent couplings require an explicit score model):
 
     .. math::
 
@@ -123,8 +125,9 @@ def velocity_to_score(
     At :math:`\alpha_t = 0` (:math:`t = 0`), evaluates the exact Gaussian source
     score :math:`-x / \sigma_t^2` without differentiating through singular
     derivatives (such as ``PolynomialConvexScheduler(n < 1)`` at :math:`t = 0`).
-    For variance-preserving schedulers (``LinearVPScheduler``, ``VPScheduler``),
-    uses the exact identity :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t) = \dot{\alpha}_t`
+    For variance-preserving schedulers with non-vanishing terminal derivative
+    (``LinearVPScheduler`` and ``VPScheduler`` with ``beta_min > 0``), uses the
+    exact identity :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t) = \dot{\alpha}_t`
     to remain finite at :math:`t = 1`.
 
     Args:
@@ -165,13 +168,14 @@ def velocity_to_score(
         raw_alpha = scheduler(t_b.detach()).alpha_t
         is_source = raw_alpha == 0.0
 
-    # Evaluate non-source branch on safe interior times so reverse-mode autograd
-    # never multiplies 0 * inf (e.g. PolynomialConvexScheduler(n < 1) at t = 0).
+    # Evaluate both branches on safe times so reverse-mode autograd never multiplies
+    # 0 * inf on unselected endpoints (e.g. Poly(n < 1) at t = 0 or LinearVP/VP at t = 1).
     t_safe_non_src = torch.where(is_source, torch.full_like(t_b, 0.5), t_b)
     alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
         scheduler, t_safe_non_src, acc_dtype
     )
-    sigma_sq_src = scheduler(t_b).sigma_t.to(dtype=acc_dtype).square()
+    t_safe_src = torch.where(is_source, t_b, torch.full_like(t_b, 0.5))
+    sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
     safe_sigma_sq = torch.where(is_source, sigma_sq_src, torch.ones_like(sigma_sq_src))
     score = torch.where(
         is_source,
@@ -190,7 +194,9 @@ def score_to_velocity(
     r"""Convert a score function :math:`\nabla \log p_t(x)` to the marginal velocity :math:`u_t(x)`.
 
     Inverse of :func:`velocity_to_score` for an affine Gaussian probability path
-    :math:`X_t = \alpha_t X_1 + \sigma_t X_0` with :math:`X_0 \sim \mathcal{N}(0, I)`:
+    :math:`X_t = \alpha_t X_1 + \sigma_t X_0` with standard Gaussian source
+    :math:`X_0 \sim \mathcal{N}(0, I)` **independent of** :math:`X_1` (Flow
+    Matching Guide §4.8.3):
 
     .. math::
 
@@ -265,7 +271,15 @@ def _subdivide_time_grid(
         cursor += n_sub
         snap_indices.append(cursor)
     pieces.append(raw_grid_dev[-1].unsqueeze(0))
-    return torch.cat(pieces, dim=0), snap_indices
+    t_steps = torch.cat(pieces, dim=0)
+    if not _is_compiling():
+        t_chk = t_steps.detach()
+        if not bool((t_chk[1:] > t_chk[:-1]).all().item()):
+            raise ValueError(
+                f"step_size={step_size} produces non-representable duplicate steps in {acc_dtype} "
+                "on time_grid. Use a larger step_size or higher precision (e.g. float64)."
+            )
+    return t_steps, snap_indices
 
 
 class SDESolver(Solver):
@@ -283,8 +297,9 @@ class SDESolver(Solver):
     where :math:`u_t` is the velocity model, :math:`g(t) \ge 0` is the
     diffusion coefficient, and :math:`\nabla \log p_t(x)` is either supplied via
     ``score_model`` or derived automatically from ``velocity_model`` and
-    ``scheduler`` using :func:`velocity_to_score` (for a standard Gaussian
-    source :math:`p_0 = \mathcal{N}(0, I)`).
+    ``scheduler`` using :func:`velocity_to_score` (valid for an independent
+    standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of
+    :math:`X_1`; dependent couplings require an explicit ``score_model``).
 
     Supports ``method="euler_maruyama"`` (1st-order Euler-Maruyama) and
     ``method="heun"`` (2nd-order stochastic Heun predictor-corrector for
