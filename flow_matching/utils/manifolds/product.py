@@ -10,7 +10,14 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from flow_matching.utils.manifolds.manifold import Manifold
+from flow_matching.utils.manifolds.manifold import (
+    _promoted_float_dtype,
+    _safe_l2_norm,
+    Euclidean,
+    Manifold,
+)
+from flow_matching.utils.manifolds.sphere import Sphere
+from flow_matching.utils.manifolds.torus import FlatTorus
 
 
 class ProductManifold(Manifold):
@@ -177,3 +184,69 @@ class ProductManifold(Manifold):
             [m.proju(xi, ui) for m, xi, ui in zip(self._iter_manifolds(), xs, us)],
             dim=-1,
         )
+
+    @staticmethod
+    def _uses_custom_dist(manifold: Manifold) -> bool:
+        cls = type(manifold)
+        if (
+            cls.dist is Manifold.dist
+            or cls.dist is Euclidean.dist
+            or cls.dist is Sphere.dist
+            or cls.dist is ProductManifold.dist
+        ):
+            return False
+        return (
+            cls._dist_components is Manifold._dist_components
+            or cls._dist_components is Euclidean._dist_components
+            or cls._dist_components is FlatTorus._dist_components
+            or cls._dist_components is Sphere._dist_components
+            or cls._dist_components is ProductManifold._dist_components
+        )
+
+    def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
+        out_dtype = _promoted_float_dtype(x, y)
+        both_float = x.is_floating_point() and y.is_floating_point()
+        acc_dtype = (
+            torch.float64
+            if out_dtype == torch.float64 or not both_float
+            else torch.float32
+        )
+        xs, ys = self._split_pair(x, y)
+        parts = []
+        for m, xi, yi in zip(self._iter_manifolds(), xs, ys):
+            if self._uses_custom_dist(m):
+                # Honor custom dist() overrides (including subclasses of built-ins
+                # like Euclidean or Sphere) when no matching _dist_components exists.
+                part = m.dist(
+                    xi.to(dtype=acc_dtype) if both_float else xi,
+                    yi.to(dtype=acc_dtype) if both_float else yi,
+                    keepdim=True,
+                )
+            else:
+                part = m._dist_components(
+                    xi.to(dtype=acc_dtype) if both_float else xi,
+                    yi.to(dtype=acc_dtype) if both_float else yi,
+                )
+            parts.append(part.to(dtype=acc_dtype))
+        return torch.cat(parts, dim=-1)
+
+    def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        r"""Compute the product geodesic distance :math:`\sqrt{\sum_i d_i(x_i, y_i)^2}`.
+
+        Combines smooth factor distance components before applying a single outer
+        L2 norm so cut-locus points (such as antipodes on :class:`Sphere`) retain
+        exact geodesic distances and partial-coincidence second derivatives stay
+        intact.
+
+        Args:
+            x (Tensor): Point on the product manifold with shape ``(..., total_dim)``.
+            y (Tensor): Point on the product manifold with shape ``(..., total_dim)``.
+            keepdim (bool): Whether to keep the reduced last dimension of size 1.
+                Defaults to False.
+
+        Returns:
+            Tensor: Product geodesic distances with promoted floating-point dtype.
+        """
+        out_dtype = _promoted_float_dtype(x, y)
+        components = self._dist_components(x, y)
+        return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)
