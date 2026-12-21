@@ -316,28 +316,24 @@ class MixtureDiscreteEulerSolver(Solver):
         t_discretization = t_discretization.to(device=x_init.device)
 
         # Precompute scheduler rate components once across the full time grid
-        # so the sampling loop avoids per-step scheduler launches, duplicate
-        # scheduler(t_next) calls, and per-step bool(k_t == 0) CUDA host syncs.
+        # for exact built-in convex schedulers so the sampling loop avoids
+        # per-step scheduler launches, duplicate scheduler(t_next) calls, and
+        # per-step bool(k_t == 0) CUDA host syncs without speculatively calling
+        # unknown custom schedulers with multi-element t.
         k_all: Optional[Tensor] = None
         d_k_all: Optional[Tensor] = None
         base_rate_all: Optional[Tensor] = None
         k_is_zero_cpu: Optional[List[bool]] = None
         k_is_pos_cpu: Optional[List[bool]] = None
-        if n_steps > 1:
+        if n_steps > 1 and type(scheduler) in (
+            CondOTScheduler,
+            PolynomialConvexScheduler,
+        ):
             t_sched = t_discretization[:-1]
-            try:
-                k_cand, d_k_cand, br_cand = self._scheduler_rate_components(t_sched)
-                if (
-                    k_cand.shape == t_sched.shape
-                    and d_k_cand.shape == t_sched.shape
-                    and br_cand.shape == t_sched.shape
-                ):
-                    k_all, d_k_all, base_rate_all = k_cand, d_k_cand, br_cand
-                    if div_free_fn is not None or div_free_const_positive:
-                        k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
-                        k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
-            except (RuntimeError, ValueError, AssertionError, TypeError):
-                pass
+            k_all, d_k_all, base_rate_all = self._scheduler_rate_components(t_sched)
+            if div_free_fn is not None or div_free_const_positive:
+                k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
+                k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -473,12 +469,16 @@ class MixtureDiscreteEulerSolver(Solver):
                             else div_free_val
                         )
                         a_coef = (
-                            (base_rate * (1 + div_free_scalar))
+                            (base_rate.to(dtype=rate_dtype) * (1 + div_free_scalar))
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
                         b_coef = (
-                            (div_free_scalar * d_k_t / k_t)
+                            (
+                                div_free_scalar
+                                * d_k_t.to(dtype=rate_dtype)
+                                / k_t.to(dtype=rate_dtype)
+                            )
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
@@ -487,7 +487,11 @@ class MixtureDiscreteEulerSolver(Solver):
                         other_mass = left_mass + right_mass
                         zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
                         lam_1 = torch.where(x_1 != x_t, a_coef, zero_rate)
-                        lam_0 = b_coef * other_mass.to(dtype=rate_dtype)
+                        lam_0 = torch.where(
+                            other_mass > 0,
+                            b_coef * other_mass.to(dtype=rate_dtype),
+                            zero_rate,
+                        )
                         intensity = lam_1 + lam_0
                         jump_prob = -torch.expm1(-h.to(dtype=rate_dtype) * intensity)
                         mask_jump = (

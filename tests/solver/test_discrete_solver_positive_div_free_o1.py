@@ -675,10 +675,33 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                 return_intermediates=True,
             )
         self.assertEqual(traj_f64.shape, (3, 4, 1))
+        self.assertEqual(len(seen_t), 9)
+        self.assertLess(seen_t[-1], 0.3)
         self.assertTrue(
             all(seen_t[j] < seen_t[j + 1] for j in range(len(seen_t) - 1)),
             msg=f"Non-monotonic times: {seen_t}",
         )
+
+        # 3b. Near-zero fp32 time (t=1e-39) with point-mass p0=[1, 0] and x_init=0:
+        # b_coef must divide in rate_dtype (float64) and guard other_mass == 0 so
+        # inf * 0 does not poison intensity to NaN (expected jump prob ~0.39347).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(934)
+            s_tiny = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            tiny_traj = s_tiny.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor([1e-39, 0.25, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            jump_frac = (tiny_traj[1] == 1).float().mean().item()
+            self.assertAlmostEqual(jump_frac, -math.expm1(-0.25 * 2.0), delta=0.015)
 
         # 4. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
         # succeeds via per-step fallback.
