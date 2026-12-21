@@ -176,8 +176,7 @@ jobs:
           pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
-            -o "filterwarnings=error::UserWarning:flow_matching" \
-            -o "filterwarnings=error::ResourceWarning:flow_matching" \
+            -o $'filterwarnings=error::UserWarning:flow_matching\nerror::ResourceWarning:flow_matching' \
             tests
 
       - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
