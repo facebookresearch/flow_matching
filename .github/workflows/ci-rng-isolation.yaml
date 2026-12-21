@@ -237,10 +237,22 @@ jobs:
                   raise SystemExit("Test failed during GPU RNG audit:\n" + "\n".join(msgs))
 
               if result.skipped:
-                  reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
-                  raise SystemExit(
-                      f"Expected 0 skipped tests in GPU RNG audit, got {len(result.skipped)}: {reasons}"
+                  torch_ver = tuple(
+                      int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
                   )
+                  bad_skips = [
+                      f"{t.id()}: {reason}"
+                      for t, reason in result.skipped
+                      if not (
+                          torch_ver < (2, 7)
+                          and "torch.softmax does not support unbacked u0" in reason
+                      )
+                  ]
+                  if bad_skips:
+                      raise SystemExit(
+                          f"Expected 0 unexpected skipped tests in GPU RNG audit, "
+                          f"got {len(bad_skips)}: {bad_skips}"
+                      )
 
               if suite_kinds:
                   result.leaks.append(
