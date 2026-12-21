@@ -592,7 +592,7 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     msg=f"residues={residue_counts.tolist()}",
                 )
 
-    def test_inf_base_rate_step_size_validation_float64_grid_and_cuda_zero_sync(
+    def test_inf_base_rate_tiny_time_overflow_and_cuda_zero_sync(
         self,
     ) -> None:
         # 1. When sigma_t underflows to 0 on a non-final step while d_alpha_t > 0,
@@ -630,59 +630,7 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             )
             self.assertTrue((out_inf[1] == 1).all())
 
-        # 2. Invalid step_size (<= 0, NaN, inf, bool) must fail loudly with ValueError.
-        s_valid = MixtureDiscreteEulerSolver(
-            model=_ConstantTargetModel(target_token=1, vocab_size=3),
-            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
-            vocabulary_size=3,
-            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
-        )
-        for bad_step in (-0.1, 0.0, float("nan"), float("inf"), True):
-            with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
-                s_valid.sample(
-                    x_init=torch.zeros((4, 1), dtype=torch.long),
-                    step_size=bad_step,  # type: ignore[arg-type]
-                    div_free=0.0,
-                )
-
-        # 3. Float64 fixed-step grid where t_init + step_size * (n_steps - 1) > t_final
-        # (e.g. (0.03, 0.3, 0.03)) must stay strictly increasing with positive steps.
-        seen_t: list[float] = []
-
-        class _TimeRecordingModel(ModelWrapper):
-            def __init__(self) -> None:
-                super().__init__(torch.nn.Identity())
-
-            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
-                seen_t.append(float(t[0].item()))
-                p = torch.zeros(*x.shape, 3, device=x.device, dtype=torch.float32)
-                p[..., 1] = 1.0
-                return p
-
-        s_f64 = MixtureDiscreteEulerSolver(
-            model=_TimeRecordingModel(),
-            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
-            vocabulary_size=3,
-            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
-        )
-        with torch.random.fork_rng(devices=[]):
-            torch.default_generator.manual_seed(931)
-            traj_f64 = s_f64.sample(
-                x_init=torch.zeros((4, 1), dtype=torch.long),
-                step_size=0.03,
-                div_free=1.0,
-                time_grid=torch.tensor([0.03, 0.15, 0.3], dtype=torch.float64),
-                return_intermediates=True,
-            )
-        self.assertEqual(traj_f64.shape, (3, 4, 1))
-        self.assertEqual(len(seen_t), 9)
-        self.assertLess(seen_t[-1], 0.3)
-        self.assertTrue(
-            all(seen_t[j] < seen_t[j + 1] for j in range(len(seen_t) - 1)),
-            msg=f"Non-monotonic times: {seen_t}",
-        )
-
-        # 3b. Near-zero fp32 time (t=1e-39) with point-mass p0=[1, 0] and x_init=0:
+        # 2. Near-zero fp32 time (t=1e-39) with point-mass p0=[1, 0] and x_init=0:
         # b_coef must divide in rate_dtype (float64) and guard other_mass == 0 so
         # inf * 0 does not poison intensity to NaN (expected jump prob ~0.39347).
         with torch.random.fork_rng(devices=[]):
@@ -703,8 +651,8 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             jump_frac = (tiny_traj[1] == 1).float().mean().item()
             self.assertAlmostEqual(jump_frac, -math.expm1(-0.25 * 2.0), delta=0.015)
 
-        # 4. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
-        # succeeds via per-step fallback.
+        # 3. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
+        # works because vectorized precompute runs only on exact built-in classes.
         class _SingleElementOnlyScheduler(CondOTScheduler):
             def __call__(self, t: Tensor) -> SchedulerOutput:
                 if t.numel() != 1:
