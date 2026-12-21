@@ -10,6 +10,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -42,10 +43,18 @@ class LayerNorm(nn.Module):
         self.dim = dim
 
     def forward(self, x: Tensor) -> Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
-            x = F.layer_norm(x.float(), [self.dim])
+        orig_dtype = x.dtype
+        norm_dtype = (
+            torch.float32
+            if orig_dtype in (torch.float16, torch.bfloat16)
+            else orig_dtype
+        )
+        autocast_dev = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            x_norm = F.layer_norm(x.to(dtype=norm_dtype), [self.dim])
+            out = x_norm * self.weight.to(dtype=norm_dtype)[None, None, :]
 
-        return x * self.weight[None, None, :]
+        return out.to(dtype=orig_dtype)
 
 
 class DDiTBlock(nn.Module):
@@ -58,7 +67,8 @@ class DDiTBlock(nn.Module):
         dropout: float = 0.1,
     ):
         super().__init__()
-        assert dim % n_heads == 0, "dim must be devisable by n_heads"
+        if dim % n_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads}).")
 
         self.n_heads = n_heads
         self.dim = dim
@@ -110,7 +120,8 @@ class DDiTBlock(nn.Module):
             for item in (q, k, v)
         )
 
-        with torch.amp.autocast("cuda", enabled=False):
+        autocast_dev = q.device.type if q.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
             cos, sin = rotary_cos_sin
             original_dtype = q.dtype
 
@@ -202,6 +213,21 @@ class Transformer(nn.Module):
             out_channels=vocab_size + add_token,
             cond_dim=config.cond_dim,
         )
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        self.time_embedding._check_time_factor_mismatch(
+            state_dict, prefix + "time_embedding."
+        )
 
     def forward(self, x_t: Tensor, time: Tensor) -> Tensor:
         x = self.vocab_embed(x_t)
@@ -209,11 +235,12 @@ class Transformer(nn.Module):
 
         rotary_cos_sin = self.rotary_emb(x=x)
 
-        with torch.amp.autocast(
-            device_type=x.device.type,
-            dtype=torch.bfloat16,
-            enabled=x.device.type == "cuda",
-        ):
+        autocast_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if x.device.type == "cuda"
+            else nullcontext()
+        )
+        with autocast_ctx:
             for i in range(len(self.blocks)):
                 x = self.blocks[i](x=x, rotary_cos_sin=rotary_cos_sin, c=c)
 

@@ -72,41 +72,55 @@ def run_eval(
         torch.set_float32_matmul_precision("high")
 
     if eval_perplexity:
-        assert perplexity_n_samples // batch_size > 0
+        if perplexity_n_samples <= 0 or batch_size <= 0:
+            raise ValueError(
+                f"perplexity_n_samples ({perplexity_n_samples}) and batch_size "
+                f"({batch_size}) must be positive."
+            )
 
         samples = []
-
-        for _ in range(perplexity_n_samples // batch_size):
+        remaining = perplexity_n_samples
+        while remaining > 0:
+            cur_batch = min(batch_size, remaining)
             samples.append(
                 generate.generate_samples(
                     model=model,
                     step=0,
-                    sample_dir=work_dirs.samples,
+                    sample_dir=None,
                     vocab_size=vocab_size,
                     tokenizer=tokenizer,
                     rank=rank,
                     device=device,
                     path=path,
                     source_distribution=source_distribution,
-                    sample_batch_size=batch_size,
+                    sample_batch_size=cur_batch,
                     sequence_length=cfg.model.length,
                     sampling_steps=sampling_steps,
                     time_epsilon=time_epsilon,
                 )
             )
-
+            remaining -= cur_batch
             dist.barrier()
 
         samples = torch.cat(samples, dim=0)
+
+        # Write all generated samples for this rank once so batches do not overwrite each other.
+        file_name = work_dirs.samples / "iter_0" / f"sample_{rank}.txt"
+        file_name.parent.mkdir(exist_ok=True, parents=True)
+        with open(file_name, "w") as file:
+            for sentence in tokenizer.batch_decode(samples):
+                file.write(f"{sentence}\n{'=' * 20} New sample {'=' * 20}\n")
 
         perplexity = evaluate.compute_perplexity(
             samples=samples,
             perplexity_batch_size=cfg.eval.perplexity_batch_size,
         )
-        dist.all_reduce(perplexity, dist.ReduceOp.AVG)
+        dist.all_reduce(perplexity, dist.ReduceOp.SUM)
+        perplexity = perplexity / world_size
 
         entropy = evaluate.compute_entropy(samples=samples)
-        dist.all_reduce(entropy, dist.ReduceOp.AVG)
+        dist.all_reduce(entropy, dist.ReduceOp.SUM)
+        entropy = entropy / world_size
 
         if rank == 0:
             print(f"Perplexity: {perplexity:.2f}, Entropy: {entropy:.2f}")
@@ -118,7 +132,7 @@ def run_eval(
             cache_dir=cfg.data.cache_dir,
             block_size=cfg.model.length,
             num_proc=cfg.data.num_workers,
-            batch_size=batch_size,
+            batch_size=batch_size * world_size,
             ngpus=world_size,
         )
 
@@ -127,7 +141,7 @@ def run_eval(
             batch_size=batch_size,
             sampler=data_state.sampler,
             num_workers=cfg.data.num_workers,
-            pin_memory=True,
+            pin_memory=torch.cuda.is_available(),
             shuffle=(data_state.sampler is None),
         )
 
@@ -146,6 +160,8 @@ def run_eval(
         dist.all_reduce(num_elements, dist.ReduceOp.SUM)
 
         if rank == 0:
+            if num_elements.item() <= 0:
+                raise ValueError("Validation dataloader produced zero elements.")
             mean_kl_tensor = elbo / num_elements
             mean_kl = mean_kl_tensor.item()
             ppl_estimate = torch.exp(mean_kl_tensor.double()).item()
@@ -159,14 +175,18 @@ def setup(rank: int, world_size: int, port: int) -> None:
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
 
-    torch.cuda.set_device(rank)
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.set_device(rank)
 
     timeout = datetime.timedelta(minutes=30)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=timeout)
+    backend = "nccl" if use_cuda else "gloo"
+    dist.init_process_group(backend, rank=rank, world_size=world_size, timeout=timeout)
 
 
 def cleanup() -> None:
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def run_mp_eval(

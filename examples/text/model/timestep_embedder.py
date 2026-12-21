@@ -120,6 +120,43 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+
+    def _check_time_factor_mismatch(self, state_dict, prefix: str) -> None:
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        if key not in state_dict:
+            return
+        loaded_val = state_dict[key]
+        if (
+            not isinstance(loaded_val, Tensor)
+            or loaded_val.numel() != 1
+            or loaded_val.dtype == torch.bool
+            or loaded_val.is_meta
+        ):
+            return
+        loaded_tf = float(loaded_val.item())
+        _, validated_tf = _validate_embedding_params(
+            dim=self.frequency_embedding_size,
+            max_period=self.max_period,
+            time_factor=loaded_tf,
+        )
+        if validated_tf != self.time_factor:
+            raise ValueError(
+                f"Checkpoint time_factor ({validated_tf}) does not match "
+                f"configured TimestepEmbedder time_factor ({self.time_factor})."
+            )
+
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        self._check_time_factor_mismatch(state_dict, prefix)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
@@ -228,6 +265,6 @@ class TimestepEmbedder(nn.Module):
             dim=self.frequency_embedding_size,
             max_period=self.max_period,
             time_factor=self.time_factor,
-        )
+        ).to(dtype=self.mlp[0].weight.dtype)
         t_emb = self.mlp(t_freq)
         return t_emb

@@ -30,25 +30,30 @@ class WrappedModel(ModelWrapper):
 
 @torch.no_grad()
 def compute_perplexity(samples: Tensor, perplexity_batch_size: int) -> Tensor:
+    if samples.shape[0] == 0:
+        raise ValueError("samples must contain at least one sequence.")
+    if perplexity_batch_size <= 0:
+        raise ValueError(
+            f"perplexity_batch_size must be positive, got {perplexity_batch_size}."
+        )
+
     from transformers import GPT2LMHeadModel
 
     eval_model = GPT2LMHeadModel.from_pretrained("gpt2-large").to(samples.device).eval()
-    batches = samples.shape[0] // perplexity_batch_size
-    total_perplexity = 0
+    total_samples = samples.shape[0]
+    total_perplexity = torch.zeros((), device=samples.device, dtype=torch.float64)
 
-    for i in range(batches):
-        s = samples[i * perplexity_batch_size : (i + 1) * perplexity_batch_size]
+    for start in range(0, total_samples, perplexity_batch_size):
+        s = samples[start : start + perplexity_batch_size]
         _, logits = eval_model(s, labels=s)[:2]
         logits = logits.transpose(-1, -2).detach()
 
         perplexity = F.cross_entropy(logits[..., :-1], s[..., 1:], reduction="none")
-        perplexity = perplexity.mean(dim=-1).exp().mean()
+        total_perplexity = (
+            total_perplexity + perplexity.mean(dim=-1).double().exp().sum()
+        )
 
-        total_perplexity += perplexity
-
-    total_perplexity /= batches
-
-    return total_perplexity
+    return (total_perplexity / total_samples).to(dtype=torch.float32)
 
 
 def _sample_entropy(sample: List) -> float:
@@ -64,6 +69,8 @@ def _sample_entropy(sample: List) -> float:
 
 
 def compute_entropy(samples: Tensor) -> Tensor:
+    if samples.shape[0] == 0:
+        raise ValueError("samples must contain at least one sequence.")
     entropies = [_sample_entropy(sample.tolist()) for sample in samples]
     entropy = sum(entropies) / len(entropies)
 
@@ -89,15 +96,14 @@ def estimate_likelihood(
 
     generalized_kl_fn = MixturePathGeneralizedKL(path=linear_path, reduction="none")
 
-    # Base uniform time grid in [0, 1); shift freshly per batch without mutating it.
-    base_discretization = (
-        torch.linspace(0, 1, n_discretization + 1, device=device)[:-1]
-        .view(-1, 1)
-        .repeat(1, batch_size)
-    )
+    # Base uniform time grid in [0, 1); broadcast across arbitrary batch sizes
+    # without mutating it.
+    base_discretization = torch.linspace(0, 1, n_discretization + 1, device=device)[
+        :-1
+    ].view(-1, 1)
 
-    elbo = torch.zeros((1,), device=device)
-    n_elements = torch.zeros((1,), device=device)
+    elbo = torch.zeros((1,), device=device, dtype=torch.float64)
+    n_elements = torch.zeros((1,), device=device, dtype=torch.float64)
 
     for x_1 in tqdm(dataloader, total=len(dataloader)):
         x_1 = x_1["input_ids"].to(device)
@@ -105,9 +111,7 @@ def estimate_likelihood(
 
         # Lower-variance stratified time discretization per batch.
         offset = torch.rand(size=(1, cur_batch), device=device)
-        batch_discretization = ((base_discretization[:, :cur_batch] + offset) % 1.0) * (
-            1.0 - epsilon
-        )
+        batch_discretization = ((base_discretization + offset) % 1.0) * (1.0 - epsilon)
 
         for k in batch_discretization:
             x_0 = source_distribution.sample_like(x_1)
@@ -120,6 +124,6 @@ def estimate_likelihood(
             generalized_kl = generalized_kl_fn(logits=logits, x_1=x_1, x_t=x_t, t=k)
             n_elements += generalized_kl.numel()
 
-            elbo += generalized_kl.sum()
+            elbo += generalized_kl.double().sum()
 
     return elbo, n_elements
