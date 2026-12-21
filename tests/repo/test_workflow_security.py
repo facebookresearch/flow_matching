@@ -405,6 +405,35 @@ class TestWorkflowSecurity(unittest.TestCase):
                     _validate_workflow_text_fallback(text, wf_path.name), []
                 )
 
+    @unittest.skipUnless(
+        _WORKFLOWS_DIR.is_dir(),
+        "Workflow directory .github/workflows is not present in this distribution",
+    )
+    def test_shared_actions_use_consistent_sha_across_all_workflows(self) -> None:
+        workflow_files = sorted(
+            list(_WORKFLOWS_DIR.glob("*.yaml")) + list(_WORKFLOWS_DIR.glob("*.yml"))
+        )
+        seen_shas: dict[str, dict[str, list[str]]] = {}
+        for wf_path in workflow_files:
+            text = wf_path.read_text(encoding="utf-8")
+            for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+                uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
+                if uses_val and "@" in uses_val:
+                    action_name, sha = uses_val.rsplit("@", 1)
+                    seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                        sha, []
+                    ).append(wf_path.name)
+
+        self.assertGreater(len(seen_shas), 0)
+        for action_name, sha_map in sorted(seen_shas.items()):
+            with self.subTest(action=action_name):
+                self.assertEqual(
+                    len(sha_map),
+                    1,
+                    f"Action {action_name!r} is pinned to inconsistent SHAs across "
+                    f"workflows: {sha_map}",
+                )
+
     def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
         sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
         validators: List[Tuple[str, Any]] = [
