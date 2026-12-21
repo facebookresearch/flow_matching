@@ -19,7 +19,7 @@ Browse the full [API documentation and rendered notebooks](https://facebookresea
 
 ## Installation
 
-This repository requires Python 3.10 and PyTorch 2.1 or greater. To install the latest release from PyPI:
+This repository requires Python 3.10 or later and PyTorch 2.1 or later. To install the latest release from PyPI:
 
 ```bash
 pip install flow-matching
@@ -54,14 +54,17 @@ class VelocityNet(ModelWrapper):
 # 1. Sample a conditional path X_t = t * X_1 + (1 - t) * X_0 and compute velocity loss
 path = CondOTProbPath()
 velocity_model = VelocityNet(dim=2)
+optimizer = torch.optim.Adam(velocity_model.parameters(), lr=1e-3)
 x_0 = torch.randn(32, 2)  # source (noise)
 x_1 = torch.randn(32, 2) + 2.0  # target (data)
 t = torch.rand(32)
 sample = path.sample(x_0=x_0, x_1=x_1, t=t)
+optimizer.zero_grad()
 loss = torch.nn.functional.mse_loss(velocity_model(sample.x_t, sample.t), sample.dx_t)
 loss.backward()
+optimizer.step()
 
-# 2. Integrate the learned ODE from t = 0 to t = 1
+# 2. Demonstrate sampling after one update. Train for more steps for useful samples.
 solver = ODESolver(velocity_model=velocity_model)
 with torch.no_grad():
     generated = solver.sample(x_init=torch.randn(16, 2), step_size=0.05, method="midpoint")
