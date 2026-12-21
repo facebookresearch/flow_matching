@@ -16,9 +16,7 @@ _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _HAS_PYYAML = importlib.util.find_spec("yaml") is not None
 
 _PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-_USES_PIN_COMMENT_RE = re.compile(
-    r"""^\s*(?:-\s+)?['"]?uses['"]?\s*:\s*['"]?([^'"\s@]+)@([0-9a-f]{40})['"]?\s+#\s*(\S+)"""
-)
+_TRAILING_VERSION_COMMENT_RE = re.compile(r"#\s*(\S+)")
 _EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _UNTRUSTED_CTX_RE = re.compile(
     r"""\bgithub\s*(?:\.\s*|\[\s*['"])(?:event|head_ref|base_ref)\b""",
@@ -438,15 +436,75 @@ def _collect_action_shas_fallback(
     return seen_shas
 
 
+def _extract_step_uses_version_comment(
+    item_lines: List[str], item_indent: int
+) -> Optional[str]:
+    """Extract the trailing `# <version>` comment attached to a step's `uses` entry."""
+    first_clean = _strip_yaml_comment(item_lines[0])
+    first_after_dash = first_clean[item_indent + 1 :].strip()
+
+    # Flow-mapping step: `- { uses: ..., with: ... } # vX.Y.Z`
+    if first_after_dash.startswith("{"):
+        for ln in item_lines:
+            stripped = _strip_yaml_comment(ln)
+            comment = ln[len(stripped) :].strip()
+            if comment:
+                m = _TRAILING_VERSION_COMMENT_RE.match(comment)
+                if m:
+                    return m.group(1)
+        return None
+
+    # Block-mapping step: inspect only the step-level `uses:` key (never `run:` blocks).
+    norm_entries: List[Tuple[int, str, str]] = []
+    if first_after_dash:
+        raw_comment = item_lines[0][len(first_clean) :].strip()
+        norm_entries.append((item_indent + 2, first_after_dash, raw_comment))
+    for ln in item_lines[1:]:
+        cleaned = _strip_yaml_comment(ln)
+        stripped = cleaned.lstrip()
+        indent = len(cleaned) - len(stripped)
+        raw_comment = ln[len(cleaned) :].strip()
+        norm_entries.append((indent, stripped, raw_comment))
+
+    step_key_indent: Optional[int] = None
+    for ind, text, _ in norm_entries:
+        if text:
+            step_key_indent = ind
+            break
+    if step_key_indent is None:
+        return None
+
+    for idx, (ind, text, raw_comment) in enumerate(norm_entries):
+        if not text or ind != step_key_indent:
+            continue
+        uses_m = re.match(r"""^['"]?uses['"]?:\s*(.*)$""", text)
+        if not uses_m:
+            continue
+        if uses_m.group(1).strip():
+            m = _TRAILING_VERSION_COMMENT_RE.match(raw_comment)
+            return m.group(1) if m else None
+        # Multiline scalar value: check comment on the indented scalar line(s).
+        for n_ind, n_text, n_comment in norm_entries[idx + 1 :]:
+            if n_text and n_ind <= step_key_indent:
+                break
+            if n_comment:
+                m = _TRAILING_VERSION_COMMENT_RE.match(n_comment)
+                if m:
+                    return m.group(1)
+        return None
+    return None
+
+
 def _collect_pin_version_comments(
     workflows: List[Tuple[str, str]],
-) -> dict[str, dict[str, set[str]]]:
-    versions: dict[str, dict[str, set[str]]] = {}
+) -> dict[str, dict[str, set[Optional[str]]]]:
+    versions: dict[str, dict[str, set[Optional[str]]]] = {}
     for _, text in workflows:
-        for line in text.splitlines():
-            match = _USES_PIN_COMMENT_RE.match(line)
-            if match:
-                action_name, sha, version = match.groups()
+        for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+            uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
+            if uses_val and "@" in uses_val:
+                action_name, sha = uses_val.rsplit("@", 1)
+                version = _extract_step_uses_version_comment(item_lines, item_indent)
                 versions.setdefault(action_name.lower(), {}).setdefault(sha, set()).add(
                     version
                 )
@@ -524,33 +582,66 @@ class TestWorkflowSecurity(unittest.TestCase):
                     set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
                 )
 
-        # Require one consistent `# vX.Y.Z` version comment per pinned SHA across workflows.
+        # Require one consistent non-empty `# vX.Y.Z` version comment per pinned SHA step.
         pin_versions = _collect_pin_version_comments(workflows)
         self.assertGreater(len(pin_versions), 0)
         for action_name, by_sha in sorted(pin_versions.items()):
             for sha, versions in sorted(by_sha.items()):
                 with self.subTest(version_comment=action_name, sha=sha):
+                    self.assertNotIn(
+                        None,
+                        versions,
+                        f"{action_name}@{sha} has a step missing its '# vX.Y.Z' version comment",
+                    )
                     self.assertEqual(
                         len(versions),
                         1,
                         f"{action_name}@{sha} has different version comments "
-                        f"across workflows: {sorted(versions)}",
+                        f"across workflows: {sorted(v for v in versions if v is not None)}",
                     )
 
-        # Synthetic version-comment drift fixture on the same SHA must be detected.
-        comment_drift = [
+        # Heredoc `uses:` example inside `run: |` must NOT cause a false version conflict.
+        heredoc_wf = [
             (
                 "a.yaml",
                 f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v7.0.1\n",
             ),
             (
                 "b.yaml",
-                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v6.1.0\n",
+                f"jobs:\n  j:\n    steps:\n"
+                f"      - uses: actions/checkout@{sha_new} # v7.0.1\n"
+                f"      - run: |\n"
+                f"          cat <<'EOF'\n"
+                f"          uses: actions/checkout@{sha_new} # v6.1.0\n"
+                f"          EOF\n",
             ),
         ]
         self.assertEqual(
-            _collect_pin_version_comments(comment_drift)["actions/checkout"][sha_new],
-            {"v7.0.1", "v6.1.0"},
+            _collect_pin_version_comments(heredoc_wf)["actions/checkout"][sha_new],
+            {"v7.0.1"},
+        )
+
+        # Flow-mapping step drift and missing version comments MUST both be detected.
+        flow_and_missing = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v7.0.1\n",
+            ),
+            (
+                "b.yaml",
+                f"jobs:\n  j:\n    steps:\n"
+                f"      - {{uses: actions/checkout@{sha_new}, with: {{persist-credentials: false}}}} # v6.1.0\n",
+            ),
+            (
+                "c.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new}\n",
+            ),
+        ]
+        self.assertEqual(
+            _collect_pin_version_comments(flow_and_missing)["actions/checkout"][
+                sha_new
+            ],
+            {"v7.0.1", "v6.1.0", None},
         )
 
     def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
