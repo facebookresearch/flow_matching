@@ -6,7 +6,6 @@
 
 import math
 import numbers
-import sys
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -24,17 +23,13 @@ from flow_matching.path.scheduler.scheduler import (
 ShapeLike = Union[int, Sequence[int]]
 
 
-_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+_IS_COMPILING_FN: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-)
+) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
 
 
 def _is_compiling() -> bool:
-    if callable(_COMPILER_IS_COMPILING):
-        return bool(_COMPILER_IS_COMPILING())
-    dynamo = sys.modules.get("torch._dynamo")
-    dyn_fn = getattr(dynamo, "is_compiling", None)
-    return bool(dyn_fn()) if callable(dyn_fn) else False
+    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
 
 
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
@@ -80,9 +75,14 @@ def _validate_num_steps(num_steps: Any) -> int:
 
 def _resolve_float_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
     out_dtype = torch.get_default_dtype() if dtype is None else dtype
-    if (not _is_compiling() and not isinstance(out_dtype, torch.dtype)) or not getattr(
-        out_dtype, "is_floating_point", False
+    if (
+        out_dtype == torch.float32
+        or out_dtype == torch.float64
+        or out_dtype == torch.float16
+        or out_dtype == torch.bfloat16
     ):
+        return out_dtype
+    if not isinstance(out_dtype, torch.dtype) or not out_dtype.is_floating_point:
         raise TypeError(
             f"dtype must be a floating-point torch.dtype, got {out_dtype!r}."
         )
