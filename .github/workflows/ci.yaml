@@ -54,7 +54,9 @@ jobs:
           for root in ("flow_matching", "tests"):
               for path in sorted(pathlib.Path(root).rglob("*.py")):
                   ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 10))
-          print("Python 3.10 AST check passed for flow_matching/ and tests/.")
+          setup_py = pathlib.Path("setup.py")
+          ast.parse(setup_py.read_text(encoding="utf-8"), filename=str(setup_py), feature_version=(3, 10))
+          print("Python 3.10 AST check passed for flow_matching/, tests/, and setup.py.")
           EOF
 
   test-cpu:
@@ -106,7 +108,9 @@ jobs:
           if not result.wasSuccessful() or result.skipped or result.testsRun != 1:
               raise SystemExit("The compiler-free CPU test must run and pass.")
           EOF
-          mypy --ignore-missing-imports --follow-imports=silent flow_matching/
+          mypy --ignore-missing-imports --follow-imports=silent \
+            --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            flow_matching/
           mypy --follow-imports=silent tests/
           python - <<'EOF'
           import unittest
@@ -138,12 +142,33 @@ jobs:
           twine check dist/*
           python - <<'EOF'
           import glob
+          import tarfile
           import zipfile
           from email.parser import BytesParser
           from email.policy import default
 
           from packaging.requirements import Requirement
           from packaging.utils import canonicalize_name
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
+              bad_sdist = [
+                  n for n in sdist_names
+                  if n in ("tests", "examples", "docs") or n.startswith(("tests/", "examples/", "docs/"))
+              ]
+              assert not bad_sdist, f"Unexpected non-library files in sdist: {bad_sdist}"
+              for required_entry in (
+                  "LICENSE",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "MANIFEST.in",
+                  "setup.py",
+                  "flow_matching/py.typed",
+              ):
+                  assert required_entry in sdist_names, f"Missing {required_entry} in sdist"
+          print(f"Verified sdist contents: {sdists[0]} ({len(sdist_names)} entries)")
 
           wheels = glob.glob("dist/*.whl")
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
@@ -163,13 +188,22 @@ jobs:
 
               # pip warns but exits successfully when a requested extra is absent.
               assert "dev" in meta.get_all("Provides-Extra", []), "Missing dev extra"
-              requirements = map(Requirement, meta.get_all("Requires-Dist", []))
+              requirements = list(map(Requirement, meta.get_all("Requires-Dist", [])))
+              core_reqs = {
+                  canonicalize_name(req.name): str(req.specifier)
+                  for req in requirements
+                  if not req.marker or req.marker.evaluate({"extra": ""})
+              }
+              assert core_reqs.get("torch") == ">=2.1.0", core_reqs
               dev_only = {
                   canonicalize_name(req.name) for req in requirements
                   if req.marker and req.marker.evaluate({"extra": "dev"})
                   and not req.marker.evaluate({"extra": ""})
               }
-              expected = {"pre-commit", "black", "usort", "ufmt", "flake8", "pydoclint", "tqdm"}
+              expected = {
+                  "pre-commit", "black", "usort", "ufmt", "flake8", "pydoclint",
+                  "mypy", "pytest", "coverage", "ruff", "tqdm",
+              }
               assert expected <= dev_only, f"Missing dev-only dependencies: {expected - dev_only}"
           print(f"Verified wheel contents and metadata: {wheels[0]} ({len(names)} entries)")
           EOF
@@ -252,7 +286,7 @@ jobs:
 
       - name: Generate HTML coverage report and badge
         run: |
-          coverage run --source=flow_matching -m unittest discover tests -q
+          coverage run --source=flow_matching --branch -m unittest discover tests -q
           coverage html -d docs/build/html/coverage
           coverage-badge -o docs/build/html/coverage/coverage-badge.svg
           rm -f docs/build/html/coverage/.gitignore

@@ -95,10 +95,14 @@ setuptools.setup(
             "ufmt==2.3.0",
             "flake8==7.0.0",
             "pydoclint==0.5.9",
+            "mypy",
+            "pytest",
+            "coverage",
+            "ruff",
             "tqdm",
         ],
     },
-    install_requires=["numpy", "torch", "torchdiffeq>=0.2.4"],
+    install_requires=["numpy", "torch>=2.1.0", "torchdiffeq>=0.2.4"],
     license="CC-by-NC",
     classifiers=[
         # Trove classifiers
