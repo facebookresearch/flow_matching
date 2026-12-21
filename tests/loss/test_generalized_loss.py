@@ -210,7 +210,17 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     shared_loss, batch_shared_loss, rtol=0.0, atol=0.0
                 )
 
-        # Mixed-precision fp32 logits + fp16 t with expand_as(x_1) must match
+        # Scalar 0-D x_1 must fail loudly with ValueError.
+        with self.assertRaises(ValueError):
+            valid_loss_fn(
+                logits=torch.zeros(4),
+                x_1=torch.tensor(1),
+                x_t=torch.tensor(2),
+                t=torch.tensor(0.5),
+            )
+
+        # Mixed-precision fp32 logits + fp16 t with zero-copy
+        # .expand(1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:]) must match
         # the repeat-based parent gradient bitwise (no reduction-order drift).
         sum_loss_fn = MixturePathGeneralizedKL(path=path, reduction="sum")
         mp_logits = torch.tensor([[[0.0, 1.0], [2.0, 3.0]]], dtype=torch.float32)
