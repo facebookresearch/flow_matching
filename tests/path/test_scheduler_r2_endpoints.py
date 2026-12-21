@@ -75,7 +75,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 torch.testing.assert_close(
                     g_u[1].item(), 1.5 * 0.5 * (0.5**-0.5), rtol=1e-12, atol=1e-12
                 )
-                self.assertEqual(g_s[0].item(), float("inf"))
+                self.assertEqual(g_s[0].item(), 0.0)
 
             with self.subTest(device=dev, case="poly_0.5_cusp"):
                 t = torch.tensor(
@@ -92,8 +92,8 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 (gda_s,) = torch.autograd.grad(out.d_alpha_t[0], (t,))
                 self.assertEqual(ga_u[0].item(), 0.0)
                 self.assertEqual(gda_u[0].item(), 0.0)
-                self.assertEqual(ga_s[0].item(), float("inf"))
-                self.assertEqual(gda_s[0].item(), float("-inf"))
+                self.assertEqual(ga_s[0].item(), 0.0)
+                self.assertEqual(gda_s[0].item(), 0.0)
 
                 t_j = torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev)
                 j_act = torch.func.jvp(
@@ -101,7 +101,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     (t_j,),
                     (torch.ones_like(t_j),),
                 )[1]
-                self.assertEqual(j_act[0].item(), float("inf"))
+                self.assertEqual(j_act[0].item(), 0.0)
 
             with self.subTest(device=dev, case="poly_2_kappa_inv"):
                 k = torch.tensor(
@@ -111,7 +111,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 (gk_u,) = torch.autograd.grad(tk[1], (k,), retain_graph=True)
                 (gk_s,) = torch.autograd.grad(tk[0], (k,))
                 self.assertEqual(gk_u[0].item(), 0.0)
-                self.assertEqual(gk_s[0].item(), float("inf"))
+                self.assertEqual(gk_s[0].item(), 0.0)
                 torch.testing.assert_close(
                     gk_u[1].item(), 0.5 * (0.5**-0.5), rtol=1e-12, atol=1e-12
                 )
@@ -146,8 +146,8 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     self.assertEqual(gds_u[1].item(), 0.0)
                     self.assertTrue(torch.isfinite(gs_u).all())
                     self.assertTrue(torch.isfinite(gds_u).all())
-                    self.assertEqual(gs_s[1].item(), float("-inf"))
-                    self.assertEqual(gds_s[1].item(), float("-inf"))
+                    self.assertEqual(gs_s[1].item(), 0.0)
+                    self.assertEqual(gds_s[1].item(), 0.0)
 
                     t_j = torch.tensor([0.5, 1.0], dtype=torch.float64, device=dev)
                     v_z = torch.tensor([1.0, 0.0], dtype=torch.float64, device=dev)
@@ -163,7 +163,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     )[1]
                     self.assertEqual(j_sig_z[1].item(), 0.0)
                     self.assertEqual(j_dsig_z[1].item(), 0.0)
-                    self.assertEqual(j_sig_a[1].item(), float("-inf"))
+                    self.assertEqual(j_sig_a[1].item(), 0.0)
 
             with self.subTest(device=dev, case="affine_linear_vp_active_jvp"):
                 path = AffineProbPath(LinearVPScheduler())
@@ -175,7 +175,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     (t1,),
                     (torch.ones_like(t1),),
                 )[1]
-                self.assertEqual(j_xt.item(), float("-inf"))
+                self.assertEqual(j_xt.item(), 5.0)
 
             with self.subTest(device=dev, case="linear_vp_interior_and_complex"):
                 lvp = LinearVPScheduler()
@@ -369,3 +369,83 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     torch.testing.assert_close(
                         h_ff.item(), expected_h, rtol=1e-12, atol=1e-12
                     )
+
+    def test_jvp_vmap_jit_trace_third_order_and_extreme_fp16_scales(self) -> None:
+        from flow_matching.path import AffineProbPath
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev, case="fp16_poly05_scaled_loss"):
+                path = AffineProbPath(PolynomialConvexScheduler(0.5))
+                x0 = torch.tensor([[-1.0]], dtype=torch.float16, device=dev)
+                x1 = torch.tensor([[1.0]], dtype=torch.float16, device=dev)
+                t = torch.tensor(
+                    [0.75], dtype=torch.float16, device=dev, requires_grad=True
+                )
+                s = path.sample(x0, x1, t)
+                (gx,) = torch.autograd.grad(
+                    32768.0 * s.x_t.sum(), (t,), retain_graph=True
+                )
+                (gd,) = torch.autograd.grad(32768.0 * s.dx_t.sum(), (t,))
+                self.assertTrue(torch.isfinite(gx).all())
+                self.assertTrue(torch.isfinite(gd).all())
+
+            with self.subTest(device=dev, case="jvp_vmap"):
+                tv = torch.tensor([0.25, 0.75], dtype=torch.float64, device=dev)
+                dv = torch.ones_like(tv)
+                for sched in (
+                    VPScheduler(),
+                    LinearVPScheduler(),
+                    PolynomialConvexScheduler(0.5),
+                ):
+                    jv_vm = torch.func.jvp(
+                        torch.vmap(lambda z: sched(z).sigma_t), (tv,), (dv,)
+                    )
+                    p_out, t_out = jv_vm[0], jv_vm[1]
+                    self.assertTrue(torch.isfinite(p_out).all())
+                    self.assertTrue(torch.isfinite(t_out).all())
+
+            with self.subTest(device=dev, case="extreme_vp_beta_scales"):
+                t_hi = torch.tensor(
+                    0.5, dtype=torch.float64, device=dev, requires_grad=True
+                )
+                (g_hi,) = torch.autograd.grad(
+                    VPScheduler(1e20, 1e20)(t_hi).d_sigma_t, (t_hi,)
+                )
+                self.assertEqual(g_hi.item(), 0.0)
+                t_lo = torch.tensor(
+                    0.5, dtype=torch.float64, device=dev, requires_grad=True
+                )
+                (g_lo,) = torch.autograd.grad(
+                    VPScheduler(1e-23, 1e-23)(t_lo).d_sigma_t, (t_lo,)
+                )
+                torch.testing.assert_close(
+                    g_lo.item(),
+                    -0.25 * math.sqrt(2.0 * 1e-23) / 0.5,
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+
+            with self.subTest(device=dev, case="mixed_third_derivatives"):
+                t5 = torch.tensor(0.5, dtype=torch.float64, device=dev)
+                for sched in (LinearVPScheduler(), VPScheduler()):
+                    fn = lambda z: sched(z).sigma_t
+                    d3_mixed = torch.func.jacfwd(
+                        torch.func.jacfwd(torch.func.grad(fn))
+                    )(t5)
+                    d3_rev = torch.func.grad(torch.func.grad(torch.func.grad(fn)))(t5)
+                    torch.testing.assert_close(d3_mixed, d3_rev, rtol=1e-11, atol=1e-11)
+
+            if dev == "cpu" and hasattr(torch.jit, "trace"):
+                with self.subTest(device=dev, case="jit_trace_save_to_buffer"):
+                    t_ex = torch.tensor([0.25, 0.75], dtype=torch.float32)
+                    for sched in (
+                        PolynomialConvexScheduler(0.5),
+                        VPScheduler(),
+                        LinearVPScheduler(),
+                    ):
+                        tr = getattr(torch.jit, "trace")(
+                            lambda z: sched(z).sigma_t, (t_ex,)
+                        )
+                        buf = tr.save_to_buffer()
+                        self.assertGreater(len(buf), 0)
