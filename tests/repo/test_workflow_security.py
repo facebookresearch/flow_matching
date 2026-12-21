@@ -16,9 +16,13 @@ _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _HAS_PYYAML = importlib.util.find_spec("yaml") is not None
 
 _PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+_USES_PIN_COMMENT_RE = re.compile(
+    r"""^\s*(?:-\s+)?['"]?uses['"]?\s*:\s*['"]?([^'"\s@]+)@([0-9a-f]{40})['"]?\s+#\s*(\S+)"""
+)
 _EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _UNTRUSTED_CTX_RE = re.compile(
-    r"\bgithub\.(event\.|head_ref\b|base_ref\b)", re.IGNORECASE
+    r"""\bgithub\s*(?:\.\s*|\[\s*['"])(?:event|head_ref|base_ref)\b""",
+    re.IGNORECASE,
 )
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
@@ -434,6 +438,21 @@ def _collect_action_shas_fallback(
     return seen_shas
 
 
+def _collect_pin_version_comments(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, set[str]]]:
+    versions: dict[str, dict[str, set[str]]] = {}
+    for _, text in workflows:
+        for line in text.splitlines():
+            match = _USES_PIN_COMMENT_RE.match(line)
+            if match:
+                action_name, sha, version = match.groups()
+                versions.setdefault(action_name.lower(), {}).setdefault(sha, set()).add(
+                    version
+                )
+    return versions
+
+
 class TestWorkflowSecurity(unittest.TestCase):
     @unittest.skipUnless(
         _WORKFLOWS_DIR.is_dir(),
@@ -504,6 +523,35 @@ class TestWorkflowSecurity(unittest.TestCase):
                 self.assertEqual(
                     set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
                 )
+
+        # Require one consistent `# vX.Y.Z` version comment per pinned SHA across workflows.
+        pin_versions = _collect_pin_version_comments(workflows)
+        self.assertGreater(len(pin_versions), 0)
+        for action_name, by_sha in sorted(pin_versions.items()):
+            for sha, versions in sorted(by_sha.items()):
+                with self.subTest(version_comment=action_name, sha=sha):
+                    self.assertEqual(
+                        len(versions),
+                        1,
+                        f"{action_name}@{sha} has different version comments "
+                        f"across workflows: {sorted(versions)}",
+                    )
+
+        # Synthetic version-comment drift fixture on the same SHA must be detected.
+        comment_drift = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v7.0.1\n",
+            ),
+            (
+                "b.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v6.1.0\n",
+            ),
+        ]
+        self.assertEqual(
+            _collect_pin_version_comments(comment_drift)["actions/checkout"][sha_new],
+            {"v7.0.1", "v6.1.0"},
+        )
 
     def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
         sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
@@ -616,6 +664,54 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"          persist-credentials: false\n"
                 f"      - run: echo ok &&\n"
                 f"          echo \"${{{{ format('{{0}}', github.event.pull_request.body) }}}}\"\n"
+            ),
+            "untrusted_bracket_event_field": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github.event['pull_request']['title'] }}}}\"\n"
+            ),
+            "untrusted_bracket_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github['event']['pull_request']['title'] }}}}\"\n"
+            ),
+            "untrusted_bracket_head_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github['head_ref'] }}}}\"\n"
+            ),
+            "untrusted_tojson_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(github.event) }}}}"\n'
+            ),
+            "untrusted_bare_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.event }}}}"\n'
+            ),
+            "quoted_uses_key_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - "uses": actions/setup-python@v6\n'
             ),
             "pull_request_target_trigger": (
                 f"name: Ex\non:\n  pull_request_target:\npermissions:\n  contents: read\n"
