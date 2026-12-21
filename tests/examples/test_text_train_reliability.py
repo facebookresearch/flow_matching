@@ -113,10 +113,8 @@ class TestTextTrainReliability(unittest.TestCase):
             ckpt_path = pathlib.Path(tmpdir) / "checkpoints" / "checkpoint.pth"
 
             # Initial atomic save succeeds, matches default umask permissions (not 0o600),
-            # cleans up any stale temp files from a prior SIGKILL, and leaves zero temp files.
+            # leaves zero temp files, and does not unlink another concurrent writer's temp file.
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            stale_tmp = ckpt_path.parent / ".checkpoint.pth.99999.deadbeef.tmp"
-            stale_tmp.write_bytes(b"stale-sigkill-partial")
             ref_file = ckpt_path.parent / "umask_probe.bin"
             ref_file.write_bytes(b"x")
             expected_mode = ref_file.stat().st_mode & 0o777
@@ -124,11 +122,40 @@ class TestTextTrainReliability(unittest.TestCase):
 
             ts.save_checkpoint(ckpt_path, rank=0)
             self.assertTrue(ckpt_path.is_file())
-            self.assertFalse(stale_tmp.exists())
             self.assertEqual(ckpt_path.stat().st_mode & 0o777, expected_mode)
             self.assertEqual(
                 [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
             )
+            original_bytes = ckpt_path.read_bytes()
+
+            # Concurrent writer safety: pause writer A right before os.replace, run writer B
+            # to completion, then release writer A — both must finish with zero FileNotFoundError!
+            orig_replace = os.replace
+            interleaved = [False]
+
+            def _interleaving_replace(src: Any, dst: Any) -> None:
+                if not interleaved[0]:
+                    interleaved[0] = True
+                    ts_b = state_mod.TrainState(
+                        model=model, optimizer=opt, step=30, data_state=ds
+                    )
+                    ts_b.save_checkpoint(ckpt_path, rank=0)
+                orig_replace(src, dst)
+
+            ts_a = state_mod.TrainState(
+                model=model, optimizer=opt, step=31, data_state=ds
+            )
+            with patch.object(os, "replace", side_effect=_interleaving_replace):
+                ts_a.save_checkpoint(ckpt_path, rank=0)
+            self.assertEqual(
+                [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
+            )
+            self.assertEqual(
+                torch.load(ckpt_path, map_location="cpu", weights_only=True)["step"], 31
+            )
+
+            # Restore step=3 snapshot before testing mid-write failure preservation.
+            ts.save_checkpoint(ckpt_path, rank=0)
             original_bytes = ckpt_path.read_bytes()
 
             # Simulated mid-write disk error must preserve original checkpoint byte-for-byte

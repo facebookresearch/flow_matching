@@ -216,12 +216,6 @@ class TrainState:
             saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
-        # Clean up any leftover temp files from a prior SIGKILL-interrupted save.
-        for stale in ckpt_path.parent.glob(f".{ckpt_path.name}.*.tmp"):
-            try:
-                stale.unlink()
-            except OSError:
-                pass
         tmp_path = (
             ckpt_path.parent
             / f".{ckpt_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
