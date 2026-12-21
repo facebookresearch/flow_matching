@@ -437,22 +437,74 @@ class TestGetNearestTimes(unittest.TestCase):
                         atol=0.0,
                     )
 
-                # vmap over both queries and unsorted duplicate grids: in_dims=(0, 0).
-                qb = torch.tensor(
-                    [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                # Lower-neighbor duplicate first-index lookup (interior query
+                # strictly between duplicate lower value and higher value): must
+                # select index 0 for both autograd gradient and signed -0.0.
+                d_lo_dup = torch.tensor(
+                    [0.0, 0.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
                 )
-                db = torch.tensor(
-                    [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]], device=dev, dtype=torch.float32
+                out_lo_dup = get_nearest_times(
+                    torch.tensor([0.1], device=dev, dtype=torch.float64), d_lo_dup
                 )
-                out_v = torch.vmap(get_nearest_times, in_dims=(0, 0))(qb, db)
+                (g_lo_dup,) = torch.autograd.grad(out_lo_dup.sum(), (d_lo_dup,))
                 torch.testing.assert_close(
-                    out_v,
-                    torch.tensor(
-                        [[1.0, 0.0], [0.0, 1.0]], device=dev, dtype=torch.float32
-                    ),
+                    g_lo_dup,
+                    torch.tensor([1.0, 0.0, 0.0], device=dev, dtype=torch.float64),
                     rtol=0.0,
                     atol=0.0,
                 )
+                out_neg0 = get_nearest_times(
+                    torch.tensor([0.25], device=dev, dtype=torch.float32),
+                    torch.tensor([-0.0, 0.0, 1.0], device=dev, dtype=torch.float32),
+                )
+                self.assertTrue(
+                    bool(torch.signbit(out_neg0).item()),
+                    msg="Expected -0.0 (first index of duplicate run)",
+                )
+
+                # vmap over (0, 0) and (None, 0) must produce zero UserWarnings.
+                import warnings
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", UserWarning)
+                    qb = torch.tensor(
+                        [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                    )
+                    db = torch.tensor(
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]],
+                        device=dev,
+                        dtype=torch.float32,
+                    )
+                    out_v = torch.vmap(get_nearest_times, in_dims=(0, 0))(qb, db)
+                    torch.testing.assert_close(
+                        out_v,
+                        torch.tensor(
+                            [[1.0, 0.0], [0.0, 1.0]], device=dev, dtype=torch.float32
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    out_vn = torch.vmap(get_nearest_times, in_dims=(None, 0))(
+                        torch.tensor([0.1, 0.7, 0.4], device=dev, dtype=torch.float32),
+                        torch.tensor(
+                            [[0.0, 0.5, 1.0], [0.2, 0.3, 0.9]],
+                            device=dev,
+                            dtype=torch.float32,
+                        ),
+                    )
+                    torch.testing.assert_close(
+                        out_vn,
+                        torch.tensor(
+                            [[0.0, 0.5, 0.5], [0.2, 0.9, 0.3]],
+                            device=dev,
+                            dtype=torch.float32,
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
 
         # make_fx(..., tracing_mode="real") must trace cleanly via proxy-mode guard.
         from torch.fx.experimental.proxy_tensor import make_fx

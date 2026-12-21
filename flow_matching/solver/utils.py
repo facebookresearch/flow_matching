@@ -181,18 +181,21 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         d = t_discretization.to(dtype=torch.float64)
 
     # O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.
-    # For each query, resolve both bracketing neighbors to the leftmost index of
-    # their equal run in d_sorted so stable=True order[] gives the exact first
-    # original index in t_discretization (matching O(N * M) argmin tie-breaking).
+    # Adding a 1-element zero tensor from d_sorted ensures q stays contiguous
+    # when vmapped over d_sorted with in_dims=(None, 0) (avoiding PyTorch's
+    # non-contiguous searchsorted UserWarning). Resolve v_lo to the leftmost
+    # index of its equal run so stable=True order[] yields the exact first
+    # original index; pos is already the leftmost index for v_hi (and when pos
+    # clamps to M - 1, v_lo == v_hi so orig_lo wins the tie).
     d_sorted, order = torch.sort(d, stable=True)
     m_len = d_sorted.shape[0]
-    pos = torch.searchsorted(d_sorted, q, right=False)
+    pos = torch.searchsorted(d_sorted, q + torch.zeros_like(d_sorted[:1]), right=False)
     lo_pos = (pos - 1).clamp(min=0)
     hi_pos = pos.clamp(max=m_len - 1)
     v_lo = d_sorted[lo_pos]
     v_hi = d_sorted[hi_pos]
     orig_lo = order[torch.searchsorted(d_sorted, v_lo, right=False)]
-    orig_hi = order[torch.searchsorted(d_sorted, v_hi, right=False)]
+    orig_hi = order[hi_pos]
 
     if not q_float and not d_float:
         pair_scores = _int64_distance_scores(
@@ -202,12 +205,11 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         s_hi = pair_scores[:, 1]
         pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
     else:
-        overflow = torch.isinf(q - v_lo) | torch.isinf(q - v_hi)
-        q_s = torch.where(overflow, 0.5 * q, q)
-        v_lo_s = torch.where(overflow, 0.5 * v_lo, v_lo)
-        v_hi_s = torch.where(overflow, 0.5 * v_hi, v_hi)
-        s_lo, e_lo = _exact_abs_diff_f64(q_s, v_lo_s)
-        s_hi, e_hi = _exact_abs_diff_f64(q_s, v_hi_s)
+        # At most one of |q - v_lo| and |q - v_hi| can overflow float64 (and the
+        # overflowing side is strictly farther, so s_lo != s_hi and residuals are
+        # only consulted when both distances are finite and equal).
+        s_lo, e_lo = _exact_abs_diff_f64(q, v_lo)
+        s_hi, e_hi = _exact_abs_diff_f64(q, v_hi)
         closer_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (e_lo < e_hi))
         exact_tie = (s_lo == s_hi) & (e_lo == e_hi)
         pick_lo = closer_lo | (exact_tie & (orig_lo <= orig_hi))
