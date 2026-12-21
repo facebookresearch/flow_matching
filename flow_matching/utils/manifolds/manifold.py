@@ -45,7 +45,7 @@ def _promoted_float_dtype(x: Tensor, y: Tensor) -> torch.dtype:
     """Pure-Python real-to-float dtype promotion (avoids torch.promote_types Dynamo breaks)."""
     dx, dy = x.dtype, y.dtype
     if dx.is_complex or dy.is_complex:
-        raise TypeError("Manifold.dist does not support complex tensors.")
+        raise TypeError("Manifold operations do not support complex tensors.")
     if dx == dy:
         return dx if dx.is_floating_point else torch.get_default_dtype()
     if not dx.is_floating_point and not dy.is_floating_point:
@@ -72,16 +72,20 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     never leak ``NaN`` gradients.
     """
     orig_dtype = v.dtype
-    v64 = v.to(dtype=torch.float64) if orig_dtype != torch.float64 else v
-    has_nan = torch.isnan(v64).any(dim=-1, keepdim=True)
-    is_inf_row = torch.isinf(v64).any(dim=-1, keepdim=True) & ~has_nan
+    use_fp64 = orig_dtype == torch.float64 or v.device.type != "mps"
+    work_dtype = torch.float64 if use_fp64 else torch.float32
+    v_w = v.to(dtype=work_dtype) if orig_dtype != work_dtype else v
+    has_nan = torch.isnan(v_w).any(dim=-1, keepdim=True)
+    is_inf_row = torch.isinf(v_w).any(dim=-1, keepdim=True) & ~has_nan
     finite_row = ~(has_nan | is_inf_row)
-    safe_v = torch.where(finite_row, v64, torch.zeros_like(v64))
+    safe_v = torch.where(finite_row, v_w, torch.zeros_like(v_w))
 
     max_abs = safe_v.abs().amax(dim=-1, keepdim=True)
-    is_huge = max_abs > 1e150
-    is_tiny = (max_abs > 0) & (max_abs < 1e-150)
-    dim_scale = (v64.shape[-1] ** 0.5) / 1e150
+    huge_thresh = 1e150 if work_dtype == torch.float64 else 1e18
+    tiny_thresh = 1e-150 if work_dtype == torch.float64 else 1e-18
+    is_huge = max_abs > huge_thresh
+    is_tiny = (max_abs > 0) & (max_abs < tiny_thresh)
+    dim_scale = (v_w.shape[-1] ** 0.5) / huge_thresh
     max_det = max_abs.detach()
     safe_huge_sqrt = torch.maximum(
         torch.sqrt(torch.where(is_huge, max_det, torch.ones_like(max_abs))),
@@ -90,7 +94,7 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
     safe_scale = torch.where(
         is_huge,
         safe_huge_sqrt,
-        torch.where(is_tiny, max_abs.detach(), torch.ones_like(max_abs)),
+        torch.where(is_tiny, max_det, torch.ones_like(max_abs)),
     )
     scaled = safe_v / safe_scale
     sq = scaled.square().sum(dim=-1, keepdim=keepdim)
@@ -106,7 +110,7 @@ def _safe_l2_norm(v: Tensor, *, keepdim: bool = False) -> Tensor:
         is_inf_out, torch.full_like(finite_norm, float("inf")), finite_norm
     )
     out = torch.where(has_nan_out, torch.full_like(out, float("nan")), out)
-    return out.to(dtype=orig_dtype) if orig_dtype != torch.float64 else out
+    return out.to(dtype=orig_dtype) if orig_dtype != work_dtype else out
 
 
 class Manifold(nn.Module, metaclass=abc.ABCMeta):
@@ -188,10 +192,12 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute geodesic distance :math:`d(x, y)` on the manifold.
 
-        The default implementation computes :math:`\|\log_x(y)\|_2` in at least
-        ``float32`` precision with finite gradients at ``x == y``. Subclasses
-        whose logarithmic map is non-unique on a cut locus (such as
-        :class:`Sphere` or :class:`ProductManifold`) override this method.
+        The default implementation computes the ambient L2 norm
+        :math:`\|\log_x(y)\|_2` (exact for manifolds equipped with the metric
+        induced by the ambient inner product) in at least ``float32`` precision
+        with finite gradients at ``x == y``. Subclasses with a non-ambient metric
+        or a non-unique logarithmic map on a cut locus (such as :class:`Sphere`
+        or :class:`ProductManifold`) should override this method.
 
         Args:
             x (Tensor): Point on the manifold with shape ``(..., D)``.

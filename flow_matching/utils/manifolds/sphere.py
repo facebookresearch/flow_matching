@@ -56,6 +56,10 @@ class Sphere(Manifold):
         result = torch.where(
             scale_mask, scaled, torch.where(is_coincident, u, torch.zeros_like(u))
         )
+        # dist is NaN only for non-finite rows: propagate NaN instead of antipode 0.
+        result = torch.where(
+            torch.isnan(dist), torch.full_like(result, float("nan")), result
+        )
         return result.to(dtype=orig_dtype)
 
     def projx(self, x: Tensor) -> Tensor:

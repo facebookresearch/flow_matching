@@ -9,6 +9,8 @@ import unittest
 
 import torch
 
+from flow_matching.path import GeodesicProbPath
+from flow_matching.path.scheduler import CondOTScheduler
 from flow_matching.utils.manifolds import (
     Euclidean,
     FlatTorus,
@@ -158,6 +160,26 @@ class TestManifoldDist(unittest.TestCase):
                     torch.tensor([[1.0, 0.0, 0.0, 1.0]], device=dev),
                 )
                 self.assertTrue(torch.isnan(d_pm_s_nan).all())
+
+                # Sphere.logmap and GeodesicProbPath must propagate NaN rows as NaN
+                # (never fall through to the antipode 0 tangent).
+                u_s_nan = s_man.logmap(
+                    torch.tensor([[float("nan"), 0.0, 0.0]], device=dev),
+                    torch.tensor([[1.0, 0.0, 0.0]], device=dev),
+                )
+                self.assertTrue(torch.isnan(u_s_nan).all())
+                gpath = GeodesicProbPath(scheduler=CondOTScheduler(), manifold=s_man)
+                gsample = gpath.sample(
+                    x_0=torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], device=dev),
+                    x_1=torch.tensor(
+                        [[1.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]], device=dev
+                    ),
+                    t=torch.tensor([0.5, 0.5], device=dev),
+                )
+                self.assertTrue(torch.isfinite(gsample.x_t[0]).all())
+                self.assertTrue(torch.isfinite(gsample.dx_t[0]).all())
+                self.assertTrue(torch.isnan(gsample.x_t[1]).all())
+                self.assertTrue(torch.isnan(gsample.dx_t[1]).all())
 
                 # Near-antipode Sphere gradient inside ProductManifold must equal -1 (never NaN).
                 pm_s2 = ProductManifold((Sphere(), 2))
