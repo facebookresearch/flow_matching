@@ -187,8 +187,7 @@ def _write_text_atomic(path: Path, text: str) -> None:
         path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     )
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+        with open(tmp_path, "x", encoding="utf-8") as tmp_file:
             tmp_file.write(text)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
