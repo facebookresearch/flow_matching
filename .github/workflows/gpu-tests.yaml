@@ -97,10 +97,12 @@ jobs:
 
       - name: Run randomized test suite on CUDA with strict warnings (pytest)
         run: |
-          pytest -q -p randomly \
+          SEED=$(python -c "import random; print(random.randrange(2**32))")
+          echo "pytest-randomly seed: $SEED"
+          pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
-            -W "error::UserWarning:flow_matching" \
+            -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
 
       - name: Verify CUDA parity and torch.compile tests execute without skips
