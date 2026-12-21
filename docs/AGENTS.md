@@ -5,9 +5,9 @@ Guide for building and updating the Sphinx documentation site (`https://facebook
 ## Files & Structure
 
 - `docs/Makefile` — `links` target creates symlinks under `docs/source/notebooks/` and `docs/source/_images/teaser.png`, then delegates to `sphinx-build`.
-- `docs/deps.yml` — Sphinx dependencies (`pandoc`, `sphinx`, `sphinxcontrib-katex`, `nbsphinx`, `sphinxcontrib.bibtex`, `pydata-sphinx-theme`).
+- `docs/deps.yml` — Sphinx dependencies (`pandoc`, `sphinx`, `sphinxcontrib-katex`, `nbsphinx`, `sphinxcontrib.bibtex`, `pydata-sphinx-theme`); CI docs builds also install `ipython`, `coverage`, `coverage-badge`, and `setuptools<81`.
 - `docs/source/conf.py` — Sphinx config (`pydata_sphinx_theme`, `autodoc`, `autosummary`, `napoleon`, `katex`, `nbsphinx`, `bibtex`, and `custom_directives`).
-- `docs/source/_templates/` — `classtemplate.rst` (`.. autoclass::`) and `functiontemplate.rst` (`.. autofunction::`).
+- `docs/source/_templates/` — `classtemplate.rst` (`.. autoclass::`), `manifoldclasstemplate.rst` (`.. autoclass::` with `:inherited-members: Module` for `Manifold` subclasses), and `functiontemplate.rst` (`.. autofunction::`).
 - `docs/source/user_guide.rst` — Conceptual guide and minimal examples for continuous, discrete, and Riemannian Flow Matching plus solver/loss contracts.
 - `docs/source/modules.rst` — Top-level API reference toctree listing:
   - `flow_matching.loss.rst`
@@ -29,7 +29,7 @@ SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
 ## Rules for Documentation Edits
 
-1. **Sync API `.rst` files with `flow_matching/`:** When adding a public class or function to `flow_matching/`, add it to the appropriate `docs/source/flow_matching.*.rst` `.. autosummary::` block (and `modules.rst` if adding a new module). Use `classtemplate.rst` for classes and `functiontemplate.rst` for functions (such as `geodesic` and `flow_matching.utils` helpers).
+1. **Sync API `.rst` files with `flow_matching/`:** When adding a public class or function to `flow_matching/`, add it to the appropriate `docs/source/flow_matching.*.rst` `.. autosummary::` block (and `modules.rst` if adding a new module). Use `classtemplate.rst` for classes, `manifoldclasstemplate.rst` for `Manifold` subclasses, and `functiontemplate.rst` for functions (such as `geodesic` and `flow_matching.utils` helpers).
 2. **Keep Google-style docstrings clean:** CI runs `pydoclint --style=google flow_matching` in the lint job. The docs build runs independently, but deployment requires all `ci.yaml` jobs to pass. Match `Args`, `Returns`, and `Raises` exactly to function signatures and type hints.
 3. **Do not commit generated artifacts or symlinks:** `docs/build/`, `docs/source/generated/`, `docs/source/notebooks/`, and `docs/source/_images/teaser.png` are generated during build.
 4. **GitHub Pages deployment is CI-only:** `.github/workflows/ci.yaml` (`deploy-docs`) handles `gh-pages` deployment automatically on `main`.

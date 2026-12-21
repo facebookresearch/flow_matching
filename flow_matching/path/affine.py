@@ -100,21 +100,21 @@ class AffineProbPath(ProbPath[PathSample]):
     .. code-block:: python
 
         # Instantiates a probability path
-        my_path = AffineProbPath(...)
+        my_path = AffineProbPath(scheduler=CondOTScheduler())
         mse_loss = torch.nn.MSELoss()
 
         for x_1 in dataset:
-            # Sets x_0 to random noise
-            x_0 = torch.randn()
+            # Sets x_0 to random noise matching x_1
+            x_0 = torch.randn_like(x_1)
 
-            # Sets t to a random value in [0,1]
-            t = torch.rand()
+            # Sets t to random per-sample times in [0, 1]
+            t = torch.rand(x_1.shape[0], device=x_1.device, dtype=x_1.dtype)
 
             # Samples the conditional path X_t ~ p_t(X_t|X_0,X_1)
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
 
             # Computes the MSE loss w.r.t. the velocity
-            loss = mse_loss(path_sample.dx_t, my_model(x_t, t))
+            loss = mse_loss(path_sample.dx_t, my_model(path_sample.x_t, path_sample.t))
             loss.backward()
 
     Args:

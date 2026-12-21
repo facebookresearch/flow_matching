@@ -10,15 +10,15 @@ Every subdirectory under `tests/` **must** contain an `__init__.py` file so `pyt
 tests/
 ├── __init__.py
 ├── test_compile_and_device.py  # CPU/CUDA parity, CUDA solvers, torch.compile
+├── test_no_runtime_asserts.py  # python -O runtime validation checks
+├── test_typing_and_package.py  # PEP 561 py.typed & ABC typing checks
 ├── test_*.py                   # Regression suites (affine batch, discrete checkpoints, generalized KL, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
-├── examples/       # test_examples_smoke.py
-├── loss/           # test_generalized_loss.py
-├── path/           # test_path.py, test_scheduler.py, test_schedule_transform.py, test_geodesic_tensor_events.py
-├── solver/         # ODE, discrete, and Riemannian solvers
-│   ├── test_ode_solver.py, test_ode_solver_strict.py
-│   ├── test_discrete_solver.py, test_discrete_solver_strict.py
-│   └── test_riemannian_ode_solver.py
-└── utils/          # test_manifolds.py, test_utils.py
+├── examples/                   # Example smoke, security, text/image, Rotary & time-factor tests
+├── loss/                       # test_generalized_loss.py
+├── path/                       # Path, scheduler, schedule_transform, geodesic fast path, mixture dtypes/posterior_to_velocity
+├── repo/                       # Repo hygiene, setup/docs security, workflow security
+├── solver/                     # ODE (incl. batched_divergence), discrete (incl. fast paths), Riemannian (incl. CPU checkpoints)
+└── utils/                      # Manifolds (incl. ProductManifold & dist), utils, categorical
 ```
 
 Place new tests in the matching subdirectory. Keep example smoke tests independent of optional training dependencies.
