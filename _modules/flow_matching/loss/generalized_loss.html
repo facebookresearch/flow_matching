@@ -410,32 +410,44 @@
 <span class="sd">            logits (Tensor): posterior model output (i.e., softmax(``logits``) :math:`=p_{1|t}(x|x_t)`), shape (batch, d, K).</span>
 <span class="sd">            x_1 (Tensor): target data point :math:`x_1 \sim q`, shape (batch, d).</span>
 <span class="sd">            x_t (Tensor): conditional sample at :math:`x_t \sim p_t(\cdot|x_1)`, shape (batch, d).</span>
-<span class="sd">            t (Tensor): times in :math:`[0,1]`, shape (batch).</span>
+<span class="sd">            t (Tensor): times in :math:`[0,1]`, shape ``(batch,)`` or shared</span>
+<span class="sd">                ``()`` / ``(1,)``.</span>
 
 <span class="sd">        Raises:</span>
-<span class="sd">            ValueError: reduction value must be one of ``'none'`` | ``'mean'`` | ``'sum'``.</span>
+<span class="sd">            ValueError: If ``x_1`` is 0-D, if ``t`` is not 0-D or 1-D with length</span>
+<span class="sd">                1 or ``x_1.shape[0]``, or if ``reduction`` is not one of</span>
+<span class="sd">                ``'none'`` | ``'mean'`` | ``'sum'``.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: Generalized KL loss.</span>
 <span class="sd">        """</span>
         <span class="n">x_1_shape</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">shape</span>
+        <span class="k">if</span> <span class="n">x_1</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"x_1 must have at least 1 dimension, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_1_shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">or</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_1_shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"t must be 0-D or 1-D with length 1 or </span><span class="si">{</span><span class="n">x_1_shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">, "</span>
+                <span class="sa">f</span><span class="s2">"got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
 
-        <span class="c1"># extract x_1 value of log(p_{1|t}(x|x_t)).</span>
+        <span class="c1"># Extract x_1 log-probability and gather x_t before exp to avoid a full</span>
+        <span class="c1"># (batch, ..., K) probability buffer.</span>
         <span class="n">log_p_1t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log_softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="n">log_p_1t_x1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_p_1t</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span>
-        <span class="n">log_p_1t_x1</span> <span class="o">=</span> <span class="n">log_p_1t_x1</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">*</span><span class="n">x_1_shape</span><span class="p">)</span>
-
-        <span class="c1"># extract x_t value of p_{1|t}(x|x_t).</span>
-        <span class="n">p_1t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_p_1t</span><span class="p">)</span>
-        <span class="n">p_1t_xt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">p_1t</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span>
-        <span class="n">p_1t_xt</span> <span class="o">=</span> <span class="n">p_1t_xt</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">*</span><span class="n">x_1_shape</span><span class="p">)</span>
+        <span class="n">log_p_1t_x1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_p_1t</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">view</span><span class="p">(</span>
+            <span class="o">*</span><span class="n">x_1_shape</span>
+        <span class="p">)</span>
+        <span class="n">log_p_1t_xt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">gather</span><span class="p">(</span><span class="n">log_p_1t</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">index</span><span class="o">=</span><span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span>
+        <span class="n">p_1t_xt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_p_1t_xt</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">*</span><span class="n">x_1_shape</span><span class="p">)</span>
 
         <span class="n">scheduler_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
 
         <span class="n">jump_coefficient</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">)</span>
-        <span class="p">)[(</span><span class="o">...</span><span class="p">,)</span> <span class="o">+</span> <span class="p">(</span><span class="kc">None</span><span class="p">,)</span> <span class="o">*</span> <span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)]</span>
-        <span class="n">jump_coefficient</span> <span class="o">=</span> <span class="n">jump_coefficient</span><span class="o">.</span><span class="n">repeat</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="n">x_1_shape</span><span class="p">[</span><span class="mi">1</span><span class="p">:])</span>
+        <span class="p">)[(</span><span class="o">...</span><span class="p">,)</span> <span class="o">+</span> <span class="p">(</span><span class="kc">None</span><span class="p">,)</span> <span class="o">*</span> <span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">dim</span><span class="p">()</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)]</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span>
+            <span class="mi">1</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="o">*</span><span class="n">x_1_shape</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+        <span class="p">)</span>
         <span class="n">delta_x1_xt</span> <span class="o">=</span> <span class="p">(</span><span class="n">x_t</span> <span class="o">==</span> <span class="n">x_1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">log_p_1t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
 
         <span class="c1"># An aligned target has no log-probability jump contribution.</span>
