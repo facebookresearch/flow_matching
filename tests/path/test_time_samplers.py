@@ -361,6 +361,21 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                         (NotImplementedError, torch._dynamo.exc.Unsupported)
                     ):
                         bad_custom(torch.zeros(5, device=dev))
+                    bad_custom_edm = torch.compile(
+                        lambda x: x
+                        + edm_time_grid(
+                            4,
+                            scheduler=_ZeroCustomSched(),
+                            device=x.device,
+                            dtype=x.dtype,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with self.assertRaises(
+                        (NotImplementedError, torch._dynamo.exc.Unsupported)
+                    ):
+                        bad_custom_edm(torch.zeros(5, device=dev))
 
                     if dev == "cuda":
                         with torch.random.fork_rng(devices=all_cuda):

@@ -306,6 +306,20 @@ class CFGModelWrapper(ModelWrapper):
             call_extras = extras
             scale = self.guidance_scale
 
+        missing_keys = [
+            k
+            for k in (
+                *self._uncond_buffer_map.keys(),
+                *self._uncond_non_tensor_kwargs.keys(),
+            )
+            if k not in call_extras
+        ]
+        if missing_keys:
+            raise ValueError(
+                f"Missing required conditional keyword argument(s) {missing_keys} "
+                "corresponding to uncond_kwargs; pass them explicitly to forward()."
+            )
+
         t_min, t_max = self.guidance_interval
         full_interval = t_min == 0.0 and t_max == 1.0
 

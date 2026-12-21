@@ -318,31 +318,10 @@ def _sample_standard_gamma_pair(
 ) -> Tuple[Tensor, Tensor]:
     if generator is None:
         return torch._standard_gamma(conc), torch._standard_gamma(conc)
-    gen_dev = generator.device
-    if gen_dev.type != conc.device.type or (
-        gen_dev.index is not None and gen_dev.index != conc.device.index
-    ):
-        raise RuntimeError(
-            f"Expected a '{conc.device}' generator device but found '{gen_dev}'."
-        )
-    # torch._standard_gamma reads the device's default RNG; isolate it with fork_rng.
-    devices = (
-        [conc.device.index if conc.device.index is not None else 0]
-        if conc.device.type == "cuda"
-        else []
+    return (
+        torch._standard_gamma(conc, generator),
+        torch._standard_gamma(conc, generator),
     )
-    seed = int(
-        torch.randint(
-            0, 2**62, (), generator=generator, device=gen_dev, dtype=torch.int64
-        ).item()
-    )
-    with torch.random.fork_rng(devices=devices):
-        if conc.device.type == "cuda":
-            torch.cuda.manual_seed(seed)
-        else:
-            # Seed CPU default generator only; torch.manual_seed() would clobber CUDA RNG!
-            torch.default_generator.manual_seed(seed)
-        return torch._standard_gamma(conc), torch._standard_gamma(conc)
 
 
 def sample_u_shaped(

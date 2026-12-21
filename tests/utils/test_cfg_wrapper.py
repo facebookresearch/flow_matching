@@ -541,6 +541,10 @@ class TestCFGModelWrapper(unittest.TestCase):
         src_uncond["y"] = torch.ones(2, 2)
         self.assertIsNone(cfg.uncond_kwargs["y"])
 
+        # Missing conditional kwarg in forward() raises ValueError (no silent unconditional no-op)!
+        with self.assertRaisesRegex(ValueError, "Missing required conditional"):
+            cfg(torch.zeros(2, 2), torch.tensor(0.5))
+
         # Missing or empty uncond_kwargs must fail loud so guidance never silently no-ops!
         with self.assertRaises(TypeError):
             CFGModelWrapper(model=model, guidance_scale=3.0)  # type: ignore[call-arg]
