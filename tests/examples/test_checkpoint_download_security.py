@@ -440,8 +440,22 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             )
             self.assertNotIn("SECRET123", str(saved_ckpt["args"]))
 
+            # Validation errors from _validate_checkpoint_url must never leak query tokens
+            # or userinfo passwords in exception messages (EX-10).
+            for leaky_url in (
+                "http://example.org/run/checkpoint.pth?X-Amz-Signature=SECRET123",
+                "https://user:SECRETPW@example.org/run/checkpoint.pth?X-Amz-Signature=SECRET123",
+                "https://example.org/run/check point.pth?X-Amz-Signature=SECRET123",
+            ):
+                with self.subTest(leaky_url=leaky_url):
+                    with self.assertRaises(ValueError) as err_ctx:
+                        ls_mod._validate_checkpoint_url(leaky_url)
+                    msg = str(err_ctx.exception)
+                    self.assertNotIn("SECRET123", msg)
+                    self.assertNotIn("SECRETPW", msg)
+
             # Post-connect peer IP check rejects connections resolving to loopback (e.g. localhost4)
-            # before TLS or request bytes are ever sent, while allowing non-disallowed peers.
+            # before TLS or request bytes are ever sent, including when tunneling via HTTPS proxy.
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.bind(("127.0.0.1", 0))
             srv.listen(1)
@@ -465,6 +479,32 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
 
                     def close(self) -> None:
                         self.closed = True
+
+                # Tunneled proxy connection checks _tunnel_host resolution before CONNECT.
+                proxy_conn = _CheckedConn("proxy.local", 8080)
+                proxy_conn.set_tunnel("localhost4", 443)
+                fake_proxy_sock = _FakePrivateSock()
+                with (
+                    patch.object(
+                        socket, "create_connection", return_value=fake_proxy_sock
+                    ),
+                    patch.object(
+                        socket,
+                        "getaddrinfo",
+                        return_value=[
+                            (
+                                socket.AF_INET,
+                                socket.SOCK_STREAM,
+                                6,
+                                "",
+                                ("127.0.0.1", 443),
+                            )
+                        ],
+                    ),
+                    self.assertRaises(ValueError),
+                ):
+                    proxy_conn._checked_create_connection(("proxy.local", 8080))
+                self.assertTrue(fake_proxy_sock.closed)
 
                 fake_priv = _FakePrivateSock()
                 with patch.object(socket, "create_connection", return_value=fake_priv):
@@ -498,29 +538,34 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
             )
 
             src_opt = torch.optim.SGD(src_model.parameters(), lr=0.5, momentum=0.9)
-            bad_epoch_path = pathlib.Path(tmpdir) / "bad_epoch.pth"
-            torch.save(
-                {
-                    "model": src_model.state_dict(),
-                    "optimizer": src_opt.state_dict(),
-                    "epoch": "7",
-                },
-                bad_epoch_path,
-            )
-            live_opt = torch.optim.SGD(live_model.parameters(), lr=0.1, momentum=0.5)
-            live_args = SimpleNamespace(
-                resume=str(bad_epoch_path), eval_only=False, start_epoch=3
-            )
-            with self.assertRaises(ValueError):
-                ls_mod.load_model(live_args, live_model, optimizer=live_opt)
-            torch.testing.assert_close(
-                live_model.weight.detach(),
-                torch.ones(1, 2),
-                rtol=0.0,
-                atol=0.0,
-            )
-            self.assertEqual(live_opt.param_groups[0]["lr"], 0.1)
-            self.assertEqual(live_args.start_epoch, 3)
+            for bad_epoch in ("7", 7.0, True):
+                bad_epoch_path = (
+                    pathlib.Path(tmpdir) / f"bad_epoch_{type(bad_epoch).__name__}.pth"
+                )
+                torch.save(
+                    {
+                        "model": src_model.state_dict(),
+                        "optimizer": src_opt.state_dict(),
+                        "epoch": bad_epoch,
+                    },
+                    bad_epoch_path,
+                )
+                live_opt = torch.optim.SGD(
+                    live_model.parameters(), lr=0.1, momentum=0.5
+                )
+                live_args = SimpleNamespace(
+                    resume=str(bad_epoch_path), eval_only=False, start_epoch=3
+                )
+                with self.subTest(bad_epoch=bad_epoch), self.assertRaises(ValueError):
+                    ls_mod.load_model(live_args, live_model, optimizer=live_opt)
+                torch.testing.assert_close(
+                    live_model.weight.detach(),
+                    torch.ones(1, 2),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                self.assertEqual(live_opt.param_groups[0]["lr"], 0.1)
+                self.assertEqual(live_args.start_epoch, 3)
 
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(),

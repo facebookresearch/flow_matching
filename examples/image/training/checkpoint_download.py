@@ -38,14 +38,34 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
     def _checked_create_connection(self, address, *args, **kwargs):
         sock = socket.create_connection(address, *args, **kwargs)
         checker = self._ip_checker
-        if checker is not None and self._tunnel_host is None:
-            peer_ip_str = sock.getpeername()[0].split("%", 1)[0]
-            peer = ipaddress.ip_address(peer_ip_str)
-            if checker(peer):
-                sock.close()
-                raise ValueError(
-                    f"Checkpoint host {address[0]!r} resolved to disallowed IP {peer}."
-                )
+        if checker is not None:
+            if self._tunnel_host is None:
+                peer_ip_str = sock.getpeername()[0].split("%", 1)[0]
+                peer = ipaddress.ip_address(peer_ip_str)
+                if checker(peer):
+                    sock.close()
+                    raise ValueError(
+                        f"Checkpoint host {address[0]!r} resolved to disallowed IP {peer}."
+                    )
+            else:
+                # Behind an HTTPS proxy the TCP peer is the proxy itself; check the
+                # tunnel target's own resolved addresses before establishing CONNECT.
+                try:
+                    for info in socket.getaddrinfo(
+                        self._tunnel_host, self._tunnel_port
+                    ):
+                        target_ip_str = str(info[4][0]).split("%", 1)[0]
+                        target = ipaddress.ip_address(target_ip_str)
+                        if checker(target):
+                            sock.close()
+                            raise ValueError(
+                                f"Checkpoint host {self._tunnel_host!r} resolved to disallowed IP {target}."
+                            )
+                except ValueError:
+                    raise
+                except OSError:
+                    # Proxy host may resolve internal/external DNS independently.
+                    pass
         return sock
 
 

@@ -99,33 +99,36 @@ def _is_disallowed_ip(
 
 
 def _validate_checkpoint_url(url: str) -> str:
+    redacted = _redact_checkpoint_url(url)
     if any(unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url):
         raise ValueError(
-            f"Checkpoint URL must not contain whitespace or control characters: {url!r}"
+            f"Checkpoint URL must not contain whitespace or control characters: {redacted!r}"
         )
     parsed = urlparse(url)
     scheme = parsed.scheme.lower()
     if scheme != "https":
         raise ValueError(
-            f"Insecure or unsupported checkpoint URL {url!r}; "
+            f"Insecure or unsupported checkpoint URL {redacted!r}; "
             "use an 'https://' URL or a local file path."
         )
     if parsed.username is not None or parsed.password is not None:
-        raise ValueError(f"Checkpoint URL must not contain credentials: {url!r}")
+        raise ValueError(f"Checkpoint URL must not contain credentials: {redacted!r}")
     if parsed.query or parsed.fragment:
         raise ValueError(
             "Checkpoint URL must not contain query parameters or fragments "
-            f"(to prevent credential leakage): {_redact_checkpoint_url(url)!r}"
+            f"(to prevent credential leakage): {redacted!r}"
         )
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Checkpoint URL contains an invalid port: {url!r}") from exc
+        raise ValueError(
+            f"Checkpoint URL contains an invalid port: {redacted!r}"
+        ) from exc
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"Checkpoint URL port out of range: {port}")
     hostname = parsed.hostname
     if not hostname:
-        raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
+        raise ValueError(f"Checkpoint URL must include a valid host: {redacted!r}")
     if "%" in hostname:
         raise ValueError(
             f"Checkpoint URL host must not contain zone identifiers: {hostname!r}"
@@ -145,7 +148,7 @@ def _validate_checkpoint_url(url: str) -> str:
         hostname_ascii = hostname
     host_lower = hostname_ascii.lower().rstrip(".")
     if not host_lower:
-        raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
+        raise ValueError(f"Checkpoint URL must include a valid host: {redacted!r}")
     if any(
         host_lower == blocked or host_lower.endswith(f".{blocked}")
         for blocked in _DISALLOWED_HOSTNAMES
