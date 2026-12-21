@@ -204,6 +204,34 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
             self.assertAlmostEqual(
                 float(s_near1.item()), expected_near1, delta=1e-4 * expected_near1
             )
+            # Tiny n=1e-8 at t=0.5 stays finite via -expm1(n*log(t)) (no t^n -> 1 collapse)!
+            s_tiny_n = velocity_to_score(
+                torch.zeros((1, 1), dtype=torch.float32, device=dev),
+                torch.ones((1, 1), dtype=torch.float32, device=dev),
+                torch.tensor([0.5], dtype=torch.float32, device=dev),
+                PolynomialConvexScheduler(n=1e-8),
+            )
+            expected_tiny_n = -1.0 / (-math.expm1(1e-8 * math.log(0.5)))
+            self.assertAlmostEqual(
+                float(s_tiny_n.item()),
+                expected_tiny_n,
+                delta=1e-4 * abs(expected_tiny_n),
+            )
+            # Small-power score_to_velocity avoids (x + s) cancellation at small t!
+            u_small1 = score_to_velocity(
+                torch.tensor([[-1.0]], dtype=torch.float32, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float32, device=dev),
+                torch.tensor([2.0**-26], dtype=torch.float32, device=dev),
+                PolynomialConvexScheduler(n=1.0),
+            )
+            self.assertAlmostEqual(float(u_small1.item()), 1.0, delta=1e-6)
+            u_small2 = score_to_velocity(
+                torch.tensor([[-1.0]], dtype=torch.float32, device=dev),
+                torch.tensor([[1.0]], dtype=torch.float32, device=dev),
+                torch.tensor([2.0**-15], dtype=torch.float32, device=dev),
+                PolynomialConvexScheduler(n=2.0),
+            )
+            self.assertAlmostEqual(float(u_small2.item()), 2.0**-14, delta=1e-9)
             # score_to_velocity isolates singular t=0 row so interior u[1] grad w.r.t. shared weight is exact!
             for s_iso in (
                 CondOTScheduler(),

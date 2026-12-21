@@ -115,15 +115,13 @@ def _scheduler_score_terms(
 
 
 def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
-    """Compute ``1 - t^n`` without rounding to 0 at interior times near ``t = 1``."""
+    """Compute ``1 - t^n`` without rounding to 0 whenever ``n * log(t)`` is near 0."""
+    is_zero = t_safe == 0.0
     near_one = t_safe > 0.5
     delta = torch.where(near_one, t_safe - 1.0, torch.zeros_like(t_safe))
-    t_lo = torch.where(near_one, torch.full_like(t_safe, 0.5), t_safe)
-    return torch.where(
-        near_one,
-        -torch.expm1(n * torch.log1p(delta)),
-        1.0 - t_lo.pow(n),
-    )
+    t_pos = torch.where(is_zero | near_one, torch.ones_like(t_safe), t_safe)
+    log_t = torch.where(near_one, torch.log1p(delta), torch.log(t_pos))
+    return torch.where(is_zero, torch.ones_like(t_safe), -torch.expm1(n * log_t))
 
 
 def velocity_to_score(
@@ -297,8 +295,13 @@ def score_to_velocity(
         n = float(scheduler.n)
         is_zero = t_b.detach() == 0.0
         t_safe = torch.where(is_zero, torch.full_like(t_b, 0.5), t_b)
+        t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
-        vel_poly = (n / t_safe) * (x + one_minus_t_pow * s)
+        # On the small-power side (t^n < 0.5), form (x + s) - t^n * s to avoid
+        # rounding (1 - t^n) to 1 and cancelling x + s (e.g. x=1, s=-1, t=2^-26).
+        small_pow = t_pow < 0.5
+        numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
+        vel_poly = (n / t_safe) * numer
         vel_poly = torch.where(
             is_zero, torch.full_like(vel_poly, float("nan")), vel_poly
         )
