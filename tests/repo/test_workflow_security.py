@@ -19,7 +19,8 @@ _PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 _TRAILING_VERSION_COMMENT_RE = re.compile(r"#\s*(\S+)")
 _EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
 _UNTRUSTED_CTX_RE = re.compile(
-    r"""\bgithub\s*(?:\.\s*|\[\s*['"])(?:event|head_ref|base_ref)\b""",
+    r"""\bgithub\b(?:\s*(?:\.\s*|\[\s*['"])(?:event|head_ref|base_ref)\b|(?!\s*\.))"""
+    r"""|\benv\s*[.\[]""",
     re.IGNORECASE,
 )
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
@@ -679,6 +680,15 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"          persist-credentials: false\n"
                 f"      - run: echo ok\n"
             ),
+            "trusted_github_and_matrix_contexts": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.event_name }}}} ${{{{ github.event_path }}}} '
+                f'${{{{ github.ref }}}} ${{{{ github.sha }}}} ${{{{ matrix.python-version }}}}"\n'
+            ),
         }
 
         invalid_cases = {
@@ -795,6 +805,40 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - run: echo "${{{{ github.event }}}}"\n'
+            ),
+            "untrusted_github_base_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.base_ref }}}}"\n'
+            ),
+            "untrusted_whole_github_tojson": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(github) }}}}"\n'
+            ),
+            "untrusted_whole_github_fromjson": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ fromJSON(toJSON(github)).event.pull_request.title }}}}"\n'
+            ),
+            "untrusted_env_indirection_in_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n"
+                f"    env:\n      TITLE: ${{{{ github.event.pull_request.title }}}}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ env.TITLE }}}}"\n'
             ),
             "quoted_uses_key_unpinned": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
