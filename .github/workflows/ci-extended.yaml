@@ -160,11 +160,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CPU PyTorch and isolation test tools
+      - name: Install CPU PyTorch and full isolation test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Run randomized test order with strict warnings
@@ -175,6 +177,7 @@ jobs:
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
             -o "filterwarnings=error::UserWarning:flow_matching" \
+            -o "filterwarnings=error::ResourceWarning:flow_matching" \
             tests
 
       - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
@@ -238,6 +241,8 @@ jobs:
               if result.leaks:
                   raise SystemExit("Isolation leaks detected:\n" + "\n".join(result.leaks))
               executed = result.testsRun - len(result.skipped)
+              if executed <= 0:
+                  raise SystemExit("No tests executed during isolation audit.")
               print(
                   f"Isolation audit passed: {executed} executed, {len(result.skipped)} skipped, "
                   "0 default_dtype, sys.path, or shadowed sys.modules leaks."
@@ -381,34 +386,25 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
-          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest tqdm
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest mypy tqdm
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Run core library tests against PyTorch 2.1.2 floor
+      - name: Run core library tests against PyTorch 2.1.2 floor (dynamic discovery)
         run: |
           python -m unittest discover -s tests/loss -t . -v
           python -m unittest discover -s tests/path -t . -v
           python -m unittest discover -s tests/solver -t . -v
           python -m unittest discover -s tests/utils -t . -v
-          python -m unittest \
-            tests/test_affine_batch_coefficients.py \
-            tests/test_compile_and_device.py \
-            tests/test_discrete_intermediate_queries.py \
-            tests/test_generalized_kl_masked_support.py \
-            tests/test_manifolds_and_schedulers_hardening.py \
-            tests/test_riemannian_time_origin.py \
-            tests/test_sphere_expmap_zero_tangent.py \
-            tests/test_vp_scheduler_conditioning.py \
-            -v
-          # PyTorch 2.1.2 CPU lacks Half addmm and BF16 eye kernels used inside
-          # test_low_precision_state_preserves_dtype_through_ode_step; keep all
-          # other 19 tests in test_tensor_likelihood_trace.py active on 2.1.2.
-          pytest -q tests/test_tensor_likelihood_trace.py \
+          # Dynamically discover all top-level tests/test_*.py (including
+          # test_no_runtime_asserts.py, test_typing_and_package.py, and future
+          # core regression suites). PyTorch 2.1.2 CPU lacks Half addmm and BF16
+          # eye kernels used inside test_low_precision_state_preserves_dtype_through_ode_step.
+          pytest -q tests/test_*.py \
             -k "not test_low_precision_state_preserves_dtype_through_ode_step"
 
   min-deps-examples:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -421,9 +417,13 @@ jobs:
       - name: Install examples minimum floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1"
-          python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1" "torchvision==0.20.1"
+          python -m pip install \
+            "numpy<2" "torchdiffeq==0.2.4" tqdm \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Run full unittest suite against PyTorch 2.5.1 floor
-        run: python -m unittest discover tests -v
+        run: |
+          python -c "import torch; assert torch.__version__.startswith('2.5.1'), f'Expected torch 2.5.1, got {torch.__version__}'"
+          python -m unittest discover tests -v
