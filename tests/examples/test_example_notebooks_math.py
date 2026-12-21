@@ -127,12 +127,14 @@ class TestExampleNotebooksMath(unittest.TestCase):
         self,
     ) -> None:
         cells = _code_cells("2d_discrete_flow_matching.ipynb")
+        wrap_cell = next(c for c in cells if "class WrappedModel" in c)
         elbo_cell = next(c for c in cells if "base_discretization" in c)
         plot_cell = next(c for c in cells if "sol_step = sol[idx" in c)
 
         # Execute the REAL Cell 17 code in mask mode on a small 4x4 grid with a recording spy!
         recorded_t: List[Tensor] = []
         recorded_x1_max: List[int] = []
+        recorded_kl: List[Tensor] = []
         data_vocab = 4
         mask_tok = 4
         vocab = 5
@@ -141,7 +143,7 @@ class TestExampleNotebooksMath(unittest.TestCase):
         class _SpyDenoiser(nn.Module):
             def forward(self, x_t: Tensor, t: Tensor) -> Tensor:
                 recorded_t.append(t.detach().clone())
-                # Put large positive logit on mask_token so failing to mask it changes KL!
+                # Put large positive logit on mask_token so failing to mask it changes KL & softmax!
                 logits = torch.zeros((*x_t.shape, vocab), dtype=torch.float32)
                 logits[..., mask_tok] = 20.0
                 return logits
@@ -153,7 +155,30 @@ class TestExampleNotebooksMath(unittest.TestCase):
                 recorded_x1_max.append(int(x_1.max().item()))
                 # Confirm illegal mask_token logit was masked to -inf in mask mode!
                 assert torch.isneginf(logits[..., mask_tok]).all()
-                return super().forward(logits=logits, x_1=x_1, x_t=x_t, t=t)
+                kl = super().forward(logits=logits, x_1=x_1, x_t=x_t, t=t)
+                recorded_kl.append(kl.detach().sum(dim=1))
+                return kl
+
+        # 0. Execute REAL WrappedModel cell (Cell 13) in mask mode and assert exact 0 mask prob!
+        from flow_matching.solver import MixtureDiscreteEulerSolver
+        from flow_matching.utils import ModelWrapper
+
+        wrap_ns: dict[str, Any] = {
+            "torch": torch,
+            "ModelWrapper": ModelWrapper,
+            "MixtureDiscreteEulerSolver": MixtureDiscreteEulerSolver,
+            "probability_denoiser": _SpyDenoiser(),
+            "source_distribution": "mask",
+            "mask_token": mask_tok,
+            "path": path,
+            "vocab_size": vocab,
+        }
+        exec(compile(wrap_cell, "2d_discrete#wrap", "exec"), wrap_ns)
+        wrapped_probs = wrap_ns["wrapped_probability_denoiser"](
+            torch.zeros((4, 2), dtype=torch.long), torch.full((4,), 0.5)
+        )
+        self.assertEqual(wrapped_probs[..., mask_tok].max().item(), 0.0)
+        recorded_t.clear()
 
         # Override n_discretization/n_samples cleanly after the cell header assignments via exec wrapper.
         src_small = elbo_cell.replace(
@@ -189,14 +214,17 @@ class TestExampleNotebooksMath(unittest.TestCase):
                 torch.arange(data_vocab),
             )
         )
-        # 2. Every iteration's strata stay strictly uniform on [0, 1 - epsilon) without drift!
-        t_all = torch.stack(recorded_t, dim=0)  # (6 * 8, 16)
-        self.assertTrue((t_all >= 0.0).all() and (t_all < 0.9).all())
-        # Compare first and last sample pass mean times: no cumulative decay!
-        t_first_mean = t_all[:8].mean().item()
-        t_last_mean = t_all[-8:].mean().item()
-        self.assertAlmostEqual(t_first_mean, 0.45, delta=0.05)
-        self.assertAlmostEqual(t_last_mean, 0.45, delta=0.05)
+        # 2. Every draw across all (n_samples=6, n_discretization=8, grid=16) lands in its exact stratum!
+        t_strata = torch.stack(recorded_t, dim=0).reshape(6, 8, 16)
+        stratum_idx = torch.floor(t_strata / (0.9 / 8.0)).long()
+        expected_strata = torch.arange(8).view(1, 8, 1).expand_as(stratum_idx)
+        self.assertTrue(torch.equal(stratum_idx, expected_strata))
+        # 3. estimated_elbo equals exact -mean(recorded_kl) * (1 - epsilon) and is non-zero!
+        expected_elbo = -torch.stack(recorded_kl, dim=0).mean(dim=0) * 0.9
+        self.assertGreater(expected_elbo.abs().max().item(), 0.1)
+        torch.testing.assert_close(
+            ns["estimated_elbo"], expected_elbo, rtol=1e-5, atol=1e-5
+        )
         self.assertTrue(torch.isfinite(ns["estimated_probability"]).all())
 
         # 3. Execute REAL Cell 15 plotting code on a sparse 180-point mask checkpoint:
