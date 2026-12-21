@@ -62,14 +62,23 @@ def _scoped_text_env(stub_modules: Optional[dict] = None) -> Iterator[None]:
             stashed[name] = sys.modules.pop(name)
 
     sys.path.insert(0, _TEXT_DIR)
-    if stub_modules:
-        for name, mod in stub_modules.items():
-            if (
-                isinstance(mod, types.ModuleType)
-                and getattr(mod, "__spec__", None) is None
-            ):
-                mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)
-            sys.modules[name] = mod
+    eff_stubs = dict(stub_modules) if stub_modules else {}
+    if "tqdm" not in eff_stubs:
+        tqdm_blocked = "tqdm" in sys.modules and sys.modules["tqdm"] is None
+        tqdm_missing = False
+        if not tqdm_blocked and "tqdm" not in sys.modules:
+            try:
+                tqdm_missing = importlib.util.find_spec("tqdm") is None
+            except ValueError:
+                tqdm_missing = True
+        if tqdm_blocked or tqdm_missing:
+            tqdm_stub = types.ModuleType("tqdm")
+            tqdm_stub.tqdm = lambda iterable, *a, **kw: iterable  # type: ignore[attr-defined]
+            eff_stubs["tqdm"] = tqdm_stub
+    for name, mod in eff_stubs.items():
+        if isinstance(mod, types.ModuleType) and getattr(mod, "__spec__", None) is None:
+            mod.__spec__ = importlib.util.spec_from_loader(name, loader=None)
+        sys.modules[name] = mod
     try:
         yield
     finally:
@@ -79,13 +88,13 @@ def _scoped_text_env(stub_modules: Optional[dict] = None) -> Iterator[None]:
             if name not in prev_modules:
                 mod = sys.modules.get(name)
                 if (
-                    (stub_modules and name in stub_modules)
+                    name in eff_stubs
                     or name in _SHADOWED_TOPLEVEL
                     or any(name.startswith(f"{pkg}.") for pkg in _SHADOWED_TOPLEVEL)
                     or (mod is not None and _module_under_directory(mod, _TEXT_DIR))
                 ):
                     sys.modules.pop(name, None)
-            elif stub_modules and name in stub_modules:
+            elif name in eff_stubs:
                 sys.modules[name] = prev_modules[name]
         for name, mod in stashed.items():
             sys.modules[name] = mod
@@ -719,7 +728,7 @@ class TestTextExampleFixes(unittest.TestCase):
                     task_overrides=[
                         "+load_dir=" + tmpdir,
                         "optim.n_iters=500",
-                        "+optim.new_field=42",
+                        "+logging.new_field=42",
                         "~logging.group=g1",
                         "~logging.tag",
                         "+logging.tag=t2",
@@ -728,7 +737,7 @@ class TestTextExampleFixes(unittest.TestCase):
             self.assertEqual(work_dir, tmpdir)
             self.assertEqual(merged_cfg.optim.n_iters, 500)
             self.assertEqual(merged_cfg.optim.lr, 1e-4)
-            self.assertEqual(merged_cfg.optim.new_field, 42)
+            self.assertEqual(merged_cfg.logging.new_field, 42)
             self.assertNotIn("group", merged_cfg.logging)
             self.assertEqual(merged_cfg.logging.tag, "t2")
             self.assertTrue(OmegaConf.is_struct(merged_cfg))
@@ -783,14 +792,25 @@ class TestTextExampleFixes(unittest.TestCase):
             self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
             self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
 
-            # Incompatible flow/model/data-layout & malformed compact optim overrides must fail.
+            # Incompatible flow/model/data-layout & invalid/unknown optim overrides must fail.
             for bad_override in (
                 "flow.exponent=2",
                 "model.length=4",
+                "model.compile=bad",
                 "data.train=other",
                 "data.num_workers=2",
                 "~flow.exponent",
+                "~optim",
+                "~optim.lr",
+                "+optim.lrr=0.01",
+                "++optim.lrr=0.01",
                 "optim={lr:0.01,weight_decay:0.5}",
+                "optim.eta_min_ratio=1.5",
+                "optim.lr=-1.0",
+                "optim.n_iters=0",
+                "optim.fused=1",
+                "optim.beta1=1.0",
+                "optim.weight_decay=-0.1",
             ):
                 with self.subTest(bad_override=bad_override), patch.object(
                     run_mod.checkpointing,
@@ -1020,9 +1040,20 @@ class TestTextExampleFixes(unittest.TestCase):
                 for bad_ov in (
                     "flow.exponent=2",
                     "model.length=4",
+                    "model.compile=yes",
                     "data.num_workers=2",
                     "~data.train",
+                    "~optim",
+                    "~optim.lr",
+                    "+optim.typo=1",
+                    "++optim.typo=1",
                     "optim={lr:0.01,weight_decay:0.5}",
+                    "optim.eta_min_ratio=1.5",
+                    "optim.lr=-1.0",
+                    "optim.n_iters=0",
+                    "optim.fused=1",
+                    "optim.beta1=1.0",
+                    "optim.weight_decay=-0.1",
                 ):
                     with self.subTest(bad_override=bad_ov), self.assertRaises(
                         ValueError

@@ -6,6 +6,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import math
 import os
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -87,10 +88,27 @@ _OPTIM_OVERRIDE_FIELDS = (
 )
 
 
+def _is_valid_optim_override_value(field: str, val: Any) -> bool:
+    if field == "fused":
+        return type(val) is bool
+    if field in ("warmup", "n_iters"):
+        return type(val) is int and val >= (1 if field == "n_iters" else 0)
+    if field in ("lr", "eta_min_ratio", "grad_clip", "weight_decay", "eps"):
+        if type(val) not in (int, float) or not math.isfinite(val):
+            return False
+        if field in ("lr", "weight_decay", "eps"):
+            return val >= 0.0
+        if field == "eta_min_ratio":
+            return 0.0 <= val <= 1.0
+        return True
+    if field in ("beta1", "beta2"):
+        return type(val) in (int, float) and math.isfinite(val) and 0.0 <= val < 1.0
+    return True
+
+
 def _validate_and_record_resume_override(
     override_cfg: DictConfig,
     loaded_cfg: DictConfig,
-    is_add: bool,
     explicit_optim_overrides: list,
 ) -> None:
     if "flow" in override_cfg:
@@ -106,6 +124,10 @@ def _validate_and_record_resume_override(
             raise ValueError(
                 "Cannot override model architecture or sequence length when resuming "
                 "a checkpoint (only model.compile may change on resume)."
+            )
+        if "compile" in model_sub and type(model_sub["compile"]) is not bool:
+            raise ValueError(
+                f"model.compile resume override must be a bool, got {model_sub['compile']!r}."
             )
     if "data" in override_cfg:
         raise ValueError(
@@ -127,17 +149,20 @@ def _validate_and_record_resume_override(
         allowed_optim_keys = existing_optim_keys | set(_OPTIM_OVERRIDE_FIELDS)
         for opt_key in optim_sub.keys():
             opt_field = str(opt_key)
-            if ":" in opt_field or (not is_add and opt_field not in allowed_optim_keys):
+            if ":" in opt_field or opt_field not in allowed_optim_keys:
                 raise ValueError(
                     f"Unrecognized or malformed optim resume override key "
                     f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
                     "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
                 )
-            if (
-                opt_field in _OPTIM_OVERRIDE_FIELDS
-                and opt_field not in explicit_optim_overrides
-            ):
-                explicit_optim_overrides.append(opt_field)
+            if opt_field in _OPTIM_OVERRIDE_FIELDS:
+                opt_val = optim_sub[opt_key]
+                if not _is_valid_optim_override_value(opt_field, opt_val):
+                    raise ValueError(
+                        f"Invalid value {opt_val!r} for optim.{opt_field} resume override."
+                    )
+                if opt_field not in explicit_optim_overrides:
+                    explicit_optim_overrides.append(opt_field)
 
 
 def resolve_resume_config(
@@ -162,17 +187,16 @@ def resolve_resume_config(
                     continue
                 if item.startswith("~"):
                     del_root = item[1:].split("=", 1)[0].split(".", 1)[0]
-                    if del_root in ("flow", "model", "data"):
+                    if del_root in ("flow", "model", "data", "optim"):
                         raise ValueError(
                             f"Cannot delete {del_root}.* settings when resuming a checkpoint."
                         )
                     _delete_dotted_key(loaded_cfg, item[1:])
                 elif "=" in item:
-                    is_add = item.startswith("+")
                     clean_item = item.lstrip("+")
                     override_cfg = OmegaConf.from_dotlist([clean_item])
                     _validate_and_record_resume_override(
-                        override_cfg, loaded_cfg, is_add, explicit_optim_overrides
+                        override_cfg, loaded_cfg, explicit_optim_overrides
                     )
                     loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
             if explicit_optim_overrides:
