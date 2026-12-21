@@ -110,12 +110,14 @@ class TestODESolverInputValidation(unittest.TestCase):
             with self.subTest(ll_step_val=bad_step_val), self.assertRaises(ValueError):
                 solver.compute_likelihood(x, log_p0=_log_p0, step_size=bad_step_val)
 
-        # Reject empty, 0-D, 2-D, single-element, non-finite, and non-monotonic time_grid.
+        # Reject empty, 0-D, 2-D, single-element, non-floating, non-finite, and non-monotonic time_grid.
         for bad_grid in (
             torch.tensor([]),
             torch.tensor(0.0),
             torch.tensor([0.5]),
             torch.tensor([[0.0, 1.0]]),
+            torch.tensor([0, 1], dtype=torch.int64),
+            torch.tensor([False, True], dtype=torch.bool),
             torch.tensor([0.0, float("nan"), 1.0]),
             torch.tensor([0.0, float("inf")]),
             torch.tensor([0.0, 0.5, 0.5, 1.0]),
@@ -145,6 +147,47 @@ class TestODESolverInputValidation(unittest.TestCase):
                     time_grid=grid,
                 )
                 torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+    def test_ode_solver_validation_skips_data_dependent_checks_under_fake_and_make_fx(
+        self,
+    ) -> None:
+        from flow_matching.solver.ode_solver import (
+            _is_in_transform,
+            _validate_time_grid_values,
+        )
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        # Concrete floating grid is validated eagerly; meta / FakeTensorMode / make_fx skip host syncs.
+        concrete = torch.tensor([0.0, 1.0])
+        self.assertFalse(_is_in_transform(concrete))
+        _validate_time_grid_values(concrete)
+
+        meta_grid = torch.empty(2, device="meta")
+        self.assertTrue(_is_in_transform(meta_grid))
+        _validate_time_grid_values(meta_grid)
+
+        with FakeTensorMode():
+            t_fake = torch.tensor([0.0, 1.0])
+            self.assertTrue(_is_in_transform(t_fake))
+            _validate_time_grid_values(t_fake)
+
+        def _traced_validate(tg: torch.Tensor) -> torch.Tensor:
+            _validate_time_grid_values(tg)
+            return tg + 0.0
+
+        for tracing_mode in ("fake", "symbolic", "real"):
+            with self.subTest(tracing_mode=tracing_mode):
+                gm = make_fx(
+                    _traced_validate,
+                    tracing_mode=tracing_mode,
+                )(torch.tensor([0.0, 1.0]))
+                torch.testing.assert_close(
+                    gm(torch.tensor([0.0, 1.0])),
+                    torch.tensor([0.0, 1.0]),
+                    rtol=0.0,
+                    atol=0.0,
+                )
 
 
 if __name__ == "__main__":

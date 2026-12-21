@@ -19,10 +19,15 @@ _EXACT_DIVERGENCE_CHUNK_SIZE = 64
 
 
 def _is_in_transform(t: Tensor) -> bool:
-    if t.device.type == "meta":
+    if t.is_meta:
+        return True
+    if torch.jit.is_tracing():
         return True
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
     if callable(is_compiling) and is_compiling():
+        return True
+    dynamo_compiling = getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+    if callable(dynamo_compiling) and dynamo_compiling():
         return True
     functorch_c = getattr(torch._C, "_functorch", None)
     if functorch_c is not None and (
@@ -30,6 +35,31 @@ def _is_in_transform(t: Tensor) -> bool:
         or functorch_c.is_gradtrackingtensor(t)
         or functorch_c.is_functionaltensor(t)
     ):
+        return True
+    sub = getattr(torch, "_subclasses", None)
+    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
+    is_fake = getattr(ft, "is_fake", None) if ft is not None else None
+    if is_fake is not None and is_fake(t):
+        return True
+    fx_mod = getattr(torch, "fx", None)
+    exp = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt = getattr(exp, "proxy_tensor", None) if exp is not None else None
+    get_mode = (
+        getattr(pt, "get_proxy_mode", None)
+        or getattr(pt, "get_innermost_proxy_mode", None)
+        if pt is not None
+        else None
+    )
+    if get_mode is not None and get_mode() is not None:
+        return True
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = (
+        getattr(pd, "_get_current_dispatch_mode_stack", None)
+        if pd is not None
+        else None
+    )
+    modes = get_stack() if get_stack is not None else ()
+    if any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes):
         return True
     if t.is_cuda and torch.cuda.is_current_stream_capturing():
         return True
@@ -49,10 +79,10 @@ def _validate_step_size(step_size: Optional[float]) -> Optional[float]:
     return val
 
 
-def _validate_time_grid(time_grid: Tensor) -> None:
-    if time_grid.ndim != 1 or time_grid.numel() < 2:
+def _validate_time_grid_values(time_grid: Tensor) -> None:
+    if not time_grid.is_floating_point():
         raise ValueError(
-            f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
+            f"time_grid must have a floating-point dtype, got {time_grid.dtype}."
         )
     if _is_in_transform(time_grid):
         return
@@ -412,7 +442,7 @@ class ODESolver(Solver):
             raise ValueError(
                 f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
             )
-        _validate_time_grid(time_grid)
+        _validate_time_grid_values(time_grid)
         if log_p0 is not None:
             if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
                 raise AssertionError(
@@ -542,7 +572,7 @@ class ODESolver(Solver):
             raise ValueError(
                 f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
             )
-        _validate_time_grid(time_grid)
+        _validate_time_grid_values(time_grid)
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(
                 f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
