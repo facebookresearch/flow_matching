@@ -38,32 +38,44 @@ class MixturePathGeneralizedKL(_Loss):
             logits (Tensor): posterior model output (i.e., softmax(``logits``) :math:`=p_{1|t}(x|x_t)`), shape (batch, d, K).
             x_1 (Tensor): target data point :math:`x_1 \sim q`, shape (batch, d).
             x_t (Tensor): conditional sample at :math:`x_t \sim p_t(\cdot|x_1)`, shape (batch, d).
-            t (Tensor): times in :math:`[0,1]`, shape (batch).
+            t (Tensor): times in :math:`[0,1]`, shape ``(batch,)`` or shared
+                ``()`` / ``(1,)``.
 
         Raises:
-            ValueError: reduction value must be one of ``'none'`` | ``'mean'`` | ``'sum'``.
+            ValueError: If ``x_1`` is 0-D, if ``t`` is not 0-D or 1-D with length
+                1 or ``x_1.shape[0]``, or if ``reduction`` is not one of
+                ``'none'`` | ``'mean'`` | ``'sum'``.
 
         Returns:
             Tensor: Generalized KL loss.
         """
         x_1_shape = x_1.shape
+        if x_1.ndim < 1:
+            raise ValueError(
+                f"x_1 must have at least 1 dimension, got shape {tuple(x_1_shape)}."
+            )
+        if t.ndim > 1 or (t.ndim == 1 and t.shape[0] not in (1, x_1_shape[0])):
+            raise ValueError(
+                f"t must be 0-D or 1-D with length 1 or {x_1_shape[0]}, "
+                f"got shape {tuple(t.shape)}."
+            )
 
-        # extract x_1 value of log(p_{1|t}(x|x_t)).
+        # Extract x_1 log-probability and gather x_t before exp to avoid a full
+        # (batch, ..., K) probability buffer.
         log_p_1t = torch.log_softmax(logits, dim=-1)
-        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1.unsqueeze(-1))
-        log_p_1t_x1 = log_p_1t_x1.view(*x_1_shape)
-
-        # extract x_t value of p_{1|t}(x|x_t).
-        p_1t = torch.exp(log_p_1t)
-        p_1t_xt = torch.gather(p_1t, dim=-1, index=x_t.unsqueeze(-1))
-        p_1t_xt = p_1t_xt.view(*x_1_shape)
+        log_p_1t_x1 = torch.gather(log_p_1t, dim=-1, index=x_1.unsqueeze(-1)).view(
+            *x_1_shape
+        )
+        log_p_1t_xt = torch.gather(log_p_1t, dim=-1, index=x_t.unsqueeze(-1))
+        p_1t_xt = torch.exp(log_p_1t_xt).view(*x_1_shape)
 
         scheduler_output = self.path.scheduler(t)
 
         jump_coefficient = (
             scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
-        )[(...,) + (None,) * (x_1.dim() - 1)]
-        jump_coefficient = jump_coefficient.repeat(1, *x_1_shape[1:])
+        )[(...,) + (None,) * (x_1.dim() - 1)].expand(
+            1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:]
+        )
         delta_x1_xt = (x_t == x_1).to(log_p_1t.dtype)
 
         # An aligned target has no log-probability jump contribution.
