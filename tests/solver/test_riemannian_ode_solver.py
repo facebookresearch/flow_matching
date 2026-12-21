@@ -76,6 +76,10 @@ class LinearTimeVelocityModel(ModelWrapper):
 
 class TestRiemannianODESolver(unittest.TestCase):
     def setUp(self) -> None:
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1006)
         self.manifold = Sphere()
         self.velocity_model = HundredVelocityModel()
         self.solver = RiemannianODESolver(self.manifold, self.velocity_model)
