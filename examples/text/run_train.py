@@ -164,6 +164,18 @@ def _validate_and_record_resume_override(
     return model_compile_overridden
 
 
+def _parse_resume_override_cfg(item: str) -> DictConfig:
+    """Parse a single non-delete Hydra override into a DictConfig, supporting compact dicts."""
+    parsed = OverridesParser.create().parse_overrides([str(item)])[0]
+    val = parsed.value()
+    if isinstance(val, dict):
+        nested: Any = val
+        for part in reversed(parsed.key_or_group.split(".")):
+            nested = {part: nested}
+        return OmegaConf.create(nested)
+    return OmegaConf.from_dotlist([item.lstrip("+")])
+
+
 def resolve_resume_config(
     cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
 ) -> Tuple[DictConfig, str]:
@@ -193,8 +205,7 @@ def resolve_resume_config(
                         )
                     _delete_dotted_key(loaded_cfg, item[1:])
                 elif "=" in item:
-                    clean_item = item.lstrip("+")
-                    override_cfg = OmegaConf.from_dotlist([clean_item])
+                    override_cfg = _parse_resume_override_cfg(item)
                     model_compile_overridden = (
                         _validate_and_record_resume_override(
                             override_cfg, loaded_cfg, explicit_optim_overrides

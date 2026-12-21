@@ -114,6 +114,24 @@ def _make_hydra_override_parser_stubs() -> dict:
         def is_delete(self) -> bool:
             return self._delete
 
+        @staticmethod
+        def _parse_scalar(raw: str) -> Any:
+            s = raw.strip()
+            if s in ("true", "True"):
+                return True
+            if s in ("false", "False"):
+                return False
+            if s in ("null", "None"):
+                return None
+            try:
+                return int(s)
+            except ValueError:
+                pass
+            try:
+                return float(s)
+            except ValueError:
+                return s
+
         def value(self) -> Any:
             s = self._val_raw
             if s.startswith("{") and s.endswith("}"):
@@ -121,9 +139,9 @@ def _make_hydra_override_parser_stubs() -> dict:
                 out: dict = {}
                 for part in inner.split(",") if inner else []:
                     mk, _, mv = part.partition(":")
-                    out[mk.strip()] = mv.strip()
+                    out[mk.strip()] = self._parse_scalar(mv)
                 return out
-            return s
+            return self._parse_scalar(s)
 
     class _StubOverridesParser:
         @classmethod
@@ -852,38 +870,47 @@ class TestTextExampleFixes(unittest.TestCase):
             self.assertEqual(
                 list(opt_cfg._resume_optim_overrides), ["lr", "weight_decay"]
             )
-            # Grouped optim override must also record individual overridden keys.
-            with patch.object(
-                run_mod.checkpointing,
-                "load_cfg_from_path",
-                side_effect=_load_strict,
-            ):
-                grp_cfg, _ = run_mod.resolve_resume_config(
-                    OmegaConf.create({"load_dir": tmpdir}),
-                    task_overrides=[
-                        "+load_dir=" + tmpdir,
-                        "optim={lr: 0.01, weight_decay: 0.5}",
-                    ],
-                )
-            self.assertEqual(
-                sorted(grp_cfg._resume_optim_overrides), ["lr", "weight_decay"]
-            )
-            self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
-            self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
+            # Grouped optim overrides (both spaced and compact Hydra dict syntax,
+            # across both directory and explicit .pth checkpoint load_dir) must record
+            # individual overridden keys.
+            for target_load in (tmpdir, str(ckpt_dir / "checkpoint.pth")):
+                for grouped_ov in (
+                    "optim={lr: 0.01, weight_decay: 0.5}",
+                    "optim={lr:0.01,weight_decay:0.5}",
+                ):
+                    with self.subTest(
+                        target_load=target_load, grouped_ov=grouped_ov
+                    ), patch.object(
+                        run_mod.checkpointing,
+                        "load_cfg_from_path",
+                        side_effect=_load_strict,
+                    ):
+                        grp_cfg, _ = run_mod.resolve_resume_config(
+                            OmegaConf.create({"load_dir": target_load}),
+                            task_overrides=["+load_dir=" + target_load, grouped_ov],
+                        )
+                    self.assertEqual(
+                        sorted(grp_cfg._resume_optim_overrides), ["lr", "weight_decay"]
+                    )
+                    self.assertAlmostEqual(grp_cfg.optim.lr, 0.01, places=8)
+                    self.assertAlmostEqual(grp_cfg.optim.weight_decay, 0.5, places=8)
 
             # Incompatible flow/model/data-layout & invalid/unknown optim overrides must fail.
             for bad_override in (
                 "flow.exponent=2",
+                "flow={exponent:2}",
                 "model.length=4",
+                "model={length:4}",
                 "model.compile=bad",
                 "data.train=other",
                 "data.num_workers=2",
+                "data={num_workers:2}",
                 "~flow.exponent",
                 "~optim",
                 "~optim.lr",
                 "+optim.lrr=0.01",
                 "++optim.lrr=0.01",
-                "optim={lr:0.01,weight_decay:0.5}",
+                "optim={typo:0.01}",
                 "optim.eta_min_ratio=1.5",
                 "optim.lr=-1.0",
                 "optim.n_iters=0",
@@ -1121,6 +1148,10 @@ class TestTextExampleFixes(unittest.TestCase):
 
         class _ShimOmegaConf:
             @staticmethod
+            def create(obj: dict) -> _ShimDictConfig:
+                return _ShimDictConfig(obj)
+
+            @staticmethod
             def set_struct(node: _ShimDictConfig, val: Optional[bool]) -> None:
                 node._struct = val
 
@@ -1221,18 +1252,19 @@ class TestTextExampleFixes(unittest.TestCase):
                 self.assertIsNone(merged.training._get_node_flag("struct"))
                 self.assertEqual(list(merged._resume_optim_overrides), ["n_iters"])
 
-                grp, _ = run_mod.resolve_resume_config(
-                    _ShimDictConfig({"load_dir": tmpdir}),
-                    task_overrides=[
-                        "+load_dir=" + tmpdir,
-                        "optim={lr: 0.01, weight_decay: 0.5}",
-                    ],
-                )
-                self.assertEqual(
-                    sorted(grp._resume_optim_overrides), ["lr", "weight_decay"]
-                )
-                self.assertAlmostEqual(grp.optim.lr, 0.01, places=8)
-                self.assertAlmostEqual(grp.optim.weight_decay, 0.5, places=8)
+                for grouped_ov in (
+                    "optim={lr: 0.01, weight_decay: 0.5}",
+                    "optim={lr:0.01,weight_decay:0.5}",
+                ):
+                    grp, _ = run_mod.resolve_resume_config(
+                        _ShimDictConfig({"load_dir": tmpdir}),
+                        task_overrides=["+load_dir=" + tmpdir, grouped_ov],
+                    )
+                    self.assertEqual(
+                        sorted(grp._resume_optim_overrides), ["lr", "weight_decay"]
+                    )
+                    self.assertAlmostEqual(grp.optim.lr, 0.01, places=8)
+                    self.assertAlmostEqual(grp.optim.weight_decay, 0.5, places=8)
 
                 # Integer zero betas (optim.beta1=0, optim.beta2=0) must normalize to
                 # Python floats so torch.optim.AdamW accepts them across PyTorch versions.
@@ -1255,15 +1287,18 @@ class TestTextExampleFixes(unittest.TestCase):
 
                 for bad_ov in (
                     "flow.exponent=2",
+                    "flow={exponent:2}",
                     "model.length=4",
+                    "model={length:4}",
                     "model.compile=yes",
                     "data.num_workers=2",
+                    "data={num_workers:2}",
                     "~data.train",
                     "~optim",
                     "~optim.lr",
                     "+optim.typo=1",
                     "++optim.typo=1",
-                    "optim={lr:0.01,weight_decay:0.5}",
+                    "optim={typo:0.01}",
                     "optim.eta_min_ratio=1.5",
                     "optim.lr=-1.0",
                     "optim.n_iters=0",
