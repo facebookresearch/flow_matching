@@ -373,7 +373,8 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
@@ -388,6 +389,46 @@
     <span class="n">TQDM_AVAILABLE</span> <span class="o">=</span> <span class="kc">True</span>
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>
     <span class="n">TQDM_AVAILABLE</span> <span class="o">=</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_torch_major_minor</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]:</span>
+    <span class="n">parts</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">__version__</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"+"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"."</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">parts</span><span class="p">)</span> <span class="o">&gt;=</span> <span class="mi">2</span> <span class="ow">and</span> <span class="n">parts</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">isdigit</span><span class="p">()</span> <span class="ow">and</span> <span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">isdigit</span><span class="p">():</span>
+        <span class="k">return</span> <span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">parts</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span> <span class="nb">int</span><span class="p">(</span><span class="n">parts</span><span class="p">[</span><span class="mi">1</span><span class="p">]))</span>
+    <span class="k">return</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+
+
+<span class="n">_CAN_QUERY_COMPILED_FUNCTORCH_DEPTH</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+<span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_abstract_or_proxy</span><span class="p">(</span><span class="n">tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">tensor</span><span class="o">.</span><span class="n">is_meta</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="n">sub</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_subclasses"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">ft</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">sub</span><span class="p">,</span> <span class="s2">"fake_tensor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">sub</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="n">is_fake</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">ft</span><span class="p">,</span> <span class="s2">"is_fake"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">ft</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">is_fake</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">is_fake</span><span class="p">(</span><span class="n">tensor</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="n">fx_mod</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"fx"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">exp</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">fx_mod</span><span class="p">,</span> <span class="s2">"experimental"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">fx_mod</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="n">pt</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">exp</span><span class="p">,</span> <span class="s2">"proxy_tensor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">exp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="n">get_mode</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">pt</span><span class="p">,</span> <span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">pt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">get_mode</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">get_mode</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="n">pd</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"utils"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"_python_dispatch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">get_stack</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="nb">getattr</span><span class="p">(</span><span class="n">pd</span><span class="p">,</span> <span class="s2">"_get_current_dispatch_mode_stack"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">pd</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="kc">None</span>
+    <span class="p">)</span>
+    <span class="n">modes</span> <span class="o">=</span> <span class="n">get_stack</span><span class="p">()</span> <span class="k">if</span> <span class="n">get_stack</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">()</span>
+    <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="s2">"ProxyTorchDispatchMode"</span> <span class="ow">in</span> <span class="nb">type</span><span class="p">(</span><span class="n">m</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span> <span class="k">for</span> <span class="n">m</span> <span class="ow">in</span> <span class="n">modes</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="RiemannianODESolver">
@@ -412,7 +453,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
         <span class="n">projx</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">proju</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
@@ -426,7 +467,7 @@
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).</span>
-<span class="sd">            step_size (float): The step size.</span>
+<span class="sd">            step_size (Optional[float]): The step size. If None, uses ``time_grid`` directly.</span>
 <span class="sd">            projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.</span>
 <span class="sd">            proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.</span>
 <span class="sd">            method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".</span>
@@ -441,20 +482,57 @@
 
 <span class="sd">        Raises:</span>
 <span class="sd">            ImportError: To run in verbose mode, tqdm must be installed.</span>
+<span class="sd">            ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing</span>
+<span class="sd">                dimensions, or contains ``NaN`` in eager intermediate mode, or if</span>
+<span class="sd">                ``step_size`` is not positive.</span>
 <span class="sd">        """</span>
         <span class="n">step_fns</span> <span class="o">=</span> <span class="p">{</span>
             <span class="s2">"euler"</span><span class="p">:</span> <span class="n">_euler_step</span><span class="p">,</span>
             <span class="s2">"midpoint"</span><span class="p">:</span> <span class="n">_midpoint_step</span><span class="p">,</span>
             <span class="s2">"rk4"</span><span class="p">:</span> <span class="n">_rk4_step</span><span class="p">,</span>
         <span class="p">}</span>
-        <span class="k">assert</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">step_fns</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="sa">f</span><span class="s2">"Unknown method </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">assert</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">step_fns</span><span class="p">,</span> <span class="sa">f</span><span class="s2">"Unknown method </span><span class="si">{</span><span class="n">method</span><span class="si">}</span><span class="s2">"</span>
         <span class="n">step_fn</span> <span class="o">=</span> <span class="n">step_fns</span><span class="p">[</span><span class="n">method</span><span class="p">]</span>
 
         <span class="k">def</span><span class="w"> </span><span class="nf">velocity_func</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="p">):</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
 
         <span class="c1"># --- Factor this out.</span>
-        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">))</span><span class="o">.</span><span class="n">values</span>
+        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"time_grid must be non-empty with at least 1 dimension, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">raw_time_grid</span> <span class="o">=</span> <span class="n">time_grid</span>
+        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">size</span> <span class="o">!=</span> <span class="mi">1</span> <span class="k">for</span> <span class="n">size</span> <span class="ow">in</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"time_grid must be 1-D or have singleton trailing dimensions, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="n">time_grid</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span> <span class="n">stable</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">values</span>
+
+        <span class="n">is_compiling</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">is_compiling</span> <span class="o">=</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="c1"># PyTorch &lt; 2.3: compilation implies torch._dynamo is already imported.</span>
+                <span class="n">is_compiling</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
+                <span class="p">)</span>
+            <span class="n">is_eager_concrete</span> <span class="o">=</span> <span class="ow">not</span> <span class="p">(</span>
+                <span class="n">is_compiling</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="n">_is_abstract_or_proxy</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">is_cuda</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">())</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="n">is_eager_concrete</span>
+                <span class="ow">and</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span>
+                <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+            <span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must not contain NaN values."</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="c1"># If step_size is None then set the t discretization to time_grid.</span>
@@ -462,6 +540,8 @@
             <span class="n">n_steps</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="c1"># If step_size is float then t discretization is uniform with step size set by step_size.</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">step_size</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
             <span class="n">t_init</span> <span class="o">=</span> <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
             <span class="n">t_final</span> <span class="o">=</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
             <span class="k">assert</span> <span class="p">(</span>
@@ -471,11 +551,13 @@
             <span class="n">n_steps</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">((</span><span class="n">t_final</span> <span class="o">-</span> <span class="n">t_init</span><span class="p">)</span> <span class="o">/</span> <span class="n">step_size</span><span class="p">)</span>
             <span class="n">t_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">promote_types</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
             <span class="n">time_grid</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">t_dtype</span><span class="p">)</span>
-            <span class="n">t_discretization</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
-                <span class="p">[</span><span class="n">t_init</span> <span class="o">+</span> <span class="n">step_size</span> <span class="o">*</span> <span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_steps</span><span class="p">)]</span> <span class="o">+</span> <span class="p">[</span><span class="n">t_final</span><span class="p">],</span>
-                <span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-                <span class="n">dtype</span><span class="o">=</span><span class="n">t_dtype</span><span class="p">,</span>
-            <span class="p">)</span>
+            <span class="n">grid_pts</span> <span class="o">=</span> <span class="p">[</span><span class="n">t_init</span> <span class="o">+</span> <span class="n">step_size</span> <span class="o">*</span> <span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_steps</span><span class="p">)]</span>
+            <span class="k">while</span> <span class="nb">len</span><span class="p">(</span><span class="n">grid_pts</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">grid_pts</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">t_final</span><span class="p">:</span>
+                <span class="n">grid_pts</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+            <span class="n">t_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">grid_pts</span> <span class="o">+</span> <span class="p">[</span><span class="n">t_final</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">t_dtype</span><span class="p">)</span>
+            <span class="k">while</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_cpu</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">2</span> <span class="ow">and</span> <span class="n">t_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="n">t_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">():</span>
+                <span class="n">t_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">t_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">2</span><span class="p">],</span> <span class="n">t_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">:]])</span>
+            <span class="n">t_discretization</span> <span class="o">=</span> <span class="n">t_cpu</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="c1"># ---</span>
         <span class="n">t0s</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
 
@@ -490,29 +572,228 @@
             <span class="n">xts</span> <span class="o">=</span> <span class="p">[]</span>
             <span class="n">i_ret</span> <span class="o">=</span> <span class="mi">0</span>
 
+        <span class="c1"># For return_intermediates=True with a fixed, non-differentiable explicit</span>
+        <span class="c1"># grid:</span>
+        <span class="c1"># - In eager mode, emit snapshots through the while loop and skip remaining steps once</span>
+        <span class="c1">#   all requested timestamps are emitted (matching main and skipping</span>
+        <span class="c1">#   trailing zero-width steps).</span>
+        <span class="c1"># - Under fixed-shape execution (CUDA-graph capture, torch.compile, vmap,</span>
+        <span class="c1">#   tracing), mask zero-width steps with the on-trajectory (x_init, t[0])</span>
+        <span class="c1">#   pair before calling step_fn so trailing duplicates stay finite in</span>
+        <span class="c1">#   forward, x-backward, and model-parameter backward without GPU-CPU syncs.</span>
+        <span class="c1"># Differentiable time_grid inputs (requires_grad, forward_ad dual, or</span>
+        <span class="c1"># functorch grad) keep all zero-width steps unmasked so one-sided</span>
+        <span class="c1"># finite-difference partials match exactly.</span>
+        <span class="n">use_eager_while</span> <span class="o">=</span> <span class="n">return_intermediates</span> <span class="ow">and</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="n">mask_zero_width</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="k">if</span> <span class="n">return_intermediates</span> <span class="ow">and</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">is_compiling</span><span class="p">:</span>
+                <span class="n">in_functorch</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="ow">not</span> <span class="n">_CAN_QUERY_COMPILED_FUNCTORCH_DEPTH</span>
+                    <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
+                <span class="p">)</span>
+                <span class="n">time_diff_active</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">in_functorch</span>
+                    <span class="ow">or</span> <span class="p">(</span><span class="n">enable_grad</span> <span class="ow">and</span> <span class="n">raw_time_grid</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">)</span>
+                    <span class="ow">or</span> <span class="p">(</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span>
+                        <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="p">)</span>
+                <span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">probe</span> <span class="o">=</span> <span class="n">raw_time_grid</span>
+                <span class="k">while</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_batchedtensor</span><span class="p">(</span><span class="n">probe</span><span class="p">):</span>
+                    <span class="n">probe</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">get_unwrapped</span><span class="p">(</span><span class="n">probe</span><span class="p">)</span>
+                <span class="n">is_grad_tracking</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_gradtrackingtensor</span><span class="p">(</span><span class="n">probe</span><span class="p">)</span>
+                <span class="n">has_dual_tangent</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="ow">not</span> <span class="n">is_grad_tracking</span>
+                    <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">probe</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="p">)</span>
+                <span class="n">time_diff_active</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="p">(</span><span class="n">enable_grad</span> <span class="ow">and</span> <span class="n">probe</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">)</span>
+                    <span class="ow">or</span> <span class="n">is_grad_tracking</span>
+                    <span class="ow">or</span> <span class="n">has_dual_tangent</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">time_diff_active</span><span class="p">:</span>
+                <span class="n">in_transform</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">is_compiling</span>
+                    <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+                    <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">)</span>
+                    <span class="ow">or</span> <span class="p">(</span>
+                        <span class="n">t_discretization</span><span class="o">.</span><span class="n">is_cuda</span>
+                        <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">()</span>
+                    <span class="p">)</span>
+                <span class="p">)</span>
+                <span class="n">use_eager_while</span> <span class="o">=</span> <span class="ow">not</span> <span class="n">in_transform</span>
+                <span class="n">mask_zero_width</span> <span class="o">=</span> <span class="n">in_transform</span>
+
+        <span class="c1"># Final-only calls need the zero-width carried-state correction only when</span>
+        <span class="c1"># the grid can repeat an entry and dtypes differ. A concrete CPU grid is</span>
+        <span class="c1"># checked once on the host (no device sync); device grids, compilation,</span>
+        <span class="c1"># tracing, and functorch transforms keep the fixed-shape correction on.</span>
+        <span class="n">need_zero_width_check</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">projx</span>
+            <span class="ow">and</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span>
+            <span class="ow">and</span> <span class="p">(</span>
+                <span class="n">return_intermediates</span>
+                <span class="ow">or</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span>
+                <span class="ow">or</span> <span class="ow">not</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span>
+            <span class="p">)</span>
+        <span class="p">)</span>
+        <span class="n">correct_zero_width</span> <span class="o">=</span> <span class="n">need_zero_width_check</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">correct_zero_width</span>
+            <span class="ow">and</span> <span class="ow">not</span> <span class="n">return_intermediates</span>
+            <span class="ow">and</span> <span class="n">raw_time_grid</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span>
+        <span class="p">):</span>
+            <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">compiling</span> <span class="o">=</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">compiling</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span>
+                <span class="n">compiling</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="n">_is_abstract_or_proxy</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="p">)</span>
+            <span class="p">):</span>
+                <span class="n">sorted_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">raw_time_grid</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">values</span>
+                <span class="n">correct_zero_width</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">((</span><span class="n">sorted_grid</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">==</span> <span class="n">sorted_grid</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+
+        <span class="c1"># Precompute a 1-element true-division zero tensor once so direct</span>
+        <span class="c1"># boundary snapshots match interp's dtype promotion without per-step</span>
+        <span class="c1"># allocations or torch.promote_types (PyTorch 2.1.2 Dynamo-safe).</span>
+        <span class="n">frac_zero</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+                <span class="p">(</span><span class="mi">1</span><span class="p">,),</span>
+                <span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                <span class="n">dtype</span><span class="o">=</span><span class="p">(</span>
+                    <span class="n">t_discretization</span><span class="p">[:</span><span class="mi">1</span><span class="p">]</span> <span class="o">/</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">[:</span><span class="mi">1</span><span class="p">])</span>
+                <span class="p">)</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">return_intermediates</span> <span class="ow">and</span> <span class="n">projx</span> <span class="ow">and</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="ow">or</span> <span class="n">correct_zero_width</span>
+            <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
+
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">xt</span> <span class="o">=</span> <span class="n">x_init</span>
-            <span class="k">for</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t1</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">t0s</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
-                <span class="n">dt</span> <span class="o">=</span> <span class="n">t1</span> <span class="o">-</span> <span class="n">t0</span>
-                <span class="n">xt_next</span> <span class="o">=</span> <span class="n">step_fn</span><span class="p">(</span>
-                    <span class="n">velocity_func</span><span class="p">,</span>
-                    <span class="n">xt</span><span class="p">,</span>
-                    <span class="n">t0</span><span class="p">,</span>
-                    <span class="n">dt</span><span class="p">,</span>
-                    <span class="n">manifold</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span>
-                    <span class="n">projx</span><span class="o">=</span><span class="n">projx</span><span class="p">,</span>
-                    <span class="n">proju</span><span class="o">=</span><span class="n">proju</span><span class="p">,</span>
-                <span class="p">)</span>
+            <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">projx</span><span class="p">:</span>
+                    <span class="n">xt</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span>
+                <span class="n">xt</span> <span class="o">=</span> <span class="n">xt</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
                 <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
-                    <span class="k">while</span> <span class="p">(</span>
-                        <span class="n">i_ret</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
-                        <span class="ow">and</span> <span class="n">t0</span> <span class="o">&lt;=</span> <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">]</span>
-                        <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">]</span> <span class="o">&lt;=</span> <span class="n">t1</span>
-                    <span class="p">):</span>
-                        <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
-                            <span class="n">interp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">,</span> <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">])</span>
+                    <span class="n">xts</span> <span class="o">=</span> <span class="p">[</span><span class="n">xt</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">))]</span>
+            <span class="k">for</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t1</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">t0s</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">[</span><span class="mi">1</span><span class="p">:]):</span>
+                <span class="k">if</span> <span class="n">use_eager_while</span> <span class="ow">and</span> <span class="n">i_ret</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">):</span>
+                    <span class="c1"># Every requested timestamp is emitted; skip remaining steps</span>
+                    <span class="c1"># without breaking so verbose tqdm finishes at 100%.</span>
+                    <span class="k">continue</span>
+                <span class="n">dt</span> <span class="o">=</span> <span class="n">t1</span> <span class="o">-</span> <span class="n">t0</span>
+                <span class="k">if</span> <span class="n">mask_zero_width</span><span class="p">:</span>
+                    <span class="n">is_zero</span> <span class="o">=</span> <span class="n">dt</span> <span class="o">==</span> <span class="mi">0</span>
+                    <span class="n">safe_xt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">xt</span><span class="p">)</span>
+                    <span class="n">safe_t0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">t0</span><span class="p">)</span>
+                    <span class="n">safe_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">dt</span><span class="p">),</span> <span class="n">dt</span><span class="p">)</span>
+                    <span class="n">xt_next</span> <span class="o">=</span> <span class="n">step_fn</span><span class="p">(</span>
+                        <span class="n">velocity_func</span><span class="p">,</span>
+                        <span class="n">safe_xt</span><span class="p">,</span>
+                        <span class="n">safe_t0</span><span class="p">,</span>
+                        <span class="n">safe_dt</span><span class="p">,</span>
+                        <span class="n">manifold</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span>
+                        <span class="n">projx</span><span class="o">=</span><span class="n">projx</span><span class="p">,</span>
+                        <span class="n">proju</span><span class="o">=</span><span class="n">proju</span><span class="p">,</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">projx</span><span class="p">:</span>
+                        <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                            <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                            <span class="k">else</span> <span class="n">frac_zero</span>
+                        <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                        <span class="n">proj_xt_step</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+                            <span class="n">dtype</span><span class="o">=</span><span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span>
                         <span class="p">)</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">proj_xt_step</span> <span class="o">=</span> <span class="n">xt</span>
+                    <span class="n">xt_next</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">proj_xt_step</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="n">xt_next</span> <span class="o">=</span> <span class="n">step_fn</span><span class="p">(</span>
+                        <span class="n">velocity_func</span><span class="p">,</span>
+                        <span class="n">xt</span><span class="p">,</span>
+                        <span class="n">t0</span><span class="p">,</span>
+                        <span class="n">dt</span><span class="p">,</span>
+                        <span class="n">manifold</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span>
+                        <span class="n">projx</span><span class="o">=</span><span class="n">projx</span><span class="p">,</span>
+                        <span class="n">proju</span><span class="o">=</span><span class="n">proju</span><span class="p">,</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">correct_zero_width</span><span class="p">:</span>
+                        <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                            <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                            <span class="k">else</span> <span class="n">frac_zero</span>
+                        <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                        <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">snap_dtype</span><span class="p">:</span>
+                            <span class="c1"># Project zero-width steps in promoted snapshot precision</span>
+                            <span class="c1"># (avoiding FP16 FlatTorus 2*pi rounding on carried state</span>
+                            <span class="c1"># and snapshots) while preserving exact xt_next derivatives.</span>
+                            <span class="n">is_zero_proj</span> <span class="o">=</span> <span class="n">dt</span> <span class="o">==</span> <span class="mi">0</span>
+                            <span class="n">proj_step</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+                                <span class="n">dtype</span><span class="o">=</span><span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span>
+                            <span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="p">(</span><span class="n">xt_next</span> <span class="o">-</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+                            <span class="n">xt_next</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero_proj</span><span class="p">,</span> <span class="n">proj_step</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="ow">not</span> <span class="n">use_eager_while</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="n">projx</span><span class="p">:</span>
+                            <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                            <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                                <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                                <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                                <span class="k">else</span> <span class="n">frac_zero</span>
+                            <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                            <span class="k">if</span> <span class="n">i_ret</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">)))</span>
+                                <span class="n">i_ret</span> <span class="o">=</span> <span class="mi">1</span>
+                            <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">xt_next</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">))</span>
+                        <span class="k">else</span><span class="p">:</span>
+                            <span class="k">if</span> <span class="n">i_ret</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">interp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t0</span><span class="p">))</span>
+                                <span class="n">i_ret</span> <span class="o">=</span> <span class="mi">1</span>
+                            <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">interp</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">t1</span><span class="p">,</span> <span class="n">t1</span><span class="p">))</span>
                         <span class="n">i_ret</span> <span class="o">+=</span> <span class="mi">1</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="k">while</span> <span class="p">(</span>
+                            <span class="n">i_ret</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+                            <span class="ow">and</span> <span class="n">t0</span> <span class="o">&lt;=</span> <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">]</span>
+                            <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">]</span> <span class="o">&lt;=</span> <span class="n">t1</span>
+                        <span class="p">):</span>
+                            <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">projx</span><span class="p">:</span>
+                                <span class="k">assert</span> <span class="n">frac_zero</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                                <span class="n">snap_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">xt_next</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">frac_zero</span>
+                                    <span class="k">if</span> <span class="n">xt_next</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">frac_zero</span><span class="o">.</span><span class="n">dtype</span>
+                                    <span class="k">else</span> <span class="n">frac_zero</span>
+                                <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                                <span class="k">if</span> <span class="n">i_ret</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                                    <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                                        <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="o">.</span><span class="n">projx</span><span class="p">(</span><span class="n">xt</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">))</span>
+                                    <span class="p">)</span>
+                                <span class="k">else</span><span class="p">:</span>
+                                    <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">xt_next</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">snap_dtype</span><span class="p">))</span>
+                            <span class="k">else</span><span class="p">:</span>
+                                <span class="n">xts</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                                    <span class="n">interp</span><span class="p">(</span>
+                                        <span class="bp">self</span><span class="o">.</span><span class="n">manifold</span><span class="p">,</span>
+                                        <span class="n">xt</span><span class="p">,</span>
+                                        <span class="n">xt_next</span><span class="p">,</span>
+                                        <span class="n">t0</span><span class="p">,</span>
+                                        <span class="n">t1</span><span class="p">,</span>
+                                        <span class="n">time_grid</span><span class="p">[</span><span class="n">i_ret</span><span class="p">],</span>
+                                    <span class="p">)</span>
+                                <span class="p">)</span>
+                            <span class="n">i_ret</span> <span class="o">+=</span> <span class="mi">1</span>
                 <span class="n">xt</span> <span class="o">=</span> <span class="n">xt_next</span>
 
         <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
@@ -544,9 +825,12 @@
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: Interpolated state on ``manifold`` with the same shape as ``xt``.</span>
 <span class="sd">    """</span>
-    <span class="k">return</span> <span class="n">geodesic</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)(</span>
-        <span class="p">(</span><span class="n">t_ret</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">t_next</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-    <span class="p">)</span><span class="o">.</span><span class="n">reshape_as</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span>
+    <span class="n">dt</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_next</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">zero</span> <span class="o">=</span> <span class="n">dt</span> <span class="o">==</span> <span class="mi">0</span>
+    <span class="n">safe_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">dt</span><span class="p">),</span> <span class="n">dt</span><span class="p">)</span>
+    <span class="n">ratio</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_ret</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="n">safe_dt</span>
+    <span class="n">frac</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">ratio</span><span class="p">),</span> <span class="n">ratio</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">geodesic</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)(</span><span class="n">frac</span><span class="p">)</span><span class="o">.</span><span class="n">reshape_as</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_euler_step</span><span class="p">(</span>
