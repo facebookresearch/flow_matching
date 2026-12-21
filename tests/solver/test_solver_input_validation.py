@@ -101,12 +101,12 @@ class TestODESolverInputValidation(unittest.TestCase):
             with self.subTest(sample_step_val=bad_step_val), self.assertRaises(
                 ValueError
             ):
-                solver.sample(x, step_size=bad_step_val)  # type: ignore[arg-type]
+                solver.sample(x, step_size=bad_step_val)
             with self.subTest(ll_step_val=bad_step_val), self.assertRaises(ValueError):
                 solver.compute_likelihood(
                     x,
                     log_p0=_log_p0,
-                    step_size=bad_step_val,  # type: ignore[arg-type]
+                    step_size=bad_step_val,
                 )
 
         # Reject non-floating time_grid with TypeError (active under python -O).
@@ -170,7 +170,7 @@ class TestODESolverInputValidation(unittest.TestCase):
             ):
                 actual = solver.sample(
                     x,
-                    step_size=real_step,  # type: ignore[arg-type]
+                    step_size=real_step,
                     method="euler",
                     time_grid=grid,
                 )
@@ -184,7 +184,7 @@ class TestODESolverInputValidation(unittest.TestCase):
             with self.subTest(grad_h=h_raw):
                 x_g = torch.ones(1, 1, dtype=torch.float64, requires_grad=True)
                 h_g = torch.tensor(h_raw, dtype=torch.float64, requires_grad=True)
-                y_g = pos_solver.sample(  # type: ignore[call-overload]
+                y_g = pos_solver.sample(
                     x_g,
                     step_size=h_g,
                     method="euler",
@@ -214,7 +214,7 @@ class TestODESolverInputValidation(unittest.TestCase):
         _, ll_tensor = solver.compute_likelihood(
             x,
             _log_p0,
-            step_size=torch.tensor(0.25),  # type: ignore[arg-type]
+            step_size=torch.tensor(0.25),
             method="euler",
             time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
             exact_divergence=True,
