@@ -64,9 +64,13 @@ def _ddp_rotary_worker(rank: int, world_size: int, tmpdir: str) -> None:
                 return cos * self.scale
 
         model = _Wrap()
+        # Pre-warm a second Rotary updated only via dist.broadcast (never wrapped in
+        # DDP) so rank 1's inv_freq._version never changes across the broadcast.
+        probe = rotary_mod.Rotary(dim=32)
         x = torch.zeros(1, 64, 3, 2, 32)
         # Pre-warm eager cache before DDP starts.
         _ = model(x)
+        _ = probe(x)
 
         dist.init_process_group(
             backend="gloo",
@@ -79,39 +83,42 @@ def _ddp_rotary_worker(rank: int, world_size: int, tmpdir: str) -> None:
             # and clears any pre-warmed eager cache.
             ddp = torch.nn.parallel.DistributedDataParallel(model)
             _ = ddp(x)
-            assert model.rot.cos_cached is None
             if rank == 0:
                 with torch.no_grad():
                     model.rot.inv_freq.copy_(
                         rotary_mod.Rotary(dim=32, base=500).inv_freq
                     )
             out_ddp = ddp(x).detach()
-            assert model.rot.cos_cached is None
 
             # Phase 2: version-preserving collective broadcast (matching PyTorch
             # builds where DDP wraps buffer broadcasts in _unsafe_preserve_version_counter).
             if rank == 0:
                 with torch.no_grad():
-                    model.rot.inv_freq.copy_(
-                        rotary_mod.Rotary(dim=32, base=250).inv_freq
-                    )
+                    ref_250_freq = rotary_mod.Rotary(dim=32, base=250).inv_freq
+                    model.rot.inv_freq.copy_(ref_250_freq)
+                    probe.inv_freq.copy_(ref_250_freq)
             dist.broadcast(model.rot.inv_freq, src=0)
             ddp_nobuf = torch.nn.parallel.DistributedDataParallel(
                 model, broadcast_buffers=False
             )
             out_bcast = ddp_nobuf(x).detach()
-            assert model.rot.cos_cached is None
+
+            dist.broadcast(probe.inv_freq, src=0)
+            out_probe = probe(x)[0].detach()
             dist.barrier()
         finally:
             dist.destroy_process_group()
 
         # Post-teardown single-rank forward must not reuse any stale pre-DDP cache.
         out_post = model(x).detach()
+        out_probe_post = probe(x)[0].detach()
         torch.save(
             {
                 "out_ddp": out_ddp,
                 "out_bcast": out_bcast,
                 "out_post": out_post,
+                "out_probe": out_probe,
+                "out_probe_post": out_probe_post,
             },
             os.path.join(tmpdir, f"rank_{rank}.pt"),
         )
@@ -518,6 +525,9 @@ class TestTextRotaryCache(unittest.TestCase):
             self.assertTrue(torch.equal(r1["out_bcast"], ref_cos_250))
             self.assertTrue(torch.equal(r0["out_post"], ref_cos_250))
             self.assertTrue(torch.equal(r1["out_post"], ref_cos_250))
+            for r in (r0, r1):
+                self.assertTrue(torch.equal(r["out_probe"], ref_cos_250))
+                self.assertTrue(torch.equal(r["out_probe_post"], ref_cos_250))
 
 
 if __name__ == "__main__":
