@@ -284,6 +284,21 @@ jobs:
         working-directory: docs
         run: SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
+      - name: Run docs security tests with Sphinx (zero skips)
+        run: |
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.repo.test_setup_and_docs_security"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              raise SystemExit(
+                  f"All docs security tests must run and pass (ran={result.testsRun}, skipped={len(result.skipped)})."
+              )
+          EOF
+
       - name: Generate HTML coverage report and badge
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
