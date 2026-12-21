@@ -6,22 +6,32 @@
 
 import math
 import numbers
+import sys
 from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
 
-from flow_matching.path.scheduler import LinearVPScheduler, Scheduler, VPScheduler
+from flow_matching.path.scheduler import (
+    LinearVPScheduler,
+    PolynomialConvexScheduler,
+    Scheduler,
+    VPScheduler,
+)
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
-_IS_COMPILING_FN: Optional[Callable[[], bool]] = getattr(
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+)
 
 
 def _is_compiling() -> bool:
-    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
 
 
 def _validate_real_tensor(tensor: Any, name: str) -> Tensor:
@@ -163,6 +173,27 @@ def velocity_to_score(
     x = x_t.to(dtype=acc_dtype)
     t_b = _align_time_to_state(t, x).to(dtype=acc_dtype)
 
+    # Analytic cancellation for PolynomialConvexScheduler(n):
+    # alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = n*t^(n-1) =>
+    # (alpha_t * u - d_alpha_t * x) / (sigma_t * d_alpha_t) = ((t/n)*u - x) / (1 - t^n).
+    # Eliminates 0/0 at t=0 for n > 1, interior alpha' underflow, and isolates cusp t=0 for n < 1.
+    if (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and scheduler.__class__ is PolynomialConvexScheduler
+    ):
+        n = float(scheduler.n)
+        t_det = t_b.detach()
+        is_cusp_zero = (t_det == 0.0) & (n < 1.0)
+        is_sing_one = t_det == 1.0
+        t_safe = torch.where(is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b)
+        t_pow = t_safe.pow(n)
+        score_poly = ((t_safe / n) * u - x) / (1.0 - t_pow)
+        score_poly = torch.where(is_cusp_zero, -x, score_poly)
+        score_poly = torch.where(
+            is_sing_one, torch.full_like(score_poly, float("nan")), score_poly
+        )
+        return score_poly.to(dtype=out_dtype)
+
     # Probe schedule terms without autograd so we only route truly singular source
     # endpoints (0/0 or inf/inf at alpha_t == 0, e.g. PolynomialConvex(n != 1)) to the
     # source formula, keeping exact ds/dt at t = 0 for CondOT/Cosine/LinearVP/VP,
@@ -247,6 +278,13 @@ def score_to_velocity(
     s = score.to(dtype=acc_dtype)
     x = x_t.to(dtype=acc_dtype)
     t_b = _align_time_to_state(t, x).to(dtype=acc_dtype)
+    if (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and scheduler.__class__ is PolynomialConvexScheduler
+    ):
+        n = float(scheduler.n)
+        velocity = (n / t_b) * (x + (1.0 - t_b.pow(n)) * s)
+        return velocity.to(dtype=out_dtype)
     alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(scheduler, t_b, acc_dtype)
     velocity = (d_alpha_t * x + denom * s) / alpha_t
     return velocity.to(dtype=out_dtype)
@@ -416,6 +454,22 @@ class SDESolver(Solver):
                 "Either scheduler or score_model must be provided when diffusion_coeff is non-zero."
             )
         t_b = _align_time_to_state(t, u_t).to(dtype=acc_dtype)
+        if (
+            isinstance(sched, PolynomialConvexScheduler)
+            and sched.__class__ is PolynomialConvexScheduler
+        ):
+            n = float(sched.n)
+            t_det = t_b.detach()
+            is_cusp_zero = (t_det == 0.0) & (n < 1.0)
+            is_sing_one = t_det == 1.0
+            singular_flag = (has_g & is_sing_one).any()
+            t_safe = torch.where(
+                (~has_g) | is_cusp_zero | is_sing_one, torch.full_like(t_b, 0.5), t_b
+            )
+            score_poly = ((t_safe / n) * u_t - x) / (1.0 - t_safe.pow(n))
+            score_t = torch.where(is_cusp_zero, -x, score_poly)
+            score_term = torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t))
+            return u_t + score_term, singular_flag
         with torch.no_grad():
             is_source = sched(t_b.detach()).alpha_t == 0.0
 

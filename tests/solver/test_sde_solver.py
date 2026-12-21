@@ -155,6 +155,37 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
+            # PolynomialConvex(2.0) at t=0 has exact ds/dt = u / n = 1.0;
+            # PolynomialConvex(0.5) on t=[0, 0.5, 1] isolates interior y[1] grad cleanly!
+            t_p2 = torch.tensor(
+                [0.0, 0.5, 1.0], dtype=torch.float64, device=dev, requires_grad=True
+            )
+            s_p2 = velocity_to_score(
+                torch.full((3, 1), 2.0, dtype=torch.float64, device=dev),
+                torch.ones((3, 1), dtype=torch.float64, device=dev),
+                t_p2,
+                PolynomialConvexScheduler(n=2.0),
+            )
+            (gt_p2_0,) = torch.autograd.grad(s_p2[0].sum(), (t_p2,))
+            torch.testing.assert_close(
+                gt_p2_0,
+                torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64, device=dev),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            t_p05 = torch.tensor(
+                [0.0, 0.5, 1.0], dtype=torch.float64, device=dev, requires_grad=True
+            )
+            s_p05 = velocity_to_score(
+                torch.full((3, 1), 2.0, dtype=torch.float64, device=dev),
+                torch.ones((3, 1), dtype=torch.float64, device=dev),
+                t_p05,
+                PolynomialConvexScheduler(n=0.5),
+            )
+            (gt_p05_1,) = torch.autograd.grad(s_p05[1].sum(), (t_p05,))
+            self.assertEqual(gt_p05_1[0].item(), 0.0)
+            self.assertTrue(torch.isfinite(gt_p05_1[1]))
+            self.assertEqual(gt_p05_1[2].item(), 0.0)
 
             # Excess trailing singleton dim on t squeezes cleanly instead of expanding output!
             t_extra = torch.tensor([[0.5], [0.5]], dtype=torch.float64, device=dev)
