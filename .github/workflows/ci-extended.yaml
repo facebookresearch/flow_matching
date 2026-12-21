@@ -1,0 +1,429 @@
+name: Extended CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  static-hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install static analysis tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install flake8==7.0.0 ruff pyyaml nbformat
+
+      - name: Lint examples and docs (flake8)
+        run: flake8 examples docs
+
+      - name: Run ruff pyflakes, syntax, and escape checks across repository
+        run: |
+          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
+          ruff check --select F821,E9,W605 examples
+
+      - name: Run repository, notebook, and workflow hygiene checks (zero skips)
+        run: |
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.repo.test_repo_hygiene"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              raise SystemExit(
+                  f"Hygiene tests must all execute and pass (ran={result.testsRun}, skipped={len(result.skipped)})."
+              )
+          EOF
+
+  examples-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and full example dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm pytest \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run all CPU-capable example tests with zero missing-dependency skips
+        run: |
+          cat <<'EOF' > /tmp/run_examples_full.py
+          import unittest
+          import torch
+
+
+          class _TrackingTextTestResult(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs) -> None:
+                  super().__init__(*args, **kwargs)
+                  self.successful_ids: set[str] = set()
+
+              def addSuccess(self, test: unittest.TestCase) -> None:
+                  super().addSuccess(test)
+                  self.successful_ids.add(test.id())
+
+
+          def main() -> None:
+              suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
+              runner = unittest.TextTestRunner(
+                  verbosity=2, resultclass=_TrackingTextTestResult
+              )
+              result = runner.run(suite)
+              assert isinstance(result, _TrackingTextTestResult)
+              if not result.wasSuccessful():
+                  raise SystemExit("Example tests failed.")
+
+              # Allow only explicit CUDA-hardware skips on CPU runners; any missing-dep or
+              # unexpected skip remains fatal.
+              bad_skips = []
+              for test, reason in result.skipped:
+                  is_cuda_only_on_cpu = (
+                      not torch.cuda.is_available() and "cuda" in reason.lower()
+                  )
+                  if not is_cuda_only_on_cpu:
+                      bad_skips.append(f"{test.id()}: {reason}")
+              if bad_skips:
+                  raise SystemExit(
+                      f"Unexpected skip(s) in examples-full ({len(bad_skips)}): {bad_skips}"
+                  )
+
+              # Verify every required example test was actually discovered AND passed
+              # (catches renamed, uncollected, or skipped required tests).
+              required_ids = {
+                  "tests.examples.test_examples_smoke.TestImageExampleComponents."
+                  "test_image_train_and_eval_loops_end_to_end",
+                  "tests.examples.test_ddp_and_real_deps.TestDDPAndRealExampleDeps."
+                  "test_text_transformer_real_deps_forward_backward_and_state_dict",
+                  "tests.examples.test_ddp_and_real_deps.TestDDPAndRealExampleDeps."
+                  "test_two_rank_cpu_gloo_ddp_unet_synchronizes_weights",
+              }
+              missing = sorted(required_ids - result.successful_ids)
+              if missing:
+                  raise SystemExit(
+                      f"Required example test(s) did not execute and pass: {missing}"
+                  )
+
+              executed = result.testsRun - len(result.skipped)
+              if executed == 0:
+                  raise SystemExit("No example tests executed.")
+              print(
+                  f"Executed {executed} example tests with 0 unexpected skips "
+                  f"({len(result.skipped)} CUDA-only skip(s) on CPU); "
+                  f"verified all {len(required_ids)} required tests passed."
+              )
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          python /tmp/run_examples_full.py
+
+  test-isolation-and-warnings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and isolation test tools
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run randomized test order with strict warnings
+        run: |
+          SEED=$(python -c "import random; print(random.randrange(2**32))")
+          echo "pytest-randomly seed: $SEED"
+          pytest -q -p randomly --randomly-seed="$SEED" \
+            -W error::SyntaxWarning \
+            -W error::RuntimeWarning \
+            -o "filterwarnings=error::UserWarning:flow_matching" \
+            tests
+
+      - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
+        run: |
+          cat <<'EOF' > /tmp/run_isolation_audit.py
+          import sys
+          import unittest
+          import torch
+
+          SHADOWED = ("models", "training", "data", "logic", "model", "utils")
+
+          class _IsolationResult(unittest.TestResult):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.leaks: list[str] = []
+                  self._snap = None
+
+              def startTest(self, test: unittest.TestCase) -> None:
+                  super().startTest(test)
+                  self._snap = (
+                      torch.get_default_dtype(),
+                      list(sys.path),
+                      set(sys.modules.keys()),
+                  )
+
+              def stopTest(self, test: unittest.TestCase) -> None:
+                  assert self._snap is not None
+                  dtype_before, path_before, mods_before = self._snap
+                  if torch.get_default_dtype() != dtype_before:
+                      self.leaks.append(
+                          f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}"
+                      )
+                  if list(sys.path) != path_before:
+                      added = [p for p in sys.path if p not in path_before]
+                      removed = [p for p in path_before if p not in sys.path]
+                      self.leaks.append(
+                          f"{test.id()}: sys.path mutated (added={added}, removed={removed})"
+                      )
+                  extra_mods = sorted(
+                      m
+                      for m in (set(sys.modules.keys()) - mods_before)
+                      if m in SHADOWED or m.startswith(tuple(f"{p}." for p in SHADOWED))
+                  )
+                  if extra_mods:
+                      self.leaks.append(f"{test.id()}: leaked shadowed modules {extra_mods}")
+                  super().stopTest(test)
+
+          def main() -> None:
+              # Pre-import setuptools so its first lazy import inside torch.compile
+              # does not append setuptools/_vendor to sys.path mid-suite.
+              try:
+                  import setuptools  # noqa: F401
+              except ImportError:
+                  pass
+              suite = unittest.defaultTestLoader.discover("tests")
+              result = _IsolationResult()
+              suite.run(result)
+              if not result.wasSuccessful():
+                  msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]
+                  raise SystemExit("Test failed during isolation audit:\n" + "\n".join(msgs))
+              if result.leaks:
+                  raise SystemExit("Isolation leaks detected:\n" + "\n".join(result.leaks))
+              executed = result.testsRun - len(result.skipped)
+              print(
+                  f"Isolation audit passed: {executed} executed, {len(result.skipped)} skipped, "
+                  "0 default_dtype, sys.path, or shadowed sys.modules leaks."
+              )
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          python /tmp/run_isolation_audit.py
+
+  sdist-and-docs-snippets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and smoke-test source install without optional dependencies
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist
+          python -m venv /tmp/sdist-smoke-venv
+          /tmp/sdist-smoke-venv/bin/python -m pip install --upgrade pip
+          /tmp/sdist-smoke-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/sdist-smoke-venv/bin/python -m pip install dist/*.tar.gz
+          cd /tmp
+          /tmp/sdist-smoke-venv/bin/python - <<'EOF'
+          import importlib.metadata
+          import importlib.util
+          import torch
+          import flow_matching
+          from flow_matching.loss import MixturePathGeneralizedKL
+          from flow_matching.path import (
+              CondOTProbPath,
+              GeodesicProbPath,
+              MixtureDiscreteProbPath,
+          )
+          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+          from flow_matching.solver import (
+              MixtureDiscreteEulerSolver,
+              ODESolver,
+              RiemannianODESolver,
+          )
+          from flow_matching.utils import ModelWrapper
+          from flow_matching.utils.manifolds import FlatTorus, ProductManifold, Sphere
+
+          for opt in ("tqdm", "matplotlib", "PIL", "torchvision", "datasets"):
+              assert importlib.util.find_spec(opt) is None, f"Unexpected optional pkg installed: {opt}"
+
+          assert flow_matching.__version__ == importlib.metadata.version("flow_matching")
+
+          class ZeroModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.zeros_like(x)
+
+          out = ODESolver(ZeroModel(torch.nn.Identity())).sample(
+              x_init=torch.ones(2, 3), step_size=0.5, method="euler"
+          )
+          assert torch.allclose(out, torch.ones(2, 3))
+
+          pm = ProductManifold((Sphere(), 3), (FlatTorus(), 1))
+          x0 = pm.projx(torch.tensor([[1.0, 0.0, 0.0, 0.5]]))
+          sample = GeodesicProbPath(CondOTScheduler(), pm).sample(x0, x0, torch.tensor([0.5]))
+          assert sample.x_t.shape == (1, 4)
+          r_out = RiemannianODESolver(pm, ZeroModel(torch.nn.Identity())).sample(
+              x_init=x0, step_size=0.5, method="euler"
+          )
+          assert torch.allclose(r_out, x0)
+
+          class UniformModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.full((*x.shape, 4), 0.25)
+
+          dpath = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=2.0))
+          d_out = MixtureDiscreteEulerSolver(
+              UniformModel(torch.nn.Identity()), dpath, vocabulary_size=4
+          ).sample(x_init=torch.zeros(2, 3, dtype=torch.long), step_size=0.5)
+          assert d_out.shape == (2, 3)
+
+          loss = MixturePathGeneralizedKL(dpath)(
+              logits=torch.zeros(2, 3, 4),
+              x_1=torch.zeros(2, 3, dtype=torch.long),
+              x_t=torch.ones(2, 3, dtype=torch.long),
+              t=torch.tensor([0.2, 0.8]),
+          )
+          assert torch.isfinite(loss)
+          print("Source tarball (sdist) install without tqdm passed.")
+          EOF
+
+      - name: Execute Python snippets in README.md and docs/source/user_guide.rst against installed sdist
+        run: |
+          /tmp/sdist-smoke-venv/bin/python -P - <<'EOF'
+          import pathlib
+          import re
+          import flow_matching
+
+          installed_root = pathlib.Path("/tmp/sdist-smoke-venv").resolve()
+          pkg_file = pathlib.Path(flow_matching.__file__).resolve()
+          assert pkg_file.is_relative_to(installed_root), (
+              f"Expected snippets to import installed sdist under {installed_root}, got {pkg_file}"
+          )
+
+          def run_blocks(path_str, pattern):
+              text = pathlib.Path(path_str).read_text(encoding="utf-8")
+              blocks = pattern.findall(text)
+              assert len(blocks) > 0, f"No Python blocks found in {path_str}"
+              for idx, code in enumerate(blocks):
+                  lines = code.splitlines()
+                  non_empty = [line for line in lines if line.strip()]
+                  indent = min(len(line) - len(line.lstrip()) for line in non_empty)
+                  dedented = "\n".join(line[indent:] for line in lines)
+                  ns = {}
+                  exec(compile(dedented, f"{path_str}#block{idx}", "exec"), ns)
+              print(f"Executed {len(blocks)} Python snippet(s) from {path_str} cleanly.")
+
+          run_blocks("README.md", re.compile(r"```python\n(.*?)```", re.S))
+          run_blocks(
+              "docs/source/user_guide.rst",
+              re.compile(r"\.\. code-block:: python\n\n((?:    .*|\n)+)"),
+          )
+          EOF
+
+  min-deps-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install core library minimum floor (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest tqdm
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run core library tests against PyTorch 2.1.2 floor
+        run: |
+          python -m unittest discover -s tests/loss -t . -v
+          python -m unittest discover -s tests/path -t . -v
+          python -m unittest discover -s tests/solver -t . -v
+          python -m unittest discover -s tests/utils -t . -v
+          python -m unittest \
+            tests/test_affine_batch_coefficients.py \
+            tests/test_compile_and_device.py \
+            tests/test_discrete_intermediate_queries.py \
+            tests/test_generalized_kl_masked_support.py \
+            tests/test_manifolds_and_schedulers_hardening.py \
+            tests/test_riemannian_time_origin.py \
+            tests/test_sphere_expmap_zero_tangent.py \
+            tests/test_vp_scheduler_conditioning.py \
+            -v
+          # PyTorch 2.1.2 CPU lacks Half addmm and BF16 eye kernels used inside
+          # test_low_precision_state_preserves_dtype_through_ode_step; keep all
+          # other 19 tests in test_tensor_likelihood_trace.py active on 2.1.2.
+          pytest -q tests/test_tensor_likelihood_trace.py \
+            -k "not test_low_precision_state_preserves_dtype_through_ode_step"
+
+  min-deps-examples:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.10"
+
+      - name: Install examples minimum floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1"
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Run full unittest suite against PyTorch 2.5.1 floor
+        run: python -m unittest discover tests -v
