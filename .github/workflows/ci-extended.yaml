@@ -338,7 +338,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
-          python -m pip install "numpy<2" "torchdiffeq==0.2.4" tqdm
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest tqdm
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Run core library tests against PyTorch 2.1.2 floor
@@ -357,6 +357,11 @@ jobs:
             tests/test_sphere_expmap_zero_tangent.py \
             tests/test_vp_scheduler_conditioning.py \
             -v
+          # PyTorch 2.1.2 CPU lacks Half addmm and BF16 eye kernels used inside
+          # test_low_precision_state_preserves_dtype_through_ode_step; keep all
+          # other 19 tests in test_tensor_likelihood_trace.py active on 2.1.2.
+          pytest -q tests/test_tensor_likelihood_trace.py \
+            -k "not test_low_precision_state_preserves_dtype_through_ode_step"
 
   min-deps-examples:
     runs-on: ubuntu-24.04
