@@ -469,11 +469,11 @@ Here is a high-level example</p>
 </div>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.ProbPath.sample">
-<em class="property"><span class="pre">abstract</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html#flow_matching.path.path_sample.PathSample" title="flow_matching.path.path_sample.PathSample"><span class="pre">PathSample</span></a></span></span><a class="reference internal" href="../_modules/flow_matching/path/path.html#ProbPath.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.ProbPath.sample" title="Link to this definition">#</a></dt>
+<em class="property"><span class="pre">abstract</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">PathSampleT</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/path.html#ProbPath.sample"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.ProbPath.sample" title="Link to this definition">#</a></dt>
 <dd><p>Sample from an abstract probability path:</p>
 <div class="line-block">
 <div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span>.</div>
-<div class="line">returns <span class="math">\(X_0, X_1, X_t \sim p_t(X_t)\)</span>, and a conditional target <span class="math">\(Y\)</span>, all objects are under <code class="docutils literal notranslate"><span class="pre">PathSample</span></code>.</div>
+<div class="line">returns <span class="math">\(X_0, X_1, X_t \sim p_t(X_t)\)</span>, and a conditional target <span class="math">\(Y\)</span>, all objects are under <code class="docutils literal notranslate"><span class="pre">PathSample</span></code> or <code class="docutils literal notranslate"><span class="pre">DiscretePathSample</span></code>.</div>
 </div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
@@ -487,7 +487,7 @@ Here is a high-level example</p>
 <dd class="field-even"><p>a conditional sample.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
-<dd class="field-odd"><p><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html#flow_matching.path.path_sample.PathSample" title="flow_matching.path.path_sample.PathSample">PathSample</a></p>
+<dd class="field-odd"><p>PathSampleT</p>
 </dd>
 </dl>
 </dd></dl>

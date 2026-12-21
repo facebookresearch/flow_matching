@@ -382,7 +382,7 @@
 
 <div class="viewcode-block" id="AffineProbPath">
 <a class="viewcode-back" href="../../../generated/flow_matching.path.AffineProbPath.html#flow_matching.path.AffineProbPath">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">AffineProbPath</span><span class="p">(</span><span class="n">ProbPath</span><span class="p">):</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">AffineProbPath</span><span class="p">(</span><span class="n">ProbPath</span><span class="p">[</span><span class="n">PathSample</span><span class="p">]):</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""The ``AffineProbPath`` class represents a specific type of probability path where the transformation between distributions is affine.</span>
 <span class="sd">    An affine transformation can be represented as:</span>
 
@@ -658,7 +658,7 @@
 <span class="sd">        \alpha_t = t \quad \text{and} \quad \sigma_t = 1 - t.</span>
 <span class="sd">    """</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="o">=</span> <span class="n">CondOTScheduler</span><span class="p">()</span></div>
 
 </pre></div>

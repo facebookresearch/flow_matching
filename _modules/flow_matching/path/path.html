@@ -373,15 +373,18 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ABC</span><span class="p">,</span> <span class="n">abstractmethod</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Generic</span><span class="p">,</span> <span class="n">TypeVar</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">PathSample</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">DiscretePathSample</span><span class="p">,</span> <span class="n">PathSample</span>
+
+<span class="n">PathSampleT</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"PathSampleT"</span><span class="p">,</span> <span class="n">PathSample</span><span class="p">,</span> <span class="n">DiscretePathSample</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="ProbPath">
 <a class="viewcode-back" href="../../../generated/flow_matching.path.ProbPath.html#flow_matching.path.ProbPath">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">ProbPath</span><span class="p">(</span><span class="n">ABC</span><span class="p">):</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">ProbPath</span><span class="p">(</span><span class="n">ABC</span><span class="p">,</span> <span class="n">Generic</span><span class="p">[</span><span class="n">PathSampleT</span><span class="p">]):</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Abstract class, representing a probability path.</span>
 
 <span class="sd">    A probability path transforms the distribution :math:`p(X_0)` into :math:`p(X_1)` over :math:`t=0\rightarrow 1`.</span>
@@ -409,11 +412,11 @@
 <div class="viewcode-block" id="ProbPath.sample">
 <a class="viewcode-back" href="../../../generated/flow_matching.path.ProbPath.html#flow_matching.path.ProbPath.sample">[docs]</a>
     <span class="nd">@abstractmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PathSample</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PathSampleT</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from an abstract probability path:</span>
 
 <span class="sd">        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)`.</span>
-<span class="sd">        | returns :math:`X_0, X_1, X_t \sim p_t(X_t)`, and a conditional target :math:`Y`, all objects are under ``PathSample``.</span>
+<span class="sd">        | returns :math:`X_0, X_1, X_t \sim p_t(X_t)`, and a conditional target :math:`Y`, all objects are under ``PathSample`` or ``DiscretePathSample``.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_0 (Tensor): source data point, shape (batch_size, ...).</span>
@@ -421,11 +424,11 @@
 <span class="sd">            t (Tensor): times in [0,1], shape (batch_size).</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            PathSample: a conditional sample.</span>
+<span class="sd">            PathSampleT: a conditional sample.</span>
 <span class="sd">        """</span></div>
 
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">assert_sample_shape</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">assert_sample_shape</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">assert</span> <span class="p">(</span>
             <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span>
         <span class="p">),</span> <span class="sa">f</span><span class="s2">"The time vector t must have shape [batch_size]. Got </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">."</span>
