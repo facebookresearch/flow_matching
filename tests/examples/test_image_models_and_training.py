@@ -481,54 +481,80 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             self.assertEqual(int(ema_skip.num_updates.item()), 0)
             self.assertEqual(opt_skip.param_groups[0]["lr"], 0.1)
 
-            # 5. Unsized DataLoader(IterableDataset) and plain generators must work cleanly.
+            # 5. Unsized DataLoader(IterableDataset) and plain generators (including
+            #    trailing partial accumulation window 3 < accum_iter=4) must flush cleanly.
             class _IterDS(torch.utils.data.IterableDataset):
                 def __iter__(self) -> Iterator[Any]:
-                    for _ in range(4):
+                    for _ in range(3):
                         yield (torch.rand(3, 4, 4), torch.tensor(0, dtype=torch.long))
 
-            iter_dl = torch.utils.data.DataLoader(_IterDS(), batch_size=2)
-            base_args.accum_iter = 2
-            tl_mod.train_one_epoch(
-                m, iter_dl, opt, sched, torch.device("cpu"), 0, scaler, base_args
+            ema_iter = ema_mod.EMA(_TinyImgModel(), decay=0.9)
+            opt_iter = torch.optim.SGD(
+                [p for p in ema_iter.parameters() if p.requires_grad], lr=0.1
             )
+            sched_iter = torch.optim.lr_scheduler.LinearLR(
+                opt_iter, start_factor=1.0, end_factor=0.5, total_iters=2
+            )
+            w_iter_before = ema_iter.model.conv.weight.detach().clone()
+            iter_dl = torch.utils.data.DataLoader(_IterDS(), batch_size=1)
+            base_args.accum_iter = 4
+            tl_mod.train_one_epoch(
+                ema_iter,
+                iter_dl,
+                opt_iter,
+                sched_iter,
+                torch.device("cpu"),
+                0,
+                scaler,
+                base_args,
+            )
+            self.assertFalse(
+                bool(torch.equal(w_iter_before, ema_iter.model.conv.weight))
+            )
+            self.assertEqual(int(ema_iter.num_updates.item()), 1)
+
             gen_dl = (b for b in batches[:2])
+            base_args.accum_iter = 2
             tl_mod.train_one_epoch(
                 m, gen_dl, opt, sched, torch.device("cpu"), 0, scaler, base_args
             )
 
-            # Real CUDA GradScaler inf-grad skip test via train_one_epoch when GPU is available.
+            # Real CUDA GradScaler inf-grad skip test across BOTH fused=False and fused=True!
             if torch.cuda.is_available():
-                ema_cu = ema_mod.EMA(_TinyImgModel(), decay=0.9).cuda()
-                opt_cu = torch.optim.SGD(
-                    [p for p in ema_cu.parameters() if p.requires_grad], lr=0.1
-                )
-                sched_cu = torch.optim.lr_scheduler.LinearLR(
-                    opt_cu, start_factor=1.0, end_factor=0.5, total_iters=2
-                )
-                scaler_cu = gs_mod.NativeScalerWithGradNormCount(
-                    device="cuda", enabled=True
-                )
-                h = ema_cu.model.conv.weight.register_hook(
-                    lambda g: torch.full_like(g, float("inf"))
-                )
-                try:
-                    base_args.accum_iter = 1
-                    tl_mod.train_one_epoch(
-                        ema_cu,
-                        batches[:1],
-                        opt_cu,
-                        sched_cu,
-                        torch.device("cuda:0"),
-                        0,
-                        scaler_cu,
-                        base_args,
-                    )
-                finally:
-                    h.remove()
-                self.assertTrue(scaler_cu.last_step_skipped)
-                self.assertEqual(int(ema_cu.num_updates.item()), 0)
-                self.assertEqual(opt_cu.param_groups[0]["lr"], 0.1)
+                for fused in (False, True):
+                    with self.subTest(fused=fused):
+                        ema_cu = ema_mod.EMA(_TinyImgModel(), decay=0.9).cuda()
+                        opt_cu = torch.optim.AdamW(
+                            [p for p in ema_cu.parameters() if p.requires_grad],
+                            lr=0.1,
+                            fused=fused,
+                        )
+                        sched_cu = torch.optim.lr_scheduler.LinearLR(
+                            opt_cu, start_factor=1.0, end_factor=0.5, total_iters=2
+                        )
+                        scaler_cu = gs_mod.NativeScalerWithGradNormCount(
+                            device="cuda", enabled=True
+                        )
+                        h = ema_cu.model.conv.weight.register_hook(
+                            lambda g: torch.full_like(g, float("inf"))
+                        )
+                        try:
+                            base_args.accum_iter = 1
+                            tl_mod.train_one_epoch(
+                                ema_cu,
+                                batches[:1],
+                                opt_cu,
+                                sched_cu,
+                                torch.device("cuda:0"),
+                                0,
+                                scaler_cu,
+                                base_args,
+                            )
+                        finally:
+                            h.remove()
+                        self.assertTrue(scaler_cu.last_step_skipped)
+                        self.assertEqual(int(ema_cu.num_updates.item()), 0)
+                        self.assertEqual(opt_cu.param_groups[0]["lr"], 0.1)
 
     def test_eval_loop_cfg_discrete_mask_edm_save_fid_and_batch_size_one(self) -> None:
         stubs = _make_optional_image_stubs()
@@ -620,7 +646,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
             base_eval_args = argparse.Namespace(
                 discrete_flow_matching=False,
                 edm_schedule=True,
-                ode_method="heun2",
+                ode_method="midpoint",
                 ode_options={"step_size": 0.01},  # missing "nfe"
                 cfg_scale=0.2,
                 compute_fid=False,

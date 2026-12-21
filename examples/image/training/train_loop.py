@@ -113,11 +113,13 @@ def train_one_epoch(
         num_batches = None
     optimizer.zero_grad()
     any_optimizer_step = False
+    pending_microbatches = 0
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
         if data_iter_step % accum_iter == 0:
             optimizer.zero_grad()
             batch_loss.reset()
+            pending_microbatches = 0
 
         samples = samples.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
@@ -156,9 +158,13 @@ def train_one_epoch(
             parameters=model.parameters(),
             update_grad=apply_update,
         )
-        if apply_update and not getattr(loss_scaler, "last_step_skipped", False):
-            _update_ema(model)
-            any_optimizer_step = True
+        if apply_update:
+            pending_microbatches = 0
+            if not getattr(loss_scaler, "last_step_skipped", False):
+                _update_ema(model)
+                any_optimizer_step = True
+        else:
+            pending_microbatches += 1
 
         if data_iter_step % PRINT_FREQUENCY == 0:
             lr = optimizer.param_groups[0]["lr"]
@@ -173,6 +179,18 @@ def train_one_epoch(
 
         if args.test_run and apply_update:
             break
+
+    # Flush trailing accumulated gradients for unsized iterables (e.g. IterableDataset)
+    # whose total batch count was unknown until StopIteration.
+    if pending_microbatches > 0 and hasattr(loss_scaler, "finalize_step"):
+        loss_scaler.finalize_step(
+            optimizer,
+            parameters=model.parameters(),
+            grad_scale_factor=accum_iter / pending_microbatches,
+        )
+        if not getattr(loss_scaler, "last_step_skipped", False):
+            _update_ema(model)
+            any_optimizer_step = True
 
     if any_optimizer_step:
         lr_schedule.step()
