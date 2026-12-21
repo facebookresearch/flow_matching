@@ -46,7 +46,9 @@ jobs:
           python - <<'EOF'
           import unittest
 
-          suite = unittest.defaultTestLoader.loadTestsFromName("tests.test_repo_hygiene")
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.repo.test_repo_hygiene"
+          )
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
               raise SystemExit(
@@ -167,10 +169,12 @@ jobs:
 
       - name: Run randomized test order with strict warnings
         run: |
-          pytest -q -p randomly \
+          SEED=$(python -c "import random; print(random.randrange(2**32))")
+          echo "pytest-randomly seed: $SEED"
+          pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
-            -W "error::UserWarning:flow_matching" \
+            -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
 
       - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
@@ -328,11 +332,18 @@ jobs:
           print("Source tarball (sdist) install without tqdm passed.")
           EOF
 
-      - name: Execute Python snippets in README.md and docs/source/user_guide.rst
+      - name: Execute Python snippets in README.md and docs/source/user_guide.rst against installed sdist
         run: |
-          /tmp/sdist-smoke-venv/bin/python - <<'EOF'
+          /tmp/sdist-smoke-venv/bin/python -P - <<'EOF'
           import pathlib
           import re
+          import flow_matching
+
+          installed_root = pathlib.Path("/tmp/sdist-smoke-venv").resolve()
+          pkg_file = pathlib.Path(flow_matching.__file__).resolve()
+          assert pkg_file.is_relative_to(installed_root), (
+              f"Expected snippets to import installed sdist under {installed_root}, got {pkg_file}"
+          )
 
           def run_blocks(path_str, pattern):
               text = pathlib.Path(path_str).read_text(encoding="utf-8")
