@@ -5,8 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import hashlib
+import http.client
+import ipaddress
 import os
 import re
+import socket
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -19,6 +22,47 @@ CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
 _HASH_REGEX = re.compile(r"-([a-f0-9]{8,})\.")
+
+IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+
+class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that verifies the connected peer IP before TLS or request bytes."""
+
+    _ip_checker: Optional[Callable[[IPAddress], bool]] = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = self._checked_create_connection
+
+    def _checked_create_connection(self, address, *args, **kwargs):
+        sock = socket.create_connection(address, *args, **kwargs)
+        checker = self._ip_checker
+        if checker is not None and self._tunnel_host is None:
+            peer_ip_str = sock.getpeername()[0].split("%", 1)[0]
+            peer = ipaddress.ip_address(peer_ip_str)
+            if checker(peer):
+                sock.close()
+                raise ValueError(
+                    f"Checkpoint host {address[0]!r} resolved to disallowed IP {peer}."
+                )
+        return sock
+
+
+class _PeerCheckedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that swaps in _PeerCheckedHTTPSConnection in do_open."""
+
+    def __init__(self, *, ip_checker: Callable[[IPAddress], bool]) -> None:
+        super().__init__()
+        self._ip_checker = ip_checker
+
+    def do_open(self, http_class, req, **http_conn_args):
+        checker = self._ip_checker
+
+        class _BoundConnection(_PeerCheckedHTTPSConnection):
+            _ip_checker = staticmethod(checker)
+
+        return super().do_open(_BoundConnection, req, **http_conn_args)
 
 
 class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -89,6 +133,7 @@ def download_https_checkpoint(
     url: str,
     *,
     url_validator: Callable[[str], str],
+    ip_checker: Optional[Callable[[IPAddress], bool]] = None,
     model_dir: Optional[Union[str, os.PathLike]] = None,
     opener: Optional[urllib.request.OpenerDirector] = None,
 ) -> Path:
@@ -111,23 +156,26 @@ def download_https_checkpoint(
     hash_match = _HASH_REGEX.search(filename)
     hash_prefix = hash_match.group(1) if hash_match else None
 
-    if cached_file.is_file():
-        if hash_prefix is not None:
-            actual = _sha256_file(cached_file)
-            if not actual.startswith(hash_prefix):
-                raise RuntimeError(
-                    f"Cached checkpoint {cached_file} failed SHA256 check "
-                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
-                )
+    # Serve from cache only when the filename pins content with a SHA-256 prefix so
+    # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.
+    if hash_prefix is not None and cached_file.is_file():
+        actual = _sha256_file(cached_file)
+        if not actual.startswith(hash_prefix):
+            raise RuntimeError(
+                f"Cached checkpoint {cached_file} failed SHA256 check "
+                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+            )
         return cached_file
 
-    active_opener = (
-        opener
-        if opener is not None
-        else urllib.request.build_opener(
+    if opener is not None:
+        active_opener = opener
+    else:
+        handlers: list[urllib.request.BaseHandler] = [
             HTTPSOnlyRedirectHandler(url_validator=url_validator)
-        )
-    )
+        ]
+        if ip_checker is not None:
+            handlers.append(_PeerCheckedHTTPSHandler(ip_checker=ip_checker))
+        active_opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(validated, headers={"User-Agent": "flow_matching"})
 
     tmp_name: Optional[str] = None

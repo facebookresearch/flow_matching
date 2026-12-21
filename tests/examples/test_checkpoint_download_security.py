@@ -4,11 +4,13 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import argparse
 import hashlib
 import importlib
 import io
 import os
 import pathlib
+import socket
 import sys
 import tempfile
 import unittest
@@ -112,10 +114,18 @@ def _ddp_load_checkpoint_worker(
                 else cache_dir
             )
 
-            def _wrapped_dl(u: str, *, url_validator, model_dir=None, opener=opener):
+            def _wrapped_dl(
+                u: str,
+                *,
+                url_validator,
+                ip_checker=None,
+                model_dir=None,
+                opener=opener,
+            ):
                 return orig_dl(
                     u,
                     url_validator=url_validator,
+                    ip_checker=ip_checker,
                     model_dir=rank_cache_dir,
                     opener=opener,
                 )
@@ -249,10 +259,32 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 ok_opener.timeouts, [cd_mod.CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS]
             )
             self.assertTrue(cached.is_file())
+            # Hash-pinned URL hits cache on second call without re-downloading.
+            cached_again = cd_mod.download_https_checkpoint(
+                ok_url,
+                url_validator=ls_mod._validate_checkpoint_url,
+                model_dir=tmpdir,
+                opener=ok_opener,
+            )
+            self.assertEqual(cached_again, cached)
+            self.assertEqual(len(ok_opener.timeouts), 1)
             loaded = torch.load(cached, map_location="cpu", weights_only=True)
             torch.testing.assert_close(
                 loaded["model"]["w"], torch.ones(2), rtol=0.0, atol=0.0
             )
+
+            # Epoch-numbered filenames like checkpoint-899.pth must NOT be treated as hash-pinned.
+            epoch_url = "https://example.com/run/checkpoint-899.pth"
+            try:
+                epoch_path = cd_mod.download_https_checkpoint(
+                    epoch_url,
+                    url_validator=ls_mod._validate_checkpoint_url,
+                    model_dir=tmpdir,
+                    opener=_FakeOpener(payload, epoch_url),
+                )
+            except RuntimeError as exc:
+                self.fail(f"checkpoint-899.pth treated as hash-pinned: {exc}")
+            self.assertTrue(epoch_path.is_file())
 
             # Bad SHA256 prefix must fail loud and leave no cached file behind.
             bad_hash_url = (
@@ -304,11 +336,12 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 self.assertEqual(len(list(fd_dir.iterdir())), fds_before)
 
             # Distinct URLs sharing a basename (e.g. .../A/checkpoint.pth vs .../B/checkpoint.pth)
-            # must cache separately: A -> B -> A triggers 2 downloads and returns weights A -> B -> A.
+            # use separate URL-keyed paths, and unhashed URLs always fetch fresh content
+            # (so A -> B -> A makes 3 requests and same-URL updates are never stale).
             buf_a = io.BytesIO()
-            torch.save({"model": {"w": torch.tensor([1.0, 2.0])}}, buf_a)
+            torch.save({"model": {"w": torch.tensor([1.0, 2.0])}, "epoch": 0}, buf_a)
             buf_b = io.BytesIO()
-            torch.save({"model": {"w": torch.tensor([9.0, 8.0])}}, buf_b)
+            torch.save({"model": {"w": torch.tensor([9.0, 8.0])}, "epoch": 1}, buf_b)
             url_a = "https://example.org/A/checkpoint.pth"
             url_b = "https://example.org/B/checkpoint.pth"
             payloads = {url_a: buf_a.getvalue(), url_b: buf_b.getvalue()}
@@ -334,39 +367,39 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 model_dir=tmpdir,
                 opener=routing_opener,
             )
+            # Replace server content at url_a (simulating epoch 0 -> epoch 1 save) and re-fetch.
+            buf_a_v2 = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([5.0, 6.0])}, "epoch": 2}, buf_a_v2)
+            payloads[url_a] = buf_a_v2.getvalue()
             path_a2 = cd_mod.download_https_checkpoint(
                 url_a,
                 url_validator=ls_mod._validate_checkpoint_url,
                 model_dir=tmpdir,
                 opener=routing_opener,
             )
-            self.assertEqual(routing_opener.requested, [url_a, url_b])
+            self.assertEqual(routing_opener.requested, [url_a, url_b, url_a])
             self.assertNotEqual(path_a1, path_b)
             self.assertEqual(path_a1, path_a2)
-            torch.testing.assert_close(
-                torch.load(path_a1, map_location="cpu", weights_only=True)["model"][
-                    "w"
-                ],
-                torch.tensor([1.0, 2.0]),
-                rtol=0.0,
-                atol=0.0,
-            )
             torch.testing.assert_close(
                 torch.load(path_b, map_location="cpu", weights_only=True)["model"]["w"],
                 torch.tensor([9.0, 8.0]),
                 rtol=0.0,
                 atol=0.0,
             )
+            loaded_a2 = torch.load(path_a2, map_location="cpu", weights_only=True)
+            self.assertEqual(loaded_a2["epoch"], 2)
             torch.testing.assert_close(
-                torch.load(path_a2, map_location="cpu", weights_only=True)["model"][
-                    "w"
-                ],
-                torch.tensor([1.0, 2.0]),
+                loaded_a2["model"]["w"],
+                torch.tensor([5.0, 6.0]),
                 rtol=0.0,
                 atol=0.0,
             )
 
-            # Percent-encoded path traversal in filename must be rejected cleanly.
+            # Percent-encoded path traversal in filename must be rejected BEFORE opening.
+            class _MustNotOpen:
+                def open(self, request, timeout=None):
+                    raise AssertionError(f"unexpected download of {request.full_url}")
+
             for traversal_url in (
                 "https://example.com/a/%2e%2e/evil.pth",
                 "https://example.com/a/..%5cevil.pth",
@@ -379,8 +412,67 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                         traversal_url,
                         url_validator=ls_mod._validate_checkpoint_url,
                         model_dir=tmpdir,
-                        opener=_FailingOpener(),
+                        opener=_MustNotOpen(),
                     )
+
+            # save_model must strip query-string tokens and fragments from persisted args.resume (EX-10).
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(167)
+                save_lin = torch.nn.Linear(1, 1)
+            secret_url = (
+                "https://example.org/run1/ckpt.pth?X-Amz-Signature=SECRET123#tok"
+            )
+            ls_mod.save_model(
+                args=argparse.Namespace(resume=secret_url, output_dir=tmpdir),
+                epoch=0,
+                model=None,
+                model_without_ddp=save_lin,
+                optimizer=None,
+                lr_schedule=None,
+            )
+            saved_ckpt = torch.load(
+                pathlib.Path(tmpdir) / "checkpoint.pth",
+                map_location="cpu",
+                weights_only=True,
+            )
+            self.assertEqual(
+                saved_ckpt["args"]["resume"], "https://example.org/run1/ckpt.pth"
+            )
+            self.assertNotIn("SECRET123", str(saved_ckpt["args"]))
+
+            # Post-connect peer IP check rejects connections resolving to loopback (e.g. localhost4)
+            # before TLS or request bytes are ever sent, while allowing non-disallowed peers.
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            try:
+                peer_cls: Any = cd_mod._PeerCheckedHTTPSConnection
+
+                class _CheckedConn(peer_cls):
+                    _ip_checker = staticmethod(ls_mod._is_disallowed_ip)
+
+                conn = _CheckedConn("127.0.0.1", port)
+                with self.assertRaises(ValueError):
+                    conn._checked_create_connection(("127.0.0.1", port), timeout=2)
+
+                class _FakePrivateSock:
+                    def __init__(self) -> None:
+                        self.closed = False
+
+                    def getpeername(self):
+                        return ("10.0.0.5", 443)
+
+                    def close(self) -> None:
+                        self.closed = True
+
+                fake_priv = _FakePrivateSock()
+                with patch.object(socket, "create_connection", return_value=fake_priv):
+                    res_sock = conn._checked_create_connection(("private.local", 443))
+                self.assertIs(res_sock, fake_priv)
+                self.assertFalse(fake_priv.closed)
+            finally:
+                srv.close()
 
             # load_model must validate schema & epoch BEFORE mutating model weights,
             # optimizer state, or args.start_epoch.

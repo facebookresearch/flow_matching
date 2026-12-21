@@ -12,7 +12,7 @@ import unicodedata
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import torch
 from training.distributed_mode import is_main_process
@@ -29,8 +29,29 @@ _NAT64_LOCAL_USE_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 _DISALLOWED_HOSTNAMES = ("localhost", "metadata.google.internal")
 
 
+def _redact_checkpoint_url(value: Any) -> Any:
+    if not isinstance(value, str) or "://" not in value:
+        return value
+    parsed = urlparse(value)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return value
+    netloc = parsed.hostname or ""
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
+
+
 def _serialized_args(args: Any) -> Dict[str, Any]:
-    return dict(vars(args)) if isinstance(args, argparse.Namespace) else dict(args)
+    data = dict(vars(args)) if isinstance(args, argparse.Namespace) else dict(args)
+    if "resume" in data:
+        data["resume"] = _redact_checkpoint_url(data["resume"])
+    return data
 
 
 def _parse_ip_literal(
@@ -91,6 +112,11 @@ def _validate_checkpoint_url(url: str) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"Checkpoint URL must not contain credentials: {url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(
+            "Checkpoint URL must not contain query parameters or fragments "
+            f"(to prevent credential leakage): {_redact_checkpoint_url(url)!r}"
+        )
     try:
         port = parsed.port
     except ValueError as exc:
@@ -153,7 +179,9 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
             )
             if not dist_ready:
                 cached_path = download_https_checkpoint(
-                    resume_str, url_validator=_validate_checkpoint_url
+                    resume_str,
+                    url_validator=_validate_checkpoint_url,
+                    ip_checker=_is_disallowed_ip,
                 )
             else:
                 status: List[Optional[str]] = [None, None]
@@ -162,7 +190,9 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     try:
                         status[0] = str(
                             download_https_checkpoint(
-                                resume_str, url_validator=_validate_checkpoint_url
+                                resume_str,
+                                url_validator=_validate_checkpoint_url,
+                                ip_checker=_is_disallowed_ip,
                             )
                         )
                     except Exception as exc:
@@ -173,7 +203,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     if rank0_exc is not None:
                         raise rank0_exc
                     raise RuntimeError(
-                        f"Rank 0 failed to download checkpoint {resume_str!r}: {status[1]}"
+                        f"Rank 0 failed to download checkpoint {_redact_checkpoint_url(resume_str)!r}: {status[1]}"
                     )
 
                 loaded: Optional[Dict[str, Any]] = None
@@ -184,7 +214,9 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                         cached_path = Path(status[0])
                     else:
                         cached_path = download_https_checkpoint(
-                            resume_str, url_validator=_validate_checkpoint_url
+                            resume_str,
+                            url_validator=_validate_checkpoint_url,
+                            ip_checker=_is_disallowed_ip,
                         )
                     loaded = torch.load(
                         cached_path, map_location="cpu", weights_only=True
@@ -286,7 +318,7 @@ def load_model(
             )
 
     model_without_ddp.load_state_dict(checkpoint["model"])
-    logger.info("Resumed checkpoint %s", args.resume)
+    logger.info("Resumed checkpoint %s", _redact_checkpoint_url(args.resume))
 
     if not restore_training_state or optimizer is None:
         return
