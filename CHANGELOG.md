@@ -24,7 +24,7 @@
 - Optimized `MixturePathGeneralizedKL` by gathering `x_t` before `exp` to avoid allocating a full `(B, ..., V)` probability buffer (#119).
 - Planned `RiemannianODESolver` checkpoints once on CPU and bypassed boundary geodesic `interp` (#149), and fixed duplicate-checkpoint interpolation NaNs and `Optional[float]` `step_size` typing (#125).
 - Hardened `VPScheduler` parameter validation, declining-schedule forward/`snr_inverse` stability, and removable `0/0` NaN at `t = 1` when `beta_min = 0` (#138, #145).
-- Fixed `r = 1.0` forward and backward endpoint NaNs for built-in convex/cosine/VP schedule conversions in `ScheduleTransformedModel` (#129), infinite SNR (`t = 1`) in `ConvexScheduler.snr_inverse` (#128), and sign preservation at `-inf` in `LinearVPScheduler.snr_inverse` (#130).
+- Fixed several removable endpoint singularities at `r = 1.0` in `ScheduleTransformedModel` (#129), infinite SNR (`t = 1`) in `ConvexScheduler.snr_inverse` (#128), and sign preservation at `-inf` in `LinearVPScheduler.snr_inverse` (#130).
 - Fixed `get_nearest_times` on `float16`, `bfloat16`, integer, and mixed dtypes (#127), added 1-D probability support and shape validation in `categorical()` (#126), and added 0-D scalar time support and rank validation in `geodesic()` (#135).
 - Replaced runtime validation `assert` statements with explicit `AssertionError` raises (and `typing.cast` for internal type narrowing) and added `python -O` CI verification (#152).
 - Added `ProductManifold` for Cartesian products of Riemannian manifolds with dimension validation and `torch.func.vmap`/`jvp` support (`68d3273`, closes #60).
@@ -41,7 +41,7 @@
 - Detached intermediate likelihood tensors when `enable_grad=False` (#76), merged conditional flow matching into `examples/standalone_flow_matching.ipynb` and removed `einops` from that notebook (#74, #81), and fixed docstring escape `SyntaxWarning`s (#42).
 
 ### Examples, testing, CI, security, and documentation
-- Added `examples/2d_riemannian_flow_matching_product_manifold.ipynb` for Riemannian Flow Matching on $S^2 \times S^1$ (#124) and added it to the Sphinx notebook gallery in this PR.
+- Added `examples/2d_riemannian_flow_matching_product_manifold.ipynb` for Riemannian Flow Matching on $S^2 \times S^1$ (#124) and added it to the Sphinx notebook gallery (#160).
 - Added configurable `time_factor` timestep scaling for continuous `[0, 1]` embeddings in image and text examples (#121, closes #17).
 - Hardened `examples/image/` and `examples/text/` EMA, DDP, checkpoint, resume, URL, path, and W&B config serialization edge cases (#141, #142), fixed `examples/text/` `Rotary` cache invalidation on device/dtype changes (#143), and fixed $O(N^3)$ ReDoS in `wt_detokenizer` (#136).
 - Removed `exec()` from `setup.py` and hardened Sphinx custom directives against XSS and SSRF (#140).

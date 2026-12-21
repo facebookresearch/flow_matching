@@ -10,19 +10,19 @@ Probability Paths
 .. autosummary::
    :toctree: generated
    :nosignatures:
-   :template: manifoldclasstemplate.rst
-
-   CondOTProbPath
-
-.. autosummary::
-   :toctree: generated
-   :nosignatures:
    :template: classtemplate.rst
 
    ProbPath
    AffineProbPath
    MixtureDiscreteProbPath
    GeodesicProbPath
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: inheritedclasstemplate.rst
+
+   CondOTProbPath
 
 
 Path Sample
