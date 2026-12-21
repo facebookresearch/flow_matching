@@ -4,6 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
+
 import torch
 from torch import Tensor
 
@@ -16,12 +18,29 @@ _UINT16_32_DTYPES = tuple(
 )
 
 
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return _TORCH_IS_COMPILING()
+    # PyTorch < 2.3: compilation implies torch._dynamo is already imported.
+    return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+
+
+def _is_fake_tensor(tensor: Tensor) -> bool:
+    sub = getattr(torch, "_subclasses", None)
+    ft = getattr(sub, "fake_tensor", None) if sub is not None else None
+    is_fake = getattr(ft, "is_fake", None) if ft is not None else None
+    return bool(is_fake(tensor)) if is_fake is not None else False
+
+
 def _is_in_transform(tensor: Tensor) -> bool:
-    is_compiling_fn = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-    if is_compiling_fn is None:
-        is_compiling_fn = torch._dynamo.is_compiling
+    if _is_compiling():
+        return True
     return (
-        is_compiling_fn()
+        tensor.is_meta
+        or _is_fake_tensor(tensor)
         or torch.jit.is_tracing()
         or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
         or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
@@ -120,12 +139,13 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
         distances = _int64_distance_scores(q, d)
     else:
-        distances = (
-            time_grid.to(device=t_discretization.device, dtype=torch.float64).unsqueeze(
-                1
-            )
-            - t_discretization.to(dtype=torch.float64).unsqueeze(0)
-        ).abs()
+        q64 = time_grid.to(
+            device=t_discretization.device, dtype=torch.float64
+        ).unsqueeze(1)
+        d64 = t_discretization.to(dtype=torch.float64).unsqueeze(0)
+        distances = (q64 - d64).abs()
+        row_overflow = torch.isinf(distances).any(dim=1, keepdim=True)
+        distances = torch.where(row_overflow, (0.5 * q64 - 0.5 * d64).abs(), distances)
 
     nearest_indices = distances.argmin(dim=1)
 

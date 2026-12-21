@@ -302,6 +302,47 @@ class TestGetNearestTimes(unittest.TestCase):
                         atol=0.0,
                     )
 
+    def test_large_float64_no_overflow_and_meta_fake_tensor_tracing(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(case="float64_1e308", device=dev):
+                out = get_nearest_times(
+                    torch.tensor([1.0e308], device=dev, dtype=torch.float64),
+                    torch.tensor([-1.5e308, -1.0e308], device=dev, dtype=torch.float64),
+                )
+                torch.testing.assert_close(
+                    out,
+                    torch.tensor([-1.0e308], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+            with self.subTest(case="float64_subnormal_5e-324", device=dev):
+                v = 5e-324
+                q_sub = torch.tensor([v], device=dev, dtype=torch.float64)
+                d_sub = torch.tensor([0.0, v], device=dev, dtype=torch.float64)
+                out_sub = get_nearest_times(q_sub, d_sub)
+                self.assertTrue(torch.equal(out_sub, q_sub))
+
+        # Meta tensors trace cleanly without calling .item() on meta storage.
+        out_meta = get_nearest_times(
+            torch.empty(3, device="meta", dtype=torch.float32),
+            torch.empty(5, device="meta", dtype=torch.float32),
+        )
+        self.assertEqual(out_meta.device.type, "meta")
+        self.assertEqual(out_meta.shape, (3,))
+        self.assertEqual(out_meta.dtype, torch.float32)
+
+        # FakeTensorMode tracing works cleanly without data-dependent errors.
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            out_fake = get_nearest_times(
+                torch.tensor([0.1, 0.9], dtype=torch.float32),
+                torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32),
+            )
+            self.assertEqual(out_fake.shape, (2,))
+            self.assertEqual(out_fake.dtype, torch.float32)
+
 
 if __name__ == "__main__":
     unittest.main()
