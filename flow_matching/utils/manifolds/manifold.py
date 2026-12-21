@@ -5,10 +5,25 @@
 # LICENSE file in the root directory of this source tree.
 
 import abc
+import sys
+from typing import Callable, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torch.func import jvp, vmap
+
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+)
+
+
+def _is_compiling() -> bool:
+    if callable(_COMPILER_IS_COMPILING):
+        return bool(_COMPILER_IS_COMPILING())
+    dynamo = sys.modules.get("torch._dynamo")
+    dyn_fn = getattr(dynamo, "is_compiling", None)
+    return bool(dyn_fn()) if callable(dyn_fn) else False
 
 
 def _split_int_exact(z: Tensor) -> tuple[Tensor, Tensor]:
@@ -239,6 +254,102 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         components = self._dist_components(x_acc, y_acc)
         return _safe_l2_norm(components, keepdim=keepdim).to(dtype=out_dtype)
 
+    @staticmethod
+    def _validate_geodesic_coefficients(
+        x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> None:
+        point_shape = torch.broadcast_shapes(x_0.shape, x_1.shape)
+        coeff_target = (*point_shape[:-1], 1) if len(point_shape) > 0 else ()
+        for name, coeff in (("alpha_t", alpha_t), ("d_alpha_t", d_alpha_t)):
+            if coeff.ndim > 0 and coeff.shape[-1] != 1:
+                raise ValueError(
+                    f"{name} must be a scalar per manifold point (0-D or trailing "
+                    f"dimension 1), got shape {tuple(coeff.shape)}."
+                )
+            try:
+                merged = torch.broadcast_shapes(coeff_target, coeff.shape)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"{name} with shape {tuple(coeff.shape)} cannot broadcast to "
+                    f"manifold point shape {tuple(coeff_target)}."
+                ) from exc
+            if merged != coeff_target:
+                raise ValueError(
+                    f"{name} with shape {tuple(coeff.shape)} must broadcast to "
+                    f"manifold point shape {tuple(coeff_target)} without expanding "
+                    f"point axes (would expand to {tuple(merged)})."
+                )
+
+    def geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        r"""Compute the scheduled geodesic point and its time derivative.
+
+        Evaluates :math:`x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))` and
+        :math:`\dot{x}_t = \frac{d}{dt} x_t` using :func:`torch.func.jvp`
+        (mapped per example with :func:`torch.func.vmap` for batched inputs)
+        by default. Subclasses may override this method with closed-form formulas.
+
+        Args:
+            x_0 (Tensor): Source point on the manifold.
+            x_1 (Tensor): Target point on the manifold.
+            alpha_t (Tensor): Scalar-per-point schedule value (0-D or trailing
+                dimension 1, broadcastable to the common endpoint ``[..., :1]``
+                shape without expanding point axes).
+            d_alpha_t (Tensor): Scalar-per-point schedule time derivative (0-D or
+                trailing dimension 1, broadcastable to the common endpoint
+                ``[..., :1]`` shape without expanding point axes).
+
+        Returns:
+            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the
+            common broadcast shape of ``x_0`` and ``x_1``.
+        """
+        self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        if not _is_compiling() and torch.is_inference_mode_enabled():
+            # Older PyTorch releases drop forward-AD tangents inside
+            # inference_mode; exit inference_mode under no_grad and clone
+            # inference tensors as normal tensors before calling jvp.
+            with torch.inference_mode(False), torch.no_grad():
+                return self._jvp_geodesic_and_velocity(
+                    x_0.clone(), x_1.clone(), alpha_t.clone(), d_alpha_t.clone()
+                )
+        return self._jvp_geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
+
+    def _jvp_geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        x_0_b, x_1_b = torch.broadcast_tensors(x_0, x_1)
+        common_dtype = _promoted_float_dtype(alpha_t, d_alpha_t)
+        alpha_b, d_alpha_b = torch.broadcast_tensors(
+            alpha_t.to(dtype=common_dtype), d_alpha_t.to(dtype=common_dtype)
+        )
+
+        def _jvp_single(
+            x0_i: Tensor, x1_i: Tensor, a_i: Tensor, da_i: Tensor
+        ) -> Tuple[Tensor, Tensor]:
+            shooting = self.logmap(x0_i, x1_i)
+            # Clone primal so stride-0 / expanded views can carry jvp tangents.
+            jvp_out = jvp(
+                lambda a: self.expmap(x0_i, a * shooting),
+                (a_i.clone(),),
+                (da_i,),
+            )
+            return jvp_out[0], jvp_out[1]
+
+        # Run custom manifolds per example via vmap so implementations that
+        # reduce over all axes (e.g., u.norm() without dim=-1) never mix batch items.
+        if x_0_b.ndim >= 2 and x_0_b.shape[0] > 0:
+            if alpha_b.ndim < x_0_b.ndim:
+                return vmap(_jvp_single, in_dims=(0, 0, None, None))(
+                    x_0_b, x_1_b, alpha_b, d_alpha_b
+                )
+            if alpha_b.ndim == x_0_b.ndim and alpha_b.shape[0] == 1:
+                return vmap(_jvp_single, in_dims=(0, 0, None, None))(
+                    x_0_b, x_1_b, alpha_b.squeeze(0), d_alpha_b.squeeze(0)
+                )
+            return vmap(_jvp_single)(x_0_b, x_1_b, alpha_b, d_alpha_b)
+        return _jvp_single(x_0_b, x_1_b, alpha_b, d_alpha_b)
+
 
 class Euclidean(Manifold):
     """The Euclidean manifold."""
@@ -274,3 +385,16 @@ class Euclidean(Manifold):
             diff = self._dist_components(x, y)
             return _safe_l2_norm(diff, keepdim=keepdim).to(dtype=out_dtype)
         return super().dist(x, y, keepdim=keepdim)
+
+    def geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        if type(self) is not Euclidean:
+            return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
+        self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        u = x_1 - x_0
+        x_t = x_0 + alpha_t * u
+        dx_t = d_alpha_t * u
+        if alpha_t.requires_grad and not d_alpha_t.requires_grad:
+            dx_t = dx_t + 0.0 * alpha_t
+        return x_t, dx_t

@@ -4,16 +4,14 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import torch
-
 from torch import Tensor
-from torch.func import jvp, vmap
 
 from flow_matching.path.path import ProbPath
 
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import ConvexScheduler
-from flow_matching.utils.manifolds import geodesic, Manifold
+from flow_matching.utils import unsqueeze_to_match
+from flow_matching.utils.manifolds import Manifold
 
 
 class GeodesicProbPath(ProbPath):
@@ -81,20 +79,25 @@ class GeodesicProbPath(ProbPath):
             PathSample: A conditional sample at :math:`X_t \sim p_t`.
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
-        # Each geodesic takes one time and broadcasts it over the manifold axes.
-        t = t.unsqueeze(-1).clone()
-
-        def cond_u(x_0, x_1, t):
-            path = geodesic(self.manifold, x_0, x_1)
-            x_t, dx_t = jvp(
-                lambda t: path(self.scheduler(t).alpha_t),
-                (t,),
-                (torch.ones_like(t).to(t),),
-            )
-            return x_t, dx_t
-
-        x_t, dx_t = vmap(cond_u)(x_0, x_1, t)
-        x_t = x_t.reshape_as(x_1)
-        dx_t = dx_t.reshape_as(x_1)
-
-        return PathSample(x_t=x_t, dx_t=dx_t, x_1=x_1, x_0=x_0, t=t)
+        # Keep sample.t in the autograd graph of x_t and dx_t, and insert any
+        # missing singleton event axes right after batch axis 0 so mixed-rank
+        # endpoints broadcast per example without mixing batch entries.
+        t_sample = t.unsqueeze(-1).clone()
+        x_0_aligned, x_1_aligned = x_0, x_1
+        while x_0_aligned.ndim < x_1_aligned.ndim:
+            x_0_aligned = x_0_aligned.unsqueeze(1)
+        while x_1_aligned.ndim < x_0_aligned.ndim:
+            x_1_aligned = x_1_aligned.unsqueeze(1)
+        scheduler_output = self.scheduler(t_sample.squeeze(-1))
+        alpha_t = unsqueeze_to_match(scheduler_output.alpha_t, x_0_aligned)
+        d_alpha_t = unsqueeze_to_match(scheduler_output.d_alpha_t, x_0_aligned)
+        x_t, dx_t = self.manifold.geodesic_and_velocity(
+            x_0=x_0_aligned,
+            x_1=x_1_aligned,
+            alpha_t=alpha_t,
+            d_alpha_t=d_alpha_t,
+        )
+        if x_t.shape == x_1_aligned.shape:
+            x_t = x_t.reshape_as(x_1)
+            dx_t = dx_t.reshape_as(x_1)
+        return PathSample(x_t=x_t, dx_t=dx_t, x_1=x_1, x_0=x_0, t=t_sample)

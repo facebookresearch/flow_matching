@@ -4,6 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import Tuple
+
 import torch
 from torch import Tensor
 
@@ -43,7 +45,7 @@ class Sphere(Manifold):
         u_norm_sq = (u * u).sum(dim=-1, keepdim=True)
         dist = self._angle(x_acc, y_acc, keepdim=True)
 
-        eps = self.EPS[orig_dtype]
+        eps = self._eps_for_dtype(orig_dtype)
         is_coincident = dist <= eps
         has_dir = u_norm_sq > 0
         scale_mask = (~is_coincident) & has_dir
@@ -168,3 +170,63 @@ class Sphere(Manifold):
         non_finite_out = non_finite if keepdim else non_finite.squeeze(-1)
         out = torch.where(non_finite_out, torch.full_like(out, float("nan")), out)
         return out.to(dtype=orig_dtype)
+
+    @staticmethod
+    def _eps_for_dtype(dtype: torch.dtype) -> float:
+        if dtype == torch.float64:
+            return 1e-7
+        if dtype == torch.float32:
+            return 1e-4
+        return 1e-2
+
+    def geodesic_and_velocity(
+        self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+    ) -> Tuple[Tensor, Tensor]:
+        if type(self) is not Sphere:
+            return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
+        self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        u = self.logmap(x_0, x_1)
+        d_a = _promoted_float_dtype(u, alpha_t)
+        d_b = _promoted_float_dtype(u, d_alpha_t)
+        out_dtype = (
+            torch.float64
+            if (d_a == torch.float64 or d_b == torch.float64)
+            else (d_a if d_a == d_b else torch.float32)
+        )
+        # Promote low-precision tangents before squaring to prevent fp16/bf16
+        # underflow/overflow on high-dimensional spheres.
+        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        x_0_acc = x_0.to(dtype=acc_dtype)
+        u_acc = u.to(dtype=acc_dtype)
+        alpha_acc = alpha_t.to(dtype=acc_dtype)
+        d_alpha_acc = d_alpha_t.to(dtype=acc_dtype)
+
+        u_norm_sq = (u_acc * u_acc).sum(dim=-1, keepdim=True)
+        theta_sq = alpha_acc * alpha_acc * u_norm_sq
+        eps = self._eps_for_dtype(out_dtype)
+        is_small = theta_sq <= (eps * eps)
+
+        # Safe sqrt argument avoids NaN gradients in reverse-mode autograd when theta == 0.
+        safe_theta_sq = torch.where(is_small, torch.ones_like(theta_sq), theta_sq)
+        theta = torch.sqrt(safe_theta_sq)
+        sinc_theta = torch.where(
+            is_small,
+            1.0 - theta_sq / 6.0 + (theta_sq * theta_sq) / 120.0,
+            torch.sinc(theta / torch.pi),
+        )
+        cos_theta = torch.where(
+            is_small,
+            1.0 - theta_sq / 2.0 + (theta_sq * theta_sq) / 24.0,
+            torch.cos(theta),
+        )
+
+        # Exact great-circle geodesic and its derivative w.r.t. t:
+        #   x_t  = cos(theta) * x_0 + alpha * sinc(theta/pi) * u
+        #   dx_t = d_alpha * (-alpha * ||u||^2 * sinc(theta/pi) * x_0 + cos(theta) * u)
+        # Both branches use even polynomials in theta_sq near 0 so first and second
+        # reverse-mode gradients w.r.t. (x_0, x_1, t) remain finite at coincident points.
+        x_t = cos_theta * x_0_acc + (alpha_acc * sinc_theta) * u_acc
+        dx_t = d_alpha_acc * (
+            -(alpha_acc * u_norm_sq * sinc_theta) * x_0_acc + cos_theta * u_acc
+        )
+        return x_t.to(dtype=out_dtype), dx_t.to(dtype=out_dtype)
