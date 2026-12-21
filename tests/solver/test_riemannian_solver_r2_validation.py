@@ -533,3 +533,45 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 torch.testing.assert_close(
                     jvp_res[1][-1, 0, 1].item(), expected_gp, rtol=1e-12, atol=1e-12
                 )
+
+            with self.subTest(device=dev, case="euclidean_boundary_mixed_hessian"):
+
+                def _mid_state(pq: torch.Tensor) -> torch.Tensor:
+                    p_v, q_v = pq[0], pq[1]
+
+                    class _ParamVel(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            return p_v.expand_as(x)
+
+                    sol_e = RiemannianODESolver(Euclidean(), _ParamVel()).sample(
+                        torch.ones((1, 1), dtype=torch.float64, device=dev),
+                        step_size=0.5,
+                        method="euler",
+                        time_grid=torch.stack(
+                            [
+                                torch.zeros((), dtype=torch.float64, device=dev),
+                                q_v,
+                                torch.ones((), dtype=torch.float64, device=dev),
+                            ]
+                        ),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    return sol_e[1, 0, 0]
+
+                pq0 = torch.tensor([2.0, 0.5], dtype=torch.float64, device=dev)
+                expected_h = torch.tensor(
+                    [[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64, device=dev
+                )
+                for h_fn in (
+                    torch.func.hessian(_mid_state),
+                    torch.func.jacrev(torch.func.jacrev(_mid_state)),
+                ):
+                    torch.testing.assert_close(
+                        h_fn(pq0), expected_h, rtol=1e-12, atol=1e-12
+                    )
