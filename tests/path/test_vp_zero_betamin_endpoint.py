@@ -105,12 +105,15 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
-                t = torch.tensor([-100.0, 100.0], device=dev, dtype=torch.float16)
+                t = torch.tensor([-4000.0, 4000.0], device=dev, dtype=torch.float16)
                 out = sched(t)
                 self.assertTrue(torch.isfinite(out.sigma_t).all())
+                self.assertTrue(torch.isfinite(out.d_alpha_t).all())
                 self.assertTrue(torch.isfinite(out.d_sigma_t).all())
                 self.assertEqual(out.sigma_t[0].item(), 1.0)
                 self.assertEqual(out.sigma_t[1].item(), 1.0)
+                self.assertEqual(out.d_alpha_t[0].item(), 0.0)
+                self.assertEqual(out.d_alpha_t[1].item(), 0.0)
                 self.assertEqual(out.d_sigma_t[0].item(), 0.0)
                 self.assertEqual(out.d_sigma_t[1].item(), 0.0)
 
