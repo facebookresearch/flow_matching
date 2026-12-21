@@ -367,6 +367,71 @@ class TestCFGModelWrapper(unittest.TestCase):
                     cfg_bn(x_bn, t_bn, y=y_bn), bn_model(x_bn, t_bn, y=y_bn)
                 )
 
+                # Closed guidance_interval endpoints (t == t_min=0.25 and t == t_max=0.75) MUST apply guidance!
+                t_closed = torch.tensor([0.25, 0.5, 0.75], device=dev)
+                out_closed = cfg_int(x, t_closed, y=y_cond)
+                u_c2 = model(x, t_closed, y=y_cond)
+                u_u2 = model(x, t_closed, y=y_null)
+                torch.testing.assert_close(
+                    out_closed,
+                    u_u2 + cfg_int.guidance_scale * (u_c2 - u_u2),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # mode="log_prob": valid guided probabilities on simplex inside MixtureDiscreteEulerSolver!
+                from flow_matching.path import MixtureDiscreteProbPath
+                from flow_matching.path.scheduler import PolynomialConvexScheduler
+                from flow_matching.solver import MixtureDiscreteEulerSolver
+
+                class _DiscretePosterior(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, y: Optional[Tensor] = None
+                    ) -> Tensor:
+                        logits = torch.zeros((*x.shape, 4), device=x.device)
+                        logits[..., 0 if y is not None else 1] += 2.0
+                        return logits.softmax(dim=-1)
+
+                post = _DiscretePosterior().to(dev)
+                cfg_lp = CFGModelWrapper(
+                    post,
+                    uncond_kwargs={"y": None},
+                    guidance_scale=3.0,
+                    mode="log_prob",
+                )
+                x_disc = torch.full((4, 3), 3, dtype=torch.long, device=dev)
+                y_disc = torch.ones(4, device=dev)
+                t_half = torch.full((4,), 0.5, device=dev)
+                p_guided = cfg_lp(x_disc, t_half, y=y_disc)
+                # Independent oracle: softmax(3 * log p_c - 2 * log p_u)
+                p_c = post(x_disc, t_half, y=y_disc)
+                p_u = post(x_disc, t_half, y=None)
+                p_oracle = torch.softmax(3.0 * p_c.log() - 2.0 * p_u.log(), dim=-1)
+                self.assertTrue((p_guided >= 0.0).all())
+                torch.testing.assert_close(
+                    p_guided.sum(dim=-1),
+                    torch.ones((4, 3), device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(p_guided, p_oracle, rtol=1e-5, atol=1e-5)
+                d_path = MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(n=1.0)
+                )
+                d_solver = MixtureDiscreteEulerSolver(
+                    model=cfg_lp, path=d_path, vocabulary_size=4
+                )
+                all_cuda = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_available()
+                    else []
+                )
+                with torch.random.fork_rng(devices=all_cuda):
+                    torch.manual_seed(11)
+                    d_samples = d_solver.sample(x_init=x_disc, step_size=0.25, y=y_disc)
+                self.assertEqual(d_samples.shape, (4, 3))
+                self.assertTrue(((d_samples >= 0) & (d_samples < 4)).all())
+
     def test_compile_fullgraph_and_zero_cuda_syncs(self) -> None:
         all_cuda = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
@@ -465,7 +530,9 @@ class TestCFGModelWrapper(unittest.TestCase):
         )
         self.assertEqual(out_bad_t.shape, (2, 2))
         with self.assertRaises(ValueError):
-            CFGModelWrapper(model=model, guidance_scale=10**400)
+            CFGModelWrapper(
+                model=model, uncond_kwargs={"y": None}, guidance_scale=10**400
+            )
 
     def test_validation_and_defensive_copy(self) -> None:
         model = _CountingConditionalModel(dim=2)
@@ -474,24 +541,47 @@ class TestCFGModelWrapper(unittest.TestCase):
         src_uncond["y"] = torch.ones(2, 2)
         self.assertIsNone(cfg.uncond_kwargs["y"])
 
+        # Missing or empty uncond_kwargs must fail loud so guidance never silently no-ops!
         with self.assertRaises(TypeError):
-            CFGModelWrapper(model="not_a_module")  # type: ignore[arg-type]
+            CFGModelWrapper(model=model, guidance_scale=3.0)  # type: ignore[call-arg]
+        with self.assertRaises(ValueError):
+            CFGModelWrapper(model=model, uncond_kwargs={}, guidance_scale=3.0)
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model=model, uncond_kwargs=None)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model="not_a_module", uncond_kwargs={"y": None})  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model=model, uncond_kwargs={"y": None}, mode=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            CFGModelWrapper(model=model, uncond_kwargs={"y": None}, mode="invalid")
         for bad_scale in (True, False, "2.0", object()):
             with self.assertRaises(TypeError):
-                CFGModelWrapper(model=model, guidance_scale=bad_scale)  # type: ignore[arg-type]
+                CFGModelWrapper(
+                    model=model, uncond_kwargs={"y": None}, guidance_scale=bad_scale  # type: ignore[arg-type]
+                )
         for bad_val in (float("nan"), float("inf"), float("-inf")):
             with self.assertRaises(ValueError):
-                CFGModelWrapper(model=model, guidance_scale=bad_val)
+                CFGModelWrapper(
+                    model=model, uncond_kwargs={"y": None}, guidance_scale=bad_val
+                )
         with self.assertRaises(TypeError):
             CFGModelWrapper(model=model, uncond_kwargs={1: None})  # type: ignore[dict-item]
         with self.assertRaises(TypeError):
-            CFGModelWrapper(model=model, batched=1)  # type: ignore[arg-type]
+            CFGModelWrapper(model=model, uncond_kwargs={"y": None}, batched=1)  # type: ignore[arg-type]
         for bad_int_type in ("01", (0.0,), (True, 1.0), (0.0, "1.0")):
             with self.assertRaises(TypeError):
-                CFGModelWrapper(model=model, guidance_interval=bad_int_type)  # type: ignore[arg-type]
+                CFGModelWrapper(
+                    model=model,
+                    uncond_kwargs={"y": None},
+                    guidance_interval=bad_int_type,  # type: ignore[arg-type]
+                )
         for bad_int_val in ((-0.1, 1.0), (0.0, 1.1), (0.7, 0.3), (float("nan"), 1.0)):
             with self.assertRaises(ValueError):
-                CFGModelWrapper(model=model, guidance_interval=bad_int_val)
+                CFGModelWrapper(
+                    model=model,
+                    uncond_kwargs={"y": None},
+                    guidance_interval=bad_int_val,
+                )
 
 
 if __name__ == "__main__":

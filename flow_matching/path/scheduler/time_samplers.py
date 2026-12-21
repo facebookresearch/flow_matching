@@ -6,8 +6,7 @@
 
 import math
 import numbers
-import sys
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -20,21 +19,9 @@ from flow_matching.path.scheduler.scheduler import (
     Scheduler,
     VPScheduler,
 )
+from flow_matching.utils.manifolds.manifold import _is_compiling
 
 ShapeLike = Union[int, Sequence[int]]
-
-
-_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
-    getattr(torch, "compiler", None), "is_compiling", None
-)
-
-
-def _is_compiling() -> bool:
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
-    if "torch._dynamo" not in sys.modules:
-        return False
-    return bool(torch._dynamo.is_compiling())
 
 
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
@@ -170,7 +157,7 @@ def _validate_strictly_increasing_tensor(
 
 
 def _validate_finite_unit_times(
-    t_vals: Tensor, expected_shape: Tuple[int, ...], lo: float, hi: float
+    t_vals: Tensor, expected_shape: Tuple[int, ...], context: str
 ) -> None:
     if tuple(t_vals.shape) != expected_shape:
         raise ValueError(
@@ -180,11 +167,11 @@ def _validate_finite_unit_times(
         return
     if not torch.isfinite(t_vals).all():
         raise ValueError(
-            f"scheduler.snr_inverse produced non-finite times for logsnr range {(lo, hi)}."
+            f"scheduler.snr_inverse produced non-finite times for {context}."
         )
     if (t_vals < 0.0).any() or (t_vals > 1.0).any():
         raise ValueError(
-            f"scheduler.snr_inverse produced times outside [0, 1] for logsnr range {(lo, hi)}."
+            f"scheduler.snr_inverse produced times outside [0, 1] for {context}."
         )
 
 
@@ -275,7 +262,10 @@ def sample_logit_normal(
 
     Draws :math:`z \sim \mathcal{N}(\text{mean}, \text{std}^2)` and returns
     :math:`t = \operatorname{sigmoid}(z)`, optionally clamped to representable
-    bounds inside ``(0, 1)`` determined by ``eps``.
+    bounds inside ``(0, 1)`` determined by ``eps``. Under the repository
+    convention (:math:`t = 0` noise, :math:`t = 1` data), positive ``mean``
+    biases samples toward data (:math:`t \to 1`) and negative ``mean`` biases
+    samples toward noise (:math:`t \to 0`).
 
     Args:
         shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
@@ -288,14 +278,17 @@ def sample_logit_normal(
             ``None``.
         dtype (Optional[torch.dtype]): Target floating-point dtype. Defaults to
             ``torch.get_default_dtype()``.
-        eps (float): Boundary clamping margin in ``[0.0, 0.5)``. Defaults to
-            ``1e-5``.
-        generator (Optional[torch.Generator]): Optional random number generator.
-            Defaults to ``None``.
+        eps (float): Boundary clamp margin in ``[0, 0.5)``. When ``eps > 0``,
+            samples are clamped strictly inside ``(0, 1)`` at representable
+            ``dtype`` bounds (at least ``eps`` inward where representable).
+            Defaults to ``1e-5``.
+        generator (Optional[torch.Generator]): Optional RNG for deterministic
+            sampling. Defaults to ``None``.
 
     Raises:
-        ValueError: If ``std <= 0``, ``eps`` is outside ``[0.0, 0.5)``, or any
-            numeric argument is non-finite.
+        ValueError: If ``shape`` contains negative dimensions, ``std <= 0``,
+            ``mean``/``std``/``eps`` is non-finite, or ``eps`` is outside
+            ``[0, 0.5)``.
 
     Returns:
         Tensor: Sampled times with shape ``shape`` and dtype ``dtype``.
@@ -309,7 +302,6 @@ def sample_logit_normal(
     if not (0.0 <= eps_f < 0.5):
         raise ValueError(f"eps must satisfy 0.0 <= eps < 0.5, got {eps}.")
     out_dtype = _resolve_float_dtype(dtype)
-    # Promote to float64 when mean/std approach float32 overflow so z*std + mean never produces inf - inf = NaN.
     work_dtype = (
         torch.float64
         if (out_dtype == torch.float64 or abs(mean_f) > 1e18 or std_f > 1e18)
@@ -333,25 +325,24 @@ def _sample_standard_gamma_pair(
         raise RuntimeError(
             f"Expected a '{conc.device}' generator device but found '{gen_dev}'."
         )
-    try:
-        return (
-            torch._standard_gamma(conc, generator=generator),
-            torch._standard_gamma(conc, generator=generator),
-        )
-    except TypeError:
-        seed = int(
-            torch.randint(
-                0, 2**62, (), generator=generator, device=generator.device
-            ).item()
-        )
+    # torch._standard_gamma reads the device's default RNG; isolate it with fork_rng.
+    devices = (
+        [conc.device.index if conc.device.index is not None else 0]
+        if conc.device.type == "cuda"
+        else []
+    )
+    seed = int(
+        torch.randint(
+            0, 2**62, (), generator=generator, device=gen_dev, dtype=torch.int64
+        ).item()
+    )
+    with torch.random.fork_rng(devices=devices):
         if conc.device.type == "cuda":
-            dev_idx = 0 if conc.device.index is None else conc.device.index
-            with torch.random.fork_rng(devices=[dev_idx]):
-                torch.cuda.manual_seed(seed)
-                return torch._standard_gamma(conc), torch._standard_gamma(conc)
-        with torch.random.fork_rng(devices=[]):
+            torch.cuda.manual_seed(seed)
+        else:
+            # Seed CPU default generator only; torch.manual_seed() would clobber CUDA RNG!
             torch.default_generator.manual_seed(seed)
-            return torch._standard_gamma(conc), torch._standard_gamma(conc)
+        return torch._standard_gamma(conc), torch._standard_gamma(conc)
 
 
 def sample_u_shaped(
@@ -365,33 +356,30 @@ def sample_u_shaped(
 ) -> Tensor:
     r"""Sample training times :math:`t \in (0, 1)` from a symmetric :math:`\operatorname{Beta}(\alpha, \alpha)` distribution.
 
-    For :math:`0 < \alpha < 1` (default ``alpha=0.5``, the arcsine
-    distribution), probability mass concentrates near :math:`t \to 0` and
-    :math:`t \to 1`. For ``alpha=1.0``, this reduces to the uniform distribution
-    :math:`\mathcal{U}(0, 1)`; for :math:`\alpha > 1`, mass concentrates near
-    :math:`t = 0.5`. For :math:`\alpha < 1` (other than ``0.5``), uses the
-    exact log-space Gamma shape-boost identity
-    :math:`\log X_1 - \log X_2 = (\log G_1 - \log G_2) + \frac{\log U_1 - \log U_2}{\alpha}`
-    with :math:`G_1, G_2 \sim \operatorname{Gamma}(\alpha + 1, 1)` and
-    :math:`t = \operatorname{sigmoid}(\log X_1 - \log X_2)`.
+    For :math:`0 < \alpha < 1`, the density is U-shaped and concentrates mass
+    near the endpoints :math:`t = 0` and :math:`t = 1` (the default
+    :math:`\alpha = 0.5` is the arcsine distribution
+    :math:`t = \sin^2(\tfrac{\pi}{2} u)`). For :math:`\alpha = 1`, recovers the
+    uniform distribution; for :math:`\alpha > 1`, concentrates mass around
+    :math:`t = 0.5` (bell-shaped).
 
     Args:
         shape (ShapeLike): Output tensor shape (an ``int`` or sequence of
             non-negative integers).
         alpha (float): Symmetric Beta concentration parameter (must be ``> 0``).
-            Defaults to ``0.5``.
+            Defaults to ``0.5`` (U-shaped arcsine distribution).
         device (Optional[Union[torch.device, str]]): Target device. Defaults to
             ``None``.
         dtype (Optional[torch.dtype]): Target floating-point dtype. Defaults to
             ``torch.get_default_dtype()``.
-        eps (float): Boundary clamping margin in ``[0.0, 0.5)``. Defaults to
+        eps (float): Boundary clamp margin in ``[0, 0.5)``. Defaults to
             ``1e-5``.
-        generator (Optional[torch.Generator]): Optional random number generator.
-            Defaults to ``None``.
+        generator (Optional[torch.Generator]): Optional RNG for deterministic
+            sampling. Defaults to ``None``.
 
     Raises:
-        ValueError: If ``alpha <= 0``, ``eps`` is outside ``[0.0, 0.5)``, or any
-            numeric argument is non-finite.
+        ValueError: If ``shape`` contains negative dimensions, ``alpha <= 0``,
+            ``alpha``/``eps`` is non-finite, or ``eps`` is outside ``[0, 0.5)``.
 
     Returns:
         Tensor: Sampled times with shape ``shape`` and dtype ``dtype``.
@@ -414,8 +402,11 @@ def sample_u_shaped(
         t = torch.rand(norm_shape, generator=generator, device=device, dtype=work_dtype)
     elif alpha_f == 0.5:
         u = torch.rand(norm_shape, generator=generator, device=device, dtype=work_dtype)
-        t = torch.sin((0.5 * math.pi) * u).square()
+        t = torch.sin(0.5 * math.pi * u).square()
     elif alpha_f < 1.0:
+        # Exact log-space Gamma(alpha + 1) shape boost:
+        # If G ~ Gamma(alpha + 1) and U ~ Uniform(0, 1), then X = G * U^(1/alpha) ~ Gamma(alpha).
+        # X1 / (X1 + X2) = sigmoid((log G1 - log G2) + (log U1 - log U2) / alpha) avoids 0/0 underflow.
         conc = torch.full(norm_shape, alpha_f + 1.0, device=device, dtype=work_dtype)
         g1, g2 = _sample_standard_gamma_pair(conc, generator)
         tiny = float(torch.finfo(work_dtype).tiny)
@@ -432,7 +423,7 @@ def sample_u_shaped(
     else:
         conc = torch.full(norm_shape, alpha_f, device=device, dtype=work_dtype)
         g1, g2 = _sample_standard_gamma_pair(conc, generator)
-        # Scale by max(g1, g2) so g1 + g2 never overflows float64 even at alpha = 1e308!
+        # Scale by max(g1, g2) so g1 + g2 never overflows float64 even at alpha = 1e308.
         scale = torch.maximum(g1, g2).clamp_min(1.0)
         g1_s = g1 / scale
         g2_s = g2 / scale
@@ -441,162 +432,172 @@ def sample_u_shaped(
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
 
-def _edm_grid_py(
-    n_steps: int,
-    rho_f: float,
-    s_min: float,
-    s_max: float,
-    t_lo: float,
-    t_hi: float,
-) -> Tuple[List[float], float, float]:
+def _eval_builtin_logsnrs_py(
+    sched: Scheduler, logsnrs: Sequence[float], context: str
+) -> List[float]:
+    out: List[float] = []
+    for lam in logsnrs:
+        tv = _builtin_logsnr_inverse_py(sched, lam)
+        if tv is None or not (math.isfinite(tv) and 0.0 <= tv <= 1.0):
+            raise ValueError(
+                f"scheduler.snr_inverse produced invalid time {tv} for {context}."
+            )
+        out.append(tv)
+    return out
+
+
+def _edm_logsnrs_py(
+    n_steps: int, s_min: float, s_max: float, rho_f: float
+) -> List[float]:
     if n_steps == 1:
-        return [t_lo, t_hi], 0.0, 0.0
+        return [-2.0 * math.log(s_max)]
     inv_rho = 1.0 / rho_f
     try:
-        s_max_r = s_max**inv_rho
-        s_min_r = s_min**inv_rho
+        s_max_inv = s_max**inv_rho
+        s_min_inv = s_min**inv_rho
     except OverflowError as exc:
         raise ValueError(
-            f"edm_time_grid parameters overflow float64: rho={rho_f}, sigma_min={s_min}, sigma_max={s_max}."
+            f"edm_time_grid parameters overflowed float64 (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
         ) from exc
-    if not (math.isfinite(s_max_r) and math.isfinite(s_min_r)):
+    if not (math.isfinite(s_max_inv) and math.isfinite(s_min_inv)):
         raise ValueError(
-            f"edm_time_grid parameters overflow float64: rho={rho_f}, sigma_min={s_min}, sigma_max={s_max}."
+            f"edm_time_grid parameters overflowed float64 (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
         )
     denom = float(n_steps - 1)
-    raw_vals: List[float] = []
+    logsnrs: List[float] = []
     for i in range(n_steps):
-        base = s_max_r + (float(i) / denom) * (s_min_r - s_max_r)
-        try:
-            sigma = base**rho_f
-        except OverflowError as exc:
+        base = s_max_inv + (float(i) / denom) * (s_min_inv - s_max_inv)
+        if not (math.isfinite(base) and base > 0.0):
             raise ValueError(
-                f"edm_time_grid sigma overflowed float64 for rho={rho_f}."
-            ) from exc
-        raw_vals.append(1.0 / (1.0 + sigma))
-    raw_vals.append(1.0)
-    raw_lo = raw_vals[0]
-    raw_hi = raw_vals[-1]
-    span = raw_hi - raw_lo
-    if not (math.isfinite(span) and span > 0.0):
-        raise ValueError(
-            "edm_time_grid collapsed to a single point for the given parameters."
-        )
-    scaled = [t_lo]
-    for rv in raw_vals[1:-1]:
-        scaled.append(t_lo + (rv - raw_lo) / span * (t_hi - t_lo))
-    scaled.append(t_hi)
-    return scaled, s_min_r, s_max_r
+                f"edm_time_grid produced invalid noise scale at step {i} (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
+            )
+        logsnrs.append(-2.0 * rho_f * math.log(base))
+    return logsnrs
 
 
-def _edm_grid_on_device(
+def _edm_logsnrs_tensor(
     n_steps: int,
+    s_min: float,
+    s_max: float,
     rho_f: float,
-    s_min_r: float,
-    s_max_r: float,
-    t_lo: float,
-    t_hi: float,
     device: Optional[Union[torch.device, str]],
-    out_dtype: torch.dtype,
 ) -> Tensor:
     if n_steps == 1:
-        return torch.cat(
-            (
-                torch.full((1,), t_lo, device=device, dtype=out_dtype),
-                torch.full((1,), t_hi, device=device, dtype=out_dtype),
-            )
+        return torch.full(
+            (1,), -2.0 * math.log(s_max), device=device, dtype=torch.float64
         )
-    idx = torch.arange(n_steps, device=device, dtype=torch.float64)
-    sigmas = (s_max_r + (idx / float(n_steps - 1)) * (s_min_r - s_max_r)) ** rho_f
-    sigmas = torch.cat((sigmas, torch.zeros((1,), device=device, dtype=torch.float64)))
-    raw_t = 1.0 / (1.0 + sigmas)
-    raw_lo = raw_t[0]
-    raw_hi = raw_t[-1]
-    scaled = (t_lo + (raw_t - raw_lo) / (raw_hi - raw_lo) * (t_hi - t_lo)).to(
-        dtype=out_dtype
-    )
-    return torch.cat(
-        (
-            torch.full((1,), t_lo, device=device, dtype=out_dtype),
-            scaled[1:-1],
-            torch.full((1,), t_hi, device=device, dtype=out_dtype),
-        )
-    )
+    inv_rho = 1.0 / rho_f
+    s_max_inv = s_max**inv_rho
+    s_min_inv = s_min**inv_rho
+    ramp = torch.linspace(0.0, 1.0, n_steps, device=device, dtype=torch.float64)
+    base = s_max_inv + ramp * (s_min_inv - s_max_inv)
+    return -2.0 * rho_f * torch.log(base)
 
 
 def edm_time_grid(
     num_steps: int,
     *,
-    rho: float = 7.0,
+    scheduler: Optional[Scheduler] = None,
     sigma_min: float = 0.002,
     sigma_max: float = 80.0,
-    t_min: float = 0.0,
-    t_max: float = 1.0,
+    rho: float = 7.0,
     device: Optional[Union[torch.device, str]] = None,
     dtype: Optional[torch.dtype] = None,
 ) -> Tensor:
-    r"""Build a strictly increasing EDM/Karras time grid on ``[t_min, t_max]``.
+    r"""Build a strictly increasing EDM/Karras time discretization grid on ``(0, 1]``.
 
-    Maps the Karras et al. (2022) noise-level discretization
-    :math:`\sigma_i = (\sigma_{\max}^{1/\rho} + \frac{i}{N - 1}(\sigma_{\min}^{1/\rho} - \sigma_{\max}^{1/\rho}))^\rho`
-    through :math:`\frac{1}{1 + \sigma_i}` and affinely aligns the endpoints to
-    ``[t_min, t_max]``, producing ``num_steps + 1`` time points (``num_steps``
-    solver intervals) compatible with ``ODESolver``, ``RiemannianODESolver``,
-    and ``MixtureDiscreteEulerSolver``.
+    Computes the Karras et al. (2022, Eq. 5) noise-level schedule
+    :math:`\sigma_i = \bigl(\sigma_{\max}^{1/\rho} + \frac{i}{N - 1}(\sigma_{\min}^{1/\rho} - \sigma_{\max}^{1/\rho})\bigr)^\rho`
+    for :math:`i = 0, \dots, N - 1` (or :math:`\sigma_0 = \sigma_{\max}` when
+    :math:`N = 1`), maps each noise level to the exact scheduler time
+    :math:`t_i = \operatorname{snr\_inverse}(1 / \sigma_i)` so that
+    :math:`\sigma_{t_i} / \alpha_{t_i} = \sigma_i`, and appends the terminal
+    clean-data endpoint :math:`t_N = 1.0`.
+
+    For built-in schedulers, runs with zero CUDA host-device synchronizations
+    and is ``torch.compile(..., fullgraph=True)`` compatible (note: under
+    ``fullgraph=True``, TorchDynamo wraps raised ``ValueError`` /
+    ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
+    older PyTorch versions). Custom ``Scheduler`` subclasses are validated
+    eagerly on the target device (1 device sync on CUDA) and rejected under
+    ``torch.compile``.
 
     Args:
-        num_steps (int): Number of solver intervals (must be ``>= 1``). Output
-            has length ``num_steps + 1``.
-        rho (float): Karras curvature exponent (must be ``> 0``). Larger values
-            concentrate more steps near :math:`t = t_{\max}`. Defaults to
+        num_steps (int): Number of solver intervals :math:`N` (must be
+            ``>= 1``). Output has length ``num_steps + 1``.
+        scheduler (Optional[Scheduler]): Scheduler mapping SNR
+            :math:`\alpha_t / \sigma_t = 1 / \sigma_i` to time ``t``. Defaults
+            to ``CondOTScheduler()``.
+        sigma_min (float): Minimum EDM noise level :math:`\sigma_{\min} > 0`.
+            Defaults to ``0.002``.
+        sigma_max (float): Maximum EDM noise level
+            :math:`\sigma_{\max} > \sigma_{\min}`. Defaults to ``80.0``.
+        rho (float): Karras curvature exponent :math:`\rho > 0`. Defaults to
             ``7.0``.
-        sigma_min (float): Minimum positive EDM noise level. Defaults to
-            ``0.002``.
-        sigma_max (float): Maximum EDM noise level (must be ``> sigma_min``).
-            Defaults to ``80.0``.
-        t_min (float): Start time of the returned grid. Defaults to ``0.0``.
-        t_max (float): End time of the returned grid (must be ``> t_min``).
-            Defaults to ``1.0``.
         device (Optional[Union[torch.device, str]]): Target device. Defaults to
             ``None``.
         dtype (Optional[torch.dtype]): Target floating-point dtype. Defaults to
             ``torch.get_default_dtype()``.
 
     Raises:
-        ValueError: If ``num_steps < 1``, ``rho <= 0``,
-            ``not (0 < sigma_min < sigma_max)``, ``not (0 <= t_min < t_max <= 1)``,
-            or the resulting grid overflows or is not strictly increasing in
+        TypeError: If any argument has an invalid type.
+        ValueError: If ``num_steps < 1``, ``sigma_min <= 0``,
+            ``sigma_max <= sigma_min``, ``rho <= 0``, the scheduler produces
+            invalid times, or the cast grid is not strictly increasing in
             ``dtype``.
+        NotImplementedError: If a custom ``Scheduler`` subclass is passed under
+            ``torch.compile``.
 
     Returns:
-        Tensor: 1-D strictly increasing time grid of shape ``(num_steps + 1,)``.
+        Tensor: 1-D strictly increasing time grid of shape ``(num_steps + 1,)``
+        ending at ``1.0``.
     """
     n_steps = _validate_num_steps(num_steps)
-    rho_f = _validate_float(rho, "rho")
+    sched = CondOTScheduler() if scheduler is None else scheduler
+    if not isinstance(sched, Scheduler):
+        raise TypeError(
+            f"scheduler must be a Scheduler instance or None, got {type(sched).__name__}."
+        )
     s_min = _validate_float(sigma_min, "sigma_min")
     s_max = _validate_float(sigma_max, "sigma_max")
-    t_lo = _validate_float(t_min, "t_min")
-    t_hi = _validate_float(t_max, "t_max")
+    rho_f = _validate_float(rho, "rho")
+    if s_min <= 0.0:
+        raise ValueError(f"sigma_min must be > 0, got {sigma_min}.")
+    if s_max <= s_min:
+        raise ValueError(
+            f"sigma_max must be > sigma_min, got sigma_max={sigma_max}, sigma_min={sigma_min}."
+        )
     if rho_f <= 0.0:
         raise ValueError(f"rho must be > 0, got {rho}.")
-    if not (0.0 < s_min < s_max):
-        raise ValueError(
-            f"sigma_min and sigma_max must satisfy 0 < sigma_min < sigma_max, got {(sigma_min, sigma_max)}."
-        )
-    if not (0.0 <= t_lo < t_hi <= 1.0):
-        raise ValueError(
-            f"t_min and t_max must satisfy 0.0 <= t_min < t_max <= 1.0, got {(t_min, t_max)}."
-        )
     out_dtype = _resolve_float_dtype(dtype)
+    context = f"EDM noise range ({s_min}, {s_max}) with rho={rho_f}"
 
-    # Pure-Python validation enforces strict monotonicity in both eager and torch.compile
-    # with zero CUDA syncs and zero graph breaks.
-    py_vals, s_min_r, s_max_r = _edm_grid_py(n_steps, rho_f, s_min, s_max, t_lo, t_hi)
-    _validate_strictly_increasing_py(py_vals, out_dtype, "edm_time_grid")
+    if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
+        py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
+        py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
+        _validate_strictly_increasing_py(py_t, out_dtype, "edm_time_grid")
+        logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
+        t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
+        return torch.cat(
+            (t_prefix, torch.ones((1,), device=t_prefix.device, dtype=torch.float64))
+        ).to(dtype=out_dtype)
 
-    return _edm_grid_on_device(
-        n_steps, rho_f, s_min_r, s_max_r, t_lo, t_hi, device, out_dtype
-    )
+    if _is_compiling():
+        raise NotImplementedError(
+            "edm_time_grid does not support custom Scheduler subclasses under torch.compile; "
+            "precompute the grid eagerly or use a built-in Scheduler."
+        )
+    logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
+    t_prefix = sched.snr_inverse(torch.exp(0.5 * logsnrs_t))
+    _validate_finite_unit_times(t_prefix, tuple(logsnrs_t.shape), context)
+    grid = torch.cat(
+        (
+            t_prefix.to(dtype=torch.float64),
+            torch.ones((1,), device=t_prefix.device, dtype=torch.float64),
+        )
+    ).to(dtype=out_dtype)
+    _validate_strictly_increasing_tensor(grid, out_dtype, "edm_time_grid")
+    return grid
 
 
 def _logsnr_grid_on_device(
@@ -609,6 +610,7 @@ def _logsnr_grid_on_device(
     out_dtype: torch.dtype,
     validate: bool,
 ) -> Tensor:
+    context = f"logsnr range {(lo, hi)}"
     if include_endpoints:
         if n_steps == 1:
             return torch.cat(
@@ -628,12 +630,12 @@ def _logsnr_grid_on_device(
             )
         t_interior = _eval_logsnr_tensor(sched, logsnrs)
         if validate:
-            _validate_finite_unit_times(t_interior, tuple(logsnrs.shape), lo, hi)
+            _validate_finite_unit_times(t_interior, tuple(logsnrs.shape), context)
         t_grid = torch.cat(
             (
-                torch.zeros((1,), device=device, dtype=torch.float64),
+                torch.zeros((1,), device=t_interior.device, dtype=torch.float64),
                 t_interior.to(dtype=torch.float64),
-                torch.ones((1,), device=device, dtype=torch.float64),
+                torch.ones((1,), device=t_interior.device, dtype=torch.float64),
             )
         ).to(dtype=out_dtype)
         if validate:
@@ -643,24 +645,10 @@ def _logsnr_grid_on_device(
     logsnrs = torch.linspace(lo, hi, n_steps + 1, device=device, dtype=torch.float64)
     t_grid = _eval_logsnr_tensor(sched, logsnrs)
     if validate:
-        _validate_finite_unit_times(t_grid, tuple(logsnrs.shape), lo, hi)
+        _validate_finite_unit_times(t_grid, tuple(logsnrs.shape), context)
     out = t_grid.to(dtype=out_dtype)
     if validate:
         _validate_strictly_increasing_tensor(out, out_dtype, "logsnr_time_grid")
-    return out
-
-
-def _eval_builtin_logsnrs_py(
-    sched: Scheduler, logsnrs: Sequence[float], lo: float, hi: float
-) -> List[float]:
-    out: List[float] = []
-    for lam in logsnrs:
-        tv = _builtin_logsnr_inverse_py(sched, lam)
-        if tv is None or not (math.isfinite(tv) and 0.0 <= tv <= 1.0):
-            raise ValueError(
-                f"scheduler.snr_inverse produced invalid time {tv} for logsnr range {(lo, hi)}."
-            )
-        out.append(tv)
     return out
 
 
@@ -680,6 +668,14 @@ def logsnr_time_grid(
     :math:`\lambda(t) = 2 \log\bigl(\alpha_t / \sigma_t\bigr)`, mapping
     uniformly spaced :math:`\lambda` values to times via
     ``scheduler.snr_inverse(torch.exp(0.5 * logsnr))``.
+
+    For built-in schedulers, runs with zero CUDA host-device synchronizations
+    and is ``torch.compile(..., fullgraph=True)`` compatible (note: under
+    ``fullgraph=True``, TorchDynamo wraps raised ``ValueError`` /
+    ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
+    older PyTorch versions). Custom ``Scheduler`` subclasses are validated
+    eagerly on the target device (1 device sync on CUDA) and rejected under
+    ``torch.compile``.
 
     Args:
         num_steps (int): Number of solver intervals (must be ``>= 1``). Output
@@ -729,9 +725,8 @@ def logsnr_time_grid(
             f"include_endpoints must be a bool, got {type(include_endpoints).__name__}."
         )
     out_dtype = _resolve_float_dtype(dtype)
+    context = f"logsnr range {(lo, hi)}"
 
-    # Pure-Python validation for built-in schedulers works identically in eager and
-    # torch.compile with zero CUDA syncs and zero graph breaks.
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
         if include_endpoints:
             if n_steps == 1:
@@ -743,17 +738,15 @@ def logsnr_time_grid(
                     if n_int == 1
                     else [lo + (hi - lo) * i / float(n_int - 1) for i in range(n_int)]
                 )
-                py_t = [0.0, *_eval_builtin_logsnrs_py(sched, py_l, lo, hi), 1.0]
+                py_t = [0.0, *_eval_builtin_logsnrs_py(sched, py_l, context), 1.0]
         else:
             py_l = [lo + (hi - lo) * i / float(n_steps) for i in range(n_steps + 1)]
-            py_t = _eval_builtin_logsnrs_py(sched, py_l, lo, hi)
+            py_t = _eval_builtin_logsnrs_py(sched, py_l, context)
         _validate_strictly_increasing_py(py_t, out_dtype, "logsnr_time_grid")
         return _logsnr_grid_on_device(
             n_steps, sched, lo, hi, include_endpoints, device, out_dtype, validate=False
         )
 
-    # Custom Scheduler: validate the actual returned tensor on target device once.
-    # Under torch.compile, fail loud rather than silently skipping validation and returning an invalid grid.
     if _is_compiling():
         raise NotImplementedError(
             "logsnr_time_grid does not support custom Scheduler subclasses under torch.compile; "

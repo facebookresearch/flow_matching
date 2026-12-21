@@ -154,32 +154,55 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                         self.assertAlmostEqual(emp_cdf_quarter, 1.0 / 3.0, delta=0.01)
 
     def test_edm_time_grid_monotonicity_endpoints_and_solver_compat(self) -> None:
+        schedulers = (
+            CondOTScheduler(),
+            CosineScheduler(),
+            LinearVPScheduler(),
+            VPScheduler(beta_min=0.1, beta_max=20.0),
+        )
         for dev in self._devices():
             with self.subTest(device=dev):
-                # num_steps=1 must NOT return NaN (fixes examples/image 0/0 bug).
+                # Exact Karras et al. (2022, Eq. 5) noise-level oracle across all schedulers!
+                N, rho, s_min, s_max = 32, 7.0, 0.002, 80.0
+                idx = torch.arange(N, device=dev, dtype=torch.float64)
+                sigmas = (
+                    s_max ** (1.0 / rho)
+                    + (idx / (N - 1)) * (s_min ** (1.0 / rho) - s_max ** (1.0 / rho))
+                ) ** rho
+                for sched in schedulers:
+                    t = edm_time_grid(
+                        N,
+                        scheduler=sched,
+                        sigma_min=s_min,
+                        sigma_max=s_max,
+                        rho=rho,
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    self.assertEqual(t.shape, (N + 1,))
+                    self.assertEqual(t[-1].item(), 1.0)
+                    self.assertTrue((t[1:] > t[:-1]).all())
+                    t_ref = sched.snr_inverse(1.0 / sigmas)
+                    torch.testing.assert_close(t[:-1], t_ref, rtol=1e-10, atol=1e-10)
+                    # Verify noise level sigma_t / alpha_t matches Karras sigmas directly!
+                    out = sched(t[:-1])
+                    torch.testing.assert_close(
+                        out.sigma_t / out.alpha_t, sigmas, rtol=1e-8, atol=1e-8
+                    )
+
+                # num_steps=1 places t[0] at snr_inverse(1 / sigma_max) and t[1] at 1.0.
                 g1 = edm_time_grid(1, device=dev, dtype=torch.float64)
                 torch.testing.assert_close(
-                    g1, torch.tensor([0.0, 1.0], device=dev, dtype=torch.float64)
+                    g1,
+                    torch.tensor([1.0 / 81.0, 1.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
                 )
 
-                # Larger rho concentrates strictly more points near t_max=1.0.
+                # Larger rho concentrates strictly more points near t = 1.0.
                 g_low_rho = edm_time_grid(20, rho=1.0, device=dev, dtype=torch.float64)
                 g_high_rho = edm_time_grid(20, rho=7.0, device=dev, dtype=torch.float64)
-                for g in (g_low_rho, g_high_rho):
-                    self.assertEqual(g.shape, (21,))
-                    self.assertEqual(g[0].item(), 0.0)
-                    self.assertEqual(g[-1].item(), 1.0)
-                    self.assertTrue((g[1:] > g[:-1]).all())
                 self.assertGreater(g_high_rho[10].item(), g_low_rho[10].item())
-
-                # Custom sub-interval [0.2, 0.8] aligns exact endpoints.
-                g_sub = edm_time_grid(
-                    8, rho=5.0, t_min=0.2, t_max=0.8, device=dev, dtype=torch.float32
-                )
-                self.assertEqual(g_sub.shape, (9,))
-                self.assertAlmostEqual(g_sub[0].item(), 0.2, places=6)
-                self.assertAlmostEqual(g_sub[-1].item(), 0.8, places=6)
-                self.assertTrue((g_sub[1:] > g_sub[:-1]).all())
 
                 # Compatible with ODESolver.sample(step_size=None, time_grid=...).
                 solver = ODESolver(velocity_model=_ConstantVel())
@@ -190,8 +213,12 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     method="euler",
                     time_grid=g_high_rho.float(),
                 )
+                expected_disp = float((g_high_rho[-1] - g_high_rho[0]).item())
                 torch.testing.assert_close(
-                    x1, torch.ones_like(x0), rtol=1e-5, atol=1e-5
+                    x1,
+                    torch.full_like(x0, expected_disp),
+                    rtol=1e-5,
+                    atol=1e-5,
                 )
 
     def test_logsnr_time_grid_roundtrip_across_schedulers(self) -> None:
@@ -481,6 +508,7 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
+            # LinearVPScheduler exact oracle on extreme negative log-SNR (covers tensor branch directly)!
             g_lvp = logsnr_time_grid(
                 4,
                 scheduler=LinearVPScheduler(),
@@ -490,7 +518,16 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 dtype=torch.float64,
                 device=dev,
             )
-            self.assertTrue((g_lvp > 0.0).all() and (g_lvp[1:] > g_lvp[:-1]).all())
+            lvp_oracle = torch.exp(
+                -0.5
+                * torch.logaddexp(
+                    torch.zeros(5, dtype=torch.float64, device=dev),
+                    -torch.linspace(
+                        -1000.0, -900.0, 5, dtype=torch.float64, device=dev
+                    ),
+                )
+            )
+            torch.testing.assert_close(g_lvp, lvp_oracle, rtol=1e-12, atol=1e-320)
             # Default CondOT stays strictly positive and increasing even in float64 subnormal range!
             g_cot_ext = logsnr_time_grid(
                 4,
@@ -624,10 +661,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             edm_time_grid(4, rho=0.0)
         with self.assertRaises(ValueError):
             edm_time_grid(4, sigma_min=10.0, sigma_max=5.0)
-        with self.assertRaises(ValueError):
-            edm_time_grid(4, t_min=0.8, t_max=0.2)
-        with self.assertRaises(ValueError):
-            edm_time_grid(4, t_min=-0.1, t_max=1.0)
+        with self.assertRaises(TypeError):
+            edm_time_grid(4, scheduler="condot")  # type: ignore[arg-type]
 
         with self.assertRaises(TypeError):
             logsnr_time_grid(4, scheduler="condot")  # type: ignore[arg-type]
@@ -640,8 +675,6 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             edm_time_grid(32, dtype=torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
             logsnr_time_grid(32, dtype=torch.bfloat16)
-        with self.assertRaisesRegex(ValueError, "strictly increasing"):
-            edm_time_grid(1, t_min=0.5, t_max=0.5 + 1e-10, dtype=torch.float32)
 
         # Declining VPScheduler has bounded achievable log-SNR -> out-of-range raises ValueError.
         with self.assertRaises(ValueError):
