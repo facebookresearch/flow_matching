@@ -365,12 +365,10 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
             torch.testing.assert_close(dxt_c, sample_ref.dx_t, rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(d_c, pm.dist(x0, x1), rtol=1e-5, atol=1e-6)
 
-            if (
-                getattr(getattr(torch, "compiler", None), "is_compiling", None)
-                is not None
-            ):
+            _torch_ver = tuple(int(p) for p in torch.__version__.split(".")[:2])
+            if _torch_ver >= (2, 5):
                 # Post-warmup factor swap and EPS mutation on the same compiled
-                # callable must stay in sync with eager dispatch (PyTorch 2.3+
+                # callable must stay in sync with eager dispatch (PyTorch 2.5+
                 # guards ModuleList/attribute mutations and Sphere.expmap EPS).
                 pm_swap = ProductManifold((Sphere(), 3), (Sphere(), 3))
                 x_swap = torch.tensor([[1.0, 2.0, 0.0, -0.5, 7.0, 1.0]])
