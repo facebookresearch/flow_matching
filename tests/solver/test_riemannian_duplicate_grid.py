@@ -459,6 +459,8 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     gx, torch.ones((1, 1), device=dev), rtol=0.0, atol=1e-6
                 )
 
+    @unittest.skipUnless(ros.TQDM_AVAILABLE, "Requires optional tqdm dependency")
+    def test_verbose_tqdm_bar_reaches_total_with_return_intermediates(self) -> None:
         # verbose=True tqdm bar must reach 100% (10/10, 2/2, 2/2) with return_intermediates=True.
         solver_v = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
         bars = []

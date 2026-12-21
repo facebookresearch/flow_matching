@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 import unittest
 
+import flow_matching.solver.discrete_solver as discrete_solver_mod
 import torch
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import PolynomialConvexScheduler
@@ -68,7 +69,29 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
         time_grid = torch.tensor([0.0, 1.0])
         div_free = 1.0
         result = solver.sample(
-            x_init, step_size, time_grid=time_grid, div_free=div_free, verbose=True
+            x_init, step_size, time_grid=time_grid, div_free=div_free
+        )
+        self.assertIsInstance(result, torch.Tensor)
+        result = solver.sample(
+            x_init, step_size, time_grid=time_grid, div_free=lambda t: 1.0
+        )
+        self.assertIsInstance(result, torch.Tensor)
+
+    @unittest.skipUnless(
+        discrete_solver_mod.TQDM_AVAILABLE, "Requires optional tqdm dependency"
+    )
+    def test_sample_with_sym_term_verbose(self):
+        solver = MixtureDiscreteEulerSolver(
+            model=self.model,
+            path=self.path,
+            vocabulary_size=self.vocabulary_size,
+            source_distribution_p=self.source_distribution_p,
+        )
+        x_init = torch.tensor([[0]])
+        step_size = 0.1
+        time_grid = torch.tensor([0.0, 1.0])
+        result = solver.sample(
+            x_init, step_size, time_grid=time_grid, div_free=1.0, verbose=True
         )
         self.assertIsInstance(result, torch.Tensor)
         result = solver.sample(
