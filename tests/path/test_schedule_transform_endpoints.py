@@ -489,6 +489,15 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
     def test_integer_inputs_promote_to_float_and_compile_avoids_promote_types(
         self,
     ) -> None:
+        class XPlusTModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x + unsqueeze_to_match(t, x)
+
         class XOnlyModel(ModelWrapper):
             def __init__(self) -> None:
                 super().__init__(torch.nn.Identity())
@@ -516,6 +525,28 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
             rtol=0.0,
             atol=1e-5,
         )
+
+        # Integer t honors torch.set_default_dtype(torch.float64).
+        prev_default = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            st64 = ScheduleTransformedModel(
+                XPlusTModel(), CondOTScheduler(), CosineScheduler()
+            )
+            for x_in in (
+                torch.tensor([[1], [2]], dtype=torch.int64),
+                torch.tensor([[1.0], [2.0]], dtype=torch.float64),
+            ):
+                out64 = st64(x=x_in, t=torch.tensor([0, 1], dtype=torch.int64))
+                self.assertEqual(out64.dtype, torch.float64)
+                torch.testing.assert_close(
+                    out64.squeeze(-1),
+                    torch.tensor([math.pi, 0.5 * math.pi], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+        finally:
+            torch.set_default_dtype(prev_default)
 
         # Full-graph compile must not invoke torch.promote_types (PyTorch 2.1 safety).
         orig_promote = torch.promote_types
@@ -573,6 +604,213 @@ class TestScheduleTransformEndpoints(unittest.TestCase):
                     torch.testing.assert_close(
                         gr, torch.zeros_like(r), rtol=0.0, atol=1e-12
                     )
+
+    def test_decreasing_vp_discriminant_and_vp_to_vp_integrated_rate_matching(
+        self,
+    ) -> None:
+        class ConstOneModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.ones_like(x)
+
+        class XPlusTModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return x + unsqueeze_to_match(t, x)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1) Decreasing VP(20, 0.005) -> CondOT at FP32 r = 0.006684697
+            with self.subTest(case="decreasing_vp_fp32_discriminant", device=dev):
+                st_dec = ScheduleTransformedModel(
+                    ConstOneModel(),
+                    VPScheduler(beta_min=20.0, beta_max=0.005),
+                    CondOTScheduler(),
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+                r32 = torch.tensor(
+                    [0.006684697],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                r_exact = float(r32.item())
+                # Independent scalar float64 closed form:
+                # u(r) = 2 * (1 - r) / (r * hypot(r, 1 - r) * sqrt(400 - 39.99 * T))
+                s_ref = math.hypot(r_exact, 1.0 - r_exact)
+                T_ref = math.log1p(((1.0 - r_exact) / r_exact) ** 2)
+                disc_ref = 400.0 - 39.99 * T_ref
+                u_ref = 2.0 * (1.0 - r_exact) / (r_exact * s_ref * math.sqrt(disc_ref))
+                # Independent float64 central finite difference for du/dr at r_exact
+                h = 1e-11
+
+                def _u_scalar(rv: float) -> float:
+                    sv = math.hypot(rv, 1.0 - rv)
+                    Tv = math.log1p(((1.0 - rv) / rv) ** 2)
+                    dv = 400.0 - 39.99 * Tv
+                    return 2.0 * (1.0 - rv) / (rv * sv * math.sqrt(dv))
+
+                du_ref = (_u_scalar(r_exact + h) - _u_scalar(r_exact - h)) / (2.0 * h)
+
+                y = st_dec(x=x0, t=r32)
+                (g_rev,) = torch.autograd.grad(y.sum(), (r32,))
+                jvp_out = torch.func.jvp(
+                    lambda z: st_dec(x=x0, t=z),
+                    (r32.detach(),),
+                    (torch.ones_like(r32),),
+                )
+                self.assertTrue(torch.isfinite(y).all())
+                self.assertTrue(torch.isfinite(g_rev).all())
+                self.assertTrue(torch.isfinite(jvp_out[1]).all())
+                torch.testing.assert_close(y.item(), u_ref, rtol=1e-5, atol=0.0)
+                torch.testing.assert_close(g_rev.item(), du_ref, rtol=1e-4, atol=0.0)
+                torch.testing.assert_close(
+                    jvp_out[1].item(), du_ref, rtol=1e-4, atol=0.0
+                )
+
+            # 2) Constant-rate VP(2, 2) -> VP(1, 1) at FP32 r = 1 - 2^-24 and r = 1.0:
+            #    exact t = (1 + r) / 2, u = 0.5, reverse and JVP derivatives == 0.0.
+            with self.subTest(case="constant_rate_vp_to_vp_near_one", device=dev):
+                st_vp = ScheduleTransformedModel(
+                    ConstOneModel(),
+                    VPScheduler(beta_min=2.0, beta_max=2.0),
+                    VPScheduler(beta_min=1.0, beta_max=1.0),
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
+                for r_val in (1.0 - 2.0**-24, 1.0):
+                    r_t = torch.tensor(
+                        [r_val], device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    y_vp = st_vp(x=x0, t=r_t)
+                    (g_vp,) = torch.autograd.grad(y_vp.sum(), (r_t,))
+                    jvp_vp = torch.func.jvp(
+                        lambda z: st_vp(x=x0, t=z),
+                        (r_t.detach(),),
+                        (torch.ones_like(r_t),),
+                    )
+                    torch.testing.assert_close(
+                        y_vp,
+                        torch.tensor([[0.5]], device=dev, dtype=torch.float32),
+                        rtol=0.0,
+                        atol=1e-7,
+                    )
+                    torch.testing.assert_close(
+                        g_vp, torch.zeros_like(r_t), rtol=0.0, atol=1e-7
+                    )
+                    torch.testing.assert_close(
+                        jvp_vp[1],
+                        torch.zeros_like(y_vp),
+                        rtol=0.0,
+                        atol=1e-7,
+                    )
+
+            # 3) Unequal VP(0.1, 20) -> VP(0.2, 10) and VP(0, 20) -> VP(0, 10) at r = 1.0
+            with self.subTest(case="unequal_vp_to_vp_at_r_one", device=dev):
+                st_uneq = ScheduleTransformedModel(
+                    XPlusTModel(),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    VPScheduler(beta_min=0.2, beta_max=10.0),
+                )
+                x = torch.tensor([[0.3]], device=dev, dtype=torch.float64)
+                r1 = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                y1 = st_uneq(x=x, t=r1)
+                (g1,) = torch.autograd.grad(y1.sum(), (r1,))
+                torch.testing.assert_close(
+                    y1,
+                    torch.tensor([[2.6]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                self.assertTrue(torch.isfinite(g1).all())
+
+                st_zero = ScheduleTransformedModel(
+                    ConstOneModel(),
+                    VPScheduler(beta_min=0.0, beta_max=20.0),
+                    VPScheduler(beta_min=0.0, beta_max=10.0),
+                )
+                y0 = st_zero(x=x, t=r1)
+                (g0,) = torch.autograd.grad(y0.sum(), (r1,))
+                torch.testing.assert_close(
+                    y0,
+                    torch.tensor([[math.sqrt(0.5)]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    g0, torch.zeros_like(r1), rtol=0.0, atol=1e-12
+                )
+
+            # 4) Non-identity parameter checks: Poly(2) -> Poly(3) and VP(0.1, 20) -> VP(0.2, 10) at r = 0.5
+            with self.subTest(case="nonidentity_parameter_guards", device=dev):
+                x03 = torch.full((1, 1), 0.3, device=dev, dtype=torch.float64)
+                r05 = torch.tensor([0.5], device=dev, dtype=torch.float64)
+                y_poly = ScheduleTransformedModel(
+                    XPlusTModel(),
+                    PolynomialConvexScheduler(n=2.0),
+                    PolynomialConvexScheduler(n=3.0),
+                )(x=x03, t=r05)
+                expected_poly = 1.5 * math.sqrt(0.5) * (0.3 + 0.5**1.5)
+                torch.testing.assert_close(
+                    y_poly,
+                    torch.tensor([[expected_poly]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                y_vp_mid = ScheduleTransformedModel(
+                    XPlusTModel(),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    VPScheduler(beta_min=0.2, beta_max=10.0),
+                )(x=x03, t=r05)
+                disc_mid = 0.1**2 + 4.0 * 9.95 * 1.325
+                q_mid = (2.0 * 1.325) / (0.1 + math.sqrt(disc_mid))
+                t_mid = 1.0 - q_mid
+                dt_mid = (0.2 + 9.8 * 0.5) / math.sqrt(disc_mid)
+                expected_vp_mid = dt_mid * (0.3 + t_mid)
+                torch.testing.assert_close(
+                    y_vp_mid,
+                    torch.tensor([[expected_vp_mid]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+            # 5) Custom FP32 new_scheduler subclass with VPScheduler original must not receive float64 t.
+            with self.subTest(
+                case="custom_fp32_new_scheduler_with_vp_orig", device=dev
+            ):
+
+                class WeightedCondOT(CondOTScheduler):
+                    def __init__(self, device_str: str) -> None:
+                        super().__init__()
+                        self.w = torch.eye(2, device=device_str, dtype=torch.float32)
+
+                    def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                        return super().__call__((t[None, :] @ self.w).reshape(-1))
+
+                st_custom = ScheduleTransformedModel(
+                    ConstOneModel(),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    WeightedCondOT(dev),
+                )
+                r_c = torch.tensor([0.3, 0.6], device=dev, dtype=torch.float32)
+                y_c = st_custom(
+                    x=torch.zeros((2, 1), device=dev, dtype=torch.float32), t=r_c
+                )
+                y_ref = ScheduleTransformedModel(
+                    ConstOneModel(),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    CondOTScheduler(),
+                )(x=torch.zeros((2, 1), device=dev, dtype=torch.float32), t=r_c)
+                torch.testing.assert_close(y_c, y_ref, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
