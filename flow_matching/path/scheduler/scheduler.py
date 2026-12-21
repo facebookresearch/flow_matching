@@ -204,8 +204,14 @@ class LinearVPScheduler(Scheduler):
     def snr_inverse(self, snr: Tensor) -> Tensor:
         is_inf = torch.isinf(snr)
         safe_snr = torch.where(is_inf, torch.zeros_like(snr), snr)
-        finite = safe_snr / torch.hypot(safe_snr, torch.ones_like(safe_snr))
-        return torch.where(is_inf, torch.ones_like(snr), finite)
+        if snr.dtype in (torch.float16, torch.bfloat16):
+            safe_snr_f32 = safe_snr.to(dtype=torch.float32)
+            finite = (
+                safe_snr_f32 / torch.hypot(safe_snr_f32, torch.ones_like(safe_snr_f32))
+            ).to(dtype=snr.dtype)
+        else:
+            finite = safe_snr / torch.hypot(safe_snr, torch.ones_like(safe_snr))
+        return torch.where(is_inf, torch.sign(snr), finite)
 
 
 class CosineScheduler(Scheduler):
