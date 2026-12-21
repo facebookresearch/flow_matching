@@ -763,7 +763,16 @@ class TestTimestepScaling(unittest.TestCase):
                     scaled_m = cfg_mod.instantiate_model(
                         architecture="cifar10", is_discrete=False, time_factor=1000.0
                     )
-                    torch.save({"model": scaled_m.state_dict(), "epoch": 0}, ckpt_path)
+                    torch.save(
+                        {
+                            "model": scaled_m.state_dict(),
+                            "optimizer": torch.optim.AdamW(
+                                scaled_m.parameters()
+                            ).state_dict(),
+                            "epoch": 0,
+                        },
+                        ckpt_path,
+                    )
 
                     orig_build_ds = train_mod._build_dataset
                     try:
