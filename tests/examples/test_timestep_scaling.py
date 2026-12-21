@@ -903,6 +903,17 @@ class TestTimestepScaling(unittest.TestCase):
                         )
                         with self.assertRaisesRegex(RuntimeError, "meta metadata"):
                             emb_src.load_state_dict(mixed_meta_sd, strict=True)
+                        mixed_meta_unet_sd = dict(scaled_m.state_dict())
+                        mixed_meta_unet_sd["_time_factor"] = torch.empty(
+                            (), dtype=torch.float64, device="meta"
+                        )
+                        unet_default = cfg_mod.instantiate_model(
+                            architecture="cifar10", is_discrete=False
+                        )
+                        with self.assertRaisesRegex(RuntimeError, "meta metadata"):
+                            unet_default.load_state_dict(
+                                mixed_meta_unet_sd, strict=True
+                            )
 
                         # Boolean _time_factor tensor in state_dict is rejected.
                         bad_bool_sd = dict(emb_src.state_dict())
