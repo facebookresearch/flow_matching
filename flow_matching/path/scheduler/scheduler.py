@@ -4,6 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+import numbers
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -151,11 +153,54 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
 
 class VPScheduler(Scheduler):
-    """Variance Preserving Scheduler."""
+    """Variance Preserving Scheduler.
+
+    Args:
+        beta_min (float): Minimum noise rate parameter (must be real, finite,
+            and non-negative).
+        beta_max (float): Maximum noise rate parameter (must be real, finite,
+            and non-negative, with ``beta_min + beta_max > 0``).
+
+    Raises:
+        TypeError: If ``beta_min`` or ``beta_max`` is a ``bool`` or not a real
+            scalar (``numbers.Real``).
+        ValueError: If ``beta_min`` or ``beta_max`` is non-finite, negative,
+            or both are zero.
+    """
 
     def __init__(self, beta_min: float = 0.1, beta_max: float = 20.0) -> None:
-        self.beta_min = beta_min
-        self.beta_max = beta_max
+        if isinstance(beta_min, bool) or not isinstance(beta_min, numbers.Real):
+            raise TypeError(
+                f"beta_min must be a real number, got {type(beta_min).__name__}."
+            )
+        if isinstance(beta_max, bool) or not isinstance(beta_max, numbers.Real):
+            raise TypeError(
+                f"beta_max must be a real number, got {type(beta_max).__name__}."
+            )
+        try:
+            beta_min_f = float(beta_min)
+            beta_max_f = float(beta_max)
+        except OverflowError as exc:
+            raise ValueError(
+                f"beta_min and beta_max must be finite, got ({beta_min}, {beta_max})."
+            ) from exc
+        if not (math.isfinite(beta_min_f) and math.isfinite(beta_max_f)):
+            raise ValueError(
+                f"beta_min and beta_max must be finite, got ({beta_min}, {beta_max})."
+            )
+        if (
+            beta_min < 0
+            or beta_max < 0
+            or beta_min_f < 0
+            or beta_max_f < 0
+            or beta_min_f + beta_max_f == 0
+        ):
+            raise ValueError(
+                "Expected beta_min >= 0, beta_max >= 0 and beta_min + beta_max > 0, "
+                f"got ({beta_min}, {beta_max})."
+            )
+        self.beta_min: float = beta_min_f
+        self.beta_max: float = beta_max_f
         super().__init__()
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
@@ -226,6 +271,27 @@ class VPScheduler(Scheduler):
                 d_alpha_t=d_alpha_t.to(dtype=out_dtype),
                 d_sigma_t=d_sigma_t.to(dtype=out_dtype),
             )
+        elif B < b and t.dtype != torch.bool and not t.dtype.is_complex:
+            # For declining schedules (0 <= B < b), compute T, alpha_t, and sigma_t
+            # in float64 (float32 on MPS) before casting back so rounded alpha_t / sigma_t
+            # stays within the attainable snr(0) bound without widening snr_inverse.
+            out_dtype = (
+                t.dtype if t.dtype.is_floating_point else torch.get_default_dtype()
+            )
+            acc_dtype = torch.float32 if t.device.type == "mps" else torch.float64
+            t_acc = t.to(dtype=acc_dtype)
+            one_minus_t = 1 - t_acc
+            T = 0.5 * one_minus_t * (b * (1 + t_acc) + B * one_minus_t)
+            dT = -one_minus_t * (B - b) - b
+            variance = -torch.expm1(-T)
+            alpha_t = torch.exp(-0.5 * T)
+            sigma_t = torch.sqrt(variance)
+            return SchedulerOutput(
+                alpha_t=alpha_t.to(dtype=out_dtype),
+                sigma_t=sigma_t.to(dtype=out_dtype),
+                d_alpha_t=(-0.5 * dT * alpha_t).to(dtype=out_dtype),
+                d_sigma_t=(0.5 * dT * torch.exp(-T) / sigma_t).to(dtype=out_dtype),
+            )
 
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
         dT = -(1 - t) * (B - b) - b
@@ -239,13 +305,45 @@ class VPScheduler(Scheduler):
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
-        log_snr = torch.log(snr)
+        out_dtype = (
+            snr.dtype
+            if (snr.dtype.is_floating_point or snr.dtype.is_complex)
+            else torch.get_default_dtype()
+        )
+        calc_dtype = (
+            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+        )
+        snr_calc = snr.to(dtype=calc_dtype)
+        log_snr = torch.log(snr_calc)
         T = torch.logaddexp(torch.zeros_like(log_snr), -2.0 * log_snr)
         b = self.beta_min
         B = self.beta_max
         is_special = (T == 0) | torch.isinf(T)
         safe_T = torch.where(is_special, torch.zeros_like(T), T)
-        denom = b + torch.sqrt(b**2 + 2 * (B - b) * safe_T)
+        disc = b**2 + 2 * (B - b) * safe_T
+        at_vertex = None
+        t_v = 0.0
+        if B < b and not out_dtype.is_complex:
+            # For declining schedules (B < b), T reaches its vertex maximum
+            # T_v = 0.5 * b * (b / (b - B)) at t_v = -B / (b - B) (0 when B = 0).
+            # Mask rounded attainable snr(0) within 2 ULPs of snr_v BEFORE
+            # torch.sqrt so unselected boundary rows do not leak NaN into
+            # reverse-mode autograd, while keeping out-of-domain SNRs NaN and
+            # never altering special/large snr values when b**2 underflows.
+            T_v = 0.5 * b * (b / (b - B))
+            if 0.0 < T_v < 709.0:
+                snr_v = 1.0 / math.sqrt(math.expm1(T_v))
+                if snr_v <= torch.finfo(calc_dtype).max:
+                    eps_in = torch.finfo(out_dtype).eps
+                    at_vertex = (
+                        (~is_special)
+                        & (disc <= 0)
+                        & (snr_calc >= snr_v * (1.0 - 2.0 * eps_in))
+                        & (snr_calc <= snr_v * (1.0 + 2.0 * eps_in))
+                    )
+                    t_v = -B / (b - B)
+                    disc = torch.where(at_vertex, torch.ones_like(disc), disc)
+        denom = b + torch.sqrt(disc)
         safe_denom = torch.where(denom == 0, torch.ones_like(denom), denom)
         q = torch.where(
             T == 0,
@@ -253,7 +351,9 @@ class VPScheduler(Scheduler):
             torch.where(torch.isinf(T), T, 2 * safe_T / safe_denom),
         )
         t = 1 - q
-        return t
+        if at_vertex is not None:
+            t = torch.where(at_vertex, torch.full_like(t, t_v), t)
+        return t.to(dtype=out_dtype)
 
 
 class LinearVPScheduler(Scheduler):
