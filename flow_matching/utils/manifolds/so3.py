@@ -108,7 +108,7 @@ def _rot_rel_log_vec(r0: Tensor, r1: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     """Return ``(omega, safe_r0, non_finite)`` where ``safe_r0 @ exp(hat(omega)) == safe_r1``."""
     non_finite = (~torch.isfinite(r0)).flatten(-2).any(dim=-1) | (
         ~torch.isfinite(r1)
-    ).any(dim=(-2, -1))
+    ).flatten(-2).any(dim=-1)
     eye = torch.eye(3, device=r0.device, dtype=r0.dtype).expand_as(r0)
     nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
     safe_r0 = torch.where(nf_mat, eye, r0)
