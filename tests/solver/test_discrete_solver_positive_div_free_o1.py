@@ -802,11 +802,20 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             vocabulary_size=3,
             source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
         )
-        for bad_step in (-0.1, 0.0, float("nan"), float("inf"), True):
+        for bad_step in (-0.1, 0.0, float("nan"), float("inf")):
             with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
                 s_step.sample(
                     x_init=torch.zeros((4, 1), dtype=torch.long),
-                    step_size=bad_step,  # type: ignore[arg-type]
+                    step_size=bad_step,
+                    div_free=0.0,
+                )
+        for bad_step_type in (True, "0.5", torch.tensor(True), np.array(True)):
+            with self.subTest(bad_step_type=repr(bad_step_type)), self.assertRaises(
+                TypeError
+            ):
+                s_step.sample(
+                    x_init=torch.zeros((4, 1), dtype=torch.long),
+                    step_size=bad_step_type,  # type: ignore[arg-type]
                     div_free=0.0,
                 )
         for np_step in (
@@ -826,23 +835,34 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                         div_free=0.0,
                     )
                 self.assertTrue((out_np == 1).all())
-        with self.assertRaises(ValueError):
-            s_step.sample(
-                x_init=torch.zeros((4, 1), dtype=torch.long),
-                step_size=torch.tensor(True),  # type: ignore[arg-type]
-                div_free=0.0,
-            )
 
         # 2g. SOL-7 validation: 0-D x_init -> ValueError; non-scalar / NaN /
         # negative / inf div_free (constant or callable) -> ValueError; bool or
         # non-real div_free -> TypeError; lambda t: 0.0 without source_distribution_p
-        # succeeds while lambda t: 1.0 raises AssertionError.
-        # Wrap in fork_rng because callable div_free is validated after step-0
-        # categorical sampling draws from CPU RNG.
+        # succeeds while lambda t: 1.0 raises AssertionError BEFORE any model call.
+        model_calls = 0
+
+        class _CountingTargetModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                nonlocal model_calls
+                model_calls += 1
+                p = torch.zeros(*x.shape, 3, device=x.device, dtype=torch.float32)
+                p[..., 1] = 1.0
+                return p
+
+        s_cnt = MixtureDiscreteEulerSolver(
+            model=_CountingTargetModel(),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(940)
             with self.assertRaises(ValueError):
-                s_step.sample(x_init=torch.tensor(0, dtype=torch.long), step_size=0.5)
+                s_cnt.sample(x_init=torch.tensor(0, dtype=torch.long), step_size=0.5)
             for bad_df_val in (
                 -1.0,
                 float("nan"),
@@ -853,14 +873,14 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             ):
                 with self.subTest(bad_div_free_val=repr(bad_df_val)):
                     with self.assertRaises(ValueError):
-                        s_step.sample(
+                        s_cnt.sample(
                             x_init=torch.zeros((4, 1), dtype=torch.long),
                             step_size=None,
                             div_free=bad_df_val,  # type: ignore[arg-type]
                             time_grid=torch.tensor([0.0, 0.5, 1.0]),
                         )
                     with self.assertRaises(ValueError):
-                        s_step.sample(
+                        s_cnt.sample(
                             x_init=torch.zeros((4, 1), dtype=torch.long),
                             step_size=None,
                             div_free=lambda t, _v=bad_df_val: _v,  # type: ignore[arg-type,misc]
@@ -869,33 +889,27 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
             for bad_df_type in (True, False, torch.tensor(True), 1 + 0j, "0.5"):
                 with self.subTest(bad_div_free_type=repr(bad_df_type)):
                     with self.assertRaises(TypeError):
-                        s_step.sample(
+                        s_cnt.sample(
                             x_init=torch.zeros((4, 1), dtype=torch.long),
                             step_size=None,
                             div_free=bad_df_type,  # type: ignore[arg-type]
                             time_grid=torch.tensor([0.0, 0.5, 1.0]),
                         )
                     with self.assertRaises(TypeError):
-                        s_step.sample(
+                        s_cnt.sample(
                             x_init=torch.zeros((4, 1), dtype=torch.long),
                             step_size=None,
                             div_free=lambda t, _v=bad_df_type: _v,  # type: ignore[arg-type,misc]
                             time_grid=torch.tensor([0.0, 0.5, 1.0]),
                         )
+            self.assertEqual(model_calls, 0)
 
             s_no_src = MixtureDiscreteEulerSolver(
-                model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                model=_CountingTargetModel(),
                 path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
                 vocabulary_size=3,
                 source_distribution_p=None,
             )
-            out_zero_fn = s_no_src.sample(
-                x_init=torch.zeros((4, 1), dtype=torch.long),
-                step_size=None,
-                div_free=lambda t: 0.0,
-                time_grid=torch.tensor([0.0, 0.5, 1.0]),
-            )
-            self.assertTrue((out_zero_fn == 1).all())
             with self.assertRaises(AssertionError):
                 s_no_src.sample(
                     x_init=torch.zeros((4, 1), dtype=torch.long),
@@ -903,6 +917,88 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     div_free=lambda t: 1.0,
                     time_grid=torch.tensor([0.0, 0.5, 1.0]),
                 )
+            self.assertEqual(model_calls, 0)
+            out_zero_fn = s_no_src.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=None,
+                div_free=lambda t: 0.0,
+                time_grid=torch.tensor([0.0, 0.5, 1.0]),
+            )
+            self.assertTrue((out_zero_fn == 1).all())
+
+        # 2h. Dimensionless jump hazard regressions:
+        # - CondOT subnormal t=2^-1025, h=4*t, c=0.25 (h / t = 4 -> hazard = 1.0,
+        #   jump prob 63.21%, must not overflow 1/t before multiplying by h/c);
+        # - Poly(1/64) at fp32 t=2^-140, h=2^-136, c=1.0 (base_rate stays float64 ->
+        #   13.12%, not 100% from fp32 overflow);
+        # - Poly(16) at fp32 t=2^-11, h=0.25, c=2^163 (base_rate stays float64 ->
+        #   63.21%, not 0% from fp32 underflow).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(941)
+            t_sub = 2.0**-1025
+            s_sub = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            sub_mid = s_sub.sample(
+                x_init=torch.ones((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.25,
+                time_grid=torch.tensor([t_sub, 5.0 * t_sub, 1.0], dtype=torch.float64),
+                return_intermediates=True,
+            )[1]
+            self.assertAlmostEqual(
+                (sub_mid == 0).double().mean().item(), -math.expm1(-1.0), delta=0.015
+            )
+
+            s_p_low = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(1.0 / 64.0)
+                ),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            t_low, h_low = 2.0**-140, 2.0**-136
+            low_mid = s_p_low.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor(
+                    [t_low, t_low + h_low, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )[1]
+            exp_low = -math.expm1(
+                -h_low
+                * 2.0
+                * (1.0 / 64.0)
+                * (t_low ** (1.0 / 64.0 - 1.0))
+                / (-math.expm1((1.0 / 64.0) * math.log(t_low)))
+            )
+            self.assertAlmostEqual(
+                (low_mid == 1).double().mean().item(), exp_low, delta=0.015
+            )
+
+            s_p_hi = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(16.0)),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            t_hi = 2.0**-11
+            hi_mid = s_p_hi.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=2.0**163,
+                time_grid=torch.tensor([t_hi, t_hi + 0.25, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )[1]
+            self.assertAlmostEqual(
+                (hi_mid == 1).double().mean().item(), -math.expm1(-1.0), delta=0.015
+            )
 
         seen_t: list[float] = []
 
