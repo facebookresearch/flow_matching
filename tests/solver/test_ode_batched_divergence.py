@@ -358,6 +358,9 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                 exp_ll = log_p0(exp_x0) - diag_vals.sum()
                 tol = 5e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
                 torch.testing.assert_close(
+                    x0_dt.to(torch.float64), exp_x0, rtol=tol, atol=tol
+                )
+                torch.testing.assert_close(
                     ll_dt.to(torch.float64), exp_ll, rtol=tol, atol=tol
                 )
                 if dtype == torch.float64:
@@ -366,37 +369,33 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                     exp_gw = (1.0 - diag_vals) * x_lin.flatten().square() - 1.0
                     torch.testing.assert_close(gw_lin, exp_gw, rtol=1e-12, atol=1e-12)
 
-        # 2. Batched exact divergence precomputes chunk basis views once outside
-        # odeint and reuses those exact 2 tensor objects across all 4 Euler steps
-        # (2 unique grad_outputs objects vs 8 reallocated per step on baseline),
-        # and supports empty batches cleanly.
+        # 2. Batched exact divergence uses O(64 * D) per-chunk bases (zero upfront
+        # O(D^2) storage and zero torch.arange allocations inside the chunk loop),
+        # allocates no basis on detached allow_unused_x=True, and supports empty batches.
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(743)
             m80 = _NonlinearField(torch.randn(80, 80, dtype=torch.float64) * 0.02)
             x80 = torch.randn(2, 80, dtype=torch.float64)
         s80 = ODESolver(velocity_model=m80)
-        seen_grad_output_ids: List[int] = []
-        orig_grad_fn = torch.autograd.grad
-
-        def spy_grad_outputs(*args: Any, **kwargs: Any) -> Any:
-            go = kwargs.get("grad_outputs")
-            if isinstance(go, torch.Tensor):
-                seen_grad_output_ids.append(id(go))
-            return orig_grad_fn(*args, **kwargs)
-
-        with patch("torch.autograd.grad", side_effect=spy_grad_outputs):
-            _, ll_multi = s80.compute_likelihood(
-                x_1=x80,
-                log_p0=log_p0,
-                step_size=0.25,
-                method="euler",
-                time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
-                exact_divergence=True,
-                batched_divergence=True,
-            )
-        self.assertEqual(len(seen_grad_output_ids), 8)
-        self.assertEqual(len(set(seen_grad_output_ids)), 2)
-        self.assertTrue(torch.isfinite(ll_multi).all())
+        _, ll_multi = s80.compute_likelihood(
+            x_1=x80,
+            log_p0=log_p0,
+            step_size=0.25,
+            method="euler",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            exact_divergence=True,
+            batched_divergence=True,
+        )
+        _, ll_multi_ref = s80.compute_likelihood(
+            x_1=x80,
+            log_p0=log_p0,
+            step_size=0.25,
+            method="euler",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            exact_divergence=True,
+            batched_divergence=False,
+        )
+        torch.testing.assert_close(ll_multi, ll_multi_ref, rtol=1e-12, atol=1e-12)
 
         x_emp, ll_emp = s80.compute_likelihood(
             x_1=torch.empty(0, 80, dtype=torch.float64),
@@ -409,6 +408,30 @@ class TestOdeBatchedDivergence(unittest.TestCase):
         )
         self.assertEqual(x_emp.shape, (0, 80))
         self.assertEqual(ll_emp.shape, (0,))
+
+        # Bounded O(64 * D) storage check on CUDA: detached allow_unused_x=True at
+        # D=4096 must allocate < 2 MiB (not 64 MiB from an upfront O(D^2) basis).
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            det_solver = ODESolver(
+                velocity_model=lambda x, t, **extras: torch.zeros_like(x)
+            )
+            x_big = torch.ones(1, 4096, device=dev, dtype=torch.float32)
+            torch.cuda.synchronize()
+            b0 = torch.cuda.memory_allocated(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
+            det_solver.compute_likelihood(
+                x_1=x_big,
+                log_p0=log_p0,
+                step_size=None,
+                method="euler",
+                exact_divergence=True,
+                batched_divergence=True,
+                allow_unused_x=True,
+            )
+            torch.cuda.synchronize()
+            peak_mb = (torch.cuda.max_memory_allocated(dev) - b0) / (1024**2)
+            self.assertLess(peak_mb, 2.0)
 
         # 3. Unbatched exact divergence with allow_unused_x=True exits immediately
         # when ut does not require grad (0 calls to gradient()).
