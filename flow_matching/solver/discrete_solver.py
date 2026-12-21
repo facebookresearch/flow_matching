@@ -6,7 +6,7 @@
 
 from contextlib import nullcontext
 from math import ceil
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -14,6 +14,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from flow_matching.path import MixtureDiscreteProbPath
+from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
 
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import categorical, ModelWrapper
@@ -88,6 +89,38 @@ class MixtureDiscreteEulerSolver(Solver):
 
         self.source_distribution_p = source_distribution_p
 
+    def _scheduler_rate_components(self, t: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """Return ``(k_t, d_k_t, base_rate)`` in ``k_t.dtype`` preserving small ``1 - k_t``."""
+        scheduler = self.path.scheduler
+        scheduler_output = scheduler(t=t)
+        k_t = scheduler_output.alpha_t
+        d_k_t = scheduler_output.d_alpha_t
+        # For exact PolynomialConvexScheduler instances, compute the scalar ratio
+        # d_k_t / (1 - k_t) in float64 using -expm1(n * log(t)) on (0, 1) so small
+        # complements near t=1 (e.g. n=0.125 at u=1-2^-23) do not round to 0, then
+        # return base_rate in k_t.dtype to avoid promoting dense buffers to float64.
+        if type(scheduler) is PolynomialConvexScheduler:
+            calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
+            t_f64 = t.to(device=calc_device, dtype=torch.float64)
+            n = scheduler.n
+            in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
+            safe_t = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
+            one_minus_kt = torch.where(
+                in_unit,
+                -torch.expm1(n * torch.log(safe_t)),
+                1.0 - k_t.to(device=calc_device, dtype=torch.float64),
+            )
+            d_k_t_f64 = torch.where(
+                in_unit,
+                n * torch.pow(safe_t, n - 1),
+                d_k_t.to(device=calc_device, dtype=torch.float64),
+            )
+            base_rate = (d_k_t_f64 / one_minus_kt).to(
+                device=k_t.device, dtype=k_t.dtype
+            )
+            return k_t, d_k_t, base_rate
+        return k_t, d_k_t, d_k_t / (1 - k_t)
+
     @torch.no_grad()
     def sample(
         self,
@@ -147,12 +180,36 @@ class MixtureDiscreteEulerSolver(Solver):
 
         Raises:
             ImportError: To run in verbose mode, tqdm must be installed.
-            ValueError: Explicit integration times are not nondecreasing.
+            ValueError: Explicit integration times are not nondecreasing,
+                ``x_init`` has invalid dtype or out-of-range token IDs, or
+                model output shape does not match ``(*x_t.shape, vocabulary_size)``.
         """
+        if x_init.dtype != torch.long:
+            raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
+        if x_init.numel() > 0 and bool(
+            ((x_init < 0) | (x_init >= self.vocabulary_size)).any()
+        ):
+            raise ValueError(
+                f"x_init token IDs must lie in [0, {self.vocabulary_size - 1}]."
+            )
+
         if not div_free == 0.0:
             assert (
                 self.source_distribution_p is not None
             ), "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+
+        div_free_fn: Optional[Callable[[Any], Any]] = (
+            div_free if callable(div_free) else None
+        )
+        div_free_const = None if callable(div_free) else div_free
+        div_free_const_positive = (
+            False if div_free_const is None else bool(div_free_const > 0)
+        )
+        scheduler = self.path.scheduler
+        need_singular_guard = not (
+            type(scheduler) is CondOTScheduler
+            or (type(scheduler) is PolynomialConvexScheduler and scheduler.n >= 1.0)
+        )
 
         # Plan integration times and snapshots once, outside the sampling loop.
         t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
@@ -210,6 +267,12 @@ class MixtureDiscreteEulerSolver(Solver):
 
                 # Sample x_1 ~ p_1|t( \cdot |x_t)
                 p_1t = self.model(x=x_t, t=t.repeat(x_t.shape[0]), **model_extras)
+                expected_p1t_shape = (*x_t.shape, self.vocabulary_size)
+                if tuple(p_1t.shape) != expected_p1t_shape:
+                    raise ValueError(
+                        f"model output shape must equal {expected_p1t_shape}, "
+                        f"got {tuple(p_1t.shape)}."
+                    )
                 if x_t.numel() > 0:
                     x_1 = categorical(p_1t.to(dtype=dtype_categorical))
                 else:
@@ -219,15 +282,42 @@ class MixtureDiscreteEulerSolver(Solver):
                 if i == n_steps - 1:
                     x_t = x_1
                 else:
-                    scheduler_output = self.path.scheduler(t=t)
+                    k_t, d_k_t, base_rate = self._scheduler_rate_components(t)
+                    if div_free_fn is not None:
+                        div_free_t = div_free_fn(t)
+                        div_free_positive = bool(div_free_t > 0)
+                    else:
+                        div_free_t = div_free_const
+                        div_free_positive = div_free_const_positive
 
-                    k_t = scheduler_output.alpha_t
-                    d_k_t = scheduler_output.d_alpha_t
-                    div_free_t = div_free(t) if callable(div_free) else div_free
-
-                    # At k_t == 0 the integrated refresh rate diverges. Draw the
-                    # entrance marginal before evaluating the regular rates.
-                    if div_free_t > 0 and bool(torch.all(k_t == 0)):
+                    if not div_free_positive:
+                        # O(1) fast path when div_free <= 0: the only non-zero
+                        # off-diagonal transition rate is d_k_t / (1 - k_t) toward
+                        # x_1 (tokens already equal to x_1 remain unchanged).
+                        jump_prob = -torch.expm1(-h * base_rate)
+                        if need_singular_guard:
+                            # At singular initial points where d_k_t == +inf while
+                            # k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5) at t=0),
+                            # use the exact integrated conditional jump probability
+                            # (k_next - k_t) / (1 - k_t).
+                            is_singular = torch.isinf(d_k_t) & (k_t < 1)
+                            k_next = self.path.scheduler(t=t_next).alpha_t
+                            integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
+                                0.0, 1.0
+                            )
+                            jump_prob = torch.where(
+                                is_singular, integrated_prob, jump_prob
+                            )
+                        mask_jump = (
+                            torch.rand(
+                                size=x_t.shape, device=x_t.device, dtype=jump_prob.dtype
+                            )
+                            < jump_prob
+                        )
+                        x_t = torch.where(mask_jump, x_1, x_t)
+                    elif bool(torch.all(k_t == 0)):
+                        # At k_t == 0 the integrated refresh rate diverges. Draw the
+                        # entrance marginal before evaluating the regular rates.
                         k_next = self.path.scheduler(t_next).alpha_t
                         if x_t.numel() > 0 and bool(torch.any(k_next > 0)):
                             assert source_p is not None
@@ -240,17 +330,15 @@ class MixtureDiscreteEulerSolver(Solver):
                             )
                             x_t = torch.where(gate, x_1, source_token)
                     else:
+                        assert div_free_t is not None
                         delta_1 = F.one_hot(x_1, num_classes=self.vocabulary_size).to(
                             k_t.dtype
                         )
-                        u = d_k_t / (1 - k_t) * delta_1
-
-                        if div_free_t > 0:
-                            assert source_p is not None
-                            p_0 = source_p[(None,) * x_t.dim()]
-                            u = u + div_free_t * d_k_t / (k_t * (1 - k_t)) * (
-                                (1 - k_t) * p_0 + k_t * delta_1
-                            )
+                        assert source_p is not None
+                        p_0 = source_p[(None,) * x_t.dim()]
+                        u = (1 + div_free_t) * base_rate * delta_1 + (
+                            div_free_t * d_k_t / k_t
+                        ) * p_0
 
                         # Set u_t(x_t|x_t,x_1) = 0
                         delta_t = F.one_hot(x_t, num_classes=self.vocabulary_size)
