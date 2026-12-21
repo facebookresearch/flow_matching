@@ -1423,6 +1423,40 @@ class TestTextExampleFixes(unittest.TestCase):
                 state_mod.TrainState, "save_checkpoint", _preempting_save
             ):
                 # Run 1: interrupts immediately after step 2's periodic snapshot.
+                # First verify fresh-run beta validation fails loud on bool/str/out-of-range
+                # BEFORE TrainLogger construction, while int 0 normalizes cleanly to float 0.0.
+                for bad_field, bad_val in (
+                    ("beta1", False),
+                    ("beta2", True),
+                    ("beta1", "0.8"),
+                    ("beta2", 1.0),
+                ):
+                    bad_cfg = _make_cfg()
+                    bad_cfg.optim[bad_field] = bad_val
+                    logger_init_snapshots.clear()
+                    with self.subTest(bad_beta=(bad_field, bad_val)), self.assertRaises(
+                        ValueError
+                    ):
+                        train_entry.run_train(rank=0, cfg=bad_cfg)
+                    self.assertEqual(logger_init_snapshots, [])
+
+                with tempfile.TemporaryDirectory() as zero_dir:
+                    zero_cfg = _make_cfg()
+                    zero_cfg["work_dir"] = zero_dir
+                    zero_cfg.optim.n_iters = 1
+                    zero_cfg.optim.snapshot = 1
+                    zero_cfg.optim.beta1 = 0
+                    zero_cfg.optim.beta2 = 0
+                    preempt_after_first_save[0] = False
+                    logger_init_snapshots.clear()
+                    train_entry.run_train(rank=0, cfg=zero_cfg)
+                    self.assertIs(type(zero_cfg.optim.beta1), float)
+                    self.assertIs(type(zero_cfg.optim.beta2), float)
+                    self.assertEqual(zero_cfg.optim.beta1, 0.0)
+                    self.assertEqual(zero_cfg.optim.beta2, 0.0)
+                executed_steps.clear()
+                preempt_after_first_save[0] = True
+
                 with self.assertRaises(_Preempt):
                     train_entry.run_train(rank=0, cfg=_make_cfg())
                 self.assertEqual(executed_steps, [1, 2])

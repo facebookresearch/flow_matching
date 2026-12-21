@@ -102,6 +102,21 @@ def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
                             cfg.optim[bname] = float(bval)
 
 
+def _validate_and_normalize_optim_betas(cfg: Any) -> None:
+    """Validate beta1/beta2 types and range before logging/model setup, then normalize to float."""
+    for bname in ("beta1", "beta2"):
+        val = cfg.optim[bname]
+        if (
+            type(val) not in (int, float)
+            or not math.isfinite(val)
+            or not (0.0 <= val < 1.0)
+        ):
+            raise ValueError(
+                f"optim.{bname} must be a finite number in [0.0, 1.0), got {val!r}."
+            )
+        cfg.optim[bname] = float(val)
+
+
 def _build_optim_schedule_snapshot(cfg: Any) -> dict:
     return {
         "lr": float(cfg.optim.lr),
@@ -168,6 +183,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     # Resolve persisted schedule and optimizer settings before logger init and
     # AdamW construction so logged metadata matches the effective resumed run.
     _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
+    _validate_and_normalize_optim_betas(cfg)
 
     logger = logging.TrainLogger(log_dir=work_dirs.root, rank=rank, cfg=cfg)
     logger.info(work_dirs)
@@ -199,7 +215,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     optimizer = optim.AdamW(
         model.parameters(),
         lr=cfg.optim.lr,
-        betas=(float(cfg.optim.beta1), float(cfg.optim.beta2)),
+        betas=(cfg.optim.beta1, cfg.optim.beta2),
         eps=cfg.optim.eps,
         weight_decay=cfg.optim.weight_decay,
         fused=cfg.optim.fused,
