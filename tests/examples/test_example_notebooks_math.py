@@ -60,12 +60,17 @@ class TestExampleNotebooksMath(unittest.TestCase):
         self.assertIn("torch.arange(0, data_vocab_size", elbo_cell)
         self.assertIn('indexing="xy"', elbo_cell)
         self.assertIn("/ n_discretization", elbo_cell)
+        self.assertIn("(1 - epsilon) / (n_discretization * n_samples)", elbo_cell)
+        self.assertIn('logits[..., mask_token] = float("-inf")', elbo_cell)
         # Verify base_discretization is never overwritten in-place across n_samples iterations.
         self.assertNotIn(
             "base_discretization =", elbo_cell.split("with torch.no_grad():")[1]
         )
 
-        plot_cell = next(c for c in cells if "probability_lower_bound.reshape(" in c)
+        wrap_cell = next(c for c in cells if "class WrappedModel" in c)
+        self.assertIn('logits[..., mask_token] = float("-inf")', wrap_cell)
+
+        plot_cell = next(c for c in cells if "estimated_probability.reshape(" in c)
         self.assertIn("reshape(data_vocab_size, data_vocab_size)", plot_cell)
 
         # Verify stratified sampling stays strictly uniform on [0, 1 - eps) over repeated iterations!
