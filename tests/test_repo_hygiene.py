@@ -33,6 +33,8 @@ class TestRepoHygiene(unittest.TestCase):
         checked = 0
         for root_name in ("flow_matching", "tests", "examples", "docs"):
             root = _REPO_ROOT / root_name
+            if not root.is_dir():
+                continue
             for path in sorted(root.rglob("*.py")):
                 checked += 1
                 text = path.read_text(encoding="utf-8")
@@ -53,7 +55,10 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertGreater(checked, 0)
 
     def test_all_notebooks_static_hygiene_and_readme_index(self) -> None:
-        notebooks = sorted((_REPO_ROOT / "examples").rglob("*.ipynb"))
+        examples_dir = _REPO_ROOT / "examples"
+        if not examples_dir.is_dir():
+            self.skipTest("Requires full git checkout (examples/ absent in sdist)")
+        notebooks = sorted(examples_dir.rglob("*.ipynb"))
         self.assertGreater(len(notebooks), 0)
 
         examples_readme = (_REPO_ROOT / "examples" / "README.md").read_text(
@@ -111,6 +116,10 @@ class TestRepoHygiene(unittest.TestCase):
 
     def test_github_workflows_structure_permissions_and_timeouts(self) -> None:
         wf_dir = _REPO_ROOT / ".github" / "workflows"
+        if not wf_dir.is_dir():
+            self.skipTest(
+                "Requires full git checkout (.github/workflows absent in sdist)"
+            )
         wf_files = sorted(list(wf_dir.glob("*.yaml")) + list(wf_dir.glob("*.yml")))
         self.assertGreater(len(wf_files), 0)
 

@@ -41,8 +41,18 @@ jobs:
           ruff check --select F,E9,W605 --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
           ruff check --select F821,E9,W605 examples
 
-      - name: Run repository, notebook, and workflow hygiene checks
-        run: python -m unittest tests/test_repo_hygiene.py -v
+      - name: Run repository, notebook, and workflow hygiene checks (zero skips)
+        run: |
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName("tests.test_repo_hygiene")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              raise SystemExit(
+                  f"Hygiene tests must all execute and pass (ran={result.testsRun}, skipped={len(result.skipped)})."
+              )
+          EOF
 
   examples-full:
     runs-on: ubuntu-24.04
