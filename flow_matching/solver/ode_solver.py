@@ -328,16 +328,25 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``exact_divergence`` or ``batched_divergence`` is not a ``bool``.
+            ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
         Returns:
             Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if type(exact_divergence) is not bool:
+            raise TypeError(
+                f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
+            )
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
             )
         if log_p0 is not None:
             if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
@@ -432,15 +441,24 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``exact_divergence`` or ``batched_divergence`` is not a ``bool``.
+            ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if type(exact_divergence) is not bool:
+            raise TypeError(
+                f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
+            )
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
             )
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(

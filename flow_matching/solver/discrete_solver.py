@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from contextlib import nullcontext
-from math import ceil
+from math import ceil, isfinite
 from typing import Any, Callable, cast, List, Optional, Tuple, Union
 
 import torch
@@ -68,6 +68,8 @@ class MixtureDiscreteEulerSolver(Solver):
         source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.
 
     Raises:
+        TypeError: If ``vocabulary_size`` is not an ``int``.
+        ValueError: If ``vocabulary_size`` is not positive.
         AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
     """
 
@@ -79,6 +81,14 @@ class MixtureDiscreteEulerSolver(Solver):
         source_distribution_p: Optional[Tensor] = None,
     ):
         super().__init__()
+        if type(vocabulary_size) is not int:
+            raise TypeError(
+                f"vocabulary_size must be an int, got {type(vocabulary_size).__name__}."
+            )
+        if vocabulary_size <= 0:
+            raise ValueError(
+                f"vocabulary_size must be positive, got {vocabulary_size}."
+            )
         self.model = model
         self.path = path
         self.vocabulary_size = vocabulary_size
@@ -184,10 +194,14 @@ class MixtureDiscreteEulerSolver(Solver):
             AssertionError: If ``div_free`` is non-zero without ``source_distribution_p``
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
-            ValueError: Explicit integration times are not nondecreasing,
-                ``x_init`` has invalid dtype or out-of-range token IDs,
-                model output shape does not match ``(*x_t.shape, vocabulary_size)``,
-                or ``source_distribution_p`` is invalid when ``div_free != 0``.
+            TypeError: If ``div_free`` is a ``bool`` or ``step_size`` has a non-numeric
+                or ``bool`` type.
+            ValueError: Explicit integration times are empty, non-1D, non-finite, or not
+                nondecreasing, ``step_size`` is non-positive or non-finite, ``div_free``
+                is a non-finite float, ``x_init`` has invalid dtype or out-of-range
+                token IDs, model output shape does not match
+                ``(*x_t.shape, vocabulary_size)``, or ``source_distribution_p`` is
+                invalid when ``div_free != 0``.
         """
         if x_init.dtype != torch.long:
             raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
@@ -197,6 +211,11 @@ class MixtureDiscreteEulerSolver(Solver):
             raise ValueError(
                 f"x_init token IDs must lie in [0, {self.vocabulary_size - 1}]."
             )
+
+        if type(div_free) is bool:
+            raise TypeError("div_free must be a float, Tensor, or callable, got bool.")
+        if isinstance(div_free, float) and not isfinite(div_free):
+            raise ValueError(f"div_free must be finite, got {div_free}.")
 
         if not div_free == 0.0:
             if self.source_distribution_p is None:
@@ -218,8 +237,14 @@ class MixtureDiscreteEulerSolver(Solver):
         )
 
         # Plan integration times and snapshots once, outside the sampling loop.
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+            )
         t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
         time_grid = time_grid.to(device="cpu", dtype=t_dtype)
+        if not bool(torch.isfinite(time_grid).all()):
+            raise ValueError("time_grid must contain only finite values.")
         source_p = (
             self.source_distribution_p.to(device=x_init.device)
             if self.source_distribution_p is not None
@@ -271,6 +296,14 @@ class MixtureDiscreteEulerSolver(Solver):
                 raise ValueError("Explicit integration times must be nondecreasing.")
             t_discretization = time_grid
         else:
+            if isinstance(step_size, bool) or not isinstance(step_size, (int, float)):
+                raise TypeError(
+                    f"step_size must be a positive float or None, got {type(step_size).__name__}."
+                )
+            if not isfinite(step_size) or step_size <= 0:
+                raise ValueError(
+                    f"step_size must be positive and finite, got {step_size}."
+                )
             t_init = time_grid[0].item()
             if not (t_final - t_init) > step_size:
                 raise AssertionError(
