@@ -6,7 +6,7 @@
 
 import logging
 import os
-import tempfile
+import secrets
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -216,15 +216,21 @@ class TrainState:
             saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
-        tmp_path: Optional[Path] = None
+        # Clean up any leftover temp files from a prior SIGKILL-interrupted save.
+        for stale in ckpt_path.parent.glob(f".{ckpt_path.name}.*.tmp"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        tmp_path = (
+            ckpt_path.parent
+            / f".{ckpt_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        )
         try:
-            with tempfile.NamedTemporaryFile(
-                dir=ckpt_path.parent,
-                prefix=f".{ckpt_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
+            # Open with mode 0o666 so the kernel applies the process umask
+            # (matching torch.save default permissions instead of 0o600).
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            with os.fdopen(fd, "wb") as tmp_file:
                 torch.save(saved_state, tmp_file)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())

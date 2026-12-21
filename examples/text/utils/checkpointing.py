@@ -17,6 +17,19 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
+    """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
+    output_dir, requested_subdir = args[0], args[1]
+    if requested_subdir is None:
+        return None
+    if (
+        output_dir
+        and (Path(str(output_dir)) / "checkpoints" / "checkpoint.pth").is_file()
+    ):
+        return None
+    return requested_subdir
+
+
 def _resolve_root_and_checkpoint(work_dir: str) -> tuple:
     work_path = Path(work_dir)
     if work_path.is_file() or (not work_path.is_dir() and work_path.suffix == ".pth"):

@@ -112,9 +112,20 @@ class TestTextTrainReliability(unittest.TestCase):
             ts = state_mod.TrainState(model=model, optimizer=opt, step=3, data_state=ds)
             ckpt_path = pathlib.Path(tmpdir) / "checkpoints" / "checkpoint.pth"
 
-            # Initial atomic save succeeds and leaves zero temp files.
+            # Initial atomic save succeeds, matches default umask permissions (not 0o600),
+            # cleans up any stale temp files from a prior SIGKILL, and leaves zero temp files.
+            ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+            stale_tmp = ckpt_path.parent / ".checkpoint.pth.99999.deadbeef.tmp"
+            stale_tmp.write_bytes(b"stale-sigkill-partial")
+            ref_file = ckpt_path.parent / "umask_probe.bin"
+            ref_file.write_bytes(b"x")
+            expected_mode = ref_file.stat().st_mode & 0o777
+            ref_file.unlink()
+
             ts.save_checkpoint(ckpt_path, rank=0)
             self.assertTrue(ckpt_path.is_file())
+            self.assertFalse(stale_tmp.exists())
+            self.assertEqual(ckpt_path.stat().st_mode & 0o777, expected_mode)
             self.assertEqual(
                 [p.name for p in ckpt_path.parent.iterdir()], ["checkpoint.pth"]
             )
@@ -220,8 +231,20 @@ class TestTextTrainReliability(unittest.TestCase):
             x_cpu = torch.randn(2, 6, 8)
             cos_cpu, sin_cpu = rot(x_cpu)
             self.assertEqual(cos_cpu.device.type, "cpu")
-            rot = rot.to(dev)
+            # Exercise forward()'s cos_cached.device != x.device check directly WITHOUT
+            # calling rot.to(dev) (so _apply() does not pre-clear the CPU cache).
             x_cuda = x_cpu.to(dev)
+            cos_cuda_direct, sin_cuda_direct = rot(x_cuda)
+            self.assertEqual(cos_cuda_direct.device, dev)
+            self.assertEqual(sin_cuda_direct.device, dev)
+            torch.testing.assert_close(
+                cos_cuda_direct.cpu(), cos_cpu, rtol=1e-6, atol=1e-6
+            )
+            torch.testing.assert_close(
+                sin_cuda_direct.cpu(), sin_cpu, rtol=1e-6, atol=1e-6
+            )
+            # Also verify after rot.to(dev).
+            rot = rot.to(dev)
             cos_cuda, sin_cuda = rot(x_cuda)
             self.assertEqual(cos_cuda.device, dev)
             self.assertEqual(sin_cuda.device, dev)
@@ -489,7 +512,44 @@ class TestTextTrainReliability(unittest.TestCase):
                 1.0,
             )
 
-            # 4. Safe same-dir relaunch preserves original model.time_factor=1.0,
+            # 4a. SLURM/Submitit requeue repeating the original CLI overrides verbatim
+            #     into the same directory must SUCCEED cleanly (while +load_dir stays strict!).
+            launched.clear()
+            requeue_overrides = [
+                "flow.exponent=1.0",
+                "model.hidden_size=32",
+                "model.time_factor=1.0",
+                "data.num_workers=2",
+                "optim.lr=0.001",
+            ]
+            with (
+                patch.object(run_mod, "HydraConfig", _make_hydra(requeue_overrides)),
+                patch.object(
+                    run_mod,
+                    "run_mp_training",
+                    side_effect=lambda rank, world_size, cfg, port: launched.append(
+                        (cfg, port)
+                    ),
+                ),
+            ):
+                run_mod.main(drifted_cfg)
+            self.assertEqual(len(launched), 1)
+            self.assertEqual(float(launched[0][0].model.time_factor), 1.0)
+            self.assertEqual(int(launched[0][0].data.num_workers), 2)
+
+            # Explicit +load_dir with protected key remains strictly rejected even if unchanged.
+            with (
+                patch.object(
+                    run_mod,
+                    "HydraConfig",
+                    _make_hydra([f"+load_dir={tmpdir}", "data.num_workers=2"]),
+                ),
+                patch.object(run_mod, "run_mp_training"),
+                self.assertRaises(ValueError),
+            ):
+                run_mod.main(OmegaConf.create({"load_dir": tmpdir}))
+
+            # 4b. Safe same-dir relaunch preserves original model.time_factor=1.0,
             #    applies optim.lr + model.compile overrides, and restores .hydra/config.yaml!
             launched.clear()
             (work_path / ".hydra" / "config.yaml").write_text(
@@ -737,6 +797,30 @@ class TestTextTrainReliability(unittest.TestCase):
                         self.assertEqual(float(preserved_b.flow.exponent), 3.0)
                         self.assertEqual(float(preserved_b.model.time_factor), 1.0)
 
+                # Legacy same-dir SLURM requeue repeating original values (exponent=2.0,
+                # time_factor=1.0, num_workers=2) succeeds cleanly without modifying .hydra!
+                res_leg_req = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        runner_code,
+                        f"--config-path={cfg_dir}",
+                        f"hydra.run.dir={lp}",
+                        "flow.exponent=2.0",
+                        "model.time_factor=1.0",
+                        "data.num_workers=2",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res_leg_req.returncode, 0, res_leg_req.stderr)
+                preserved_leg = OmegaConf.load(lp / ".hydra" / "config.yaml")
+                self.assertEqual(float(preserved_leg.flow.exponent), 2.0)
+                self.assertEqual(float(preserved_leg.model.time_factor), 1.0)
+
                 # 8. Fresh-run Hydra metadata parity through decorated entry point:
                 #    - default run records config.yaml, hydra.yaml, overrides.yaml + run_config.yaml,
                 #    - YAML hydra.output_subdir: null writes NO .hydra/ dir,
@@ -893,6 +977,118 @@ class TestTextTrainReliability(unittest.TestCase):
                             out_sweep / job_idx / "checkpoints" / "run_config.yaml"
                         ).is_file()
                     )
+
+                # (f) Out-of-process worker lifecycle (Submitit / Joblib pattern):
+                #     run_train.main() runs in the parent; BasicLauncher.launch spawns a
+                #     FRESH worker subprocess per job (no parent monkeypatches!) that
+                #     restores resolvers from Singleton.get_state() and executes load_sweep_config
+                #     + run_job. Job 0 (legacy checkpoint dir, forbidden flow.exponent=4) must
+                #     fail with ValueError while leaving .hydra/config.yaml untouched (2.0, 1.0);
+                #     Job 1 (fresh dir) must succeed and write all 3 Hydra metadata files!
+                worker_sweep = fresh_root / "worker_sweep"
+                w_job0 = worker_sweep / "0"
+                (w_job0 / ".hydra").mkdir(parents=True)
+                (w_job0 / "checkpoints").mkdir(parents=True)
+                (w_job0 / "checkpoints" / "checkpoint.pth").write_bytes(b"legacy-ckpt")
+                w_orig = OmegaConf.create(original_cfg_dict)
+                w_orig.flow.exponent = 2.0
+                w_orig.model.time_factor = 1.0
+                (w_job0 / ".hydra" / "config.yaml").write_text(
+                    OmegaConf.to_yaml(w_orig), encoding="utf-8"
+                )
+                worker_runner_file = fresh_root / "worker_runner.py"
+                worker_runner_file.write_text(
+                    "\n".join(
+                        [
+                            "import importlib, pathlib, subprocess, sys, types",
+                            "sys.modules['train'] = types.SimpleNamespace(run_mp_training=lambda *a, **kw: None)",
+                            "import run_train",
+                            "from hydra.core.plugins import Plugins",
+                            "from hydra.core.singleton import Singleton",
+                            "from hydra.core.utils import JobReturn, JobStatus",
+                            "from hydra.plugins.launcher import Launcher",
+                            "from omegaconf import OmegaConf",
+                            f"CFG_DIR = {str(cfg_dir)!r}",
+                            f"CHILD_DIR = {str(fresh_root)!r}",
+                            "def _out_of_proc_launch(self, job_overrides, initial_job_idx):",
+                            "    state = Singleton.get_state()",
+                            "    res_fn = state['omegaconf_resolvers']['_fm_safe_output_subdir']",
+                            "    master_yaml = OmegaConf.to_yaml(self.config)",
+                            "    rets = []",
+                            "    for i, ovs in enumerate(job_overrides):",
+                            "        idx = initial_job_idx + i",
+                            "        child_py = pathlib.Path(CHILD_DIR) / f'worker_{idx}.py'",
+                            "        child_py.write_text('\\n'.join([",
+                            "            'import importlib, sys, types',",
+                            "            'sys.modules[\"train\"] = types.SimpleNamespace(run_mp_training=lambda *a, **kw: None)',",
+                            "            'import run_train',",
+                            "            'from hydra._internal.callbacks import Callbacks',",
+                            "            'from hydra._internal.hydra import Hydra',",
+                            "            'from hydra._internal.utils import create_config_search_path',",
+                            "            'from hydra.core.utils import JobStatus, run_job',",
+                            "            'from hydra.types import HydraContext',",
+                            "            'from omegaconf import OmegaConf, open_dict',",
+                            "            'from omegaconf.basecontainer import BaseContainer',",
+                            "            f'mod = importlib.import_module({res_fn.__module__!r})',",
+                            "            f'BaseContainer._resolvers[\"_fm_safe_output_subdir\"] = getattr(mod, {res_fn.__name__!r})',",
+                            "            f'sp = create_config_search_path({CFG_DIR!r})',",
+                            "            'h = Hydra.create_main_hydra2(task_name=\"run_train\", config_search_path=sp)',",
+                            "            f'master = OmegaConf.create({master_yaml!r})',",
+                            "            'hc = HydraContext(config_loader=h.config_loader, callbacks=Callbacks(master))',",
+                            "            f'sc = h.config_loader.load_sweep_config(master, {list(ovs)!r})',",
+                            "            'with open_dict(sc):',",
+                            "            f'    sc.hydra.job.id = {idx}',",
+                            "            f'    sc.hydra.job.num = {idx}',",
+                            '            \'r = run_job(hydra_context=hc, task_function=run_train._cli_main.__wrapped__, config=sc, job_dir_key="hydra.sweep.dir", job_subdir_key="hydra.sweep.subdir")\',',
+                            "            f'if {idx} == 0:',",
+                            "            '    if not (r.status == JobStatus.FAILED and isinstance(r._return_value, ValueError)):',",
+                            "            '        raise AssertionError(repr(r))',",
+                            "            'else:',",
+                            "            '    if r.status != JobStatus.COMPLETED:',",
+                            "            '        raise AssertionError(repr(r))',",
+                            "        ]), encoding='utf-8')",
+                            "        cp = subprocess.run([sys.executable, str(child_py)], capture_output=True, text=True)",
+                            "        if cp.returncode != 0:",
+                            "            raise RuntimeError(f'worker {idx} failed: {cp.stderr}')",
+                            "        jr = JobReturn()",
+                            "        jr.status = JobStatus.COMPLETED",
+                            "        jr.return_value = None",
+                            "        rets.append(jr)",
+                            "    return rets",
+                            "for cls in Plugins.instance().discover(Launcher):",
+                            "    if cls.__name__ == 'BasicLauncher':",
+                            "        cls.launch = _out_of_proc_launch",
+                            "run_train.main()",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                res_oop = subprocess.run(
+                    [
+                        sys.executable,
+                        str(worker_runner_file),
+                        "--multirun",
+                        f"--config-path={cfg_dir}",
+                        f"hydra.sweep.dir={worker_sweep}",
+                        "flow.exponent=4,1",
+                    ],
+                    cwd=_TEXT_DIR,
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(res_oop.returncode, 0, res_oop.stderr)
+                preserved_w0 = OmegaConf.load(w_job0 / ".hydra" / "config.yaml")
+                self.assertEqual(float(preserved_w0.flow.exponent), 2.0)
+                self.assertEqual(float(preserved_w0.model.time_factor), 1.0)
+                self.assertEqual(
+                    sorted(p.name for p in (worker_sweep / "1" / ".hydra").iterdir()),
+                    ["config.yaml", "hydra.yaml", "overrides.yaml"],
+                )
+                self.assertTrue(
+                    (worker_sweep / "1" / "checkpoints" / "run_config.yaml").is_file()
+                )
 
     def test_scoped_sys_path_helper_cleans_up_on_normal_and_error_exit(self) -> None:
         ddp_test_mod = (
