@@ -81,9 +81,24 @@ jobs:
           import unittest
           import torch
 
+
+          class _TrackingTextTestResult(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs) -> None:
+                  super().__init__(*args, **kwargs)
+                  self.successful_ids: set[str] = set()
+
+              def addSuccess(self, test: unittest.TestCase) -> None:
+                  super().addSuccess(test)
+                  self.successful_ids.add(test.id())
+
+
           def main() -> None:
               suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              runner = unittest.TextTestRunner(
+                  verbosity=2, resultclass=_TrackingTextTestResult
+              )
+              result = runner.run(suite)
+              assert isinstance(result, _TrackingTextTestResult)
               if not result.wasSuccessful():
                   raise SystemExit("Example tests failed.")
 
@@ -101,22 +116,29 @@ jobs:
                       f"Unexpected skip(s) in examples-full ({len(bad_skips)}): {bad_skips}"
                   )
 
-              skipped_ids = {test.id() for test, _ in result.skipped}
-              required_substrings = [
+              # Verify every required example test was actually discovered AND passed
+              # (catches renamed, uncollected, or skipped required tests).
+              required_ids = {
+                  "tests.examples.test_examples_smoke.TestImageExampleComponents."
                   "test_image_train_and_eval_loops_end_to_end",
+                  "tests.examples.test_ddp_and_real_deps.TestDDPAndRealExampleDeps."
                   "test_text_transformer_real_deps_forward_backward_and_state_dict",
+                  "tests.examples.test_ddp_and_real_deps.TestDDPAndRealExampleDeps."
                   "test_two_rank_cpu_gloo_ddp_unet_synchronizes_weights",
-              ]
-              for req in required_substrings:
-                  if any(req in sid for sid in skipped_ids):
-                      raise SystemExit(f"Required example test was skipped: {req}")
+              }
+              missing = sorted(required_ids - result.successful_ids)
+              if missing:
+                  raise SystemExit(
+                      f"Required example test(s) did not execute and pass: {missing}"
+                  )
 
               executed = result.testsRun - len(result.skipped)
               if executed == 0:
                   raise SystemExit("No example tests executed.")
               print(
                   f"Executed {executed} example tests with 0 unexpected skips "
-                  f"({len(result.skipped)} CUDA-only skip(s) on CPU)."
+                  f"({len(result.skipped)} CUDA-only skip(s) on CPU); "
+                  f"verified all {len(required_ids)} required tests passed."
               )
 
           if __name__ == "__main__":
