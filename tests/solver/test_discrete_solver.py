@@ -20,6 +20,10 @@ class DummyModel(torch.nn.Module):
 
 class TestMixtureDiscreteEulerSolver(unittest.TestCase):
     def setUp(self):
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1004)
         self.model = DummyModel()
         self.path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=1.0))
         self.vocabulary_size = 3

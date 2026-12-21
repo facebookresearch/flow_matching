@@ -60,6 +60,12 @@ def _closed_form_schedule(
 
 
 class TestAffineProbPath(unittest.TestCase):
+    def setUp(self) -> None:
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1001)
+
     def test_affine_prob_path_sample(self) -> None:
         scheduler = CondOTScheduler()
         affine_prob_path = AffineProbPath(scheduler)
@@ -250,6 +256,12 @@ class TestAffineProbPath(unittest.TestCase):
 
 
 class TestGeodesicProbPath(unittest.TestCase):
+    def setUp(self) -> None:
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1002)
+
     def test_sphere(self) -> None:
         manifold = Sphere()
         path = GeodesicProbPath(manifold=manifold, scheduler=CondOTScheduler())
@@ -393,6 +405,12 @@ class TestGeodesicProbPath(unittest.TestCase):
 
 
 class TestMixtureDiscreteProbPath(unittest.TestCase):
+    def setUp(self) -> None:
+        rng_ctx = torch.random.fork_rng(devices=[])
+        rng_ctx.__enter__()
+        self.addCleanup(rng_ctx.__exit__, None, None, None)
+        torch.default_generator.manual_seed(1003)
+
     def test_requires_convex_scheduler(self) -> None:
         with self.assertRaises(AssertionError):
             MixtureDiscreteProbPath(scheduler=CosineScheduler())  # type: ignore[arg-type]
