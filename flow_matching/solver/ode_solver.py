@@ -4,6 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+import numbers
 from typing import Callable, Optional, overload, Tuple, Union
 
 import torch
@@ -14,6 +16,51 @@ from flow_matching.solver.solver import Solver
 from flow_matching.utils import gradient, ModelWrapper
 
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
+
+
+def _is_in_transform(t: Tensor) -> bool:
+    if t.device.type == "meta":
+        return True
+    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+    if callable(is_compiling) and is_compiling():
+        return True
+    functorch_c = getattr(torch._C, "_functorch", None)
+    if functorch_c is not None and (
+        functorch_c.is_batchedtensor(t)
+        or functorch_c.is_gradtrackingtensor(t)
+        or functorch_c.is_functionaltensor(t)
+    ):
+        return True
+    if t.is_cuda and torch.cuda.is_current_stream_capturing():
+        return True
+    return False
+
+
+def _validate_step_size(step_size: Optional[float]) -> Optional[float]:
+    if step_size is None:
+        return None
+    if isinstance(step_size, bool) or not isinstance(step_size, numbers.Real):
+        raise TypeError(
+            f"step_size must be a positive real number or None, got {type(step_size).__name__}."
+        )
+    val = float(step_size)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"step_size must be positive and finite, got {step_size}.")
+    return val
+
+
+def _validate_time_grid(time_grid: Tensor) -> None:
+    if time_grid.ndim != 1 or time_grid.numel() < 2:
+        raise ValueError(
+            f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
+        )
+    if _is_in_transform(time_grid):
+        return
+    if not bool(torch.isfinite(time_grid).all()):
+        raise ValueError("time_grid must contain only finite values.")
+    diffs = time_grid[1:] - time_grid[:-1]
+    if not (bool((diffs > 0).all()) or bool((diffs < 0).all())):
+        raise ValueError("time_grid must be strictly monotonic.")
 
 
 class ODESolver(Solver):
@@ -328,9 +375,12 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``return_intermediates``, ``exact_divergence``, or
-                ``batched_divergence`` is not a ``bool``.
-            ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
+            TypeError: If ``return_intermediates``, ``enable_grad``,
+                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
+                is not a ``bool``, or ``step_size`` is a ``bool`` or non-real value.
+            ValueError: If ``step_size`` is non-positive or non-finite, or
+                ``time_grid`` is not a finite strictly monotonic 1-D tensor with
+                at least 2 elements.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
@@ -341,18 +391,28 @@ class ODESolver(Solver):
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
             )
+        if type(enable_grad) is not bool:
+            raise TypeError(
+                f"enable_grad must be a bool, got {type(enable_grad).__name__}."
+            )
         if type(exact_divergence) is not bool:
             raise TypeError(
                 f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
+        if type(allow_unused_x) is not bool:
+            raise TypeError(
+                f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
             )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        if time_grid.ndim != 1 or time_grid.numel() == 0:
+        step_size = _validate_step_size(step_size)
+        if time_grid.ndim != 1 or time_grid.numel() < 2:
             raise ValueError(
-                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+                f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
             )
+        _validate_time_grid(time_grid)
         if log_p0 is not None:
             if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
                 raise AssertionError(
@@ -446,9 +506,12 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``return_intermediates``, ``exact_divergence``, or
-                ``batched_divergence`` is not a ``bool``.
-            ValueError: If ``time_grid`` is not a non-empty 1-D tensor.
+            TypeError: If ``return_intermediates``, ``enable_grad``,
+                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
+                is not a ``bool``, or ``step_size`` is a ``bool`` or non-real value.
+            ValueError: If ``step_size`` is non-positive or non-finite, or
+                ``time_grid`` is not a finite strictly monotonic 1-D tensor with
+                at least 2 elements.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
@@ -458,18 +521,28 @@ class ODESolver(Solver):
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
             )
+        if type(enable_grad) is not bool:
+            raise TypeError(
+                f"enable_grad must be a bool, got {type(enable_grad).__name__}."
+            )
         if type(exact_divergence) is not bool:
             raise TypeError(
                 f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
+        if type(allow_unused_x) is not bool:
+            raise TypeError(
+                f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
             )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        if time_grid.ndim != 1 or time_grid.numel() == 0:
+        step_size = _validate_step_size(step_size)
+        if time_grid.ndim != 1 or time_grid.numel() < 2:
             raise ValueError(
-                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+                f"time_grid must be a 1-D tensor with at least 2 elements, got shape {tuple(time_grid.shape)}."
             )
+        _validate_time_grid(time_grid)
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(
                 f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
