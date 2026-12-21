@@ -519,6 +519,82 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                 m, gen_dl, opt, sched, torch.device("cpu"), 0, scaler, base_args
             )
 
+            # 6. Loader whose __len__ underestimates yielded batches (like a multi-worker
+            #    sized IterableDataset with len(dl)=3 yielding 4 batches) must never
+            #    divide by zero or produce non-finite weights, and must match materialized list.
+            class _UnderestimatedLenLoader:
+                def __init__(self, items: List[Any], reported_len: int) -> None:
+                    self._items = items
+                    self._reported_len = reported_len
+
+                def __len__(self) -> int:
+                    return self._reported_len
+
+                def __iter__(self) -> Iterator[Any]:
+                    return iter(self._items)
+
+            four_batches = [
+                (torch.full((2, 3, 4, 4), 0.1 * i), torch.zeros(2, dtype=torch.long))
+                for i in range(2)
+            ] + [
+                (torch.full((1, 3, 4, 4), 0.1 * i), torch.zeros(1, dtype=torch.long))
+                for i in range(2, 4)
+            ]
+            for acc_val, expected_updates in ((3, 2), (4, 1)):
+                with self.subTest(underestimated_accum=acc_val):
+                    base_args.accum_iter = acc_val
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(301)
+                        ema_ref = ema_mod.EMA(_TinyImgModel(), decay=0.9)
+                        opt_ref = torch.optim.SGD(
+                            [p for p in ema_ref.parameters() if p.requires_grad], lr=0.1
+                        )
+                        sched_ref = torch.optim.lr_scheduler.StepLR(
+                            opt_ref, step_size=1, gamma=0.5
+                        )
+                        tl_mod.train_one_epoch(
+                            ema_ref,
+                            four_batches,
+                            opt_ref,
+                            sched_ref,
+                            torch.device("cpu"),
+                            0,
+                            scaler,
+                            base_args,
+                        )
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(301)
+                        ema_est = ema_mod.EMA(_TinyImgModel(), decay=0.9)
+                        opt_est = torch.optim.SGD(
+                            [p for p in ema_est.parameters() if p.requires_grad], lr=0.1
+                        )
+                        sched_est = torch.optim.lr_scheduler.StepLR(
+                            opt_est, step_size=1, gamma=0.5
+                        )
+                        tl_mod.train_one_epoch(
+                            ema_est,
+                            _UnderestimatedLenLoader(four_batches, reported_len=3),
+                            opt_est,
+                            sched_est,
+                            torch.device("cpu"),
+                            0,
+                            scaler,
+                            base_args,
+                        )
+                    self.assertEqual(int(ema_est.num_updates.item()), expected_updates)
+                    self.assertEqual(
+                        int(ema_est.num_updates.item()), int(ema_ref.num_updates.item())
+                    )
+                    self.assertTrue(
+                        all(bool(torch.isfinite(p).all()) for p in ema_est.parameters())
+                    )
+                    torch.testing.assert_close(
+                        ema_est.model.conv.weight,
+                        ema_ref.model.conv.weight,
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+
             # Real CUDA GradScaler inf-grad skip test across BOTH fused=False and fused=True!
             if torch.cuda.is_available():
                 for fused in (False, True):

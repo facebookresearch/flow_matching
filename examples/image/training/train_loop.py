@@ -142,18 +142,9 @@ def train_one_epoch(
         batch_loss.update(loss.detach())
         epoch_loss.update(loss.detach())
 
-        if num_batches is not None:
-            window_start = (data_iter_step // accum_iter) * accum_iter
-            window_len = min(accum_iter, num_batches - window_start)
-            apply_update = (
-                data_iter_step + 1
-            ) % accum_iter == 0 or data_iter_step + 1 == num_batches
-        else:
-            window_len = accum_iter
-            apply_update = (data_iter_step + 1) % accum_iter == 0
-
+        apply_update = (data_iter_step + 1) % accum_iter == 0
         loss_scaler(
-            loss / window_len,
+            loss / accum_iter,
             optimizer,
             parameters=model.parameters(),
             update_grad=apply_update,
@@ -180,8 +171,9 @@ def train_one_epoch(
         if args.test_run and apply_update:
             break
 
-    # Flush trailing accumulated gradients for unsized iterables (e.g. IterableDataset)
-    # whose total batch count was unknown until StopIteration.
+    # Flush trailing partial accumulation window based on actual yielded microbatches
+    # rather than estimated len(data_loader) (which can be inaccurate for multi-worker
+    # IterableDataset loaders).
     if pending_microbatches > 0 and hasattr(loss_scaler, "finalize_step"):
         loss_scaler.finalize_step(
             optimizer,
