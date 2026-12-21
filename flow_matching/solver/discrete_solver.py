@@ -27,6 +27,30 @@ except ImportError:
     TQDM_AVAILABLE = False
 
 
+def _validate_div_free_value(val: Any) -> float:
+    """Validate a scalar divergence-free coefficient and return a finite non-negative float."""
+    if isinstance(val, Tensor):
+        if val.numel() != 1:
+            raise ValueError(
+                f"div_free must be a scalar, got shape {tuple(val.shape)}."
+            )
+        if val.dtype == torch.bool or val.dtype.is_complex:
+            raise TypeError(f"div_free must be a real number, got dtype {val.dtype}.")
+        scalar: Any = val.item()
+    elif getattr(val, "ndim", None) == 0 and hasattr(val, "item"):
+        scalar = val.item()
+    else:
+        scalar = val
+    if isinstance(scalar, bool) or not isinstance(scalar, numbers.Real):
+        raise TypeError(
+            f"div_free must be a real number or callable, got {type(val).__name__}."
+        )
+    scalar_f = float(scalar)
+    if not math.isfinite(scalar_f) or scalar_f < 0.0:
+        raise ValueError(f"div_free must be finite and non-negative, got {val!r}.")
+    return scalar_f
+
+
 class MixtureDiscreteEulerSolver(Solver):
     r"""Solver that simulates the CTMC process :math:`(X_t)_{t_{\text{init}}\leq t\leq t_{\text{final}}}` defined by :math:`p_t` the marginal probability path of ``path``.
     Given :math:`X_t \sim p_t`, the algorithm of solver step from :math:`t` to :math:`t+h` for the i-th coordinate is:
@@ -206,15 +230,23 @@ class MixtureDiscreteEulerSolver(Solver):
             Tensor: The sampled sequence of discrete values.
 
         Raises:
-            AssertionError: If ``div_free`` is non-zero without ``source_distribution_p``
+            AssertionError: If ``div_free`` is positive without ``source_distribution_p``
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
+            TypeError: If ``div_free`` (or a value returned by a ``div_free``
+                callable) is a boolean or non-real type.
             ValueError: Explicit integration times are not nondecreasing,
                 ``step_size`` is not a finite positive real number,
-                ``x_init`` has invalid dtype or out-of-range token IDs,
+                ``div_free`` (or a value returned by a ``div_free`` callable) is
+                non-scalar, non-finite, or negative,
+                ``x_init`` is 0-D, has invalid dtype, or has out-of-range token IDs,
                 model output shape does not match ``(*x_t.shape, vocabulary_size)``,
-                or ``source_distribution_p`` is invalid when ``div_free != 0``.
+                or ``source_distribution_p`` is invalid when ``div_free > 0``.
         """
+        if x_init.ndim < 1:
+            raise ValueError(
+                f"x_init must have at least 1 dimension, got shape {tuple(x_init.shape)}."
+            )
         if x_init.dtype != torch.long:
             raise ValueError(f"x_init must have dtype torch.long, got {x_init.dtype}.")
         if x_init.numel() > 0 and bool(
@@ -224,19 +256,23 @@ class MixtureDiscreteEulerSolver(Solver):
                 f"x_init token IDs must lie in [0, {self.vocabulary_size - 1}]."
             )
 
-        if not div_free == 0.0:
-            if self.source_distribution_p is None:
-                raise AssertionError(
-                    "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
-                )
-
+        if isinstance(div_free, bool):
+            raise TypeError(
+                f"div_free must be a real number or callable, got {type(div_free).__name__}."
+            )
         div_free_fn: Optional[Callable[[Any], Any]] = (
             div_free if callable(div_free) else None
         )
-        div_free_const = None if callable(div_free) else div_free
-        div_free_const_positive = (
-            False if div_free_const is None else bool(div_free_const > 0)
+        div_free_const: Optional[float] = (
+            None if callable(div_free) else _validate_div_free_value(div_free)
         )
+        div_free_const_positive = (
+            False if div_free_const is None else div_free_const > 0.0
+        )
+        if div_free_const_positive and self.source_distribution_p is None:
+            raise AssertionError(
+                "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+            )
         scheduler = self.path.scheduler
         need_singular_guard = not (
             type(scheduler) is CondOTScheduler
@@ -257,7 +293,7 @@ class MixtureDiscreteEulerSolver(Solver):
         p0_left_excl: Optional[Tensor] = None
         p0_right_excl: Optional[Tensor] = None
         if self.source_distribution_p is not None and (
-            div_free_fn is not None or bool(div_free_const != 0.0)
+            div_free_fn is not None or div_free_const_positive
         ):
             p0_cpu = self.source_distribution_p.detach().to(
                 device="cpu", dtype=torch.float64
@@ -420,10 +456,14 @@ class MixtureDiscreteEulerSolver(Solver):
                             self._scheduler_rate_components(t)
                         )
                     if div_free_fn is not None:
-                        div_free_t = div_free_fn(t)
-                        div_free_positive = bool(div_free_t > 0)
+                        div_free_t: float = _validate_div_free_value(div_free_fn(t))
+                        div_free_positive = div_free_t > 0.0
+                        if div_free_positive and self.source_distribution_p is None:
+                            raise AssertionError(
+                                "Source distribution p must be specified in order to add a divergence-free term to the probability velocity."
+                            )
                     else:
-                        div_free_t = div_free_const
+                        div_free_t = cast(float, div_free_const)
                         div_free_positive = div_free_const_positive
 
                     if not div_free_positive:
@@ -495,7 +535,6 @@ class MixtureDiscreteEulerSolver(Solver):
                             ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
                             x_t = torch.where(gate, x_1, source_token)
                     else:
-                        div_free_val = cast("Union[float, Tensor]", div_free_t)
                         p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
                         p0_suffix_rev_t = cast(Tensor, p0_suffix_rev)
                         p0_left_excl_t = cast(Tensor, p0_left_excl)
@@ -507,21 +546,12 @@ class MixtureDiscreteEulerSolver(Solver):
                         rate_dtype = torch.promote_types(
                             k_t.dtype, p0_left_excl_t.dtype
                         )
-                        div_free_scalar: Union[float, Tensor] = (
-                            div_free_val.to(dtype=rate_dtype).reshape(())
-                            if isinstance(div_free_val, Tensor)
-                            else float(div_free_val)
-                        )
+                        div_free_scalar: float = div_free_t
                         # Factor out scale_c = max(1, div_free) before forming the
                         # normalized weights (w1, w0) so arbitrarily large finite
                         # div_free (e.g. 9e307) never overflows both rates before
                         # computing ratio_x1 = 1 / (1 + w0 / w1).
-                        if isinstance(div_free_scalar, Tensor):
-                            scale_c: Union[float, Tensor] = torch.clamp(
-                                div_free_scalar, min=1.0
-                            )
-                        else:
-                            scale_c = max(1.0, div_free_scalar)
+                        scale_c: float = max(1.0, div_free_scalar)
                         a_norm = (
                             (
                                 base_rate.to(dtype=rate_dtype)

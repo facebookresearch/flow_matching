@@ -355,10 +355,10 @@ class TestDiscreteSolverStrict(unittest.TestCase):
             vocabulary_size=3,
             source_distribution_p=source_p,
         )
-        # 1. Non-positive constant div_free (float 0.0, int 0, negative) must
+        # 1. Zero constant div_free (float 0.0, int 0) must
         # never invoke F.one_hot and must match exact -expm1 rates at both
         # k_t = 0 and k_t = 0.25 (catching a missing 1 / (1 - k_t) factor).
-        for const_div_free in (0.0, 0, -1.0):
+        for const_div_free in (0.0, 0):
             with self.subTest(div_free=const_div_free), torch.random.fork_rng(
                 devices=[]
             ):
@@ -520,7 +520,6 @@ class TestDiscreteSolverStrict(unittest.TestCase):
         try:
             for div_free_val in (
                 0.0,
-                -1.0,
                 torch.tensor(0.0, device=device),
             ):
                 with self.subTest(div_free=div_free_val):

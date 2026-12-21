@@ -833,6 +833,75 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                 div_free=0.0,
             )
 
+        # 2g. SOL-7 validation: 0-D x_init -> ValueError; non-scalar / NaN /
+        # negative / inf div_free (constant or callable) -> ValueError; bool or
+        # non-real div_free -> TypeError; lambda t: 0.0 without source_distribution_p
+        # succeeds while lambda t: 1.0 raises AssertionError.
+        with self.assertRaises(ValueError):
+            s_step.sample(x_init=torch.tensor(0, dtype=torch.long), step_size=0.5)
+        for bad_df_val in (
+            -1.0,
+            float("nan"),
+            float("inf"),
+            torch.tensor([1.0, 2.0]),
+            torch.tensor(-0.5),
+            torch.tensor(float("nan")),
+        ):
+            with self.subTest(bad_div_free_val=repr(bad_df_val)):
+                with self.assertRaises(ValueError):
+                    s_step.sample(
+                        x_init=torch.zeros((4, 1), dtype=torch.long),
+                        step_size=None,
+                        div_free=bad_df_val,  # type: ignore[arg-type]
+                        time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                    )
+                with self.assertRaises(ValueError):
+                    s_step.sample(
+                        x_init=torch.zeros((4, 1), dtype=torch.long),
+                        step_size=None,
+                        div_free=lambda t, _v=bad_df_val: _v,  # type: ignore[arg-type,misc]
+                        time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                    )
+        for bad_df_type in (True, False, torch.tensor(True), 1 + 0j, "0.5"):
+            with self.subTest(bad_div_free_type=repr(bad_df_type)):
+                with self.assertRaises(TypeError):
+                    s_step.sample(
+                        x_init=torch.zeros((4, 1), dtype=torch.long),
+                        step_size=None,
+                        div_free=bad_df_type,  # type: ignore[arg-type]
+                        time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                    )
+                with self.assertRaises(TypeError):
+                    s_step.sample(
+                        x_init=torch.zeros((4, 1), dtype=torch.long),
+                        step_size=None,
+                        div_free=lambda t, _v=bad_df_type: _v,  # type: ignore[arg-type,misc]
+                        time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                    )
+
+        s_no_src = MixtureDiscreteEulerSolver(
+            model=_ConstantTargetModel(target_token=1, vocab_size=3),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=None,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(940)
+            out_zero_fn = s_no_src.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=None,
+                div_free=lambda t: 0.0,
+                time_grid=torch.tensor([0.0, 0.5, 1.0]),
+            )
+        self.assertTrue((out_zero_fn == 1).all())
+        with self.assertRaises(AssertionError):
+            s_no_src.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=None,
+                div_free=lambda t: 1.0,
+                time_grid=torch.tensor([0.0, 0.5, 1.0]),
+            )
+
         seen_t: list[float] = []
 
         class _TimeRecordingModel(ModelWrapper):
