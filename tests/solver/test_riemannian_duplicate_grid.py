@@ -670,56 +670,69 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         atol=1e-12,
                     )
 
-            # Compiled autograd(vmap), func.grad(vmap), and jvp(vmap) preserve exact partials.
-            with self.subTest(device=dev, case="compiled_vmap_ad"):
+            # Compiled autograd(vmap), func.grad(vmap), and jvp(vmap) preserve exact partials
+            # on PyTorch >= 2.5 (PyTorch 2.1 disables Dynamo capture of torch.func.vmap).
+            ver_parts = torch.__version__.split("+", 1)[0].split(".")
+            torch_ver = (
+                (int(ver_parts[0]), int(ver_parts[1]))
+                if len(ver_parts) >= 2
+                and ver_parts[0].isdigit()
+                and ver_parts[1].isdigit()
+                else (0, 0)
+            )
+            if torch_ver >= (2, 5):
+                with self.subTest(device=dev, case="compiled_vmap_ad"):
 
-                def f_e(q: torch.Tensor) -> torch.Tensor:
-                    return solver_ones.sample(
-                        x0,
-                        None,
-                        method="euler",
-                        time_grid=q,
-                        return_intermediates=True,
-                        enable_grad=True,
-                    )[-1].sum()
+                    def f_e(q: torch.Tensor) -> torch.Tensor:
+                        return solver_ones.sample(
+                            x0,
+                            None,
+                            method="euler",
+                            time_grid=q,
+                            return_intermediates=True,
+                            enable_grad=True,
+                        )[-1].sum()
 
-                def loss_e(qs: torch.Tensor) -> torch.Tensor:
-                    return torch.vmap(f_e)(qs).sum()
+                    def loss_e(qs: torch.Tensor) -> torch.Tensor:
+                        return torch.vmap(f_e)(qs).sum()
 
-                try:
-                    torch._dynamo.reset()
-                    c_loss = torch.compile(loss_e, backend="aot_eager", fullgraph=True)
-                    (gc_auto,) = torch.autograd.grad(c_loss(grids), (grids,))
-                    torch.testing.assert_close(gc_auto, expected, rtol=0.0, atol=1e-12)
+                    try:
+                        torch._dynamo.reset()
+                        c_loss = torch.compile(
+                            loss_e, backend="aot_eager", fullgraph=True
+                        )
+                        (gc_auto,) = torch.autograd.grad(c_loss(grids), (grids,))
+                        torch.testing.assert_close(
+                            gc_auto, expected, rtol=0.0, atol=1e-12
+                        )
 
-                    torch._dynamo.reset()
-                    c_grad = torch.compile(
-                        torch.func.grad(loss_e), backend="aot_eager", fullgraph=True
-                    )
-                    torch.testing.assert_close(
-                        c_grad(grids.detach()), expected, rtol=0.0, atol=1e-12
-                    )
+                        torch._dynamo.reset()
+                        c_grad = torch.compile(
+                            torch.func.grad(loss_e), backend="aot_eager", fullgraph=True
+                        )
+                        torch.testing.assert_close(
+                            c_grad(grids.detach()), expected, rtol=0.0, atol=1e-12
+                        )
 
-                    torch._dynamo.reset()
-                    c_jvp = torch.compile(
-                        lambda q, v: torch.func.jvp(loss_e, (q,), (v,))[1],
-                        backend="aot_eager",
-                        fullgraph=True,
-                    )
-                    v_last = torch.tensor(
-                        [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
-                        device=dev,
-                        dtype=torch.float64,
-                    )
-                    torch.testing.assert_close(
-                        c_jvp(grids.detach(), v_last),
-                        torch.tensor(1.0, device=dev, dtype=torch.float64),
-                        rtol=0.0,
-                        atol=1e-12,
-                    )
-                finally:
-                    torch._dynamo.reset()
-
+                        torch._dynamo.reset()
+                        c_jvp = torch.compile(
+                            lambda q, v: torch.func.jvp(loss_e, (q,), (v,))[1],
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        v_last = torch.tensor(
+                            [[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+                            device=dev,
+                            dtype=torch.float64,
+                        )
+                        torch.testing.assert_close(
+                            c_jvp(grids.detach(), v_last),
+                            torch.tensor(1.0, device=dev, dtype=torch.float64),
+                            rtol=0.0,
+                            atol=1e-12,
+                        )
+                    finally:
+                        torch._dynamo.reset()
             # func.grad over x alone with a closed-over constant [0, 1, 1] grid stays finite.
             with self.subTest(device=dev, case="func_grad_x_closed_over_grid"):
                 g_const = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float64)

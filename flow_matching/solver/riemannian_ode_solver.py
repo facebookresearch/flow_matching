@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -20,6 +20,16 @@ try:
     TQDM_AVAILABLE = True
 except ImportError:
     TQDM_AVAILABLE = False
+
+
+def _torch_major_minor() -> Tuple[int, int]:
+    parts = torch.__version__.split("+", 1)[0].split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return (int(parts[0]), int(parts[1]))
+    return (0, 0)
+
+
+_CAN_QUERY_COMPILED_FUNCTORCH_DEPTH = _torch_major_minor() >= (2, 5)
 
 
 class RiemannianODESolver(Solver):
@@ -157,9 +167,12 @@ class RiemannianODESolver(Solver):
                 is_compiling_fn = torch._dynamo.is_compiling
             is_compiling = is_compiling_fn()
             if is_compiling:
-                is_batched = torch._C._functorch.is_batchedtensor(raw_time_grid)
+                in_functorch = (
+                    _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
+                    and torch._C._functorch.get_dynamic_layer_stack_depth() > 0
+                )
                 time_diff_active = (
-                    is_batched
+                    in_functorch
                     or (enable_grad and raw_time_grid.requires_grad)
                     or (
                         torch.autograd.forward_ad.unpack_dual(raw_time_grid).tangent
