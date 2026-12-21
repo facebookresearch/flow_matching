@@ -110,7 +110,9 @@ def _validate_and_record_resume_override(
     override_cfg: DictConfig,
     loaded_cfg: DictConfig,
     explicit_optim_overrides: list,
-) -> None:
+) -> bool:
+    """Validate override structure/keys before merge; return whether model.compile was set."""
+    model_compile_overridden = False
     if "flow" in override_cfg:
         raise ValueError(
             "Cannot override flow.* settings when resuming a checkpoint; "
@@ -125,10 +127,8 @@ def _validate_and_record_resume_override(
                 "Cannot override model architecture or sequence length when resuming "
                 "a checkpoint (only model.compile may change on resume)."
             )
-        if "compile" in model_sub and type(model_sub["compile"]) is not bool:
-            raise ValueError(
-                f"model.compile resume override must be a bool, got {model_sub['compile']!r}."
-            )
+        if "compile" in model_sub:
+            model_compile_overridden = True
     if "data" in override_cfg:
         raise ValueError(
             "Cannot override data.* settings (including data.num_workers, which "
@@ -155,14 +155,12 @@ def _validate_and_record_resume_override(
                     f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
                     "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
                 )
-            if opt_field in _OPTIM_OVERRIDE_FIELDS:
-                opt_val = optim_sub[opt_key]
-                if not _is_valid_optim_override_value(opt_field, opt_val):
-                    raise ValueError(
-                        f"Invalid value {opt_val!r} for optim.{opt_field} resume override."
-                    )
-                if opt_field not in explicit_optim_overrides:
-                    explicit_optim_overrides.append(opt_field)
+            if (
+                opt_field in _OPTIM_OVERRIDE_FIELDS
+                and opt_field not in explicit_optim_overrides
+            ):
+                explicit_optim_overrides.append(opt_field)
+    return model_compile_overridden
 
 
 def resolve_resume_config(
@@ -176,7 +174,8 @@ def resolve_resume_config(
             f"Explicit resume checkpoint does not exist: {ckpt_path}"
         )
     loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
-    explicit_optim_overrides = []
+    explicit_optim_overrides: list = []
+    model_compile_overridden = False
     if task_overrides:
         struct_flags = _snapshot_struct_flags(loaded_cfg)
         _set_struct_recursive(loaded_cfg, False)
@@ -195,10 +194,32 @@ def resolve_resume_config(
                 elif "=" in item:
                     clean_item = item.lstrip("+")
                     override_cfg = OmegaConf.from_dotlist([clean_item])
-                    _validate_and_record_resume_override(
-                        override_cfg, loaded_cfg, explicit_optim_overrides
+                    model_compile_overridden = (
+                        _validate_and_record_resume_override(
+                            override_cfg, loaded_cfg, explicit_optim_overrides
+                        )
+                        or model_compile_overridden
                     )
                     loaded_cfg = OmegaConf.merge(loaded_cfg, override_cfg)
+            # Validate and freeze resolved values after all merges so OmegaConf
+            # interpolations (e.g. optim.warmup=${training.snapshot}) resolve
+            # against the complete merged config and stay immune to later restores.
+            if model_compile_overridden:
+                compile_val = loaded_cfg.model["compile"]
+                if type(compile_val) is not bool:
+                    raise ValueError(
+                        f"model.compile resume override must be a bool, got {compile_val!r}."
+                    )
+                loaded_cfg.model["compile"] = compile_val
+            for opt_field in explicit_optim_overrides:
+                opt_val = loaded_cfg.optim[opt_field]
+                if not _is_valid_optim_override_value(opt_field, opt_val):
+                    raise ValueError(
+                        f"Invalid value {opt_val!r} for optim.{opt_field} resume override."
+                    )
+                loaded_cfg.optim[opt_field] = (
+                    float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                )
             if explicit_optim_overrides:
                 loaded_cfg._resume_optim_overrides = explicit_optim_overrides
         finally:

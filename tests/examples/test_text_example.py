@@ -822,6 +822,50 @@ class TestTextExampleFixes(unittest.TestCase):
                         task_overrides=["+load_dir=" + tmpdir, bad_override],
                     )
 
+            # OmegaConf interpolations across saved/overridden keys must resolve
+            # against the complete merged config before validation, and freeze as scalars.
+            with patch.object(
+                run_mod.checkpointing,
+                "load_cfg_from_path",
+                side_effect=_load_strict,
+            ):
+                interp_cfg, _ = run_mod.resolve_resume_config(
+                    OmegaConf.create({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim.warmup=${training.snapshot}",
+                        "training.snapshot=500",
+                        "optim.lr=${optim.eps}",
+                        "optim.eps=0.125",
+                        "optim.eta_min_ratio=${optim.beta1}",
+                        "optim.beta1=0.5",
+                        "+my_compile=true",
+                        "model.compile=${my_compile}",
+                    ],
+                )
+            self.assertEqual(interp_cfg.optim.warmup, 500)
+            self.assertAlmostEqual(interp_cfg.optim.lr, 0.125, places=8)
+            self.assertAlmostEqual(interp_cfg.optim.eta_min_ratio, 0.5, places=8)
+            self.assertIs(interp_cfg.model.compile, True)
+            self.assertIs(type(interp_cfg.optim.beta1), float)
+            # Mutating referenced keys afterward must not change frozen overrides.
+            interp_cfg.training.snapshot = 123
+            self.assertEqual(interp_cfg.optim.warmup, 500)
+
+            for bad_interp in (
+                ["optim.warmup=${training.snapshot}", "training.snapshot=-2"],
+                ["+my_compile=bad", "model.compile=${my_compile}"],
+            ):
+                with self.subTest(bad_interp=bad_interp), patch.object(
+                    run_mod.checkpointing,
+                    "load_cfg_from_path",
+                    side_effect=_load_strict,
+                ), self.assertRaises(ValueError):
+                    run_mod.resolve_resume_config(
+                        OmegaConf.create({"load_dir": tmpdir}),
+                        task_overrides=["+load_dir=" + tmpdir] + bad_interp,
+                    )
+
             with open_dict(merged_cfg):
                 merged_cfg.training.extra = 99
             self.assertEqual(merged_cfg.training.extra, 99)
@@ -1036,6 +1080,25 @@ class TestTextExampleFixes(unittest.TestCase):
                 )
                 self.assertAlmostEqual(grp.optim.lr, 0.01, places=8)
                 self.assertAlmostEqual(grp.optim.weight_decay, 0.5, places=8)
+
+                # Integer zero betas (optim.beta1=0, optim.beta2=0) must normalize to
+                # Python floats so torch.optim.AdamW accepts them across PyTorch versions.
+                zero_beta_cfg, _ = run_mod.resolve_resume_config(
+                    _ShimDictConfig({"load_dir": tmpdir}),
+                    task_overrides=[
+                        "+load_dir=" + tmpdir,
+                        "optim.beta1=0",
+                        "optim.beta2=0",
+                    ],
+                )
+                self.assertIs(type(zero_beta_cfg.optim.beta1), float)
+                self.assertIs(type(zero_beta_cfg.optim.beta2), float)
+                self.assertEqual(zero_beta_cfg.optim.beta1, 0.0)
+                self.assertEqual(zero_beta_cfg.optim.beta2, 0.0)
+                _ = torch.optim.AdamW(
+                    [torch.nn.Parameter(torch.zeros(1))],
+                    betas=(zero_beta_cfg.optim.beta1, zero_beta_cfg.optim.beta2),
+                )
 
                 for bad_ov in (
                     "flow.exponent=2",

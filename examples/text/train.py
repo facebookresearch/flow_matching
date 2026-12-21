@@ -199,7 +199,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     optimizer = optim.AdamW(
         model.parameters(),
         lr=cfg.optim.lr,
-        betas=(cfg.optim.beta1, cfg.optim.beta2),
+        betas=(float(cfg.optim.beta1), float(cfg.optim.beta2)),
         eps=cfg.optim.eps,
         weight_decay=cfg.optim.weight_decay,
         fused=cfg.optim.fused,
