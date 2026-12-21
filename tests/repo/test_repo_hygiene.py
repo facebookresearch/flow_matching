@@ -48,6 +48,7 @@ class TestRepoHygiene(unittest.TestCase):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always", SyntaxWarning)
                     ast.parse(text, filename=str(path), feature_version=(3, 10))
+                    compile(text, str(path), "exec")
                 syntax_warnings = [f"line {w.lineno}: {w.message}" for w in caught]
                 self.assertEqual(
                     syntax_warnings,
@@ -97,6 +98,7 @@ class TestRepoHygiene(unittest.TestCase):
                             filename=f"{rel}#cell{cell_idx}",
                             feature_version=(3, 10),
                         )
+                        compile(cleaned, f"{rel}#cell{cell_idx}", "exec")
                     self.assertEqual(
                         caught,
                         [],
