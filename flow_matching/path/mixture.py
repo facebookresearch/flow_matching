@@ -6,8 +6,6 @@
 
 import sys
 
-from typing import Tuple
-
 import torch
 import torch.nn.functional as F
 
@@ -30,21 +28,31 @@ def _is_compiling() -> bool:
     return bool(torch._dynamo.is_compiling())
 
 
+from typing import Any, Callable, Optional
+
 try:
-    from torch.fx.experimental.symbolic_shapes import (
-        guard_or_false as _TORCH_GUARD_OR_FALSE,
+    import torch.fx.experimental.symbolic_shapes as _sym_shapes
+
+    _STATICALLY_KNOWN_TRUE: Optional[Callable[[Any], bool]] = getattr(
+        _sym_shapes, "statically_known_true", None
     )
 except ImportError:
-    _TORCH_GUARD_OR_FALSE = None  # type: ignore[assignment]
+    _STATICALLY_KNOWN_TRUE = None
 
 
-def _guard_or_false(cond: bool) -> bool:
-    if _TORCH_GUARD_OR_FALSE is not None:
-        return _TORCH_GUARD_OR_FALSE(cond)
-    return bool(cond)
+def _should_align_batch(wide_b: Any, narrow_b: Any) -> bool:
+    """Return True when narrow's leading axis aligns with wide's batch axis 0."""
+    if _STATICALLY_KNOWN_TRUE is not None and (
+        _STATICALLY_KNOWN_TRUE(wide_b == 1)
+        or _STATICALLY_KNOWN_TRUE(narrow_b == wide_b)
+    ):
+        return True
+    if wide_b == 1 or narrow_b == wide_b:
+        return True
+    return False
 
 
-def _align_sample_axes(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
+def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
     while x.ndim < y.ndim:
         x = x.unsqueeze(1)
@@ -55,29 +63,17 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> Tuple[Tensor, Tensor]:
 
 def _align_logits_and_tokens(
     posterior: Tensor, x_t: Tensor, t: Tensor
-) -> Tuple[Tensor, Tensor]:
-    """Align batch/event axes for batched posterior_to_velocity without breaking scalar-t, vmap, or dynamic compile."""
-    p_rank = posterior.ndim - 1
-    if t.ndim == 0 or p_rank == x_t.ndim or p_rank == 0 or x_t.ndim == 0:
+) -> tuple[Tensor, Tensor]:
+    """Align mixed-rank posterior logits ``(..., V)`` and token states ``(...)``."""
+    p_batch_ndim = posterior.ndim - 1
+    if t.ndim == 0 or p_batch_ndim == x_t.ndim or p_batch_ndim == 0 or x_t.ndim == 0:
         return posterior, x_t
-    if p_rank > x_t.ndim:
-        same_leading = _guard_or_false(posterior.shape[0] == x_t.shape[0])
-        singleton_wide_batched_narrow = (
-            _guard_or_false(posterior.shape[0] == 1)
-            and not _guard_or_false(x_t.shape[0] == 1)
-            and _guard_or_false(x_t.shape[0] == t.shape[0])
-        )
-        if same_leading or singleton_wide_batched_narrow:
-            while x_t.ndim < p_rank:
+    if p_batch_ndim > x_t.ndim:
+        if _should_align_batch(posterior.shape[0], x_t.shape[0]):
+            while x_t.ndim < p_batch_ndim:
                 x_t = x_t.unsqueeze(1)
     else:
-        same_leading = _guard_or_false(x_t.shape[0] == posterior.shape[0])
-        singleton_wide_batched_narrow = (
-            _guard_or_false(x_t.shape[0] == 1)
-            and not _guard_or_false(posterior.shape[0] == 1)
-            and _guard_or_false(posterior.shape[0] == t.shape[0])
-        )
-        if same_leading or singleton_wide_batched_narrow:
+        if _should_align_batch(x_t.shape[0], posterior.shape[0]):
             while posterior.ndim - 1 < x_t.ndim:
                 posterior = posterior.unsqueeze(1)
     return posterior, x_t
