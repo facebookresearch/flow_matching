@@ -60,17 +60,9 @@ def _ema_pre_load_state_dict(
     error_msgs,
 ) -> None:
     module._check_tracked_aliases()
-    validate_tf = getattr(module.model, "_validate_time_factor_pre_hook", None)
-    if callable(validate_tf):
-        validate_tf(
-            state_dict,
-            f"{prefix}model.",
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
+    check_tf = getattr(module.model, "_check_time_factor_state_dict", None)
+    if callable(check_tf):
+        check_tf(state_dict, f"{prefix}model.", strict=False)
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -365,21 +357,14 @@ class EMA(Module):
                 param.copy_(shadow)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        with torch.inference_mode(False), torch.no_grad():
-            prev_num_updates = self.num_updates.detach().clone()
+        check_tf = getattr(self.model, "_check_time_factor_state_dict", None)
+        if callable(check_tf):
+            check_tf(state_dict, "model.", strict=strict)
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
-        except BaseException:
-            self._buffers["num_updates"] = prev_num_updates
-            raise
         finally:
-            load_info = getattr(self, "_pending_load_info", None)
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")
-            if load_info is not None:
-                sd_ref, orig_entries = load_info[6], load_info[7]
-                for key, orig_val in orig_entries.items():
-                    sd_ref[key] = orig_val
 
     def backup(self) -> None:
         if not self.training:

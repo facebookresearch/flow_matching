@@ -22,6 +22,7 @@ from models.model_configs import instantiate_model
 from train_arg_parser import get_args_parser
 from training import distributed_mode
 from training.data_transform import get_train_transform
+from training.edm_time_discretization import validate_edm_options
 from training.eval_loop import eval_model
 from training.grad_scaler import NativeScalerWithGradNormCount as NativeScaler
 from training.load_and_save import load_model, save_model
@@ -49,9 +50,10 @@ def _build_optimizer_and_scheduler(
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
     if args.lr <= 0:
         raise ValueError(f"Learning rate must be positive, got {args.lr}.")
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    # Keep all model parameters in the optimizer group so checkpoints saved with
+    # --use_ema remain compatible across resumes.
     optimizer = torch.optim.AdamW(
-        trainable_params, lr=args.lr, betas=tuple(args.optimizer_betas)
+        model.parameters(), lr=args.lr, betas=tuple(args.optimizer_betas)
     )
     if args.decay_lr:
         end_factor = min(1.0, 1e-8 / args.lr)
@@ -72,9 +74,8 @@ def _build_optimizer_and_scheduler(
 
 def _local_fid_sample_count(total_samples: int, world_size: int) -> int:
     per_rank = total_samples // world_size
-    if distributed_mode.is_main_process():
-        return total_samples - (world_size - 1) * per_rank
-    return per_rank
+    remainder = total_samples % world_size
+    return per_rank + (1 if distributed_mode.get_rank() < remainder else 0)
 
 
 def _append_log(output_dir: str, log_stats: Dict) -> None:
@@ -104,6 +105,12 @@ def _run(args: argparse.Namespace) -> None:
             "CFG scaling is not supported with --discrete_flow_matching; "
             f"pass --cfg_scale 0.0 (got {args.cfg_scale})."
         )
+    if args.discrete_flow_matching and args.discrete_fm_steps <= 0:
+        raise ValueError(
+            f"discrete_fm_steps must be positive, got {args.discrete_fm_steps}."
+        )
+    if not args.discrete_flow_matching and args.edm_schedule:
+        validate_edm_options(args.ode_options)
     if (
         isinstance(args.accum_iter, bool)
         or not isinstance(args.accum_iter, int)
@@ -139,12 +146,19 @@ def _run(args: argparse.Namespace) -> None:
         pin_memory=pin_mem,
         drop_last=True,
     )
+    # Deterministically permute and shard evaluation without DistributedSampler
+    # padding so every real image is counted once globally AND synthetic labels
+    # cover all classes uniformly even on class-sorted datasets like ImageFolder.
+    eval_gen = torch.Generator().manual_seed(args.seed)
+    eval_perm = torch.randperm(len(dataset_train), generator=eval_gen).tolist()
+    eval_indices = eval_perm[global_rank::world_size]
+    dataset_eval = torch.utils.data.Subset(dataset_train, eval_indices)
     data_loader_eval = torch.utils.data.DataLoader(
-        dataset_train,
-        sampler=sampler_train,
+        dataset_eval,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         pin_memory=pin_mem,
+        shuffle=False,
         drop_last=False,
     )
 
@@ -199,7 +213,6 @@ def _run(args: argparse.Namespace) -> None:
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
-        sampler_train.set_epoch(0)
         eval_stats = eval_model(
             model=model,
             data_loader=data_loader_eval,
@@ -253,7 +266,6 @@ def _run(args: argparse.Namespace) -> None:
                 epoch=epoch,
             )
         if should_eval:
-            sampler_train.set_epoch(0)
             eval_stats = eval_model(
                 model=model,
                 data_loader=data_loader_eval,

@@ -151,7 +151,7 @@ def train_one_epoch(
         )
         if apply_update:
             pending_microbatches = 0
-            if not getattr(loss_scaler, "last_step_skipped", False):
+            if not loss_scaler.last_step_skipped:
                 _update_ema(model)
                 any_optimizer_step = True
         else:
@@ -174,13 +174,13 @@ def train_one_epoch(
     # Flush trailing partial accumulation window based on actual yielded microbatches
     # rather than estimated len(data_loader) (which can be inaccurate for multi-worker
     # IterableDataset loaders).
-    if pending_microbatches > 0 and hasattr(loss_scaler, "finalize_step"):
+    if pending_microbatches > 0:
         loss_scaler.finalize_step(
             optimizer,
             parameters=model.parameters(),
             grad_scale_factor=accum_iter / pending_microbatches,
         )
-        if not getattr(loss_scaler, "last_step_skipped", False):
+        if not loss_scaler.last_step_skipped:
             _update_ema(model)
             any_optimizer_step = True
 

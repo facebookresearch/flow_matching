@@ -32,8 +32,7 @@ class ConstantEmbedding(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.embedding_table = nn.Parameter(torch.empty((1, out_channels)))
-        bound = in_channels**-0.5
-        nn.init.uniform_(self.embedding_table, -bound, bound)
+        nn.init.uniform_(self.embedding_table, -(in_channels**0.5), in_channels**0.5)
 
     def forward(self, emb):
         return self.embedding_table.repeat(emb.shape[0], 1)
@@ -566,6 +565,59 @@ class UNetModel(nn.Module):
         ):
             missing_keys.append(key)
 
+    def _check_time_factor_state_dict(
+        self, state_dict, prefix: str, strict: bool
+    ) -> None:
+        if self.ignore_time:
+            return
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        if key in state_dict:
+            loaded_val = state_dict[key]
+            if (
+                not isinstance(loaded_val, torch.Tensor)
+                or loaded_val.numel() != 1
+                or loaded_val.dtype == torch.bool
+            ):
+                raise RuntimeError(
+                    f"Invalid {key} in state_dict: expected numeric scalar tensor."
+                )
+            if loaded_val.is_meta:
+                has_real_weights = any(
+                    isinstance(state_dict.get(prefix + k), torch.Tensor)
+                    and not state_dict[prefix + k].is_meta
+                    for k in self._LEGACY_TIME_EMBED_KEYS
+                )
+                if has_real_weights:
+                    raise RuntimeError(
+                        f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
+                    )
+                return
+            _, validated_tf = validate_timestep_embedding_params(
+                dim=self.model_channels,
+                max_period=10000,
+                time_factor=float(loaded_val.item()),
+            )
+            if validated_tf != self.time_factor:
+                raise ValueError(
+                    f"Checkpoint time_factor ({validated_tf}) does not match "
+                    f"configured UNetModel time_factor ({self.time_factor})."
+                )
+            return
+
+        if strict and self.time_factor != 1.0:
+            has_full_legacy_time_embed = all(
+                (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+            )
+            if has_full_legacy_time_embed:
+                raise RuntimeError(
+                    f"Missing key(s) in state_dict: {key!r} "
+                    f"(legacy checkpoint cannot load strictly with time_factor={self.time_factor})."
+                )
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self._check_time_factor_state_dict(state_dict, "", strict=strict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
     def _validate_time_factor_pre_hook(
         self,
         state_dict,
@@ -576,29 +628,7 @@ class UNetModel(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
-        if self.ignore_time:
-            return
-        key = prefix + self._TIME_FACTOR_STATE_KEY
-        if key not in state_dict:
-            return
-        loaded_val = state_dict[key]
-        if (
-            not isinstance(loaded_val, torch.Tensor)
-            or loaded_val.numel() != 1
-            or loaded_val.dtype == torch.bool
-            or loaded_val.is_meta
-        ):
-            return
-        _, validated_tf = validate_timestep_embedding_params(
-            dim=self.model_channels,
-            max_period=10000,
-            time_factor=float(loaded_val.item()),
-        )
-        if validated_tf != self.time_factor:
-            raise ValueError(
-                f"Checkpoint time_factor ({validated_tf}) does not match "
-                f"configured UNetModel time_factor ({self.time_factor})."
-            )
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
     def __post_init__(self):
         super().__init__()

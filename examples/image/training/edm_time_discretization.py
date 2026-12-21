@@ -5,18 +5,49 @@
 # LICENSE file in the root directory of this source tree.
 """This is an ad-hoc sampling schedule that was proposed in https://arxiv.org/abs/2206.00364 it works very well for cifar 10 so we added its implementation here. It did not yield an improvement on ImageNet."""
 
+import math
+from typing import Any, Mapping
+
 import torch
 
 
-def get_time_discretization(nfes: int, rho=7):
-    if type(nfes) is not int or nfes < 2:
+def _parse_integral_nfes(nfes: Any) -> int:
+    if (
+        isinstance(nfes, bool)
+        or not isinstance(nfes, (int, float))
+        or not math.isfinite(nfes)
+        or not float(nfes).is_integer()
+        or int(nfes) < 2
+    ):
         raise ValueError(f"nfes must be an integer >= 2, got {nfes!r}.")
-    step_indices = torch.arange(nfes, dtype=torch.float64)
+    return int(nfes)
+
+
+def validate_edm_options(ode_options: Mapping[str, Any]) -> int:
+    """Validate --ode_options for --edm_schedule and return integral nfe >= 2."""
+    if not isinstance(ode_options, Mapping) or "nfe" not in ode_options:
+        raise ValueError(
+            "When --edm_schedule is enabled, --ode_options must specify 'nfe' "
+            "(for example --ode_options '{\"nfe\": 50}')."
+        )
+    if ode_options.get("step_size") is not None:
+        raise ValueError(
+            "Cannot specify 'step_size' in --ode_options together with --edm_schedule "
+            "(pass only '{\"nfe\": ...}')."
+        )
+    return _parse_integral_nfes(ode_options["nfe"])
+
+
+def get_time_discretization(nfes: int, rho=7):
+    nfes_int = _parse_integral_nfes(nfes)
+    step_indices = torch.arange(nfes_int, dtype=torch.float64)
     sigma_min = 0.002
     sigma_max = 80.0
     sigma_vec = (
         sigma_max ** (1 / rho)
-        + step_indices / (nfes - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))
+        + step_indices
+        / (nfes_int - 1)
+        * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))
     ) ** rho
     sigma_vec = torch.cat([sigma_vec, torch.zeros_like(sigma_vec[:1])])
     time_vec = (sigma_vec / (1 + sigma_vec)).squeeze()

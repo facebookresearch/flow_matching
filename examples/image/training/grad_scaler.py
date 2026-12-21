@@ -16,15 +16,13 @@ def get_grad_norm_(
         param_list = [parameters]
     else:
         param_list = list(parameters)
-    grads = [
-        p.grad.detach() for p in param_list if p.grad is not None and p.grad.numel() > 0
-    ]
+    grads = [p.grad.detach() for p in param_list if p.grad is not None]
     norm_type = float(norm_type)
     if len(grads) == 0:
         return torch.tensor(0.0)
     device = grads[0].device
     if norm_type == torch.inf:
-        return torch.stack([g.abs().max().to(device) for g in grads]).max()
+        return max(g.abs().max().to(device) for g in grads)
     return torch.norm(
         torch.stack([torch.norm(g, norm_type).to(device) for g in grads]),
         norm_type,
