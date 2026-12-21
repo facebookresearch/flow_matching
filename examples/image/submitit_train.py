@@ -69,6 +69,16 @@ def parse_args() -> argparse.Namespace:
 
 def get_shared_folder(shared_dir: str) -> Path:
     user = os.getenv("USER") or "user"
+    if (
+        user in (".", "..")
+        or os.sep in user
+        or (os.altsep is not None and os.altsep in user)
+        or "\x00" in user
+        or Path(user).is_absolute()
+    ):
+        raise ValueError(
+            f"Unsafe USER environment value for path construction: {user!r}"
+        )
     base = Path(shared_dir).resolve()
     if base.is_dir():
         p = base / user / "experiments"

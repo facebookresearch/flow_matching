@@ -4,10 +4,13 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import argparse
+import ipaddress
 import logging
+import os
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
+from urllib.parse import urlparse
 
 import torch
 from training.distributed_mode import is_main_process
@@ -19,7 +22,54 @@ def _serialized_args(args: Any) -> Dict[str, Any]:
     return dict(vars(args)) if isinstance(args, argparse.Namespace) else dict(args)
 
 
-def _load_checkpoint(resume: str) -> Dict[str, Any]:
+def _validate_checkpoint_url(url: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        raise ValueError(
+            f"Checkpoint URL must not contain whitespace or control characters: {url!r}"
+        )
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme != "https":
+        raise ValueError(
+            f"Insecure or unsupported checkpoint URL {url!r}; "
+            "use an 'https://' URL or a local file path."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Checkpoint URL must not contain credentials: {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Checkpoint URL contains an invalid port: {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Checkpoint URL port out of range: {port}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
+    host_lower = hostname.lower().rstrip(".")
+    if not host_lower:
+        raise ValueError(f"Checkpoint URL must include a valid host: {url!r}")
+    if host_lower == "localhost" or host_lower.endswith(".localhost"):
+        raise ValueError(f"Loopback checkpoint host is not allowed: {hostname!r}")
+    try:
+        ip = ipaddress.ip_address(host_lower)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        mapped_v4 = getattr(ip, "ipv4_mapped", None)
+        effective_ip = mapped_v4 if mapped_v4 is not None else ip
+        if (
+            effective_ip.is_loopback
+            or effective_ip.is_link_local
+            or effective_ip.is_unspecified
+        ):
+            raise ValueError(
+                f"Loopback, link-local, or unspecified IP is not allowed: {hostname!r}"
+            )
+    return url
+
+
+def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
+    resume_str = os.fspath(resume)
     # Allow argparse.Namespace so checkpoints saved by earlier versions still load
     # safely under weights_only=True on PyTorch 2.6+.
     safe_ctx = (
@@ -27,12 +77,14 @@ def _load_checkpoint(resume: str) -> Dict[str, Any]:
         if hasattr(torch.serialization, "safe_globals")
         else nullcontext()
     )
+    is_url = "://" in resume_str or resume_str.lower().startswith("file:/")
     with safe_ctx:
-        if resume.startswith(("http://", "https://")):
+        if is_url:
+            validated = _validate_checkpoint_url(resume_str)
             return torch.hub.load_state_dict_from_url(
-                resume, map_location="cpu", check_hash=True, weights_only=True
+                validated, map_location="cpu", check_hash=True, weights_only=True
             )
-        return torch.load(resume, map_location="cpu", weights_only=True)
+        return torch.load(resume_str, map_location="cpu", weights_only=True)
 
 
 def save_on_master(*args, **kwargs) -> None:

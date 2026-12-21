@@ -8,14 +8,26 @@ import logging
 import os
 from logging import Logger
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, Union
 
 import torch
 import wandb
 from omegaconf import OmegaConf
 
+from .config_validation import validate_no_unsafe_resolvers
 
-def get_logger(log_path: str, rank: int):
+
+def _to_plain_container(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _to_plain_container(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain_container(v) for v in obj]
+    if hasattr(obj, "__dict__"):
+        return {k: _to_plain_container(v) for k, v in vars(obj).items()}
+    return obj
+
+
+def get_logger(log_path: Union[str, os.PathLike], rank: int):
     if rank != 0:
         return logging.getLogger("dummy")
 
@@ -45,8 +57,8 @@ def get_logger(log_path: str, rank: int):
 
 
 class TrainLogger:
-    def __init__(self, log_dir: Path, rank: int, cfg: bool = False):
-        self.log_dir = log_dir
+    def __init__(self, log_dir: Union[str, os.PathLike], rank: int, cfg: Any = False):
+        self.log_dir = Path(log_dir)
         self.cfg = cfg
 
         self._init_text_logger(rank=rank)
@@ -57,12 +69,28 @@ class TrainLogger:
             self._init_wandb()
 
     def _init_text_logger(self, rank: int):
-        log_path = self.log_dir / self.cfg.logging.log_file_name
-        self._logger = get_logger(log_path=log_path, rank=rank)
+        log_file_name = self.cfg.logging.log_file_name
+        if (
+            not isinstance(log_file_name, str)
+            or not log_file_name
+            or "\x00" in log_file_name
+            or Path(log_file_name).is_absolute()
+        ):
+            raise ValueError(f"Unsafe log_file_name: {log_file_name!r}")
+        base_norm = os.path.normpath(os.path.abspath(os.fspath(self.log_dir)))
+        joined_norm = os.path.normpath(os.path.join(base_norm, log_file_name))
+        if os.path.commonpath([base_norm, joined_norm]) != base_norm or (
+            joined_norm == base_norm
+        ):
+            raise ValueError(
+                f"Normalized log path {joined_norm} escapes log directory {base_norm}."
+            )
+        self._logger = get_logger(log_path=Path(joined_norm), rank=rank)
 
     def _init_wandb(
         self,
     ):
+        validate_no_unsafe_resolvers(self.cfg, omegaconf_module=OmegaConf)
         wandb_run_id_path = self.log_dir / "wandb_run.id"
 
         try:
@@ -71,6 +99,13 @@ class TrainLogger:
             wandb_run_id = wandb.util.generate_id()
             wandb_run_id_path.write_text(wandb_run_id)
 
+        if hasattr(OmegaConf, "is_config") and OmegaConf.is_config(self.cfg):
+            wandb_config = OmegaConf.to_container(
+                self.cfg, resolve=True, enum_to_str=True
+            )
+        else:
+            wandb_config = _to_plain_container(self.cfg)
+
         self.wandb_logger = wandb.init(
             id=wandb_run_id,
             project=self.cfg.logging.project,
@@ -78,7 +113,7 @@ class TrainLogger:
             dir=self.log_dir,
             entity=self.cfg.logging.entity,
             resume="allow",
-            config=OmegaConf.to_container(self.cfg, resolve=True),
+            config=wandb_config,
         )
 
     def log_metric(self, value: float, name: str, stage: bool, step: int) -> None:
