@@ -45,8 +45,22 @@ def _is_abstract_or_proxy(tensor: Tensor) -> bool:
     fx_mod = getattr(torch, "fx", None)
     exp = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
     pt = getattr(exp, "proxy_tensor", None) if exp is not None else None
-    get_mode = getattr(pt, "get_proxy_mode", None) if pt is not None else None
-    return get_mode is not None and get_mode() is not None
+    get_mode = (
+        getattr(pt, "get_proxy_mode", None)
+        or getattr(pt, "get_innermost_proxy_mode", None)
+        if pt is not None
+        else None
+    )
+    if get_mode is not None:
+        return get_mode() is not None
+    pd = getattr(getattr(torch, "utils", None), "_python_dispatch", None)
+    get_stack = (
+        getattr(pd, "_get_current_dispatch_mode_stack", None)
+        if pd is not None
+        else None
+    )
+    modes = get_stack() if get_stack is not None else ()
+    return any("ProxyTorchDispatchMode" in type(m).__name__ for m in modes)
 
 
 class RiemannianODESolver(Solver):

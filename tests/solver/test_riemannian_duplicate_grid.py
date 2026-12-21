@@ -1188,8 +1188,9 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         s_cnt.sample(x_cnt.to(torch.bfloat16), None, time_grid=g_strict)
                     self.assertLess(cbf.n, c32.n + 30)
 
-                    # Mixed-dtype final-only sample traces cleanly under make_fx (fake, symbolic, real).
-                    from torch.fx.experimental.proxy_tensor import make_fx
+                    # Mixed-dtype final-only sample traces cleanly under make_fx (fake, symbolic, real)
+                    # with cross-grid replay, including when get_proxy_mode is absent (PyTorch 2.1).
+                    import torch.fx.experimental.proxy_tensor as proxy_tensor_mod
 
                     class _EightSinField(ModelWrapper):
                         def __init__(self) -> None:
@@ -1202,19 +1203,23 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
 
                     s_fx = RiemannianODESolver(FlatTorus(), _EightSinField())
                     x_fx = torch.tensor([[6.28125]], dtype=torch.float16)
-                    for g_fx_vals, exp_fx in (
-                        ([0.0, 0.0, 1.0], 6.265625),
-                        ([0.0, 0.5, 1.0], 6.234375),
-                    ):
-                        g_fx = torch.tensor(g_fx_vals, dtype=torch.float32)
+                    g_dup_fx = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
+                    g_str_fx = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+                    for trace_g in (g_dup_fx, g_str_fx):
                         for tmode in ("fake", "symbolic", "real"):
-                            gm = make_fx(
+                            gm = proxy_tensor_mod.make_fx(
                                 lambda xi, gi: s_fx.sample(xi, None, time_grid=gi),
                                 tracing_mode=tmode,
-                            )(x_fx, g_fx)
+                            )(x_fx, trace_g)
                             torch.testing.assert_close(
-                                gm(x_fx, g_fx).item(),
-                                exp_fx,
+                                gm(x_fx, g_dup_fx).item(),
+                                6.265625,
+                                rtol=0.0,
+                                atol=1e-4,
+                            )
+                            torch.testing.assert_close(
+                                gm(x_fx, g_str_fx).item(),
+                                6.234375,
                                 rtol=0.0,
                                 atol=1e-4,
                             )
