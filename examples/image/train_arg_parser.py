@@ -5,9 +5,68 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import json
+import math
+from typing import Any, Dict
 
 from models.model_configs import SUPPORTED_DATASETS
 from torchdiffeq._impl.odeint import SOLVERS
+
+
+def _parse_json_dict(raw: str) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError(
+            f"Expected a JSON object (dict), got {type(parsed).__name__}."
+        )
+    return parsed
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected an integer, got {raw!r}.") from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {val}.")
+    return val
+
+
+def _finite_float(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected a float, got {raw!r}.") from exc
+    if not math.isfinite(val):
+        raise argparse.ArgumentTypeError(f"Expected a finite float, got {raw!r}.")
+    return val
+
+
+def _positive_finite_float(raw: str) -> float:
+    val = _finite_float(raw)
+    if val <= 0.0:
+        raise argparse.ArgumentTypeError(f"Expected a positive float, got {val}.")
+    return val
+
+
+def _beta_float(raw: str) -> float:
+    val = _finite_float(raw)
+    if not (0.0 <= val < 1.0):
+        raise argparse.ArgumentTypeError(
+            f"Expected a beta coefficient in [0.0, 1.0), got {val}."
+        )
+    return val
+
+
+def _unit_interval_float(raw: str) -> float:
+    val = _finite_float(raw)
+    if not (0.0 <= val <= 1.0):
+        raise argparse.ArgumentTypeError(
+            f"Expected a probability in [0.0, 1.0], got {val}."
+        )
+    return val
 
 
 def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
@@ -15,23 +74,25 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch_size",
         default=32,
-        type=int,
+        type=_positive_int,
         help="Batch size per GPU (effective batch size is batch_size * accum_iter * world_size).",
     )
     parser.add_argument("--epochs", default=921, type=int)
     parser.add_argument(
         "--accum_iter",
         default=1,
-        type=int,
+        type=_positive_int,
         help="Gradient accumulation steps between optimizer updates.",
     )
 
     # Optimizer parameters
-    parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
+    parser.add_argument(
+        "--lr", type=_positive_finite_float, default=1e-4, help="Learning rate."
+    )
     parser.add_argument(
         "--optimizer_betas",
         nargs=2,
-        type=float,
+        type=_beta_float,
         default=[0.9, 0.95],
         help="AdamW beta1 and beta2 coefficients.",
     )
@@ -42,7 +103,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--class_drop_prob",
-        type=float,
+        type=_unit_interval_float,
         default=0.2,
         help="Probability of dropping class conditioning for classifier-free guidance.",
     )
@@ -92,13 +153,13 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--ode_options",
         default='{"step_size": 0.01}',
-        type=json.loads,
+        type=_parse_json_dict,
         help="JSON dict of ODE solver options (e.g. step_size, atol, rtol, nfe).",
     )
     parser.add_argument(
         "--sym",
         default=0.0,
-        type=float,
+        type=_finite_float,
         help="Divergence-free coefficient for discrete flow sampling.",
     )
     parser.add_argument(
@@ -115,13 +176,13 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--cfg_scale",
         default=0.2,
-        type=float,
+        type=_finite_float,
         help="Classifier-free guidance scale for sampling.",
     )
     parser.add_argument(
         "--fid_samples",
         default=50000,
-        type=int,
+        type=_positive_int,
         help="Total number of synthetic samples for FID evaluation.",
     )
     parser.add_argument(
@@ -132,13 +193,13 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--discrete_fm_steps",
         default=1024,
-        type=int,
+        type=_positive_int,
         help="Number of sampling steps for discrete flow matching.",
     )
     parser.add_argument(
         "--time_factor",
         default=1.0,
-        type=float,
+        type=_positive_finite_float,
         help="Multiplier applied to continuous [0, 1] timesteps before sinusoidal embedding (defaults to 1.0 for compatibility with released checkpoints).",
     )
 
@@ -189,7 +250,10 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
 
     # Distributed training parameters
     parser.add_argument(
-        "--world_size", default=1, type=int, help="Number of distributed processes."
+        "--world_size",
+        default=1,
+        type=_positive_int,
+        help="Number of distributed processes.",
     )
     parser.add_argument("--local_rank", default=-1, type=int)
     parser.add_argument(
