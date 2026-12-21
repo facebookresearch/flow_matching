@@ -172,6 +172,39 @@ class TestRiemannianSolverCPUCheckpoints(unittest.TestCase):
             atol=1e-6,
         )
 
+        # Wider velocity output dtype (e.g. fp32 field with fp16/bf16 x_init
+        # and fp16/bf16 time_grid) must also promote step-0 projx to xt_next.dtype.
+        class _WiderFp32ZeroField(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                return x.float() * 0.0
+
+        wider_solver = RiemannianODESolver(
+            manifold=FlatTorus(), velocity_model=_WiderFp32ZeroField()
+        )
+        for low_dtype in (torch.float16, torch.bfloat16):
+            for method in ("euler", "midpoint", "rk4"):
+                with self.subTest(wider_field_dtype=low_dtype, method=method):
+                    x_low = torch.tensor([[6.28125]], dtype=low_dtype)
+                    g_low = torch.tensor([0.0, 1.0], dtype=low_dtype)
+                    w_traj = wider_solver.sample(
+                        x_init=x_low,
+                        step_size=None,
+                        method=method,
+                        time_grid=g_low,
+                        return_intermediates=True,
+                    )
+                    self.assertEqual(w_traj.dtype, torch.float32)
+                    exp_val = float(x_low.float().item())
+                    torch.testing.assert_close(
+                        w_traj,
+                        torch.tensor([[[exp_val]], [[exp_val]]], dtype=torch.float32),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
         int_sphere_solver = RiemannianODESolver(
             manifold=Sphere(), velocity_model=_ConstField()
         )

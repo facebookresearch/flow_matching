@@ -428,8 +428,8 @@ class RiemannianODESolver(Solver):
                             if kind == 0:
                                 assert frac_zero is not None
                                 snap_dtype = (
-                                    xt.new_empty(1) + frac_zero
-                                    if xt.dtype != frac_zero.dtype
+                                    xt_next.new_empty(1) + frac_zero
+                                    if xt_next.dtype != frac_zero.dtype
                                     else frac_zero
                                 ).dtype
                                 base = (
