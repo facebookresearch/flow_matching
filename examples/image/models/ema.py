@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import torch
 from torch.nn import Module, Parameter, ParameterList
@@ -59,7 +59,6 @@ def _ema_pre_load_state_dict(
     unexpected_keys,
     error_msgs,
 ) -> None:
-    module._invalidate_caches()
     module._check_tracked_aliases()
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
@@ -211,10 +210,7 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
 
     if module.training:
         module.backup_params = []
-        module._invalidate_caches()
         return
-
-    module._invalidate_caches()
 
     tracked = module._tracked_params()
     if len(module.backup_params) != len(tracked):
@@ -278,9 +274,6 @@ class EMA(Module):
                     for p in self._tracked_params()
                 ]
             )
-        self._num_updates_host: Optional[int] = 0
-        self._num_updates_tensor: Optional[torch.Tensor] = self.num_updates
-        self._num_updates_version: Optional[int] = int(self.num_updates._version)
         self.backup_params: List[torch.Tensor] = []
         self._register_state_dict_hook(_ema_state_dict_hook)
         self._register_load_state_dict_pre_hook(
@@ -307,13 +300,7 @@ class EMA(Module):
                         "or convert through EMA so shadow parameters stay aligned."
                     )
 
-    def _invalidate_caches(self) -> None:
-        self._num_updates_host = None
-        self._num_updates_tensor = None
-        self._num_updates_version = None
-
     def _apply(self, fn, recurse: bool = True):
-        self._invalidate_caches()
         out = super()._apply(fn, recurse=recurse)
         if recurse:
             self._retie_tracked_aliases()
@@ -345,60 +332,77 @@ class EMA(Module):
         return super().train(mode)
 
     def update_ema(self) -> None:
-        num_updates_is_inf = self.num_updates.is_inference()
-        with torch.inference_mode(num_updates_is_inf), torch.no_grad():
-            if (
-                not num_updates_is_inf
-                and self._num_updates_host is not None
-                and self._num_updates_tensor is self.num_updates
-                and self._num_updates_version == int(self.num_updates._version)
-            ):
-                self.num_updates += 1
-                self._num_updates_host += 1
-                self._num_updates_version = int(self.num_updates._version)
-                num_updates = self._num_updates_host
-            else:
-                self.num_updates += 1
-                num_updates = int(self.num_updates.item())
-                if not num_updates_is_inf:
-                    self._num_updates_host = num_updates
-                    self._num_updates_tensor = self.num_updates
-                    self._num_updates_version = int(self.num_updates._version)
-        decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
-        weight = 1.0 - decay
+        with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
+            self.num_updates += 1
+        # Compute decay and lerp weight directly on device from the authoritative
+        # num_updates buffer (zero GPU-CPU host syncs and always consistent even
+        # when num_updates storage is mutated externally via DLPack/NumPy).
+        calc_dtype = (
+            torch.float32 if self.num_updates.device.type == "mps" else torch.float64
+        )
+        with torch.inference_mode(False), torch.no_grad():
+            num_updates_f = self.num_updates.detach().to(dtype=calc_dtype).clone()
+            decay_t = torch.clamp(
+                (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
+            )
+            weight_t = 1.0 - decay_t
 
-        # Group homogeneous non-inference (shadow, param) pairs by (device, dtype)
-        # so multi-tensor torch._foreach_lerp_ updates all parameters in O(1)
-        # fused kernels with zero temporary allocations; fall back per-tensor for
-        # inference-mode, mixed-device, or mixed-dtype pairs.
-        foreach_groups: Dict[
-            Tuple[torch.device, torch.dtype],
-            Tuple[List[torch.Tensor], List[torch.Tensor]],
-        ] = {}
-        fallback_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        for shadow, param in zip(self.shadow_params, self._tracked_params()):
-            if (
-                not shadow.is_inference()
-                and not param.is_inference()
-                and shadow.device == param.device
-                and shadow.device.type in ("cpu", "cuda")
-                and shadow.dtype == param.dtype
-                and shadow.dtype.is_floating_point
-            ):
-                key = (shadow.device, shadow.dtype)
-                pair = foreach_groups.get(key)
-                if pair is None:
-                    foreach_groups[key] = ([shadow], [param])
+        tracked = self._tracked_params()
+        pairs = list(zip(self.shadow_params, tracked))
+
+        # Verify no two strided tensors share underlying storage (e.g. overlapping
+        # views installed by load_state_dict(assign=True)) before using in-place
+        # multi-tensor torch._foreach_lerp_.
+        storage_counts: Dict[Tuple[torch.device, int], int] = {}
+        has_shared_storage = False
+        for shadow, param in pairs:
+            for t in (shadow, param):
+                if t.layout == torch.strided and t.numel() > 0:
+                    key_s = (t.device, t.untyped_storage().data_ptr())
+                    cnt = storage_counts.get(key_s, 0) + 1
+                    storage_counts[key_s] = cnt
+                    if cnt > 1:
+                        has_shared_storage = True
+                        break
+            if has_shared_storage:
+                break
+
+        if not has_shared_storage:
+            foreach_groups: Dict[
+                Tuple[torch.device, torch.dtype],
+                Tuple[List[torch.Tensor], List[torch.Tensor]],
+            ] = {}
+            fallback_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for shadow, param in pairs:
+                if (
+                    shadow.layout == torch.strided
+                    and param.layout == torch.strided
+                    and not shadow.is_inference()
+                    and not param.is_inference()
+                    and shadow.device == param.device
+                    and shadow.device.type in ("cpu", "cuda")
+                    and shadow.dtype == param.dtype
+                    and shadow.dtype.is_floating_point
+                ):
+                    key = (shadow.device, shadow.dtype)
+                    pair = foreach_groups.get(key)
+                    if pair is None:
+                        foreach_groups[key] = ([shadow], [param])
+                    else:
+                        pair[0].append(shadow)
+                        pair[1].append(param)
                 else:
-                    pair[0].append(shadow)
-                    pair[1].append(param)
-            else:
-                fallback_pairs.append((shadow, param))
+                    fallback_pairs.append((shadow, param))
 
-        if foreach_groups:
-            with torch.inference_mode(False), torch.no_grad():
-                for shadows_grp, params_grp in foreach_groups.values():
-                    torch._foreach_lerp_(shadows_grp, params_grp, weight)
+            if foreach_groups:
+                with torch.inference_mode(False), torch.no_grad():
+                    for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
+                        w_grp = weight_t.to(device=dev, dtype=dt)
+                        torch._foreach_lerp_(
+                            shadows_grp, params_grp, [w_grp] * len(shadows_grp)
+                        )
+        else:
+            fallback_pairs = pairs
 
         for shadow, param in fallback_pairs:
             with torch.inference_mode(shadow.is_inference()), torch.no_grad():
@@ -407,7 +411,8 @@ class EMA(Module):
                     if (param.is_inference() and not shadow.is_inference())
                     else param
                 )
-                shadow.sub_(weight * (shadow - param_val))
+                w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
+                shadow.sub_(w_local * (shadow - param_val))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)

@@ -106,18 +106,55 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                             sh.double(), rs, rtol=1e-6, atol=1e-6
                         )
 
-                    # Manual in-place mutation AND direct buffer replacement of
-                    # num_updates must invalidate the host counter cache cleanly.
+                    # External storage mutation of num_updates without version bump
+                    # (e.g. via DLPack) must still drive decay authoritatively.
+                    zero_model = nn.ParameterList(
+                        [nn.Parameter(torch.zeros(4, device=dev, dtype=torch.float32))]
+                    )
+                    ema_dl = EMA(zero_model, decay=0.999).to(dev)
+                    ema_dl.update_ema()
+                    torch.from_dlpack(ema_dl.num_updates).fill_(99)
                     with torch.no_grad():
-                        ema.num_updates.fill_(50)
-                    ema.update_ema()
-                    self.assertEqual(int(ema.num_updates.item()), 51)
-                    self.assertEqual(ema._num_updates_host, 51)
+                        zero_model[0].fill_(1.0)
+                    ema_dl.update_ema()
+                    self.assertEqual(int(ema_dl.num_updates.item()), 100)
+                    expected_dl = 1.0 - min(0.999, 101.0 / 110.0)
+                    torch.testing.assert_close(
+                        ema_dl.shadow_params[0],
+                        torch.full((4,), expected_dl, device=dev, dtype=torch.float32),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
 
-                    ema.num_updates = torch.tensor(100, device=dev)
-                    ema.update_ema()
-                    self.assertEqual(int(ema.num_updates.item()), 101)
-                    self.assertEqual(ema._num_updates_host, 101)
+                    # Overlapping storage views installed by load_state_dict(assign=True)
+                    # must fall back cleanly to out-of-place sequential update.
+                    ov_len = 2**16 if dev == "cpu" else 2**20
+                    a_ov = torch.arange(ov_len + 1, device=dev, dtype=torch.float32) % 2
+                    ov_model = nn.ParameterList(
+                        [nn.Parameter(torch.zeros(ov_len, device=dev))]
+                    )
+                    ema_ov = EMA(ov_model, decay=0.9).to(dev)
+                    ema_ov.load_state_dict(
+                        {"model.0": a_ov[1:], "shadow_params.0": a_ov[:-1]},
+                        strict=False,
+                        assign=True,
+                    )
+                    p_snap = ov_model[0].detach().clone()
+                    s_snap = ema_ov.shadow_params[0].detach().clone()
+                    ema_ov.update_ema()
+                    decay_ov = min(0.9, 2.0 / 11.0)
+                    expected_ov = s_snap - (1.0 - decay_ov) * (s_snap - p_snap)
+                    torch.testing.assert_close(
+                        ema_ov.shadow_params[0], expected_ov, rtol=1e-5, atol=1e-5
+                    )
+
+                    # Sparse COO parameters must fall back cleanly (never sparse lerp_).
+                    sp_model = nn.ParameterList(
+                        [nn.Parameter(torch.eye(2, device=dev).to_sparse())]
+                    )
+                    ema_sp = EMA(sp_model, decay=0.9).to(dev)
+                    ema_sp.update_ema()
+                    self.assertEqual(int(ema_sp.num_updates.item()), 1)
 
                     # Direct Parameter replacement on ema.model must be observed
                     # immediately on update_ema() and eval() (no stale cache).
@@ -136,7 +173,7 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                     with torch.no_grad():
                         ema.shadow_params[0].data = ema.shadow_params[0].data.double()
                     ema.update_ema()
-                    self.assertEqual(int(ema.num_updates.item()), 103)
+                    self.assertEqual(int(ema.num_updates.item()), 6)
 
     def test_get_grad_norm_foreach_matches_oracle_across_norms_and_dtypes(
         self,
@@ -199,9 +236,25 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                                 act.double(), exp, rtol=tol, atol=tol
                             )
 
-                # Empty gradients return 0.0.
+                # Empty gradients and 0-element gradients return 0.0.
                 p_none = nn.Parameter(torch.zeros(4, device=dev))
                 self.assertEqual(get_grad_norm_([p_none]).item(), 0.0)
+                p_empty = nn.Parameter(torch.empty(0, device=dev))
+                p_empty.grad = torch.empty(0, device=dev)
+                self.assertEqual(get_grad_norm_([p_empty]).item(), 0.0)
+
+                # Autocast accumulation policy: fp16 gradients whose combined norm
+                # exceeds fp16 max (65504) must accumulate in fp32 (matching torch.norm
+                # under autocast), and ord=inf under CPU autocast must not crash.
+                p_big = nn.Parameter(torch.zeros(4, device=dev, dtype=torch.float16))
+                p_big.grad = torch.full((4,), 40000.0, device=dev, dtype=torch.float16)
+                with torch.autocast(device_type=dev):
+                    n2_ac = get_grad_norm_([p_big], norm_type=2.0)
+                    n1_ac = get_grad_norm_([p_big], norm_type=1.0)
+                    ninf_ac = get_grad_norm_([p_big], norm_type=math.inf)
+                self.assertAlmostEqual(n2_ac.item(), 80000.0, delta=1.0)
+                self.assertAlmostEqual(n1_ac.item(), 160000.0, delta=1.0)
+                self.assertAlmostEqual(ninf_ac.item(), 40000.0, delta=1.0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_ema_update_and_grad_norm_zero_host_syncs(self) -> None:
@@ -220,10 +273,8 @@ class TestImageForeachEmaAndGradNorm(unittest.TestCase):
                 for p in model.parameters():
                     p.grad = torch.randn_like(p)
             ema = ema_mod.EMA(model, decay=0.999).to(device)
-            # First step after .to(cuda) primes the host counter; subsequent steps
-            # and get_grad_norm_ (2.0 & inf) must execute with ZERO CUDA host syncs.
-            ema.update_ema()
-
+            # Even the VERY FIRST ema.update_ema() and get_grad_norm_ (2.0 & inf)
+            # must execute with ZERO CUDA host syncs.
             prev_mode = torch.cuda.get_sync_debug_mode()
             try:
                 torch.cuda.synchronize()
