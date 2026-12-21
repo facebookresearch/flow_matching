@@ -1,6 +1,7 @@
 defaults:
   - _self_
   - override hydra/launcher: submitit_slurm
+  - override hydra/job_logging: disabled
 
 compute:
   ngpus: 8

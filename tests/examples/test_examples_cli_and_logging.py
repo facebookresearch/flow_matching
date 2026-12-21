@@ -228,11 +228,20 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                     self.assertIn(caller_sh, root_logger.handlers)
 
                     log_mod.get_logger(log_path=log2, rank=0)
+                    log_mod.get_logger(log_path=log2, rank=0)
                     self.assertIsNone(first_fh.stream)
                     self.assertNotIn(first_fh, root_logger.handlers)
                     self.assertIn(caller_fh, root_logger.handlers)
                     self.assertIn(caller_sh, root_logger.handlers)
                     self.assertIsNotNone(caller_fh.stream)
+                    # Repeated get_logger calls must replace both owned handlers (file + console),
+                    # never accumulating extra StreamHandlers on the root logger.
+                    own_handlers = [
+                        h
+                        for h in root_logger.handlers
+                        if h not in prev_handlers and h not in (caller_fh, caller_sh)
+                    ]
+                    self.assertEqual(len(own_handlers), 2)
 
                     cfg_a = SimpleNamespace(
                         logging=SimpleNamespace(
@@ -259,7 +268,15 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
                     # Stale / repeated finish on tl_a must NOT touch tl_b's handlers.
                     tl_a.finish()
                     tl_b.info("last")
+                    b_handlers = list(tl_b._owned_handlers)
+                    self.assertEqual(len(b_handlers), 2)
                     tl_b.finish()
+                    for bh in b_handlers:
+                        self.assertNotIn(bh, root_logger.handlers)
+                    b_fh = next(
+                        bh for bh in b_handlers if isinstance(bh, logging.FileHandler)
+                    )
+                    self.assertIsNone(b_fh.stream)
 
                     b_text = (pathlib.Path(tmpdir) / "b.log").read_text(
                         encoding="utf-8"
