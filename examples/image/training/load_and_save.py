@@ -175,12 +175,44 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     raise RuntimeError(
                         f"Rank 0 failed to download checkpoint {resume_str!r}: {status[1]}"
                     )
-                if status[0] is not None and os.path.isfile(status[0]):
-                    cached_path = Path(status[0])
-                else:
-                    cached_path = download_https_checkpoint(
-                        resume_str, url_validator=_validate_checkpoint_url
+
+                loaded: Optional[Dict[str, Any]] = None
+                local_exc: Optional[BaseException] = None
+                local_err: Optional[str] = None
+                try:
+                    if status[0] is not None and os.path.isfile(status[0]):
+                        cached_path = Path(status[0])
+                    else:
+                        cached_path = download_https_checkpoint(
+                            resume_str, url_validator=_validate_checkpoint_url
+                        )
+                    loaded = torch.load(
+                        cached_path, map_location="cpu", weights_only=True
                     )
+                except Exception as exc:
+                    local_exc = exc
+                    local_err = (
+                        f"rank {torch.distributed.get_rank()}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+                peer_errors: List[Optional[str]] = [
+                    None
+                ] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(peer_errors, local_err)
+                failed_peers = [err for err in peer_errors if err is not None]
+                if failed_peers:
+                    if local_exc is not None:
+                        raise local_exc
+                    raise RuntimeError(
+                        f"Distributed checkpoint load failed for {resume_str!r}: "
+                        f"{'; '.join(failed_peers)}"
+                    )
+                if loaded is None:
+                    raise RuntimeError(
+                        f"Distributed checkpoint load returned no data for {resume_str!r}."
+                    )
+                return loaded
             return torch.load(cached_path, map_location="cpu", weights_only=True)
         return torch.load(resume_str, map_location="cpu", weights_only=True)
 

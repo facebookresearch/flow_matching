@@ -97,19 +97,39 @@ def _ddp_load_checkpoint_worker(
                 def open(self, request, timeout=None):
                     raise OSError("simulated network failure")
 
-            opener = _OkOpener() if mode == "ok" else _ErrOpener()
+            if mode == "ok":
+                opener: Any = _OkOpener()
+            elif mode == "error":
+                opener = _ErrOpener()
+            else:
+                opener = _OkOpener() if rank == 0 else _ErrOpener()
+
             orig_dl = cd_mod.download_https_checkpoint
+            orig_isfile = os.path.isfile
+            rank_cache_dir = (
+                os.path.join(cache_dir, f"rank{rank}")
+                if mode == "rank1_error"
+                else cache_dir
+            )
 
             def _wrapped_dl(u: str, *, url_validator, model_dir=None, opener=opener):
                 return orig_dl(
                     u,
                     url_validator=url_validator,
-                    model_dir=cache_dir,
+                    model_dir=rank_cache_dir,
                     opener=opener,
                 )
 
-            with patch.object(
-                cd_mod, "download_https_checkpoint", side_effect=_wrapped_dl
+            def _fake_isfile(path: Any) -> bool:
+                if mode == "rank1_error" and rank == 1 and "rank0" in str(path):
+                    return False
+                return orig_isfile(path)
+
+            with (
+                patch.object(
+                    cd_mod, "download_https_checkpoint", side_effect=_wrapped_dl
+                ),
+                patch.object(os.path, "isfile", side_effect=_fake_isfile),
             ):
                 if mode == "ok":
                     loaded = ls_mod._load_checkpoint(url)
@@ -418,7 +438,7 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
         self,
     ) -> None:
         ctx = mp.get_context("spawn")
-        for mode in ("ok", "error"):
+        for mode in ("ok", "error", "rank1_error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
                 init_file = str(pathlib.Path(tmpdir) / "ddp_init")
                 cache_dir = str(pathlib.Path(tmpdir) / "cache")
@@ -443,10 +463,15 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                     self.assertEqual(results[0][1], [3.0, 4.0])
                     self.assertEqual(results[1][1], [3.0, 4.0])
                     self.assertEqual([r[2] for r in results], [None, None])
-                else:
+                elif mode == "error":
                     self.assertIn("OSError", str(results[0][2]))
                     self.assertIn("RuntimeError", str(results[1][2]))
                     self.assertIn("simulated network failure", str(results[1][2]))
+                else:
+                    # Non-shared cache: rank 1 failure must fail rank 0 too before returning.
+                    self.assertIn("RuntimeError", str(results[0][2]))
+                    self.assertIn("simulated network failure", str(results[0][2]))
+                    self.assertIn("OSError", str(results[1][2]))
 
 
 if __name__ == "__main__":
