@@ -394,6 +394,27 @@ class TestGetNearestTimes(unittest.TestCase):
                     atol=0.0,
                 )
 
+                # Same-side float64 subtraction rounding plateau: q=1.0 with
+                # d=[0.0, 2**-56] selects the mathematically closer bracketing
+                # neighbor 2**-56 (idx 1) rather than tying at rounded dist 1.0.
+                d_plat = torch.tensor(
+                    [0.0, 2.0**-56],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_plat = get_nearest_times(
+                    torch.tensor([1.0], device=dev, dtype=torch.float64), d_plat
+                )
+                self.assertEqual(out_plat.item(), 2.0**-56)
+                (g_plat,) = torch.autograd.grad(out_plat.sum(), (d_plat,))
+                torch.testing.assert_close(
+                    g_plat,
+                    torch.tensor([0.0, 1.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
                 # vmap over both queries and unsorted duplicate grids: in_dims=(0, 0).
                 qb = torch.tensor(
                     [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32

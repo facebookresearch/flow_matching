@@ -64,11 +64,13 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
 
     Pure real integer pairs (excluding ``uint64``) compare exact 64-bit signed
     distances without overflow. Pure floating-point pairs compare distances in
-    ``float64``. Mixed floating-point and integer pairs require all integer
-    values to lie within ``[-2**53, 2**53]`` across all execution modes
-    (eager, ``torch.vmap``, and ``torch.compile``) so conversion to ``float64``
-    is exact; distances are then compared in ``float64`` (subject to standard
-    ``float64`` subtraction rounding). Eager mode enforces finiteness for
+    ``float64`` between the two sorted bracketing neighbors (breaking exact
+    duplicate and bracketing ties by first original index; distinct same-side
+    values that tie only due to ``float64`` subtraction rounding select the
+    mathematically closer bracketing neighbor). Mixed floating-point and integer
+    pairs require all integer values to lie within ``[-2**53, 2**53]`` across
+    all execution modes (eager, ``torch.vmap``, and ``torch.compile``) so
+    conversion to ``float64`` is exact. Eager mode enforces finiteness for
     floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed
     ``int64`` inputs at runtime, while transformed or compiled execution
     cannot perform data-dependent raises and assumes callers satisfy those
@@ -139,10 +141,10 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         q = time_grid.to(device=dev, dtype=torch.int64)
         d = t_discretization.to(dtype=torch.int64)
     elif dev.type == "mps":
-        # MPS does not support float64; compute exact float64 distances on CPU
+        # MPS does not support float64; move to CPU before casting to float64
         # and move only the 1-D int64 index vector back to MPS.
-        q = time_grid.detach().to(device="cpu", dtype=torch.float64)
-        d = t_discretization.detach().to(device="cpu", dtype=torch.float64)
+        q = time_grid.detach().to(device="cpu").to(dtype=torch.float64)
+        d = t_discretization.detach().to(device="cpu").to(dtype=torch.float64)
     else:
         q = time_grid.to(device=dev, dtype=torch.float64)
         d = t_discretization.to(dtype=torch.float64)
