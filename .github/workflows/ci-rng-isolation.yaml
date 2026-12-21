@@ -20,7 +20,7 @@ concurrency:
 jobs:
   rng-isolation-cpu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -30,59 +30,115 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CPU PyTorch and test dependencies
+      - name: Install CPU PyTorch and full test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Verify zero CPU, Python, and NumPy RNG state leaks per test
+      - name: Verify zero CPU, Python, and NumPy RNG state leaks (suite + per-test)
         run: |
-          python - <<'EOF'
+          cat <<'EOF' > /tmp/run_rng_audit_cpu.py
           import random
           import unittest
           import numpy as np
           import torch
 
-          def walk(suite):
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      yield from walk(item)
-                  else:
-                      yield item
 
-          leaks = []
-          ran = 0
-          for test in walk(unittest.defaultTestLoader.discover("tests")):
-              cpu_before = torch.get_rng_state().clone()
-              py_before = random.getstate()
-              np_before = np.random.get_state()
-
-              result = unittest.TestResult()
-              test.run(result)
-              if result.failures or result.errors:
-                  raise SystemExit(f"Test failed during RNG audit: {test.id()}")
-              ran += 1
-
-              if not torch.equal(cpu_before, torch.get_rng_state()):
-                  leaks.append(f"{test.id()}: torch CPU RNG state leaked")
-              if py_before != random.getstate():
-                  leaks.append(f"{test.id()}: python random state leaked")
-              np_after = np.random.get_state()
-              if not (
-                  np_before[0] == np_after[0]
-                  and np.array_equal(np_before[1], np_after[1])
-                  and np_before[2:] == np_after[2:]
-              ):
-                  leaks.append(f"{test.id()}: numpy RNG state leaked")
-
-          if leaks:
-              raise SystemExit(
-                  f"Found {len(leaks)} RNG state leak(s):\n" + "\n".join(leaks)
+          def _snapshot_rng():
+              return (
+                  torch.get_rng_state().clone(),
+                  random.getstate(),
+                  np.random.get_state(),
               )
-          print(f"CPU RNG isolation audit passed across all {ran} tests (0 leaks).")
+
+
+          def _diff_rng(before, after):
+              cpu_b, py_b, np_b = before
+              cpu_a, py_a, np_a = after
+              kinds = []
+              if not torch.equal(cpu_b, cpu_a):
+                  kinds.append("torch_cpu")
+              if py_b != py_a:
+                  kinds.append("python_random")
+              if not (
+                  np_b[0] == np_a[0]
+                  and np.array_equal(np_b[1], np_a[1])
+                  and np_b[2:] == np_a[2:]
+              ):
+                  kinds.append("numpy")
+              return kinds
+
+
+          class _RngAuditResult(unittest.TestResult):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.leaks: list[str] = []
+                  self._snap = None
+                  self._was_skipped = False
+
+              def startTest(self, test: unittest.TestCase) -> None:
+                  super().startTest(test)
+                  self._was_skipped = False
+                  self._snap = _snapshot_rng()
+
+              def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+                  self._was_skipped = True
+                  super().addSkip(test, reason)
+
+              def stopTest(self, test: unittest.TestCase) -> None:
+                  if not self._was_skipped and self._snap is not None:
+                      kinds = _diff_rng(self._snap, _snapshot_rng())
+                      if kinds:
+                          self.leaks.append(f"{test.id()}: {', '.join(kinds)}")
+                  super().stopTest(test)
+
+
+          def main() -> None:
+              suite = unittest.defaultTestLoader.discover("tests")
+              result = _RngAuditResult()
+              suite_before = _snapshot_rng()
+              suite.run(result)
+              suite_kinds = _diff_rng(suite_before, _snapshot_rng())
+
+              if not result.wasSuccessful():
+                  msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]
+                  raise SystemExit("Test failed during CPU RNG audit:\n" + "\n".join(msgs))
+
+              bad_skips = [
+                  f"{t.id()}: {reason}"
+                  for t, reason in result.skipped
+                  if "cuda" not in reason.lower() and "accelerator" not in reason.lower()
+              ]
+              if bad_skips:
+                  raise SystemExit(
+                      f"Unexpected non-CUDA skips in CPU RNG audit ({len(bad_skips)}): {bad_skips}"
+                  )
+
+              if suite_kinds:
+                  result.leaks.append(
+                      f"<suite/module/class fixture>: {', '.join(suite_kinds)}"
+                  )
+              if result.leaks:
+                  raise SystemExit(
+                      f"Found {len(result.leaks)} RNG state leak(s):\n"
+                      + "\n".join(result.leaks)
+                  )
+
+              executed = result.testsRun - len(result.skipped)
+              print(
+                  f"CPU RNG isolation audit passed: {executed} executed, "
+                  f"{len(result.skipped)} CUDA-only skipped, 0 leaks."
+              )
+
+
+          if __name__ == "__main__":
+              main()
           EOF
+          python /tmp/run_rng_audit_cpu.py
 
   rng-isolation-gpu:
     runs-on: 4-core-ubuntu-gpu-t4
@@ -96,63 +152,114 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install CUDA PyTorch and test dependencies
+      - name: Install CUDA PyTorch and full test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch
-          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm
+          python -m pip install --index-url https://download.pytorch.org/whl/cu124 torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Verify zero CPU, CUDA, Python, and NumPy RNG state leaks per test
+      - name: Verify zero CPU, CUDA, Python, and NumPy RNG state leaks (suite + per-test, 0 skips)
         run: |
-          python - <<'EOF'
+          cat <<'EOF' > /tmp/run_rng_audit_gpu.py
           import random
           import unittest
           import numpy as np
           import torch
 
-          assert torch.cuda.is_available(), "CUDA GPU is required for rng-isolation-gpu."
-          _ = torch.randn(1, device="cuda")
 
-          def walk(suite):
-              for item in suite:
-                  if isinstance(item, unittest.TestSuite):
-                      yield from walk(item)
-                  else:
-                      yield item
-
-          leaks = []
-          ran = 0
-          for test in walk(unittest.defaultTestLoader.discover("tests")):
-              cpu_before = torch.get_rng_state().clone()
-              gpu_before = [state.clone() for state in torch.cuda.get_rng_state_all()]
-              py_before = random.getstate()
-              np_before = np.random.get_state()
-
-              result = unittest.TestResult()
-              test.run(result)
-              if result.failures or result.errors:
-                  raise SystemExit(f"Test failed during GPU RNG audit: {test.id()}")
-              ran += 1
-
-              if not torch.equal(cpu_before, torch.get_rng_state()):
-                  leaks.append(f"{test.id()}: torch CPU RNG state leaked")
-              gpu_after = torch.cuda.get_rng_state_all()
-              if not all(torch.equal(a, b) for a, b in zip(gpu_before, gpu_after)):
-                  leaks.append(f"{test.id()}: torch CUDA RNG state leaked")
-              if py_before != random.getstate():
-                  leaks.append(f"{test.id()}: python random state leaked")
-              np_after = np.random.get_state()
-              if not (
-                  np_before[0] == np_after[0]
-                  and np.array_equal(np_before[1], np_after[1])
-                  and np_before[2:] == np_after[2:]
-              ):
-                  leaks.append(f"{test.id()}: numpy RNG state leaked")
-
-          if leaks:
-              raise SystemExit(
-                  f"Found {len(leaks)} GPU RNG state leak(s):\n" + "\n".join(leaks)
+          def _snapshot_rng():
+              return (
+                  torch.get_rng_state().clone(),
+                  [state.clone() for state in torch.cuda.get_rng_state_all()],
+                  random.getstate(),
+                  np.random.get_state(),
               )
-          print(f"GPU RNG isolation audit passed across all {ran} tests (0 leaks).")
+
+
+          def _diff_rng(before, after):
+              cpu_b, gpu_b, py_b, np_b = before
+              cpu_a, gpu_a, py_a, np_a = after
+              kinds = []
+              if not torch.equal(cpu_b, cpu_a):
+                  kinds.append("torch_cpu")
+              if not all(torch.equal(a, b) for a, b in zip(gpu_b, gpu_a)):
+                  kinds.append("torch_cuda")
+              if py_b != py_a:
+                  kinds.append("python_random")
+              if not (
+                  np_b[0] == np_a[0]
+                  and np.array_equal(np_b[1], np_a[1])
+                  and np_b[2:] == np_a[2:]
+              ):
+                  kinds.append("numpy")
+              return kinds
+
+
+          class _RngAuditResult(unittest.TestResult):
+              def __init__(self) -> None:
+                  super().__init__()
+                  self.leaks: list[str] = []
+                  self._snap = None
+                  self._was_skipped = False
+
+              def startTest(self, test: unittest.TestCase) -> None:
+                  super().startTest(test)
+                  self._was_skipped = False
+                  self._snap = _snapshot_rng()
+
+              def addSkip(self, test: unittest.TestCase, reason: str) -> None:
+                  self._was_skipped = True
+                  super().addSkip(test, reason)
+
+              def stopTest(self, test: unittest.TestCase) -> None:
+                  if not self._was_skipped and self._snap is not None:
+                      kinds = _diff_rng(self._snap, _snapshot_rng())
+                      if kinds:
+                          self.leaks.append(f"{test.id()}: {', '.join(kinds)}")
+                  super().stopTest(test)
+
+
+          def main() -> None:
+              assert torch.cuda.is_available(), "CUDA GPU is required for rng-isolation-gpu."
+              _ = torch.randn(1, device="cuda")
+
+              suite = unittest.defaultTestLoader.discover("tests")
+              result = _RngAuditResult()
+              suite_before = _snapshot_rng()
+              suite.run(result)
+              suite_kinds = _diff_rng(suite_before, _snapshot_rng())
+
+              if not result.wasSuccessful():
+                  msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]
+                  raise SystemExit("Test failed during GPU RNG audit:\n" + "\n".join(msgs))
+
+              if result.skipped:
+                  reasons = [f"{t.id()}: {reason}" for t, reason in result.skipped]
+                  raise SystemExit(
+                      f"Expected 0 skipped tests in GPU RNG audit, got {len(result.skipped)}: {reasons}"
+                  )
+
+              if suite_kinds:
+                  result.leaks.append(
+                      f"<suite/module/class fixture>: {', '.join(suite_kinds)}"
+                  )
+              if result.leaks:
+                  raise SystemExit(
+                      f"Found {len(result.leaks)} GPU RNG state leak(s):\n"
+                      + "\n".join(result.leaks)
+                  )
+
+              executed = result.testsRun - len(result.skipped)
+              print(
+                  f"GPU RNG isolation audit passed: {executed} executed, "
+                  f"{len(result.skipped)} skipped, 0 leaks."
+              )
+
+
+          if __name__ == "__main__":
+              main()
           EOF
+          python /tmp/run_rng_audit_gpu.py
