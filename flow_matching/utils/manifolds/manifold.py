@@ -64,8 +64,7 @@ def _safe_l2_norm_in_dtype(
 ) -> Tensor:
     orig_dtype = v.dtype
     if v.shape[-1] == 0:
-        out_shape = v.shape[:-1] + (1,) if keepdim else v.shape[:-1]
-        return torch.zeros(out_shape, device=v.device, dtype=orig_dtype)
+        return v.sum(dim=-1, keepdim=keepdim)
     v_w = v.to(dtype=work_dtype) if orig_dtype != work_dtype else v
     has_nan = torch.isnan(v_w).any(dim=-1, keepdim=True)
     is_inf_row = torch.isinf(v_w).any(dim=-1, keepdim=True) & ~has_nan

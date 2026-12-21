@@ -512,15 +512,18 @@ class TestManifoldDist(unittest.TestCase):
                         atol=1e-6,
                     )
 
-                # Zero-width event dimension D == 0 returns zeros cleanly across manifolds.
-                z0 = torch.zeros(2, 0, device=dev)
+                # Zero-width event dimension D == 0 returns zeros and keeps autograd connectivity.
                 for man in (Euclidean(), FlatTorus(), Sphere()):
-                    torch.testing.assert_close(
-                        man.dist(z0, z0), torch.zeros(2, device=dev)
-                    )
-                    torch.testing.assert_close(
-                        man.dist(z0, z0, keepdim=True), torch.zeros(2, 1, device=dev)
-                    )
+                    z0x = torch.zeros(2, 0, device=dev, requires_grad=True)
+                    z0y = torch.zeros(2, 0, device=dev, requires_grad=True)
+                    d0 = man.dist(z0x, z0y)
+                    d0k = man.dist(z0x, z0y, keepdim=True)
+                    torch.testing.assert_close(d0, torch.zeros(2, device=dev))
+                    torch.testing.assert_close(d0k, torch.zeros(2, 1, device=dev))
+                    self.assertTrue(d0.requires_grad and d0k.requires_grad)
+                    g0x, g0y = torch.autograd.grad(d0.sum() + d0k.sum(), (z0x, z0y))
+                    self.assertEqual(g0x.shape, (2, 0))
+                    self.assertEqual(g0y.shape, (2, 0))
 
                 # Custom Manifold._dist_components sanitizes non-finite rows before logmap
                 # so unselected/broadcast NaN rows do not poison valid row gradients.
@@ -568,6 +571,15 @@ class TestManifoldDist(unittest.TestCase):
                         rtol=1e-5,
                         atol=1e-6,
                     )
+                # Wide off-manifold FP32 inputs (4096 x 6e17 vs 8e17) trigger width-aware scaling.
+                xw_big = torch.full((1, 4096), 6e17, dtype=torch.float32, device=dev)
+                yw_big = torch.full((1, 4096), 8e17, dtype=torch.float32, device=dev)
+                torch.testing.assert_close(
+                    Sphere().dist(xw_big, yw_big),
+                    torch.tensor([2.0 * math.atan2(1.0, 7.0)], device=dev),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
 
                 # Custom Manifold factor only defining maps promotes uint8 inside ProductManifold.
                 class _Line(Manifold):

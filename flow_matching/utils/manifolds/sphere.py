@@ -87,7 +87,9 @@ class Sphere(Manifold):
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
         if safe_x.shape[-1] > 0:
-            huge = 1e150 if acc_dtype == torch.float64 else 1e18
+            huge = (1e150 if acc_dtype == torch.float64 else 1e18) / (
+                safe_x.shape[-1] ** 0.5
+            )
             scale = torch.maximum(safe_x.abs(), safe_y.abs()).amax(dim=-1, keepdim=True)
             safe_s = torch.where(scale > huge, scale.detach(), torch.ones_like(scale))
             safe_x = safe_x / safe_s
@@ -154,7 +156,9 @@ class Sphere(Manifold):
         safe_y = torch.where(non_finite, torch.zeros_like(y_acc), y_acc)
 
         if safe_x.shape[-1] > 0:
-            huge = 1e150 if acc_dtype == torch.float64 else 1e18
+            huge = (1e150 if acc_dtype == torch.float64 else 1e18) / (
+                safe_x.shape[-1] ** 0.5
+            )
             scale = torch.maximum(safe_x.abs(), safe_y.abs()).amax(dim=-1, keepdim=True)
             safe_s = torch.where(scale > huge, scale.detach(), torch.ones_like(scale))
             safe_x = safe_x / safe_s
