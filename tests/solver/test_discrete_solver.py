@@ -267,13 +267,18 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
                 "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_nontrainable_repeated_terminal_time_avoids_singular_endpoint_call",
                 "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_verbose_tqdm_bar_reaches_total_with_return_intermediates",
             ]
-            probe = (
-                "import unittest; "
-                f"s = unittest.defaultTestLoader.loadTestsFromNames({targets!r}); "
-                "r = unittest.TextTestRunner(verbosity=2).run(s); "
-                "assert r.wasSuccessful(), (r.failures, r.errors); "
-                "assert len(r.skipped) == 3, r.skipped; "
-                "assert r.testsRun == 5, r.testsRun"
+            probe = "\n".join(
+                [
+                    "import unittest",
+                    f"s = unittest.defaultTestLoader.loadTestsFromNames({targets!r})",
+                    "r = unittest.TextTestRunner(verbosity=2).run(s)",
+                    "if not r.wasSuccessful():",
+                    "    raise SystemExit(f'Failed: {r.failures} {r.errors}')",
+                    "if len(r.skipped) != 3:",
+                    "    raise SystemExit(f'Expected 3 skips, got {r.skipped}')",
+                    "if r.testsRun != 5:",
+                    "    raise SystemExit(f'Expected 5 tests, got {r.testsRun}')",
+                ]
             )
             proc = subprocess.run(
                 [sys.executable, "-c", probe],
