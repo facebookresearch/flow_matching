@@ -16,7 +16,7 @@ from torch import nn, Tensor
 # Pure-Python IEEE-754 float32 bounds (no struct.pack so torch.compile fullgraph
 # traces cleanly across PyTorch 2.x releases).
 _FP32_MAX = float(torch.finfo(torch.float32).max)
-_FP32_HALF_MIN_SUBNORMAL = 2.0**-150
+_FP32_MIN_NORMAL = float(torch.finfo(torch.float32).tiny)
 _SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
 _LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
 
@@ -41,9 +41,9 @@ def _validate_embedding_params(
     max_period_f = _validate_positive_number(max_period, "max_period")
     time_factor_f = _validate_positive_number(time_factor, "time_factor")
 
-    if time_factor_f <= _FP32_HALF_MIN_SUBNORMAL or time_factor_f > _FP32_MAX:
+    if time_factor_f < _FP32_MIN_NORMAL or time_factor_f > _FP32_MAX:
         raise ValueError(
-            f"time_factor must be non-zero and finite in float32, got {time_factor}."
+            f"time_factor must be a normal finite float32 value, got {time_factor}."
         )
 
     half = dim // 2
@@ -63,6 +63,10 @@ def _validate_embedding_params(
 def _timestep_embedding_unchecked(
     time: Tensor, dim: int, max_period: float, time_factor: float
 ) -> Tensor:
+    if time.ndim != 1:
+        raise ValueError(
+            f"Expected 1-D time tensor of shape (N,), got shape {tuple(time.shape)}."
+        )
     half = dim // 2
     freqs = torch.exp(
         -math.log(max_period)
@@ -153,22 +157,27 @@ class TimestepEmbedder(nn.Module):
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
             loaded_val = state_dict[key]
-            if not isinstance(loaded_val, Tensor) or loaded_val.numel() != 1:
+            if (
+                not isinstance(loaded_val, Tensor)
+                or loaded_val.numel() != 1
+                or loaded_val.dtype == torch.bool
+            ):
                 error_msgs.append(
-                    f"Invalid {key} in state_dict: expected scalar tensor."
+                    f"Invalid {key} in state_dict: expected numeric scalar tensor."
                 )
                 return
-            loaded_tf = float(loaded_val.item())
-            _, validated_tf = _validate_embedding_params(
-                dim=self.frequency_embedding_size,
-                max_period=self.max_period,
-                time_factor=loaded_tf,
-            )
-            if validated_tf != self.time_factor:
-                raise ValueError(
-                    f"Checkpoint time_factor ({validated_tf}) does not match "
-                    f"configured TimestepEmbedder time_factor ({self.time_factor})."
+            if not loaded_val.is_meta:
+                loaded_tf = float(loaded_val.item())
+                _, validated_tf = _validate_embedding_params(
+                    dim=self.frequency_embedding_size,
+                    max_period=self.max_period,
+                    time_factor=loaded_tf,
                 )
+                if validated_tf != self.time_factor:
+                    raise ValueError(
+                        f"Checkpoint time_factor ({validated_tf}) does not match "
+                        f"configured TimestepEmbedder time_factor ({self.time_factor})."
+                    )
             return
 
         # Legacy checkpoint without _time_factor: compatible with time_factor=1.0;

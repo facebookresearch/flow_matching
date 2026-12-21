@@ -526,21 +526,26 @@ class UNetModel(nn.Module):
                 unexpected_keys.remove(key)
             if not self.ignore_time:
                 loaded_val = state_dict[key]
-                if not isinstance(loaded_val, torch.Tensor) or loaded_val.numel() != 1:
+                if (
+                    not isinstance(loaded_val, torch.Tensor)
+                    or loaded_val.numel() != 1
+                    or loaded_val.dtype == torch.bool
+                ):
                     error_msgs.append(
-                        f"Invalid {key} in state_dict: expected scalar tensor."
+                        f"Invalid {key} in state_dict: expected numeric scalar tensor."
                     )
                     return
-                _, validated_tf = validate_timestep_embedding_params(
-                    dim=self.model_channels,
-                    max_period=10000,
-                    time_factor=float(loaded_val.item()),
-                )
-                if validated_tf != self.time_factor:
-                    raise ValueError(
-                        f"Checkpoint time_factor ({validated_tf}) does not match "
-                        f"configured UNetModel time_factor ({self.time_factor})."
+                if not loaded_val.is_meta:
+                    _, validated_tf = validate_timestep_embedding_params(
+                        dim=self.model_channels,
+                        max_period=10000,
+                        time_factor=float(loaded_val.item()),
                     )
+                    if validated_tf != self.time_factor:
+                        raise ValueError(
+                            f"Checkpoint time_factor ({validated_tf}) does not match "
+                            f"configured UNetModel time_factor ({self.time_factor})."
+                        )
             return
 
         if (

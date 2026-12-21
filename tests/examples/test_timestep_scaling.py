@@ -794,13 +794,93 @@ class TestTimestepScaling(unittest.TestCase):
                         bad_args.distributed = False
                         with self.assertRaisesRegex(ValueError, "time_factor"):
                             train_mod._run(bad_args)
+                        saved_meta = json.loads(args_path.read_text(encoding="utf-8"))
+                        self.assertEqual(saved_meta["time_factor"], 1000.0)
+
+                        # A matching --time_factor resume must be forwarded to UNetModel and accepted.
+                        good_args = parser_mod.get_args_parser().parse_args(
+                            [
+                                "--dataset",
+                                "cifar10",
+                                "--device",
+                                "cpu",
+                                "--num_workers",
+                                "0",
+                                "--batch_size",
+                                "2",
+                                "--output_dir",
+                                str(out_dir),
+                                "--resume",
+                                str(ckpt_path),
+                                "--epochs",
+                                "1",
+                                "--time_factor",
+                                "1000",
+                            ]
+                        )
+                        good_args.distributed = False
+                        train_mod._run(good_args)
+                        self.assertEqual(good_args.start_epoch, 1)
+                        resumed_meta = json.loads(args_path.read_text(encoding="utf-8"))
+                        self.assertEqual(resumed_meta["time_factor"], 1000.0)
+                        self.assertEqual(resumed_meta["start_epoch"], 1)
+
+                        # Meta-device load_state_dict(..., assign=True) with _time_factor present succeeds.
+                        emb_src = mod.TimestepEmbedder(
+                            hidden_size=16,
+                            frequency_embedding_size=32,
+                            time_factor=1000.0,
+                        )
+                        emb_ckpt = out_dir / "emb.pt"
+                        torch.save(emb_src.state_dict(), emb_ckpt)
+                        sd_meta = torch.load(
+                            emb_ckpt, map_location="meta", weights_only=True
+                        )
+                        with torch.device("meta"):
+                            emb_meta = mod.TimestepEmbedder(
+                                hidden_size=16,
+                                frequency_embedding_size=32,
+                                time_factor=1000.0,
+                            )
+                        emb_meta.load_state_dict(sd_meta, strict=True, assign=True)
+
+                        unet_ckpt = out_dir / "unet.pt"
+                        torch.save(scaled_m.state_dict(), unet_ckpt)
+                        unet_meta_sd = torch.load(
+                            unet_ckpt, map_location="meta", weights_only=True
+                        )
+                        with torch.device("meta"):
+                            unet_meta = cfg_mod.instantiate_model(
+                                architecture="cifar10",
+                                is_discrete=False,
+                                time_factor=1000.0,
+                            )
+                        unet_meta.load_state_dict(
+                            unet_meta_sd, strict=True, assign=True
+                        )
+
+                        # Boolean _time_factor tensor in state_dict is rejected.
+                        bad_bool_sd = dict(emb_src.state_dict())
+                        bad_bool_sd["_time_factor"] = torch.tensor(True)
+                        with self.assertRaisesRegex(RuntimeError, "numeric scalar"):
+                            emb_src.load_state_dict(bad_bool_sd, strict=True)
                     finally:
                         train_mod._build_dataset = orig_build_ds
-
-                    saved_meta = json.loads(args_path.read_text(encoding="utf-8"))
-                    self.assertEqual(saved_meta["time_factor"], 1000.0)
         finally:
             np.random.set_state(np_state)
+
+        # Subnormal float32 time_factor (e.g. 2^-149) and non-1D time tensors fail loud.
+        with self.assertRaises(ValueError):
+            mod.TimestepEmbedder.timestep_embedding(
+                torch.tensor([0.5]), dim=8, time_factor=2.0**-149
+            )
+        with self.assertRaises(ValueError):
+            nn_mod.timestep_embedding(torch.tensor([0.5]), dim=8, time_factor=2.0**-149)
+        for bad_t in (torch.tensor(0.5), torch.tensor([[0.2], [0.8]])):
+            with self.assertRaisesRegex(ValueError, "1-D"):
+                mod.TimestepEmbedder.timestep_embedding(bad_t, dim=4)
+            with self.assertRaisesRegex(ValueError, "1-D"):
+                nn_mod.timestep_embedding(bad_t, dim=5)
 
         # Safe max_period < 1 combinations remain supported with finite embeddings.
         t_pair = torch.tensor([0.0, 1.0])

@@ -105,7 +105,7 @@ def normalization(channels):
 
 
 _FP32_MAX = float(th.finfo(th.float32).max)
-_FP32_HALF_MIN_SUBNORMAL = 2.0**-150
+_FP32_MIN_NORMAL = float(th.finfo(th.float32).tiny)
 _SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
 _LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
 
@@ -130,9 +130,9 @@ def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
 
     max_period_f = float(max_period)
     time_factor_f = float(time_factor)
-    if time_factor_f <= _FP32_HALF_MIN_SUBNORMAL or time_factor_f > _FP32_MAX:
+    if time_factor_f < _FP32_MIN_NORMAL or time_factor_f > _FP32_MAX:
         raise ValueError(
-            f"time_factor must be non-zero and finite in float32, got {time_factor}."
+            f"time_factor must be a normal finite float32 value, got {time_factor}."
         )
 
     half = dim // 2
@@ -150,6 +150,10 @@ def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
 
 
 def timestep_embedding_unchecked(timesteps, dim, max_period=10000.0, time_factor=1.0):
+    if timesteps.ndim != 1:
+        raise ValueError(
+            f"Expected 1-D timesteps tensor of shape (N,), got shape {tuple(timesteps.shape)}."
+        )
     half = dim // 2
     freqs = th.exp(
         -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
