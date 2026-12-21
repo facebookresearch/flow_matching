@@ -53,14 +53,18 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         expand_to (Tensor): Target tensor of shape ``(batch_size, ...)``.
 
     Raises:
-        AssertionError: If ``input_tensor`` is not 1-D or its leading dimension does not
-            match ``expand_to.shape[0]``.
+        AssertionError: If ``input_tensor`` is not 1-D, if ``expand_to`` is 0-D, or
+            if its leading dimension does not match ``expand_to.shape[0]``.
 
     Returns:
         Tensor: Broadcast view with shape matching ``expand_to``.
     """
     if input_tensor.ndim != 1:
         raise AssertionError("Input tensor must be a 1d vector.")
+    if expand_to.ndim < 1:
+        raise AssertionError(
+            f"Target tensor expand_to must have at least 1 dimension, got shape {tuple(expand_to.shape)}."
+        )
     if input_tensor.shape[0] != expand_to.shape[0]:
         raise AssertionError(
             f"The first (batch_size) dimension must match. Got shape {input_tensor.shape} and {expand_to.shape}."

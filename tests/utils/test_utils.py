@@ -127,6 +127,10 @@ class TestUtils(unittest.TestCase):
         expected = 2.0 * (x + t.unsqueeze(-1))
         torch.testing.assert_close(out, expected)
 
+    def test_expand_tensor_like_rejects_scalar_target(self) -> None:
+        with self.assertRaises(AssertionError):
+            expand_tensor_like(torch.tensor([1.0]), torch.tensor(0.0))
+
 
 if __name__ == "__main__":
     unittest.main()
