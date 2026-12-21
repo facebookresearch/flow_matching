@@ -61,7 +61,6 @@ class TrainLogger:
         self.log_dir = Path(log_dir)
         self.cfg = cfg
 
-        validate_no_unsafe_resolvers(self.cfg, omegaconf_module=OmegaConf)
         self._init_text_logger(rank=rank)
 
         self.enable_wandb = self.cfg.logging.enable_wandb and (rank == 0)

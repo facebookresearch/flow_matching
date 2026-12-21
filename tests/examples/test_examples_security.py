@@ -241,23 +241,55 @@ class TestExamplesSecurity(unittest.TestCase):
                     with self.subTest(bad_name=bad_name), self.assertRaises(ValueError):
                         log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=cfg)
 
-                # Unsafe resolver strings in plain config objects are also rejected before W&B.
-                bad_resolver_cfg = SimpleNamespace(
-                    logging=SimpleNamespace(
-                        log_file_name="stdout.log",
-                        enable_wandb=True,
-                        project="p",
-                        group="${oc.env:SECRET_TOKEN}",
-                        entity="e",
-                    )
-                )
-                with self.assertRaises(ValueError):
-                    log_mod.TrainLogger(log_dir=log_dir, rank=0, cfg=bad_resolver_cfg)
+                # Unsafe resolver strings (including inside lists) are rejected before W&B.
+                for bad_resolver_cfg in (
+                    SimpleNamespace(
+                        logging=SimpleNamespace(
+                            log_file_name="stdout.log",
+                            enable_wandb=True,
+                            project="p",
+                            group="${oc.env:SECRET_TOKEN}",
+                            entity="e",
+                        )
+                    ),
+                    SimpleNamespace(
+                        logging=SimpleNamespace(
+                            log_file_name="stdout.log",
+                            enable_wandb=True,
+                            project="p",
+                            group="g",
+                            entity="e",
+                            tags=["safe", "${oc.env:SECRET_TOKEN}"],
+                        )
+                    ),
+                ):
+                    with self.assertRaises(ValueError):
+                        log_mod.TrainLogger(
+                            log_dir=log_dir, rank=0, cfg=bad_resolver_cfg
+                        )
                 self.assertEqual(recorded_wandb_init, [])
 
+                # When W&B is disabled, legitimate resolvers in other fields are allowed.
+                wb_off_dir = pathlib.Path(tmpdir) / "wb_off_run"
+                wb_off_dir.mkdir()
+                wb_off_cfg = SimpleNamespace(
+                    data=SimpleNamespace(cache_dir="${oc.env:HOME}/hf_cache"),
+                    logging=SimpleNamespace(
+                        log_file_name="stdout.log",
+                        enable_wandb=False,
+                        project="p",
+                        group="run-${now:%Y%m%d}",
+                        entity="e",
+                    ),
+                )
+                tl_off = log_mod.TrainLogger(log_dir=wb_off_dir, rank=0, cfg=wb_off_cfg)
+                tl_off.finish()
+
                 # Plain str log_dir + non-DictConfig cfg + legitimate symlink log file all work.
+                sym_log_dir = pathlib.Path(tmpdir) / "sym_run"
+                sym_log_dir.mkdir()
                 ext_log = pathlib.Path(tmpdir) / "external_stdout.log"
-                (log_dir / "stdout.log").symlink_to(ext_log)
+                (sym_log_dir / "stdout.log").symlink_to(ext_log)
                 good_cfg = SimpleNamespace(
                     logging=SimpleNamespace(
                         log_file_name="stdout.log",
@@ -267,7 +299,7 @@ class TestExamplesSecurity(unittest.TestCase):
                         entity="e",
                     )
                 )
-                tl = log_mod.TrainLogger(log_dir=str(log_dir), rank=0, cfg=good_cfg)
+                tl = log_mod.TrainLogger(log_dir=str(sym_log_dir), rank=0, cfg=good_cfg)
                 tl.finish()
                 self.assertEqual(len(recorded_wandb_init), 1)
                 self.assertTrue(ext_log.is_file())
@@ -336,12 +368,32 @@ class TestExamplesSecurity(unittest.TestCase):
                 self.assertEqual(recorded["config"]["optim"]["log_lr_every"], 100)
                 self.assertEqual(recorded["config"]["logging"]["log_lr_every"], 100)
 
-                # 2. Custom (including hyphenated), dynamic (${${r}:...}), or ${oc.env:...}
-                #    resolvers in logging.group must fail BEFORE any resolver executes.
-                for payload, extra_key in (
-                    (f"${{{resolver_name}:probe}}", None),
-                    ("${oc.env:FM_TEST_SECRET_TOKEN}", None),
-                    ("${${r}:FM_TEST_SECRET_TOKEN}", "oc.env"),
+                # 2. When W&B is disabled, configs with ${oc.env:...} or ${now:...}
+                #    construct TrainLogger cleanly (no values leave the machine).
+                for field, value in (
+                    ("data.cache_dir", "${oc.env:HOME}/hf_cache"),
+                    ("logging.group", "run-${now:%Y%m%d}"),
+                ):
+                    wb_off_cfg = OmegaConf.load(
+                        _REPO_ROOT / "examples" / "text" / "configs" / "config.yaml"
+                    )
+                    del wb_off_cfg["hydra"], wb_off_cfg["defaults"]
+                    wb_off_cfg.logging.enable_wandb = False
+                    OmegaConf.update(wb_off_cfg, field, value)
+                    with self.subTest(wb_off_field=field):
+                        tl_off = log_mod.TrainLogger(
+                            log_dir=log_dir, rank=0, cfg=wb_off_cfg
+                        )
+                        tl_off.finish()
+
+                # 3. With W&B enabled, custom (including hyphenated), dynamic
+                #    (${${r}:...}), list-valued, or ${oc.env:...} resolvers must fail
+                #    BEFORE any resolver executes or wandb.init runs.
+                for payload, extra_key, target_field in (
+                    (f"${{{resolver_name}:probe}}", None, "group"),
+                    ("${oc.env:FM_TEST_SECRET_TOKEN}", None, "group"),
+                    ("${${r}:FM_TEST_SECRET_TOKEN}", "oc.env", "group"),
+                    (["safe", "${oc.env:FM_TEST_SECRET_TOKEN}"], None, "tags"),
                 ):
                     recorded.clear()
                     resolver_calls.clear()
@@ -352,9 +404,9 @@ class TestExamplesSecurity(unittest.TestCase):
                     if extra_key is not None:
                         bad_cfg["r"] = extra_key
                     bad_cfg.logging.enable_wandb = True
-                    bad_cfg.logging.group = payload
+                    bad_cfg.logging[target_field] = payload
                     with (
-                        self.subTest(payload=payload),
+                        self.subTest(payload=payload, target_field=target_field),
                         patch.dict(os.environ, {"FM_TEST_SECRET_TOKEN": "s3cr3t"}),
                         self.assertRaises(ValueError),
                     ):
@@ -362,7 +414,7 @@ class TestExamplesSecurity(unittest.TestCase):
                     self.assertEqual(resolver_calls, [])
                     self.assertEqual(recorded, {})
 
-                # 3. Direct config_validation rejects oc.env in saved checkpoint YAML,
+                # 4. Direct config_validation rejects oc.env in saved checkpoint YAML,
                 #    while allowing hydra's shipped ${now:...} timestamp pattern.
                 full_cfg = OmegaConf.load(
                     _REPO_ROOT / "examples" / "text" / "configs" / "config.yaml"
