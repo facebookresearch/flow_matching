@@ -64,13 +64,16 @@ class TestODESolverInputValidation(unittest.TestCase):
                     allow_unused_x=bad_flag,
                 )
 
-        # Reject bool and non-real/non-scalar Tensor step_size with TypeError.
+        # Reject bool and non-real/non-scalar Tensor or ndarray step_size with TypeError.
         for bad_step_type in (
             True,
             False,
             torch.tensor(True),
             torch.tensor([0.25]),
             torch.tensor(0.25 + 0j),
+            np.array(True),
+            np.array([0.25]),
+            np.array(0.25 + 0j),
         ):
             with self.subTest(sample_step_type=bad_step_type), self.assertRaises(
                 TypeError
@@ -154,6 +157,7 @@ class TestODESolverInputValidation(unittest.TestCase):
             np.float16(0.25),
             np.float32(0.25),
             np.float64(0.25),
+            np.array(0.25, dtype=np.float64),
             torch.tensor(0.25, dtype=torch.float64),
         ):
             with self.subTest(step_type=type(real_step).__name__):
@@ -164,6 +168,26 @@ class TestODESolverInputValidation(unittest.TestCase):
                     time_grid=grid,
                 )
                 torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
+
+        # Differentiable 0-D Tensor step_size must preserve gradients through the integrator.
+        # For u(x, t) = x on [0, 1] with Euler step h = 0.3, y(h) = (1 + h)^3 * (2 - 3h)
+        # and dy/dh = 3*(1 + h)^2*(2 - 3h) - 3*(1 + h)^3 = -1.014 at h = 0.3.
+        pos_solver = ODESolver(lambda x, t: x)
+        x_g = torch.ones(1, 1, dtype=torch.float64, requires_grad=True)
+        h_g = torch.tensor(0.3, dtype=torch.float64, requires_grad=True)
+        y_g = pos_solver.sample(  # type: ignore[call-overload]
+            x_g,
+            step_size=h_g,
+            method="euler",
+            time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+            enable_grad=True,
+        )
+        grad_h = torch.autograd.grad(y_g.sum(), h_g, allow_unused=True)[0]
+        self.assertIsNotNone(grad_h)
+        assert grad_h is not None
+        torch.testing.assert_close(
+            grad_h, torch.tensor(-1.014, dtype=torch.float64), rtol=0.0, atol=1e-12
+        )
 
         # 0-D tensor step_size also works for compute_likelihood.
         _, ll_float = solver.compute_likelihood(

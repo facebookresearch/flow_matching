@@ -8,6 +8,7 @@ import math
 import numbers
 from typing import Callable, Optional, overload, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 from torchdiffeq import odeint  # type: ignore[import-untyped]
@@ -19,16 +20,34 @@ from flow_matching.utils import gradient, ModelWrapper
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
 
 
-def _validate_step_size(step_size: Optional[float]) -> Optional[float]:
+def _validate_step_size(
+    step_size: Optional[Union[float, Tensor]],
+) -> Optional[Union[float, Tensor]]:
     if step_size is None:
         return None
-    if (
-        isinstance(step_size, Tensor)
-        and step_size.ndim == 0
-        and step_size.dtype != torch.bool
-        and not step_size.dtype.is_complex
-    ):
-        step_size = step_size.item()
+    if isinstance(step_size, Tensor):
+        if (
+            step_size.ndim != 0
+            or step_size.dtype == torch.bool
+            or step_size.dtype.is_complex
+        ):
+            raise TypeError(
+                f"step_size tensor must be a 0-D real tensor, got shape {tuple(step_size.shape)} and dtype {step_size.dtype}."
+            )
+        if not _is_in_transform(step_size):
+            val = float(step_size.detach().item())
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"step_size must be positive and finite, got {val}.")
+        return step_size
+    if isinstance(step_size, np.ndarray):
+        if step_size.ndim != 0 or step_size.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"step_size array must be a 0-D real array, got shape {step_size.shape} and dtype {step_size.dtype}."
+            )
+        val = float(step_size.item())
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"step_size must be positive and finite, got {val}.")
+        return val
     if isinstance(step_size, bool) or not isinstance(step_size, numbers.Real):
         raise TypeError(
             f"step_size must be a positive real number or None, got {type(step_size).__name__}."
@@ -72,7 +91,7 @@ class ODESolver(Solver):
     def _integrate_with_divergence(
         self,
         x_start: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, Tensor]],
         method: str,
         atol: float,
         rtol: float,
@@ -401,7 +420,7 @@ class ODESolver(Solver):
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        step_size = _validate_step_size(step_size)
+        step_size_val = _validate_step_size(step_size)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
@@ -415,7 +434,7 @@ class ODESolver(Solver):
             state_dtype = x_init.dtype
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
-                step_size=step_size,
+                step_size=step_size_val,
                 method=method,
                 atol=atol,
                 rtol=rtol,
@@ -444,7 +463,7 @@ class ODESolver(Solver):
         def ode_func(t, x):
             return self.velocity_model(x=x, t=t, **model_extras)
 
-        ode_opts = {"step_size": step_size} if step_size is not None else {}
+        ode_opts = {"step_size": step_size_val} if step_size_val is not None else {}
 
         with torch.set_grad_enabled(enable_grad):
             # Approximate ODE solution with numerical ODE solver
@@ -532,7 +551,7 @@ class ODESolver(Solver):
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        step_size = _validate_step_size(step_size)
+        step_size_val = _validate_step_size(step_size)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
@@ -546,7 +565,7 @@ class ODESolver(Solver):
         state_dtype = x_1.dtype
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
-            step_size=step_size,
+            step_size=step_size_val,
             method=method,
             atol=atol,
             rtol=rtol,
