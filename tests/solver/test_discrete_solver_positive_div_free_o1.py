@@ -11,7 +11,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from flow_matching.path import MixtureDiscreteProbPath
-from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    PolynomialConvexScheduler,
+    SchedulerOutput,
+)
 from flow_matching.solver import MixtureDiscreteEulerSolver
 from flow_matching.utils import ModelWrapper
 from torch import Tensor
@@ -586,6 +591,171 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     (residue_counts > 0).all(),
                     msg=f"residues={residue_counts.tolist()}",
                 )
+
+    def test_inf_base_rate_step_size_validation_float64_grid_and_cuda_zero_sync(
+        self,
+    ) -> None:
+        # 1. When sigma_t underflows to 0 on a non-final step while d_alpha_t > 0,
+        # lam_1 == +inf must select x_1 (ratio 1.0), NOT fall through to random
+        # source noise via inf / inf == NaN.
+        class _UnderflowComplementScheduler(ConvexScheduler):
+            def __call__(self, t: Tensor) -> SchedulerOutput:
+                alpha_t = 1.0 - (1.0 - t) ** 4
+                return SchedulerOutput(
+                    alpha_t=alpha_t,
+                    sigma_t=1.0 - alpha_t,
+                    d_alpha_t=4.0 * (1.0 - t) ** 3,
+                    d_sigma_t=-4.0 * (1.0 - t) ** 3,
+                )
+
+            def kappa_inverse(self, kappa: Tensor) -> Tensor:
+                return 1.0 - (1.0 - kappa) ** 0.25
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(930)
+            s_inf = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=5),
+                path=MixtureDiscreteProbPath(scheduler=_UnderflowComplementScheduler()),
+                vocabulary_size=5,
+                source_distribution_p=torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0]),
+            )
+            # At t=0.99 in fp32, (1 - 0.99)^4 = 1e-8 so 1 - alpha_t rounds to 0.0
+            # while d_alpha_t = 4e-6 > 0 -> base_rate = +inf.
+            out_inf = s_inf.sample(
+                x_init=torch.zeros((100, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor([0.99, 0.995, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            self.assertTrue((out_inf[1] == 1).all())
+
+        # 2. Invalid step_size (<= 0, NaN, inf, bool) must fail loudly with ValueError.
+        s_valid = MixtureDiscreteEulerSolver(
+            model=_ConstantTargetModel(target_token=1, vocab_size=3),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
+        for bad_step in (-0.1, 0.0, float("nan"), float("inf"), True):
+            with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
+                s_valid.sample(
+                    x_init=torch.zeros((4, 1), dtype=torch.long),
+                    step_size=bad_step,  # type: ignore[arg-type]
+                    div_free=0.0,
+                )
+
+        # 3. Float64 fixed-step grid where t_init + step_size * (n_steps - 1) > t_final
+        # (e.g. (0.03, 0.3, 0.03)) must stay strictly increasing with positive steps.
+        seen_t: list[float] = []
+
+        class _TimeRecordingModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                seen_t.append(float(t[0].item()))
+                p = torch.zeros(*x.shape, 3, device=x.device, dtype=torch.float32)
+                p[..., 1] = 1.0
+                return p
+
+        s_f64 = MixtureDiscreteEulerSolver(
+            model=_TimeRecordingModel(),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(931)
+            traj_f64 = s_f64.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=0.03,
+                div_free=1.0,
+                time_grid=torch.tensor([0.03, 0.15, 0.3], dtype=torch.float64),
+                return_intermediates=True,
+            )
+        self.assertEqual(traj_f64.shape, (3, 4, 1))
+        self.assertTrue(
+            all(seen_t[j] < seen_t[j + 1] for j in range(len(seen_t) - 1)),
+            msg=f"Non-monotonic times: {seen_t}",
+        )
+
+        # 4. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
+        # succeeds via per-step fallback.
+        class _SingleElementOnlyScheduler(CondOTScheduler):
+            def __call__(self, t: Tensor) -> SchedulerOutput:
+                if t.numel() != 1:
+                    raise ValueError("Only 1-element t supported.")
+                return super().__call__(t)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(932)
+            s_single = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=2, vocab_size=3),
+                path=MixtureDiscreteProbPath(scheduler=_SingleElementOnlyScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=torch.tensor([0.5, 0.5, 0.0]),
+            )
+            out_single = s_single.sample(
+                x_init=torch.zeros((8, 1), dtype=torch.long),
+                step_size=0.25,
+                div_free=1.0,
+                time_grid=torch.tensor([0.0, 1.0]),
+            )
+            self.assertTrue((out_single == 2).all())
+
+        # 5. CUDA div_free > 0 loop must execute with ZERO GPU-CPU host syncs
+        # across both t_init == 0.0 (entrance step) and interior grids.
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+            dev_idx = torch.cuda.current_device()
+
+            class _SyncArmedModel(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(torch.nn.Identity())
+                    self.probs = torch.full(
+                        (4, 32, 64), 1.0 / 64.0, device=device, dtype=torch.float32
+                    )
+                    self.arm = False
+
+                def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                    if self.arm:
+                        torch.cuda.set_sync_debug_mode("error")
+                    return self.probs
+
+            m_sync = _SyncArmedModel()
+            s_sync = MixtureDiscreteEulerSolver(
+                model=m_sync,
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=64,
+                source_distribution_p=torch.full((64,), 1.0 / 64.0),
+            )
+            prev_mode = torch.cuda.get_sync_debug_mode()
+            try:
+                for grid in (
+                    torch.tensor([0.0, 1.0]),
+                    torch.tensor([0.2, 1.0]),
+                ):
+                    with self.subTest(cuda_sync_grid=grid.tolist()):
+                        torch.cuda.set_sync_debug_mode(0)
+                        torch.cuda.synchronize()
+                        m_sync.arm = True
+                        with torch.random.fork_rng(devices=[dev_idx]):
+                            torch.cuda.manual_seed(933)
+                            out_sync = s_sync.sample(
+                                x_init=torch.zeros(
+                                    (4, 32), dtype=torch.long, device=device
+                                ),
+                                step_size=0.1,
+                                div_free=1.0,
+                                time_grid=grid,
+                                verbose=False,
+                            )
+                        torch.cuda.set_sync_debug_mode(0)
+                        torch.cuda.synchronize()
+                        self.assertEqual(out_sync.shape, (4, 32))
+            finally:
+                torch.cuda.set_sync_debug_mode(prev_mode)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_positive_div_free_avoids_vocab_rate_buffers(self) -> None:
