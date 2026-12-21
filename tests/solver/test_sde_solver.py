@@ -773,6 +773,23 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     )
                     with self.assertRaises((ValueError, torch._dynamo.exc.Unsupported)):
                         bad_compiled(x0.detach(), t_dev)
+                    # Compiled non-vanishing callable g(1) > 0 on terminal-singular CondOT returns NaN
+                    # (never silently substitutes the masked t=0.5 placeholder score)!
+                    bad_callable_compiled = torch.compile(
+                        lambda x_in, tg: solver.sample(
+                            x_init=x_in,
+                            step_size=None,
+                            method="heun",
+                            diffusion_coeff=lambda t: 0.1 * torch.ones_like(t),
+                            time_grid=tg,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with torch.random.fork_rng(devices=all_cuda):
+                        torch.manual_seed(21)
+                        out_bad_cb = bad_callable_compiled(x0.detach(), t_dev)
+                    self.assertTrue(torch.isnan(out_bad_cb).all())
 
                     if dev == "cuda":
                         # Compiled graph runs with 0 CUDA syncs; eager default grid + const g=0 also 0 syncs!

@@ -535,7 +535,11 @@ class SDESolver(Solver):
         score_t, singular_mask = _compute_score_from_velocity(
             u_t, x, t_b, sched, acc_dtype, active_mask=has_g
         )
-        score_term = torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t))
+        score_term = torch.where(
+            singular_mask,
+            torch.full_like(u_t, float("nan")),
+            torch.where(has_g, half_g_sq * score_t, torch.zeros_like(u_t)),
+        )
         return u_t + score_term, singular_mask.any()
 
     def sample(
