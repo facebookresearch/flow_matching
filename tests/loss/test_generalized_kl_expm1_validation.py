@@ -57,23 +57,17 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 torch.tensor([1.0], device=dev, dtype=torch.float32),
                 torch.tensor([0.0], device=dev, dtype=torch.float32),
             )
-            a12 = math.exp(-8.0)
             a17 = math.exp(-17.0)
             jc_fp32 = 1.0 / (1.0 - t_near_fp32.double().item())
-            # Exact analytic gradient for aligned binary: [-p*(1-p)/(1-t), +p*(1-p)/(1-t)]
-            exact_bin_g12 = jc_fp32 * (a12 / ((1.0 + a12) ** 2))
+            # Exact analytic gradient for aligned binary [+-17, 0]: [-p*(1-p)/(1-t), +p*(1-p)/(1-t)]
             exact_bin_g17 = jc_fp32 * (a17 / ((1.0 + a17) ** 2))
             for gap, xt_v, exp_loss, exp_g0 in (
-                (8.0, 0, jc_fp32 * (a12 / (1.0 + a12)), -exact_bin_g12),
+                (17.0, 0, jc_fp32 * (a17 / (1.0 + a17)), -exact_bin_g17),
                 (
-                    4.0,
+                    17.0,
                     1,
-                    jc_fp32
-                    * (
-                        math.log1p(math.exp(-4.0))
-                        - math.exp(-4.0) / (1.0 + math.exp(-4.0))
-                    ),
-                    -jc_fp32 * (math.exp(-8.0) / ((1.0 + math.exp(-4.0)) ** 2)),
+                    jc_fp32 * (math.log1p(a17) - a17 / (1.0 + a17)),
+                    -jc_fp32 * (a17 * a17 / ((1.0 + a17) ** 2)),
                 ),
                 (-17.0, 0, jc_fp32 * (1.0 / (1.0 + a17)), -exact_bin_g17),
             ):
@@ -513,14 +507,6 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     t_det = t.detach()
                     for outer in (torch.func.jacrev, torch.func.jacfwd):
                         for inner in (torch.func.jacrev, torch.func.jacfwd):
-                            if (
-                                not __debug__
-                                and outer is torch.func.jacfwd
-                                and inner is torch.func.jacrev
-                            ):
-                                # PyTorch registers the JVP decomposition for
-                                # _log_softmax_backward_data only when __debug__ is True.
-                                continue
                             h_ft = outer(inner(lambda zz: loss_fn(zz, x1, xt, t_det)))(
                                 z_det
                             ).reshape(2, 2)
@@ -548,7 +534,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
             # Verify fp16 [40000, -40000] does not overflow under jvp.
             with self.subTest(device=dev, case="fp16_wide_range_jvp"):
                 lg_wide = torch.tensor(
-                    [[20000.0, -20000.0]], device=dev, dtype=torch.float16
+                    [[40000.0, -40000.0]], device=dev, dtype=torch.float16
                 )
                 x1_w = torch.tensor([1], device=dev, dtype=torch.long)
                 xt_w = torch.tensor([0], device=dev, dtype=torch.long)
@@ -561,7 +547,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 primal, tang = jvp_res[0], jvp_res[1]
                 self.assertTrue(torch.isfinite(primal).all())
                 self.assertTrue(torch.isfinite(tang).all())
-                torch.testing.assert_close(primal.item(), 39999.0, rtol=1e-4, atol=1e-2)
+                torch.testing.assert_close(primal.item(), 79999.0, rtol=1e-4, atol=1e-2)
 
     def test_mixed_float32_logits_float64_t_and_float64_tail_parity(self) -> None:
         path = MixtureDiscreteProbPath(CondOTScheduler())
@@ -796,3 +782,133 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 finally:
                     if compiled:
                         torch._dynamo.reset()
+
+    def test_dominant_tail_nonnegativity_and_fp16_near_one_grad(self) -> None:
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. FP16 [10, 0], aligned, FP32 t = 1 - 2^-20 -> finite +-47.60 grads (no NaN/inf).
+            with self.subTest(device=dev, case="fp16_near_one_grad"):
+                lg = torch.tensor(
+                    [[[10.0, 0.0]]], device=dev, dtype=torch.float16, requires_grad=True
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                t = torch.tensor([1.0 - 2.0**-20], device=dev, dtype=torch.float32)
+                out = loss_fn(lg, x0, x0, t)
+                (g,) = torch.autograd.grad(out.sum(), (lg,))
+                self.assertTrue(torch.isfinite(g).all())
+                torch.testing.assert_close(
+                    g[0, 0, 0].item(), -47.6, rtol=1e-2, atol=0.1
+                )
+                torch.testing.assert_close(g[0, 0, 1].item(), 47.6, rtol=1e-2, atol=0.1)
+
+            # 2. BF16 [6, 0] and FP16 [7, 0] unaligned x1=0, xt=1 stay strictly positive with exact sign.
+            for dt, gap, ref_loss in (
+                (
+                    torch.bfloat16,
+                    6.0,
+                    2.0
+                    * (
+                        math.log1p(math.exp(-6.0))
+                        - math.exp(-6.0) / (1.0 + math.exp(-6.0))
+                    ),
+                ),
+                (
+                    torch.float16,
+                    7.0,
+                    2.0
+                    * (
+                        math.log1p(math.exp(-7.0))
+                        - math.exp(-7.0) / (1.0 + math.exp(-7.0))
+                    ),
+                ),
+            ):
+                with self.subTest(device=dev, dtype=dt, gap=gap):
+                    lg = torch.tensor(
+                        [[[gap, 0.0]]], device=dev, dtype=dt, requires_grad=True
+                    )
+                    x1 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                    xt = torch.ones((1, 1), device=dev, dtype=torch.long)
+                    t = torch.tensor([0.5], device=dev, dtype=dt)
+                    out = loss_fn(lg, x1, xt, t)
+                    (g,) = torch.autograd.grad(out.sum(), (lg,))
+                    self.assertGreater(out.item(), 0.0)
+                    torch.testing.assert_close(
+                        out.double().item(), ref_loss, rtol=5e-2, atol=0.0
+                    )
+                    self.assertLess(g[0, 0, 0].item(), 0.0)
+                    self.assertGreater(g[0, 0, 1].item(), 0.0)
+
+            # 3. FP32 [10, -10] (t = 1 - 2^-24) and FP64 [20, -20] (t = 1 - 2^-53) stay exact & non-negative.
+            for dt, gap, t_val in (
+                (torch.float32, 10.0, 1.0 - 2.0**-24),
+                (torch.float64, 20.0, 1.0 - 2.0**-53),
+            ):
+                with self.subTest(device=dev, dtype=dt, gap=gap):
+                    lg = torch.tensor(
+                        [[[gap, -gap]]], device=dev, dtype=dt, requires_grad=True
+                    )
+                    x1 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                    xt = torch.ones((1, 1), device=dev, dtype=torch.long)
+                    t = torch.tensor([t_val], device=dev, dtype=dt)
+                    out = loss_fn(lg, x1, xt, t)
+                    (g,) = torch.autograd.grad(out.sum(), (lg,))
+                    a = math.exp(-2.0 * gap)
+                    ref = (0.5 * a * a - (2.0 / 3.0) * a * a * a) / (1.0 - t_val)
+                    self.assertGreater(out.item(), 0.0)
+                    torch.testing.assert_close(
+                        out.double().item(), ref, rtol=1e-3, atol=0.0
+                    )
+                    self.assertLess(g[0, 0, 0].item(), 0.0)
+                    self.assertGreater(g[0, 0, 1].item(), 0.0)
+
+            # 4. FP16 gap=20 (exp(-20) < fp16 subnormal floor 6e-8): both V=2 and V=50257
+            #    keep exact fp32 tail sums and gradients (never underflow to 0).
+            with self.subTest(device=dev, case="fp16_subnormal_tail_v2"):
+                lg16 = torch.tensor(
+                    [[[10.0, -10.0]]],
+                    device=dev,
+                    dtype=torch.float16,
+                    requires_grad=True,
+                )
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                t24 = torch.tensor([1.0 - 2.0**-24], device=dev, dtype=torch.float32)
+                out16 = loss_fn(lg16, x0, x0, t24)
+                (g16,) = torch.autograd.grad(out16.sum(), (lg16,))
+                a20 = math.exp(-20.0)
+                ref_l = (a20 / (1.0 + a20)) / (2.0**-24)
+                torch.testing.assert_close(out16.item(), ref_l, rtol=1e-3, atol=0.0)
+                torch.testing.assert_close(
+                    g16[0, 0, 0].float().item(),
+                    -ref_l / (1.0 + a20),
+                    rtol=5e-3,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    g16[0, 0, 1].float().item(),
+                    ref_l / (1.0 + a20),
+                    rtol=5e-3,
+                    atol=0.0,
+                )
+
+            with self.subTest(device=dev, case="fp16_subnormal_tail_v50257"):
+                vocab_big = 50257
+                lg_big = torch.full(
+                    (1, 1, vocab_big), -10.0, device=dev, dtype=torch.float16
+                )
+                lg_big[0, 0, 0] = 10.0
+                lg_big.requires_grad_(True)
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                t14 = torch.tensor([1.0 - 2.0**-14], device=dev, dtype=torch.float32)
+                out_big = loss_fn(lg_big, x0, x0, t14)
+                (g_big,) = torch.autograd.grad(out_big.sum(), (lg_big,))
+                a_big = (vocab_big - 1) * math.exp(-20.0)
+                ref_big = (a_big / (1.0 + a_big)) / (2.0**-14)
+                torch.testing.assert_close(out_big.item(), ref_big, rtol=1e-3, atol=0.0)
+                torch.testing.assert_close(
+                    g_big[0, 0, 0].float().item(),
+                    -ref_big / (1.0 + a_big),
+                    rtol=5e-3,
+                    atol=0.0,
+                )
