@@ -12,7 +12,7 @@ from flow_matching.path.scheduler.scheduler import CondOTScheduler, Scheduler
 from flow_matching.utils import expand_tensor_like, unsqueeze_to_match
 
 
-class AffineProbPath(ProbPath):
+class AffineProbPath(ProbPath[PathSample]):
     r"""The ``AffineProbPath`` class represents a specific type of probability path where the transformation between distributions is affine.
     An affine transformation can be represented as:
 
@@ -264,5 +264,5 @@ class CondOTProbPath(AffineProbPath):
         \alpha_t = t \quad \text{and} \quad \sigma_t = 1 - t.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.scheduler = CondOTScheduler()

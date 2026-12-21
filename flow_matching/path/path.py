@@ -5,13 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 
 from abc import ABC, abstractmethod
+from typing import Generic, TypeVar
 
 from torch import Tensor
 
-from flow_matching.path.path_sample import PathSample
+from flow_matching.path.path_sample import DiscretePathSample, PathSample
+
+PathSampleT = TypeVar("PathSampleT", PathSample, DiscretePathSample)
 
 
-class ProbPath(ABC):
+class ProbPath(ABC, Generic[PathSampleT]):
     r"""Abstract class, representing a probability path.
 
     A probability path transforms the distribution :math:`p(X_0)` into :math:`p(X_1)` over :math:`t=0\rightarrow 1`.
@@ -37,11 +40,11 @@ class ProbPath(ABC):
     """
 
     @abstractmethod
-    def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
+    def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSampleT:
         r"""Sample from an abstract probability path:
 
         | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)`.
-        | returns :math:`X_0, X_1, X_t \sim p_t(X_t)`, and a conditional target :math:`Y`, all objects are under ``PathSample``.
+        | returns :math:`X_0, X_1, X_t \sim p_t(X_t)`, and a conditional target :math:`Y`, all objects are under ``PathSample`` or ``DiscretePathSample``.
 
         Args:
             x_0 (Tensor): source data point, shape (batch_size, ...).
@@ -49,10 +52,10 @@ class ProbPath(ABC):
             t (Tensor): times in [0,1], shape (batch_size).
 
         Returns:
-            PathSample: a conditional sample.
+            PathSampleT: a conditional sample.
         """
 
-    def assert_sample_shape(self, x_0: Tensor, x_1: Tensor, t: Tensor):
+    def assert_sample_shape(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> None:
         assert (
             t.ndim == 1
         ), f"The time vector t must have shape [batch_size]. Got {t.shape}."

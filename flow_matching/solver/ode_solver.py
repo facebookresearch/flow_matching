@@ -4,11 +4,11 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Callable, Optional, Sequence, Tuple, Union
+from typing import Callable, Optional, overload, Tuple, Union
 
 import torch
 from torch import Tensor
-from torchdiffeq import odeint
+from torchdiffeq import odeint  # type: ignore[import-untyped]
 
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import gradient, ModelWrapper
@@ -198,6 +198,79 @@ class ODESolver(Solver):
             f"log_p0 must return shape {(batch_size,)}, got {tuple(source_log_p.shape)}."
         )
 
+    @overload
+    def sample(
+        self,
+        x_init: Tensor,
+        step_size: Optional[float],
+        method: str = "euler",
+        atol: float = 1e-5,
+        rtol: float = 1e-5,
+        time_grid: Tensor = ...,
+        return_intermediates: bool = False,
+        enable_grad: bool = False,
+        log_p0: None = None,
+        exact_divergence: bool = False,
+        allow_unused_x: bool = False,
+        batched_divergence: bool = False,
+        **model_extras,
+    ) -> Tensor: ...
+
+    @overload
+    def sample(
+        self,
+        x_init: Tensor,
+        step_size: Optional[float],
+        method: str = "euler",
+        atol: float = 1e-5,
+        rtol: float = 1e-5,
+        time_grid: Tensor = ...,
+        return_intermediates: bool = False,
+        enable_grad: bool = False,
+        *,
+        log_p0: Callable[[Tensor], Tensor],
+        exact_divergence: bool = False,
+        allow_unused_x: bool = False,
+        batched_divergence: bool = False,
+        **model_extras,
+    ) -> Tuple[Tensor, Tensor]: ...
+
+    @overload
+    def sample(
+        self,
+        x_init: Tensor,
+        step_size: Optional[float],
+        method: str,
+        atol: float,
+        rtol: float,
+        time_grid: Tensor,
+        return_intermediates: bool,
+        enable_grad: bool,
+        log_p0: Callable[[Tensor], Tensor],
+        exact_divergence: bool = False,
+        allow_unused_x: bool = False,
+        batched_divergence: bool = False,
+        **model_extras,
+    ) -> Tuple[Tensor, Tensor]: ...
+
+    @overload
+    def sample(
+        self,
+        x_init: Tensor,
+        step_size: Optional[float],
+        method: str = "euler",
+        atol: float = 1e-5,
+        rtol: float = 1e-5,
+        time_grid: Tensor = ...,
+        return_intermediates: bool = False,
+        enable_grad: bool = False,
+        log_p0: Optional[Callable[[Tensor], Tensor]] = None,
+        exact_divergence: bool = False,
+        allow_unused_x: bool = False,
+        batched_divergence: bool = False,
+        **model_extras,
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]: ...
+
     def sample(
         self,
         x_init: Tensor,
@@ -213,9 +286,7 @@ class ODESolver(Solver):
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
         **model_extras,
-    ) -> Union[
-        Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]
-    ]:
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         r"""Solve the ODE with the velocity field.
 
         Example:
@@ -262,7 +333,7 @@ class ODESolver(Solver):
                 at 0.0 and end at 1.0.
 
         Returns:
-            Union[Tensor, Sequence[Tensor], Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
+            Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
         if type(batched_divergence) is not bool:
             raise TypeError(
@@ -339,7 +410,7 @@ class ODESolver(Solver):
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
         **model_extras,
-    ) -> Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]:
+    ) -> Tuple[Tensor, Tensor]:
         r"""Solve for log likelihood given a target sample at :math:`t=1`.
 
         Works similarly to sample, but solves the ODE in reverse to compute the log-likelihood. The velocity model must be differentiable with respect to x (unless ``allow_unused_x=True`` for x-independent translation fields).
@@ -365,7 +436,7 @@ class ODESolver(Solver):
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
-            Union[Tuple[Tensor, Tensor], Tuple[Sequence[Tensor], Tensor]]: Samples at time_grid and log likelihood values of given x_1.
+            Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.
         """
         if type(batched_divergence) is not bool:
             raise TypeError(

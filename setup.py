@@ -86,6 +86,7 @@ setuptools.setup(
     python_requires=REQUIRES_PYTHON,
     url=URL,
     packages=setuptools.find_packages(include=["flow_matching", "flow_matching.*"]),
+    package_data={"flow_matching": ["py.typed"]},
     extras_require={
         "dev": [
             "pre-commit",
@@ -108,5 +109,6 @@ setuptools.setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Typing :: Typed",
     ],
 )

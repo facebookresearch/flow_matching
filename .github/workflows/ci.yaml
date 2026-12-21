@@ -106,7 +106,18 @@ jobs:
           if not result.wasSuccessful() or result.skipped or result.testsRun != 1:
               raise SystemExit("The compiler-free CPU test must run and pass.")
           EOF
+          mypy --ignore-missing-imports --follow-imports=silent flow_matching/
           mypy --follow-imports=silent tests/
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.test_typing_and_package"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 3:
+              raise SystemExit("All typing and packaging tests must run without skips.")
+          EOF
 
   package:
     runs-on: ubuntu-24.04
@@ -141,11 +152,14 @@ jobs:
               bad = [n for n in names if n.startswith(("tests/", "examples/"))]
               assert not bad, f"Unexpected non-library files in wheel: {bad}"
               assert any(n.startswith("flow_matching/") for n in names)
+              assert "flow_matching/py.typed" in names, "Missing PEP 561 flow_matching/py.typed marker"
               meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
               assert len(meta_names) == 1
               meta = BytesParser(policy=default).parsebytes(zf.read(meta_names[0]), headersonly=True)
               assert meta["Requires-Python"] == ">=3.10.0", meta["Requires-Python"]
-              assert "License :: OSI Approved :: MIT License" not in meta.get_all("Classifier", [])
+              classifiers = meta.get_all("Classifier", [])
+              assert "License :: OSI Approved :: MIT License" not in classifiers
+              assert "Typing :: Typed" in classifiers, "Missing 'Typing :: Typed' classifier"
 
               # pip warns but exits successfully when a requested extra is absent.
               assert "dev" in meta.get_all("Provides-Extra", []), "Missing dev extra"

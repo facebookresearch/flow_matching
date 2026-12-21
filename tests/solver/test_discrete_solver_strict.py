@@ -184,7 +184,12 @@ class TestDiscreteSolverStrict(unittest.TestCase):
             eligible = start == 2
             # At t=0.5, h=0.25, CondOT: k_t=0.5, d_k_t=1.0 -> outflow rate from token 2 is
             # c * (1 / 0.5) * (p_0[0] + p_0[1]) = c * 2.0 * 0.6 = 1.2 * c.
-            cases: List[Tuple[Union[float, Callable[[float], float]], float]] = [
+            cases: List[
+                Tuple[
+                    Union[float, Callable[[torch.Tensor], Union[float, torch.Tensor]]],
+                    float,
+                ]
+            ] = [
                 (0.0, 0.0),
                 (1.0, 1.0),
                 (lambda t: 2.0 * t**2, 0.5),

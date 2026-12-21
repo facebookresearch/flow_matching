@@ -42,7 +42,8 @@ CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest test
 git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
 pydoclint --style=google flow_matching
-mypy --follow-imports=silent tests/  # note `flow_matching/` currently has pre-existing mypy errors under `--ignore-missing-imports`
+mypy --ignore-missing-imports --follow-imports=silent flow_matching/
+mypy --follow-imports=silent tests/
 
 # Build & validate wheel/sdist (exact CI package job)
 python -m build && twine check dist/*

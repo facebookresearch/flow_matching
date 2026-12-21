@@ -16,7 +16,7 @@ from flow_matching.utils import ModelWrapper
 from flow_matching.utils.manifolds import geodesic, Manifold
 
 try:
-    from tqdm import tqdm
+    from tqdm import tqdm  # type: ignore[import-untyped]
 
     TQDM_AVAILABLE = True
 except ImportError:
