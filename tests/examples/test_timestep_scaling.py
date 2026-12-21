@@ -6,10 +6,12 @@
 
 import importlib
 import importlib.util
+import json
 import math
 import pathlib
 import re
 import sys
+import tempfile
 import types
 import unittest
 from contextlib import contextmanager
@@ -109,7 +111,9 @@ def _import_image_unet():
     saved_modules = {
         k: sys.modules[k]
         for k in list(sys.modules)
-        if k == "models" or k.startswith("models.")
+        if k in ("models", "training")
+        or k.startswith("models.")
+        or k.startswith("training.")
     }
     try:
         for k in list(saved_modules):
@@ -118,12 +122,67 @@ def _import_image_unet():
         yield unet_mod
     finally:
         for k in [
-            k for k in list(sys.modules) if k == "models" or k.startswith("models.")
+            k
+            for k in list(sys.modules)
+            if k in ("models", "training")
+            or k.startswith("models.")
+            or k.startswith("training.")
         ]:
             sys.modules.pop(k, None)
         sys.modules.update(saved_modules)
         if added_path and image_dir in sys.path:
             sys.path.remove(image_dir)
+
+
+@contextmanager
+def _import_image_train():
+    """Import real examples/image/train.py cleanly even without optional vision deps."""
+    optional_names = (
+        "torchvision",
+        "torchvision.datasets",
+        "torchvision.transforms",
+        "torchvision.transforms.v2",
+        "torchvision.utils",
+        "torchmetrics",
+        "torchmetrics.aggregation",
+        "torchmetrics.image",
+        "torchmetrics.image.fid",
+        "PIL",
+        "PIL.Image",
+    )
+    injected = []
+    with _import_image_unet():
+        try:
+            for mod_name in optional_names:
+                if mod_name not in sys.modules:
+                    try:
+                        importlib.import_module(mod_name)
+                    except ModuleNotFoundError:
+                        stub = types.ModuleType(mod_name)
+                        stub.__path__ = []  # type: ignore[attr-defined]
+                        if mod_name in (
+                            "torchvision.transforms",
+                            "torchvision.transforms.v2",
+                        ):
+                            stub.Compose = object  # type: ignore[attr-defined]
+                            stub.RandomHorizontalFlip = object  # type: ignore[attr-defined]
+                            stub.ToDtype = object  # type: ignore[attr-defined]
+                            stub.ToImage = object  # type: ignore[attr-defined]
+                        elif mod_name == "torchvision.utils":
+                            stub.save_image = lambda *a, **kw: None  # type: ignore[attr-defined]
+                        elif mod_name == "torchmetrics.aggregation":
+                            stub.MeanMetric = object  # type: ignore[attr-defined]
+                        elif mod_name == "torchmetrics.image.fid":
+                            stub.FrechetInceptionDistance = object  # type: ignore[attr-defined]
+                        elif mod_name == "PIL.Image":
+                            stub.Image = object  # type: ignore[attr-defined]
+                        sys.modules[mod_name] = stub
+                        injected.append(mod_name)
+            train_mod = _load_module("examples/image/train.py", "_test_image_train")
+            yield train_mod
+        finally:
+            for mod_name in injected:
+                sys.modules.pop(mod_name, None)
 
 
 class TestTimestepScaling(unittest.TestCase):
@@ -670,6 +729,67 @@ class TestTimestepScaling(unittest.TestCase):
                 cfg_mod.instantiate_model(
                     architecture="cifar10", is_discrete=True, time_factor=1000.0
                 )
+
+        # Rejected --resume with mismatched --time_factor must leave existing args.json intact.
+        import numpy as np
+
+        np_state = np.random.get_state()
+        try:
+            with _import_image_train() as train_mod, torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(173)
+                parser_mod = _load_module(
+                    "examples/image/train_arg_parser.py", "_test_image_parser_resume"
+                )
+                cfg_mod = importlib.import_module("models.model_configs")
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    out_dir = pathlib.Path(tmpdir)
+                    ckpt_path = out_dir / "checkpoint.pth"
+                    args_path = out_dir / "args.json"
+                    args_path.write_text(
+                        json.dumps({"dataset": "cifar10", "time_factor": 1000.0}),
+                        encoding="utf-8",
+                    )
+                    scaled_m = cfg_mod.instantiate_model(
+                        architecture="cifar10", is_discrete=False, time_factor=1000.0
+                    )
+                    torch.save({"model": scaled_m.state_dict(), "epoch": 0}, ckpt_path)
+
+                    orig_build_ds = train_mod._build_dataset
+                    try:
+                        train_mod._build_dataset = (
+                            lambda a: torch.utils.data.TensorDataset(
+                                torch.zeros(4, 3, 32, 32),
+                                torch.zeros(4, dtype=torch.long),
+                            )
+                        )
+                        bad_args = parser_mod.get_args_parser().parse_args(
+                            [
+                                "--dataset",
+                                "cifar10",
+                                "--device",
+                                "cpu",
+                                "--num_workers",
+                                "0",
+                                "--batch_size",
+                                "2",
+                                "--output_dir",
+                                str(out_dir),
+                                "--resume",
+                                str(ckpt_path),
+                                "--epochs",
+                                "1",
+                            ]
+                        )
+                        bad_args.distributed = False
+                        with self.assertRaisesRegex(ValueError, "time_factor"):
+                            train_mod._run(bad_args)
+                    finally:
+                        train_mod._build_dataset = orig_build_ds
+
+                    saved_meta = json.loads(args_path.read_text(encoding="utf-8"))
+                    self.assertEqual(saved_meta["time_factor"], 1000.0)
+        finally:
+            np.random.set_state(np_state)
 
         # Safe max_period < 1 combinations remain supported with finite embeddings.
         t_pair = torch.tensor([0.0, 1.0])
