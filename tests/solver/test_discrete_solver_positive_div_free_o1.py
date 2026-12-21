@@ -722,7 +722,7 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                 vocabulary_size=3,
                 source_distribution_p=torch.tensor([0.5, 0.0, 0.5]),
             )
-            for c_val in (2e38, 7e307):
+            for c_val in (2e38, 7e307, 9e307):
                 with self.subTest(extreme_div_free=c_val):
                     mid_ext = s_ext.sample(
                         x_init=torch.zeros((32768, 1), dtype=torch.long),
@@ -809,8 +809,15 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     step_size=bad_step,  # type: ignore[arg-type]
                     div_free=0.0,
                 )
-        for np_step in (np.float16(0.25), np.float32(0.25), np.float64(0.25)):
-            with self.subTest(np_step=type(np_step).__name__):
+        for np_step in (
+            np.float16(0.25),
+            np.float32(0.25),
+            np.float64(0.25),
+            np.array(0.25),
+            torch.tensor(0.25, dtype=torch.float32),
+            torch.tensor(0.25, dtype=torch.float64),
+        ):
+            with self.subTest(np_step=repr(np_step)):
                 with torch.random.fork_rng(devices=[]):
                     torch.default_generator.manual_seed(938)
                     out_np = s_step.sample(
@@ -819,6 +826,12 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                         div_free=0.0,
                     )
                 self.assertTrue((out_np == 1).all())
+        with self.assertRaises(ValueError):
+            s_step.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=torch.tensor(True),  # type: ignore[arg-type]
+                div_free=0.0,
+            )
 
         seen_t: list[float] = []
 

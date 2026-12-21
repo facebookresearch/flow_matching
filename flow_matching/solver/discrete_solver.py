@@ -196,7 +196,11 @@ class MixtureDiscreteEulerSolver(Solver):
             Custom :class:`ConvexScheduler` subclasses use their own
             ``scheduler_output.sigma_t`` directly in the jump rate
             ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
-            ``sigma_t`` is not bitwise equal to ``1 - alpha_t``.
+            ``sigma_t`` is not bitwise equal to ``1 - alpha_t``. Fixed-seed
+            samples also differ from earlier versions when ``div_free > 0`` and
+            the grid starts at ``t = 0`` (the entrance gate draw uses
+            ``float64``), and for ``float64`` fixed-step grids whose last
+            uniform point would pass ``time_grid[-1]``.
 
         Returns:
             Tensor: The sampled sequence of discrete values.
@@ -291,9 +295,17 @@ class MixtureDiscreteEulerSolver(Solver):
                 raise ValueError("Explicit integration times must be nondecreasing.")
             t_discretization = time_grid
         else:
-            if isinstance(step_size, bool) or not isinstance(step_size, numbers.Real):
-                raise ValueError(f"step_size must be positive, got {step_size!r}.")
-            step_size_f = float(step_size)
+            step_val: Any = step_size
+            if isinstance(step_val, Tensor):
+                if step_val.ndim == 0:
+                    step_val = step_val.item()
+            elif getattr(step_val, "ndim", None) == 0 and hasattr(step_val, "item"):
+                step_val = step_val.item()
+            if isinstance(step_val, bool) or not isinstance(step_val, numbers.Real):
+                raise ValueError(
+                    f"step_size must be a real number, got {type(step_size).__name__}."
+                )
+            step_size_f = float(step_val)
             if not math.isfinite(step_size_f) or step_size_f <= 0.0:
                 raise ValueError(f"step_size must be positive, got {step_size!r}.")
             t_init = time_grid[0].item()
@@ -500,13 +512,29 @@ class MixtureDiscreteEulerSolver(Solver):
                             if isinstance(div_free_val, Tensor)
                             else float(div_free_val)
                         )
-                        a_coef = (
-                            (base_rate.to(dtype=rate_dtype) * (1.0 + div_free_scalar))
+                        # Factor out scale_c = max(1, div_free) before forming the
+                        # normalized weights (w1, w0) so arbitrarily large finite
+                        # div_free (e.g. 9e307) never overflows both rates before
+                        # computing ratio_x1 = 1 / (1 + w0 / w1).
+                        if isinstance(div_free_scalar, Tensor):
+                            scale_c: Union[float, Tensor] = torch.clamp(
+                                div_free_scalar, min=1.0
+                            )
+                        else:
+                            scale_c = max(1.0, div_free_scalar)
+                        a_norm = (
+                            (
+                                base_rate.to(dtype=rate_dtype)
+                                * ((1.0 / scale_c) + (div_free_scalar / scale_c))
+                            )
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
-                        b_coef = (
-                            (div_free_scalar * refresh_rate.to(dtype=rate_dtype))
+                        b_norm = (
+                            (
+                                (div_free_scalar / scale_c)
+                                * refresh_rate.to(dtype=rate_dtype)
+                            )
                             .to(dtype=rate_dtype)
                             .reshape(())
                         )
@@ -514,13 +542,13 @@ class MixtureDiscreteEulerSolver(Solver):
                         right_mass = p0_right_excl_t[x_t]
                         other_mass = left_mass + right_mass
                         zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
-                        lam_1 = torch.where(x_1 != x_t, a_coef, zero_rate)
-                        lam_0 = torch.where(
+                        w1 = torch.where(x_1 != x_t, a_norm, zero_rate)
+                        w0 = torch.where(
                             other_mass > 0,
-                            b_coef * other_mass.to(dtype=rate_dtype),
+                            b_norm * other_mass.to(dtype=rate_dtype),
                             zero_rate,
                         )
-                        intensity = lam_1 + lam_0
+                        intensity = (w1 + w0) * scale_c
                         jump_prob = -torch.expm1(-h.to(dtype=rate_dtype) * intensity)
                         mask_jump = (
                             torch.rand(
@@ -530,22 +558,10 @@ class MixtureDiscreteEulerSolver(Solver):
                         )
 
                         # Conditional on jumping: pick x_1 with probability
-                        # lam_1 / (lam_1 + lam_0), scaling finite rates by
-                        # max(lam_1, lam_0) so large finite rates (e.g. 1e308)
-                        # do not overflow the sum, while +inf lam_1 routes to 1.0.
-                        max_rate = torch.maximum(lam_1, lam_0)
-                        safe_max = torch.where(
-                            torch.isfinite(max_rate) & (max_rate > 0),
-                            max_rate,
-                            1.0,
-                        )
-                        s1 = lam_1 / safe_max
-                        s_sum = s1 + (lam_0 / safe_max)
-                        ratio_x1 = torch.where(
-                            torch.isinf(lam_1) & ~torch.isinf(lam_0),
-                            1.0,
-                            s1 / torch.where(s_sum > 0, s_sum, 1.0),
-                        )
+                        # w1 / (w1 + w0) = 1 / (1 + w0 / w1). Gives 1.0 when w1=+inf
+                        # with finite w0, 0.0 when w1=0 or w0=+inf with finite w1,
+                        # and exact finite ratios even when (w1 + w0) * scale_c overflows.
+                        ratio_x1 = 1.0 / (1.0 + w0 / w1)
                         choose_x1 = (
                             torch.rand(
                                 size=x_t.shape, device=x_t.device, dtype=rate_dtype
