@@ -9,11 +9,443 @@ import numbers
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
-from typing import Union
+from typing import Any, Tuple, Union
 
 import torch
 
 from torch import Tensor
+
+
+class _InvalidSchedulerArgument(ValueError, AssertionError):
+    """Validation error compatible with both ``ValueError`` and ``AssertionError``."""
+
+
+def _has_forward_ad_or_functorch(x: Tensor) -> bool:
+    return (
+        torch._C._are_functorch_transforms_active()
+        or torch.autograd.forward_ad.unpack_dual(x).tangent is not None
+    )
+
+
+def _has_nested_forward_ad(x: Tensor) -> bool:
+    """Return True when two or more forward-AD / jacfwd levels are active on ``x``."""
+    if torch.autograd.forward_ad.unpack_dual(x).tangent is None:
+        return False
+    count = 0
+    cur = x
+    while torch._C._functorch.is_functorch_wrapped_tensor(cur):
+        if torch._C._functorch.is_gradtrackingtensor(cur):
+            count += 1
+            if count >= 2:
+                return True
+        cur = torch._C._functorch.get_unwrapped(cur)
+    # Also check nested native torch.autograd.forward_ad.dual_level() wrappers.
+    primal, tangent = torch.autograd.forward_ad.unpack_dual(cur)
+    if tangent is not None:
+        count += 1
+        if (
+            count >= 2
+            or torch.autograd.forward_ad.unpack_dual(primal).tangent is not None
+        ):
+            return True
+    return False
+
+
+class _ZeroSafePowFn(torch.autograd.Function):
+    """``x ** p`` (``0 < p < 1``) isolating zero cotangents while keeping ``+inf`` on active ``x == 0`` rows."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x: Tensor, p: float) -> Tensor:
+        return torch.pow(x, p)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        x, p = inputs
+        ctx.p = p
+        ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tuple[Tensor, None]:
+        (x,) = ctx.saved_tensors
+        p: float = ctx.p
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        d_fin = p * torch.pow(safe_x, p - 1.0)
+        g_zero = torch.where(
+            grad_output == 0,
+            torch.zeros_like(grad_output),
+            torch.copysign(torch.full_like(grad_output, float("inf")), grad_output * p),
+        )
+        return torch.where(is_zero, g_zero, grad_output * d_fin), None
+
+
+class _ZeroSafePowJvpFn(_ZeroSafePowFn):
+    @staticmethod
+    def jvp(ctx: Any, x_t: Tensor, p_t: Any) -> Tensor:
+        (x,) = ctx.saved_tensors
+        p: float = ctx.p
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        d_fin = p * torch.pow(safe_x, p - 1.0)
+        j_zero = torch.where(
+            x_t == 0,
+            torch.zeros_like(x_t),
+            torch.copysign(torch.full_like(x_t, float("inf")), x_t * p),
+        )
+        return torch.where(is_zero, j_zero, x_t * d_fin)
+
+
+def _zero_safe_pow(x: Tensor, p: float) -> Tensor:
+    if not x.is_floating_point():
+        return torch.pow(x, p)
+    if _has_nested_forward_ad(x):
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        return torch.where(is_zero, torch.zeros_like(safe_x), torch.pow(safe_x, p))
+    fn = _ZeroSafePowJvpFn if _has_forward_ad_or_functorch(x) else _ZeroSafePowFn
+    return fn.apply(x, p)  # type: ignore[return-value]
+
+
+class _ZeroSafeNegPowFn(torch.autograd.Function):
+    """``c * x ** p`` (``p < 0``) isolating zero cotangents while keeping ``+-inf`` on active ``x == 0`` rows."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x: Tensor, c: float, p: float) -> Tensor:
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        return torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(safe_x, float("inf")), safe_x.new_tensor(c)),
+            c * torch.pow(safe_x, p),
+        )
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        x, c, p = inputs
+        ctx.c = c
+        ctx.p = p
+        ctx.save_for_backward(x)
+        ctx.save_for_forward(x)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tuple[Tensor, None, None]:
+        (x,) = ctx.saved_tensors
+        c: float = ctx.c
+        p: float = ctx.p
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        d_fin = (c * p) * torch.pow(safe_x, p - 1.0)
+        g_zero = torch.where(
+            grad_output == 0,
+            torch.zeros_like(grad_output),
+            torch.copysign(
+                torch.full_like(grad_output, float("inf")), grad_output * (c * p)
+            ),
+        )
+        return torch.where(is_zero, g_zero, grad_output * d_fin), None, None
+
+
+class _ZeroSafeNegPowJvpFn(_ZeroSafeNegPowFn):
+    @staticmethod
+    def jvp(ctx: Any, x_t: Tensor, c_t: Any, p_t: Any) -> Tensor:
+        (x,) = ctx.saved_tensors
+        c: float = ctx.c
+        p: float = ctx.p
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        d_fin = (c * p) * torch.pow(safe_x, p - 1.0)
+        j_zero = torch.where(
+            x_t == 0,
+            torch.zeros_like(x_t),
+            torch.copysign(torch.full_like(x_t, float("inf")), x_t * (c * p)),
+        )
+        return torch.where(is_zero, j_zero, x_t * d_fin)
+
+
+def _zero_safe_neg_pow(x: Tensor, c: float, p: float) -> Tensor:
+    if not x.is_floating_point():
+        return c * torch.pow(x, p)
+    if _has_nested_forward_ad(x):
+        is_zero = x == 0
+        safe_x = torch.where(is_zero, torch.ones_like(x), x)
+        return torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(safe_x, float("inf")), safe_x.new_tensor(c)),
+            c * torch.pow(safe_x, p),
+        )
+    fn = _ZeroSafeNegPowJvpFn if _has_forward_ad_or_functorch(x) else _ZeroSafeNegPowFn
+    return fn.apply(x, c, p)  # type: ignore[return-value]
+
+
+def _vp_t_and_dt(t: Tensor, b: float, B: float) -> Tuple[Tensor, Tensor]:
+    one_minus_t = 1.0 - t
+    if B < b:
+        T = 0.5 * one_minus_t * (b * (1.0 + t) + B * one_minus_t)
+    else:
+        T = 0.5 * one_minus_t**2 * (B - b) + one_minus_t * b
+    dT = -one_minus_t * (B - b) - b
+    return T, dT
+
+
+class _VPSigmaFn(torch.autograd.Function):
+    """VP ``sigma_t = sqrt(-expm1(-T(t)))`` with exact ``-inf`` active and ``0.0`` unselected derivatives at ``t == 1``."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(t: Tensor, b: float, B: float) -> Tensor:
+        T, _ = _vp_t_and_dt(t, b, B)
+        return torch.sqrt(-torch.expm1(-T))
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        t, b, B = inputs
+        ctx.b = b
+        ctx.B = B
+        ctx.save_for_backward(t, output)
+        ctx.save_for_forward(t, output)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tuple[Tensor, None, None]:
+        t, y = ctx.saved_tensors
+        T, dT = _vp_t_and_dt(t, ctx.b, ctx.B)
+        is_zero = y == 0
+        safe_y = torch.where(is_zero, torch.ones_like(y), y)
+        d_fin = 0.5 * dT * torch.exp(-T) / safe_y
+        g_zero = torch.where(
+            grad_output == 0,
+            torch.zeros_like(grad_output),
+            torch.copysign(
+                torch.full_like(grad_output, float("inf")), grad_output * dT
+            ),
+        )
+        return torch.where(is_zero, g_zero, grad_output * d_fin), None, None
+
+
+class _VPSigmaJvpFn(_VPSigmaFn):
+    @staticmethod
+    def jvp(ctx: Any, t_t: Tensor, b_t: Any, B_t: Any) -> Tensor:
+        t, y = ctx.saved_tensors
+        T, dT = _vp_t_and_dt(t, ctx.b, ctx.B)
+        is_zero = y == 0
+        safe_y = torch.where(is_zero, torch.ones_like(y), y)
+        d_fin = 0.5 * dT * torch.exp(-T) / safe_y
+        j_zero = torch.where(
+            t_t == 0,
+            torch.zeros_like(t_t),
+            torch.copysign(torch.full_like(t_t, float("inf")), t_t * dT),
+        )
+        return torch.where(is_zero, j_zero, t_t * d_fin)
+
+
+class _VPDSigmaFn(torch.autograd.Function):
+    """VP ``d_sigma_t`` with exact ``-inf`` active and ``0.0`` unselected derivatives at ``t == 1``."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(t: Tensor, b: float, B: float) -> Tensor:
+        T, dT = _vp_t_and_dt(t, b, B)
+        variance = -torch.expm1(-T)
+        is_zero = variance == 0
+        safe_v = torch.where(is_zero, torch.ones_like(variance), variance)
+        return torch.where(
+            is_zero,
+            torch.where(
+                dT == 0,
+                torch.full_like(safe_v, float("nan")),
+                torch.copysign(torch.full_like(safe_v, float("inf")), dT),
+            ),
+            0.5 * dT * torch.exp(-T) * torch.rsqrt(safe_v),
+        )
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        t, b, B = inputs
+        ctx.b = b
+        ctx.B = B
+        ctx.save_for_backward(t)
+        ctx.save_for_forward(t)
+
+    @staticmethod
+    def _d2_sigma(t: Tensor, b: float, B: float) -> Tuple[Tensor, Tensor]:
+        work_dtype = (
+            torch.float32 if t.dtype in (torch.float16, torch.bfloat16) else t.dtype
+        )
+        t_w = t.to(dtype=work_dtype)
+        T, dT = _vp_t_and_dt(t_w, b, B)
+        variance = -torch.expm1(-T)
+        is_zero = variance == 0
+        safe_v = torch.where(is_zero, torch.ones_like(variance), variance)
+        exp_mT = torch.exp(-T)
+        inv_sqrt = torch.rsqrt(safe_v)
+        d2T = B - b
+        d_fin = (
+            0.5
+            * exp_mT
+            * inv_sqrt
+            * ((d2T - dT * dT) - 0.5 * (dT * dT) * exp_mT / safe_v)
+        )
+        return is_zero, d_fin
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tuple[Tensor, None, None]:
+        t = ctx.saved_tensors[0]
+        is_zero, d_fin = _VPDSigmaFn._d2_sigma(t, ctx.b, ctx.B)
+        g_w = grad_output.to(dtype=d_fin.dtype)
+        g_zero = torch.where(
+            g_w == 0,
+            torch.zeros_like(g_w),
+            torch.copysign(torch.full_like(g_w, float("inf")), -g_w),
+        )
+        return torch.where(is_zero, g_zero, g_w * d_fin).to(dtype=t.dtype), None, None
+
+
+class _VPDSigmaJvpFn(_VPDSigmaFn):
+    @staticmethod
+    def jvp(ctx: Any, t_t: Tensor, b_t: Any, B_t: Any) -> Tensor:
+        t = ctx.saved_tensors[0]
+        is_zero, d_fin = _VPDSigmaFn._d2_sigma(t, ctx.b, ctx.B)
+        v_w = t_t.to(dtype=d_fin.dtype)
+        j_zero = torch.where(
+            v_w == 0,
+            torch.zeros_like(v_w),
+            torch.copysign(torch.full_like(v_w, float("inf")), -v_w),
+        )
+        return torch.where(is_zero, j_zero, v_w * d_fin).to(dtype=t.dtype)
+
+
+def _vp_sigma_and_dsigma(t: Tensor, b: float, B: float) -> Tuple[Tensor, Tensor]:
+    if not t.is_floating_point():
+        T, dT = _vp_t_and_dt(t, b, B)
+        variance = -torch.expm1(-T)
+        sigma = torch.sqrt(variance)
+        return sigma, 0.5 * dT * torch.exp(-T) / sigma
+    if _has_nested_forward_ad(t):
+        T, dT = _vp_t_and_dt(t, b, B)
+        variance = -torch.expm1(-T)
+        is_zero = variance == 0
+        safe_v = torch.where(is_zero, torch.ones_like(variance), variance)
+        sqrt_v = torch.sqrt(safe_v)
+        sigma = torch.where(is_zero, torch.zeros_like(sqrt_v), sqrt_v)
+        dsigma = torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(sqrt_v, float("inf")), dT),
+            0.5 * dT * torch.exp(-T) / sqrt_v,
+        )
+        return sigma, dsigma
+    has_jvp = _has_forward_ad_or_functorch(t)
+    sig_fn = _VPSigmaJvpFn if has_jvp else _VPSigmaFn
+    dsig_fn = _VPDSigmaJvpFn if has_jvp else _VPDSigmaFn
+    return (
+        sig_fn.apply(t, b, B),  # type: ignore[return-value]
+        dsig_fn.apply(t, b, B),  # type: ignore[return-value]
+    )
+
+
+class _LinearVPSigmaFn(torch.autograd.Function):
+    """``sqrt(1 - t^2)`` with accurate endpoints, zero-cotangent isolation, and exact ``+-inf`` active derivatives."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(t: Tensor) -> Tensor:
+        one_minus_t2 = torch.where(t.abs() < 0.5, 1.0 - t * t, (1.0 - t) * (1.0 + t))
+        return torch.sqrt(one_minus_t2)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        (t,) = inputs
+        ctx.save_for_backward(t, output)
+        ctx.save_for_forward(t, output)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tensor:
+        t, y = ctx.saved_tensors
+        is_zero = y == 0
+        safe_y = torch.where(is_zero, torch.ones_like(y), y)
+        g_fin = grad_output * (-t / safe_y)
+        g_zero = torch.where(
+            grad_output == 0,
+            torch.zeros_like(grad_output),
+            torch.copysign(
+                torch.full_like(grad_output, float("inf")), -grad_output * t
+            ),
+        )
+        return torch.where(is_zero, g_zero, g_fin)
+
+
+class _LinearVPSigmaJvpFn(_LinearVPSigmaFn):
+    @staticmethod
+    def jvp(ctx: Any, t_t: Tensor) -> Tensor:
+        t, y = ctx.saved_tensors
+        is_zero = y == 0
+        safe_y = torch.where(is_zero, torch.ones_like(y), y)
+        j_fin = t_t * (-t / safe_y)
+        j_zero = torch.where(
+            t_t == 0,
+            torch.zeros_like(t_t),
+            torch.copysign(torch.full_like(t_t, float("inf")), -t_t * t),
+        )
+        return torch.where(is_zero, j_zero, j_fin)
+
+
+class _LinearVPDSigmaFn(torch.autograd.Function):
+    """``-t / sqrt(1 - t^2)`` with accurate endpoints, zero-cotangent isolation, and exact ``-inf`` active derivatives."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(t: Tensor) -> Tensor:
+        one_minus_t2 = torch.where(t.abs() < 0.5, 1.0 - t * t, (1.0 - t) * (1.0 + t))
+        is_zero = one_minus_t2 == 0
+        safe_u = torch.where(is_zero, torch.ones_like(one_minus_t2), one_minus_t2)
+        return torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(safe_u, float("inf")), -t),
+            -t * torch.rsqrt(safe_u),
+        )
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: Tuple[Any, ...], output: Tensor) -> None:
+        (t,) = inputs
+        ctx.save_for_backward(t)
+        ctx.save_for_forward(t)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor) -> Tensor:
+        (t,) = ctx.saved_tensors
+        one_minus_t2 = torch.where(t.abs() < 0.5, 1.0 - t * t, (1.0 - t) * (1.0 + t))
+        is_zero = one_minus_t2 == 0
+        safe_u = torch.where(is_zero, torch.ones_like(one_minus_t2), one_minus_t2)
+        d_fin = -(safe_u ** (-1.5))
+        g_zero = torch.where(
+            grad_output == 0,
+            torch.zeros_like(grad_output),
+            torch.copysign(torch.full_like(grad_output, float("inf")), -grad_output),
+        )
+        return torch.where(is_zero, g_zero, grad_output * d_fin)
+
+
+class _LinearVPDSigmaJvpFn(_LinearVPDSigmaFn):
+    @staticmethod
+    def jvp(ctx: Any, t_t: Tensor) -> Tensor:
+        (t,) = ctx.saved_tensors
+        one_minus_t2 = torch.where(t.abs() < 0.5, 1.0 - t * t, (1.0 - t) * (1.0 + t))
+        is_zero = one_minus_t2 == 0
+        safe_u = torch.where(is_zero, torch.ones_like(one_minus_t2), one_minus_t2)
+        d_fin = -(safe_u ** (-1.5))
+        j_zero = torch.where(
+            t_t == 0,
+            torch.zeros_like(t_t),
+            torch.copysign(torch.full_like(t_t, float("inf")), -t_t),
+        )
+        return torch.where(is_zero, j_zero, t_t * d_fin)
 
 
 @dataclass
@@ -106,7 +538,10 @@ class ConvexScheduler(Scheduler):
             Tensor: t, shape (...)
         """
         is_pos_inf = torch.isposinf(snr)
-        safe_snr = torch.where(is_pos_inf, torch.zeros_like(snr), snr)
+        is_neg_inf = torch.isneginf(snr)
+        is_neg_one = snr == -1.0
+        singular = is_pos_inf | is_neg_inf | is_neg_one
+        safe_snr = torch.where(singular, torch.zeros_like(snr), snr)
         # Promote float16/bfloat16 to float32 before computing snr / (1 + snr) so
         # interior large SNRs (e.g. fp16 4092, bf16 508) avoid premature 1 + snr
         # rounding to snr before division.
@@ -115,7 +550,11 @@ class ConvexScheduler(Scheduler):
             ratio = (safe_snr_f32 / (1.0 + safe_snr_f32)).to(dtype=snr.dtype)
         else:
             ratio = safe_snr / (1.0 + safe_snr)
-        kappa_t = torch.where(is_pos_inf, torch.ones_like(ratio), ratio)
+        kappa_t = torch.where(
+            is_pos_inf | is_neg_inf,
+            torch.ones_like(ratio),
+            torch.where(is_neg_one, torch.full_like(ratio, float("-inf")), ratio),
+        )
 
         return self.kappa_inverse(kappa=kappa_t)
 
@@ -140,40 +579,33 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def __init__(self, n: Union[float, int]) -> None:
         if isinstance(n, bool) or not isinstance(n, (float, int)):
-            raise AssertionError(f"`n` must be a float or int. Got {type(n)=}.")
+            raise _InvalidSchedulerArgument(
+                f"`n` must be a float or int. Got {type(n)=}."
+            )
         try:
             n_finite = math.isfinite(n)
         except OverflowError as exc:
-            raise AssertionError(f"`n` must be finite and positive. Got {n=}.") from exc
+            raise _InvalidSchedulerArgument(
+                f"`n` must be finite and positive. Got {n=}."
+            ) from exc
         if not n_finite or not n > 0:
-            raise AssertionError(f"`n` must be finite and positive. Got {n=}.")
+            raise _InvalidSchedulerArgument(
+                f"`n` must be finite and positive. Got {n=}."
+            )
 
         self.n = n
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
-        n = self.n
-        if n == 1:
-            alpha_t = t
-            d_alpha_t = torch.ones_like(t)
+        n = float(self.n)
+        if 0.0 < n < 1.0:
+            alpha_t = _zero_safe_pow(t, n)
+            d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
+        elif 1.0 < n < 2.0:
+            alpha_t = t**self.n
+            d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
         else:
-            t_zero = t == 0
-            if 0.0 < n < 1.0:
-                safe_t = torch.where(t_zero, torch.ones_like(t), t)
-                alpha_t = torch.where(t_zero, torch.zeros_like(t), safe_t**n)
-                d_alpha_t = torch.where(
-                    t_zero,
-                    torch.full_like(alpha_t, float("inf")),
-                    n * (safe_t ** (n - 1)),
-                )
-            elif 1.0 < n < 2.0:
-                alpha_t = t**n
-                safe_t = torch.where(t_zero, torch.ones_like(t), t)
-                d_alpha_t = torch.where(
-                    t_zero, torch.zeros_like(alpha_t), n * (safe_t ** (n - 1))
-                )
-            else:
-                alpha_t = t**n
-                d_alpha_t = n * (t ** (n - 1))
+            alpha_t = t**n
+            d_alpha_t = n * (t ** (n - 1.0))
         return SchedulerOutput(
             alpha_t=alpha_t,
             sigma_t=1 - alpha_t,
@@ -182,14 +614,30 @@ class PolynomialConvexScheduler(ConvexScheduler):
         )
 
     def kappa_inverse(self, kappa: Tensor) -> Tensor:
-        inv_n = 1.0 / self.n
+        inv_n = 1.0 / float(self.n)
         if 0.0 < inv_n < 1.0:
-            k_zero = kappa == 0
-            safe_k = torch.where(k_zero, torch.ones_like(kappa), kappa)
-            return torch.where(
-                k_zero, torch.zeros_like(kappa), torch.pow(safe_k, inv_n)
-            )
+            return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
+
+    def snr_inverse(self, snr: Tensor) -> Tensor:
+        """
+        Computes ``t`` from the signal-to-noise ratio ``snr``.
+
+        For ``float16`` and ``bfloat16`` inputs, promotes through both
+        ``snr / (1 + snr)`` and ``kappa_inverse`` in higher precision before
+        casting back once so non-unit exponents (e.g. ``n < 1``) do not round
+        interior SNRs prematurely to ``1.0``.
+
+        Args:
+            snr (Tensor): The signal-to-noise, shape (...).
+
+        Returns:
+            Tensor: The time t value, shape (...).
+        """
+        if snr.dtype in (torch.float16, torch.bfloat16):
+            work_dtype = torch.float32 if snr.device.type == "mps" else torch.float64
+            return super().snr_inverse(snr.to(dtype=work_dtype)).to(dtype=snr.dtype)
+        return super().snr_inverse(snr)
 
 
 class VPScheduler(Scheduler):
@@ -323,22 +771,8 @@ class VPScheduler(Scheduler):
             one_minus_t = 1 - t_acc
             T = 0.5 * one_minus_t * (b * (1 + t_acc) + B * one_minus_t)
             dT = -one_minus_t * (B - b) - b
-            variance = -torch.expm1(-T)
-            var_zero = variance == 0
-            safe_var = torch.where(var_zero, torch.ones_like(variance), variance)
-            sqrt_var = torch.sqrt(safe_var)
-            sigma_t = torch.where(var_zero, torch.zeros_like(sqrt_var), sqrt_var)
-            d_sigma_fin = 0.5 * dT * torch.exp(-T) / sqrt_var
-            d_sigma_t = torch.where(
-                var_zero,
-                torch.where(
-                    dT == 0,
-                    torch.full_like(d_sigma_fin, float("nan")),
-                    torch.copysign(torch.full_like(d_sigma_fin, float("inf")), dT),
-                ),
-                d_sigma_fin,
-            )
             alpha_t = torch.exp(-0.5 * T)
+            sigma_t, d_sigma_t = _vp_sigma_and_dsigma(t_acc, b, B)
             return SchedulerOutput(
                 alpha_t=alpha_t.to(dtype=out_dtype),
                 sigma_t=sigma_t.to(dtype=out_dtype),
@@ -348,29 +782,8 @@ class VPScheduler(Scheduler):
 
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
         dT = -(1 - t) * (B - b) - b
-        variance = -torch.expm1(-T)
-        if not t.dtype.is_complex:
-            var_zero = variance == 0
-            safe_var = torch.where(var_zero, torch.ones_like(variance), variance)
-            sqrt_var = torch.sqrt(safe_var)
-            sigma_t = torch.where(var_zero, torch.zeros_like(sqrt_var), sqrt_var)
-            d_sigma_fin = 0.5 * dT * torch.exp(-T) / sqrt_var
-            d_sigma_t = torch.where(
-                var_zero,
-                torch.where(
-                    dT == 0,
-                    torch.full_like(d_sigma_fin, float("nan")),
-                    torch.copysign(torch.full_like(d_sigma_fin, float("inf")), dT),
-                ),
-                d_sigma_fin,
-            )
-        else:
-            sigma_t = torch.sqrt(variance)
-            d_sigma_t = 0.5 * dT * torch.exp(-T) / sigma_t
+        sigma_t, d_sigma_t = _vp_sigma_and_dsigma(t, b, B)
 
-        # Keep separate exp(-0.5 * T) nodes for alpha_t and d_alpha_t so scaled
-        # fp16 backward passes (e.g. 6000 * (alpha_t + d_alpha_t)) do not sum
-        # both upstream gradients onto one exp node before exp backward and overflow.
         return SchedulerOutput(
             alpha_t=torch.exp(-0.5 * T),
             sigma_t=sigma_t,
@@ -434,21 +847,44 @@ class LinearVPScheduler(Scheduler):
     """Linear Variance Preserving Scheduler."""
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
-        one_minus_t2 = (1 - t) * (1 + t)
-        if not t.dtype.is_complex:
-            at_end = one_minus_t2 == 0
-            safe_omt2 = torch.where(at_end, torch.ones_like(one_minus_t2), one_minus_t2)
-            sqrt_omt2 = torch.sqrt(safe_omt2)
-            sigma_t = torch.where(at_end, torch.zeros_like(sqrt_omt2), sqrt_omt2)
-            d_sigma_fin = -t / sqrt_omt2
-            d_sigma_t = torch.where(
-                at_end,
-                torch.copysign(torch.full_like(d_sigma_fin, float("inf")), -t),
-                d_sigma_fin,
-            )
-        else:
+        if t.is_complex():
+            one_minus_t2 = 1 - t**2
             sigma_t = one_minus_t2**0.5
-            d_sigma_t = -t / sigma_t
+            return SchedulerOutput(
+                alpha_t=t,
+                sigma_t=sigma_t,
+                d_alpha_t=torch.ones_like(t),
+                d_sigma_t=-t / sigma_t,
+            )
+        out_dtype = t.dtype if t.is_floating_point() else torch.get_default_dtype()
+        t_work = (
+            t.to(dtype=torch.float32)
+            if t.dtype in (torch.float16, torch.bfloat16)
+            else t.to(dtype=out_dtype)
+        )
+        if _has_nested_forward_ad(t_work):
+            one_minus_t2 = torch.where(
+                t_work.abs() < 0.5,
+                1.0 - t_work * t_work,
+                (1.0 - t_work) * (1.0 + t_work),
+            )
+            is_zero = one_minus_t2 == 0
+            safe_u = torch.where(is_zero, torch.ones_like(one_minus_t2), one_minus_t2)
+            sqrt_u = torch.sqrt(safe_u)
+            sigma_w = torch.where(is_zero, torch.zeros_like(sqrt_u), sqrt_u)
+            dsigma_w = torch.where(
+                is_zero,
+                torch.copysign(torch.full_like(sqrt_u, float("inf")), -t_work),
+                -t_work / sqrt_u,
+            )
+            sigma_t = sigma_w.to(dtype=out_dtype)
+            d_sigma_t = dsigma_w.to(dtype=out_dtype)
+        else:
+            has_jvp = _has_forward_ad_or_functorch(t_work)
+            sig_fn = _LinearVPSigmaJvpFn if has_jvp else _LinearVPSigmaFn
+            dsig_fn = _LinearVPDSigmaJvpFn if has_jvp else _LinearVPDSigmaFn
+            sigma_t = sig_fn.apply(t_work).to(dtype=out_dtype)  # type: ignore[union-attr]
+            d_sigma_t = dsig_fn.apply(t_work).to(dtype=out_dtype)  # type: ignore[union-attr]
         return SchedulerOutput(
             alpha_t=t,
             sigma_t=sigma_t,
@@ -482,8 +918,12 @@ class CosineScheduler(Scheduler):
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
+        is_inf = torch.isinf(snr)
+        safe_snr = torch.where(is_inf, torch.zeros_like(snr), snr)
         if snr.dtype in (torch.float16, torch.bfloat16):
-            return (2.0 * torch.atan(snr.to(dtype=torch.float32)) / torch.pi).to(
+            out = (2.0 * torch.atan(safe_snr.to(dtype=torch.float32)) / torch.pi).to(
                 dtype=snr.dtype
             )
-        return 2.0 * torch.atan(snr) / torch.pi
+        else:
+            out = 2.0 * torch.atan(safe_snr) / torch.pi
+        return torch.where(is_inf, torch.copysign(torch.ones_like(out), snr), out)
