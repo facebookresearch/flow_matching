@@ -1025,6 +1025,67 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+                # Warmed torch.compile(ProductManifold.dist) also guards & tracks instance override & removal!
+                r_c, b_c = SO3(), PoincareBall(c=1.0)
+                pm_c = ProductManifold((r_c, 9), (b_c, 2))
+                x_pm = torch.cat(
+                    (
+                        SO3.from_matrix(
+                            _axis_angle_to_rot(
+                                rz_axis,
+                                torch.tensor([0.2], dtype=torch.float64, device=dev),
+                            )
+                        ),
+                        torch.tensor([[0.0, 0.0]], dtype=torch.float64, device=dev),
+                    ),
+                    dim=-1,
+                )
+                y_pm = torch.cat(
+                    (
+                        SO3.from_matrix(
+                            _axis_angle_to_rot(
+                                rz_axis,
+                                torch.tensor([0.5], dtype=torch.float64, device=dev),
+                            )
+                        ),
+                        torch.tensor([[0.25, 0.0]], dtype=torch.float64, device=dev),
+                    ),
+                    dim=-1,
+                )
+                try:
+                    pm_compiled = torch.compile(
+                        pm_c.dist, backend="aot_eager", fullgraph=True
+                    )
+                    d_base = pm_compiled(x_pm, y_pm)
+                    torch.testing.assert_close(
+                        d_base, pm_c.dist(x_pm, y_pm), rtol=1e-12, atol=1e-12
+                    )
+                    r_base, b_base = r_c.dist, b_c.dist
+                    r_c.dist = (  # type: ignore[method-assign]
+                        lambda x, y, *, keepdim=False: 2.0
+                        * r_base(x, y, keepdim=keepdim)
+                    )
+                    b_c.dist = (  # type: ignore[method-assign]
+                        lambda x, y, *, keepdim=False: 3.0
+                        * b_base(x, y, keepdim=keepdim)
+                    )
+                    d_over = pm_compiled(x_pm, y_pm)
+                    torch.testing.assert_close(
+                        d_over, pm_c.dist(x_pm, y_pm), rtol=1e-12, atol=1e-12
+                    )
+                    self.assertAlmostEqual(
+                        float(d_over.item()),
+                        math.hypot(0.6, 6.0 * math.atanh(0.25)),
+                        delta=1e-12,
+                    )
+                    del r_c.dist
+                    del b_c.dist
+                    d_restored = pm_compiled(x_pm, y_pm)
+                    torch.testing.assert_close(
+                        d_restored, d_base, rtol=1e-12, atol=1e-12
+                    )
+                finally:
+                    torch._dynamo.reset()
 
                 # 9. Small-step PoincareBall expmap Möbius oracle (kills Möbius sign/denom/conformal mutants)
                 #    + small-angle SO3 Rodrigues & near-pi axis accuracy + small-theta geodesic branch!
