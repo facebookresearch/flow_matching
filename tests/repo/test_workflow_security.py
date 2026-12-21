@@ -1,0 +1,551 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import importlib
+import importlib.util
+import pathlib
+import re
+import unittest
+from typing import Any, List, Optional, Tuple
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
+_HAS_PYYAML = importlib.util.find_spec("yaml") is not None
+
+_PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+_EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_UNTRUSTED_CTX_RE = re.compile(
+    r"\bgithub\.(event\.|head_ref\b|base_ref\b)", re.IGNORECASE
+)
+_BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
+
+
+def _strip_yaml_comment(line: str) -> str:
+    """Strip an unquoted trailing YAML comment while preserving quoted '#'."""
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            if i == 0 or line[i - 1] != "\\":
+                in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or line[i - 1].isspace():
+                return line[:i].rstrip()
+        i += 1
+    return line.rstrip()
+
+
+def _unquote_yaml_scalar(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _find_untrusted_expressions(text: str) -> List[str]:
+    bad: List[str] = []
+    for match in _EXPR_RE.finditer(text):
+        body = match.group(1)
+        if _UNTRUSTED_CTX_RE.search(body):
+            bad.append(match.group(0))
+    return bad
+
+
+def _validate_workflow_yaml(text: str, name: str) -> List[str]:
+    """Validate workflow security invariants using PyYAML's yaml.safe_load."""
+    yaml_mod = importlib.import_module("yaml")
+    data = yaml_mod.safe_load(text)
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return [f"{name}: workflow root must be a YAML mapping"]
+
+    # Check triggers (YAML 1.1 loads bare `on:` as boolean True).
+    triggers = data[True] if True in data else data.get("on")
+    if isinstance(triggers, dict) and "pull_request_target" in triggers:
+        errors.append(f"{name}: pull_request_target trigger is disallowed")
+    elif isinstance(triggers, list) and "pull_request_target" in triggers:
+        errors.append(f"{name}: pull_request_target trigger is disallowed")
+    elif triggers == "pull_request_target":
+        errors.append(f"{name}: pull_request_target trigger is disallowed")
+
+    # Top-level least-privilege permissions: exactly {"contents": "read"}.
+    top_perms = data.get("permissions")
+    if top_perms != {"contents": "read"}:
+        errors.append(
+            f"{name}: top-level permissions must be exactly {{'contents': 'read'}}, "
+            f"got {top_perms!r}"
+        )
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        errors.append(f"{name}: workflow must define at least one job")
+        return errors
+
+    uses_count = 0
+    checkout_count = 0
+    for job_name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        job_perms = job.get("permissions")
+        if job_perms is not None:
+            has_write = job_perms == "write-all" or (
+                isinstance(job_perms, dict)
+                and any(v == "write" for v in job_perms.values())
+            )
+            if has_write:
+                job_if = str(job.get("if", ""))
+                if (
+                    "github.event_name == 'push'" not in job_if
+                    or "refs/heads/main" not in job_if
+                ):
+                    errors.append(
+                        f"{name}: job {job_name!r} grants write permissions without "
+                        "a main-branch push guard"
+                    )
+
+        steps = job.get("steps") or []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            if "uses" in step:
+                uses_count += 1
+                uses_val = step["uses"]
+                if not isinstance(uses_val, str) or not _PINNED_SHA_RE.fullmatch(
+                    uses_val
+                ):
+                    errors.append(
+                        f"{name}: job {job_name!r} step {idx} uses unpinned action {uses_val!r}"
+                    )
+                elif uses_val.lower().startswith("actions/checkout@"):
+                    checkout_count += 1
+                    step_with = step.get("with")
+                    pc_val = (
+                        step_with.get("persist-credentials")
+                        if isinstance(step_with, dict)
+                        else None
+                    )
+                    if not (
+                        pc_val is False
+                        or (
+                            isinstance(pc_val, str)
+                            and pc_val.strip().lower() == "false"
+                        )
+                    ):
+                        errors.append(
+                            f"{name}: job {job_name!r} step {idx} actions/checkout must "
+                            "set with.persist-credentials: false"
+                        )
+            if "run" in step:
+                run_val = step["run"]
+                if isinstance(run_val, str):
+                    for expr in _find_untrusted_expressions(run_val):
+                        errors.append(
+                            f"{name}: job {job_name!r} step {idx} uses untrusted "
+                            f"expression {expr!r} inside run"
+                        )
+
+    if uses_count == 0:
+        errors.append(f"{name}: expected at least one action 'uses:' step")
+    if checkout_count == 0:
+        errors.append(f"{name}: expected at least one actions/checkout step")
+    return errors
+
+
+def _split_step_blocks(lines: List[str]) -> List[Tuple[int, int, List[str]]]:
+    """Extract each YAML list item under `steps:` as (start_line, item_indent, lines)."""
+    blocks: List[Tuple[int, int, List[str]]] = []
+    i = 0
+    while i < len(lines):
+        cleaned = _strip_yaml_comment(lines[i])
+        stripped = cleaned.lstrip()
+        indent = len(cleaned) - len(stripped)
+        if re.match(r"^steps:\s*$", stripped):
+            steps_indent = indent
+            i += 1
+            while i < len(lines):
+                cur_clean = _strip_yaml_comment(lines[i])
+                cur_strip = cur_clean.lstrip()
+                cur_indent = len(cur_clean) - len(cur_strip)
+                if cur_strip == "":
+                    i += 1
+                    continue
+                if cur_indent <= steps_indent:
+                    break
+                if cur_strip.startswith("- ") or cur_strip == "-":
+                    item_indent = cur_indent
+                    start_line = i + 1
+                    item_lines = [lines[i]]
+                    i += 1
+                    while i < len(lines):
+                        nxt_clean = _strip_yaml_comment(lines[i])
+                        nxt_strip = nxt_clean.lstrip()
+                        nxt_indent = len(nxt_clean) - len(nxt_strip)
+                        if nxt_strip != "" and nxt_indent <= item_indent:
+                            break
+                        item_lines.append(lines[i])
+                        i += 1
+                    blocks.append((start_line, item_indent, item_lines))
+                    continue
+                i += 1
+            continue
+        i += 1
+    return blocks
+
+
+def _parse_step_fields(
+    item_lines: List[str], item_indent: int
+) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Parse (uses, persist_credentials_under_with, run_texts) from one step block."""
+    first_clean = _strip_yaml_comment(item_lines[0])
+    first_after_dash = first_clean[item_indent + 1 :].strip()
+
+    # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
+    if first_after_dash.startswith("{"):
+        joined = " ".join(_strip_yaml_comment(ln).strip() for ln in item_lines)
+        uses_m = re.search(r"\buses\s*:\s*([^,}]+)", joined)
+        uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
+        run_m = re.search(r"\brun\s*:\s*([^,}]+)", joined)
+        run_texts = [run_m.group(1)] if run_m else []
+        with_m = re.search(r"\bwith\s*:\s*\{([^}]*)\}", joined)
+        persist_val: Optional[str] = None
+        if with_m:
+            pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", with_m.group(1))
+            if pc_m:
+                persist_val = pc_m.group(1).strip().lower()
+        return uses_val, persist_val, run_texts
+
+    # Normalize first line `- key: val` to the step key indentation (`item_indent + 2`).
+    norm_lines: List[Tuple[int, str]] = []
+    if first_after_dash:
+        norm_lines.append((item_indent + 2, first_after_dash))
+    for ln in item_lines[1:]:
+        cleaned = _strip_yaml_comment(ln)
+        stripped = cleaned.lstrip()
+        indent = len(cleaned) - len(stripped)
+        norm_lines.append((indent, stripped))
+
+    step_key_indent: Optional[int] = None
+    for ind, text in norm_lines:
+        if text:
+            step_key_indent = ind
+            break
+    if step_key_indent is None:
+        return None, None, []
+
+    uses_val = None
+    persist_val = None
+    run_texts = []
+
+    idx = 0
+    while idx < len(norm_lines):
+        ind, text = norm_lines[idx]
+        if not text or ind != step_key_indent:
+            idx += 1
+            continue
+
+        uses_m = re.match(r"^uses:\s*(.*)$", text)
+        if uses_m:
+            raw_val = uses_m.group(1).strip()
+            if raw_val:
+                uses_val = _unquote_yaml_scalar(raw_val)
+                idx += 1
+            else:
+                # Multiline scalar value on following indented line(s).
+                idx += 1
+                parts = []
+                while idx < len(norm_lines):
+                    n_ind, n_text = norm_lines[idx]
+                    if n_text and n_ind <= step_key_indent:
+                        break
+                    if n_text:
+                        parts.append(_unquote_yaml_scalar(n_text))
+                    idx += 1
+                uses_val = " ".join(parts).strip()
+            continue
+
+        with_m = re.match(r"^with:\s*(.*)$", text)
+        if with_m:
+            inline_with = with_m.group(1).strip()
+            if inline_with.startswith("{"):
+                pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", inline_with)
+                if pc_m:
+                    persist_val = pc_m.group(1).strip().lower()
+                idx += 1
+            else:
+                idx += 1
+                while idx < len(norm_lines):
+                    n_ind, n_text = norm_lines[idx]
+                    if n_text and n_ind <= step_key_indent:
+                        break
+                    pc_m = re.match(r"^persist-credentials:\s*(.+)$", n_text)
+                    if pc_m:
+                        persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
+                    idx += 1
+            continue
+
+        run_m = re.match(r"^run:\s*(.*)$", text)
+        if run_m:
+            raw_run = run_m.group(1).strip()
+            collected = []
+            if raw_run and not _BLOCK_SCALAR_RE.match(raw_run):
+                collected.append(raw_run)
+            idx += 1
+            while idx < len(norm_lines):
+                n_ind, n_text = norm_lines[idx]
+                if n_text and n_ind <= step_key_indent:
+                    break
+                if n_text:
+                    collected.append(n_text)
+                idx += 1
+            run_texts.append("\n".join(collected))
+            continue
+
+        idx += 1
+
+    return uses_val, persist_val, run_texts
+
+
+def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
+    """Zero-dependency workflow validator used when PyYAML is not installed."""
+    errors: List[str] = []
+    lines = text.splitlines()
+
+    if any(
+        re.search(r"\bpull_request_target\b", _strip_yaml_comment(line))
+        for line in lines
+    ):
+        errors.append(f"{name}: pull_request_target trigger is disallowed")
+
+    # Verify top-level permissions block contains ONLY `contents: read`.
+    top_perms: List[str] = []
+    i = 0
+    while i < len(lines):
+        cleaned = _strip_yaml_comment(lines[i])
+        if cleaned == "permissions:":
+            i += 1
+            while i < len(lines):
+                nxt = _strip_yaml_comment(lines[i])
+                if nxt.strip() == "":
+                    i += 1
+                    continue
+                if not nxt.startswith((" ", "\t")):
+                    break
+                top_perms.append(nxt.strip())
+                i += 1
+            break
+        elif cleaned.startswith("permissions:"):
+            top_perms.append(cleaned.split(":", 1)[1].strip())
+            break
+        i += 1
+    if top_perms != ["contents: read"]:
+        errors.append(
+            f"{name}: top-level permissions must be exactly ['contents: read'], "
+            f"got {top_perms!r}"
+        )
+
+    uses_count = 0
+    checkout_count = 0
+    for start_line, item_indent, item_lines in _split_step_blocks(lines):
+        uses_val, persist_val, run_texts = _parse_step_fields(item_lines, item_indent)
+        if uses_val is not None:
+            uses_count += 1
+            if not _PINNED_SHA_RE.fullmatch(uses_val):
+                errors.append(f"{name}:{start_line} uses unpinned action {uses_val!r}")
+            elif uses_val.lower().startswith("actions/checkout@"):
+                checkout_count += 1
+                if persist_val != "false":
+                    errors.append(
+                        f"{name}:{start_line} actions/checkout must set "
+                        "with.persist-credentials: false"
+                    )
+        for run_body in run_texts:
+            for expr in _find_untrusted_expressions(run_body):
+                errors.append(
+                    f"{name}:{start_line} uses untrusted expression {expr!r} inside run"
+                )
+
+    if uses_count == 0:
+        errors.append(f"{name}: expected at least one action 'uses:' step")
+    if checkout_count == 0:
+        errors.append(f"{name}: expected at least one actions/checkout step")
+    return errors
+
+
+def _validate_workflow(text: str, name: str) -> List[str]:
+    if _HAS_PYYAML:
+        return _validate_workflow_yaml(text, name)
+    return _validate_workflow_text_fallback(text, name)
+
+
+class TestWorkflowSecurity(unittest.TestCase):
+    @unittest.skipUnless(
+        _WORKFLOWS_DIR.is_dir(),
+        "Workflow directory .github/workflows is not present in this distribution",
+    )
+    def test_repository_workflows_enforce_sha_pins_credentials_and_safe_expressions(
+        self,
+    ) -> None:
+        workflow_files = sorted(
+            list(_WORKFLOWS_DIR.glob("*.yaml")) + list(_WORKFLOWS_DIR.glob("*.yml"))
+        )
+        self.assertGreater(len(workflow_files), 0)
+
+        for wf_path in workflow_files:
+            with self.subTest(workflow=wf_path.name):
+                text = wf_path.read_text(encoding="utf-8")
+                self.assertEqual(_validate_workflow(text, wf_path.name), [])
+                self.assertEqual(
+                    _validate_workflow_text_fallback(text, wf_path.name), []
+                )
+
+    def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
+        sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
+        validators: List[Tuple[str, Any]] = [
+            ("fallback", _validate_workflow_text_fallback)
+        ]
+        if _HAS_PYYAML:
+            validators.append(("yaml", _validate_workflow_yaml))
+
+        valid_cases = {
+            "named_checkout_step": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - name: Check out repository\n"
+                f"        uses: actions/checkout@{sha} # v6.1.0\n"
+                f"        with:\n"
+                f"          persist-credentials: false # keep token out\n"
+                f"      - run: echo ok\n"
+            ),
+            "quoted_uses_and_with_first": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - with:\n"
+                f'          persist-credentials: "false"\n'
+                f'        uses: "actions/checkout@{sha}"\n'
+            ),
+            "comment_mentioning_pull_request_target": (
+                f"name: Ex\n"
+                f"# Use pull_request (not pull_request_target) so fork PRs get read-only tokens.\n"
+                f"on:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo ok\n"
+            ),
+        }
+
+        invalid_cases = {
+            "persist_credentials_under_env": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        env:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "persist_credentials_in_following_step": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - name: Checkout\n"
+                f"        uses: actions/checkout@{sha}\n"
+                f"      - name: Next\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "commented_persist_credentials": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          # persist-credentials: false\n"
+                f"          fetch-depth: 1\n"
+            ),
+            "mixed_case_checkout_missing_persist": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: Actions/Checkout@{sha}\n"
+            ),
+            "flow_mapping_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ uses: actions/upload-artifact@v6 }}\n"
+            ),
+            "multiline_unpinned_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - uses:\n"
+                f"          actions/setup-python@v6\n"
+            ),
+            "run_block_comment_with_tojson_and_format": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: | # comment\n"
+                f'          echo "${{{{ toJSON(github.event.pull_request.title) }}}}"\n'
+            ),
+            "run_block_indent_indicator_compound": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |-2\n"
+                f"          echo \"${{{{ github.event_name == 'pull_request' && "
+                f'github.event.pull_request.head.label }}}}"\n'
+            ),
+            "plain_multiline_run_untrusted": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo ok &&\n"
+                f"          echo \"${{{{ format('{{0}}', github.event.pull_request.body) }}}}\"\n"
+            ),
+            "pull_request_target_trigger": (
+                f"name: Ex\non:\n  pull_request_target:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "extra_top_level_write_permission": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n"
+                f"  contents: read\n  id-token: write\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+        }
+
+        for vname, validator in validators:
+            for case_name, content in valid_cases.items():
+                with self.subTest(validator=vname, valid_case=case_name):
+                    self.assertEqual(validator(content, f"{case_name}.yaml"), [])
+            for case_name, content in invalid_cases.items():
+                with self.subTest(validator=vname, invalid_case=case_name):
+                    self.assertGreater(
+                        len(validator(content, f"{case_name}.yaml")),
+                        0,
+                        f"{vname} failed to reject {case_name}",
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
