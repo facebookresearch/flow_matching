@@ -6,7 +6,8 @@
 
 import math
 import numbers
-from typing import Any, List, Optional, Sequence, Tuple, Union
+import sys
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -23,13 +24,17 @@ from flow_matching.path.scheduler.scheduler import (
 ShapeLike = Union[int, Sequence[int]]
 
 
-_IS_COMPILING_FN = getattr(
+_COMPILER_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
-) or getattr(getattr(torch, "_dynamo", None), "is_compiling", None)
+)
 
 
 def _is_compiling() -> bool:
-    return bool(_IS_COMPILING_FN()) if callable(_IS_COMPILING_FN) else False
+    if callable(_COMPILER_IS_COMPILING):
+        return bool(_COMPILER_IS_COMPILING())
+    dynamo = sys.modules.get("torch._dynamo")
+    dyn_fn = getattr(dynamo, "is_compiling", None)
+    return bool(dyn_fn()) if callable(dyn_fn) else False
 
 
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
@@ -191,7 +196,7 @@ def _py_sigmoid(x: float) -> float:
 
 def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
     """Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""
-    cls = type(sched)
+    cls = sched.__class__
     if cls is CondOTScheduler:
         return _py_sigmoid(0.5 * logsnr)
     if (
@@ -207,29 +212,44 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
             return 0.0
         return (2.0 / math.pi) * math.atan(math.exp(half))
     if cls is LinearVPScheduler:
-        return math.sqrt(_py_sigmoid(logsnr))
+        return math.exp(-0.5 * _py_softplus(-logsnr))
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
         b = sched.beta_min
         B = sched.beta_max
         T = _py_softplus(-logsnr)
-        if B == b:
-            return 1.0 - T / b
         disc = b * b + 2.0 * (B - b) * T
         if disc < 0.0:
             return math.nan
-        return 1.0 - (-b + math.sqrt(disc)) / (B - b)
+        # Cancellation-free rationalized quadratic root (works identically as B -> b):
+        # q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2T / (b + sqrt(b^2 + 2(B-b)T)).
+        denom = b + math.sqrt(disc)
+        if denom == 0.0:
+            return math.nan
+        return 1.0 - (2.0 * T) / denom
     return None
 
 
 def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
-    """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space for VP."""
-    if isinstance(sched, VPScheduler) and type(sched) is VPScheduler:
+    """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space."""
+    cls = sched.__class__
+    if cls is CondOTScheduler:
+        return torch.sigmoid(0.5 * logsnrs)
+    if (
+        isinstance(sched, PolynomialConvexScheduler)
+        and cls is PolynomialConvexScheduler
+    ):
+        return torch.exp(-torch.nn.functional.softplus(-0.5 * logsnrs) / sched.n)
+    if cls is CosineScheduler:
+        half = (0.5 * logsnrs).clamp(min=-700.0, max=700.0)
+        return (2.0 / math.pi) * torch.atan(torch.exp(half))
+    if cls is LinearVPScheduler:
+        return torch.exp(-0.5 * torch.nn.functional.softplus(-logsnrs))
+    if isinstance(sched, VPScheduler) and cls is VPScheduler:
         T = torch.nn.functional.softplus(-logsnrs)
         b = sched.beta_min
         B = sched.beta_max
-        if B == b:
-            return 1.0 - T / b
-        return 1.0 - (-b + torch.sqrt(b * b + 2.0 * (B - b) * T)) / (B - b)
+        denom = b + torch.sqrt(b * b + 2.0 * (B - b) * T)
+        return 1.0 - (2.0 * T) / denom
     return sched.snr_inverse(torch.exp(0.5 * logsnrs))
 
 

@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 
 import torch
@@ -418,6 +419,56 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
+            # Nearly-equal beta VP (B = nextafter(b, +inf)) stays cancellation-free!
+            vp_near = VPScheduler(beta_min=2.0, beta_max=math.nextafter(2.0, math.inf))
+            g_vp_near = logsnr_time_grid(
+                4,
+                scheduler=vp_near,
+                logsnr_min=0.0,
+                logsnr_max=2.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            g_vp_eq = logsnr_time_grid(
+                4,
+                scheduler=VPScheduler(beta_min=2.0, beta_max=2.0),
+                logsnr_min=0.0,
+                logsnr_max=2.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            torch.testing.assert_close(g_vp_near, g_vp_eq, rtol=1e-12, atol=1e-12)
+            # Poly(1000) and LinearVP stay non-zero and accurate at extreme negative log-SNR!
+            g_poly = logsnr_time_grid(
+                4,
+                scheduler=PolynomialConvexScheduler(n=1000.0),
+                logsnr_min=-2000.0,
+                logsnr_max=-1900.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            torch.testing.assert_close(
+                g_poly,
+                torch.exp(
+                    -torch.linspace(1000.0, 950.0, 5, dtype=torch.float64, device=dev)
+                    / 1000.0
+                ),
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            g_lvp = logsnr_time_grid(
+                4,
+                scheduler=LinearVPScheduler(),
+                logsnr_min=-1000.0,
+                logsnr_max=-900.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            self.assertTrue((g_lvp > 0.0).all() and (g_lvp[1:] > g_lvp[:-1]).all())
 
         # Constant-beta VPScheduler (B == b) and float16 EDM/logSNR valid small grids.
         g_vp_const = logsnr_time_grid(
