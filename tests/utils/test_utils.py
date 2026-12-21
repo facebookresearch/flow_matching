@@ -152,6 +152,25 @@ class TestUtils(unittest.TestCase):
             GeodesicProbPath(CondOTScheduler(), Euclidean()).sample(
                 x_0=torch.tensor(0.0), x_1=torch.tensor(1.0), t=t
             )
+        # Verify one-sided 0-D endpoints are also rejected (guards `or`, not `and`).
+        for x0_bad, x1_bad in (
+            (torch.tensor(0.0), torch.tensor([1.0])),
+            (torch.tensor([0.0]), torch.tensor(1.0)),
+        ):
+            with self.assertRaises(AssertionError):
+                AffineProbPath(CondOTScheduler()).sample(x_0=x0_bad, x_1=x1_bad, t=t)
+            with self.assertRaises(AssertionError):
+                GeodesicProbPath(CondOTScheduler(), Euclidean()).sample(
+                    x_0=x0_bad, x_1=x1_bad, t=t
+                )
+        for x0_i, x1_i in (
+            (torch.tensor(0), torch.tensor([1])),
+            (torch.tensor([0]), torch.tensor(1)),
+        ):
+            with self.assertRaises(AssertionError):
+                MixtureDiscreteProbPath(CondOTScheduler()).sample(
+                    x_0=x0_i, x_1=x1_i, t=t
+                )
 
 
 if __name__ == "__main__":
