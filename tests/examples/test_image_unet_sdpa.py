@@ -405,6 +405,35 @@ class TestImageUNetSDPA(unittest.TestCase):
                                 rtol=1e-2,
                                 atol=1e-2,
                             )
+
+                            # FP32 input under BF16 autocast in compiled JVP must return
+                            # BF16 primal and tangent matching eager MATH SDPA JVP.
+                            rng_devs = (
+                                [torch.cuda.current_device()] if dev == "cuda" else []
+                            )
+                            with torch.random.fork_rng(devices=rng_devs):
+                                torch.default_generator.manual_seed(173)
+                                if dev == "cuda":
+                                    torch.cuda.manual_seed(173)
+                                x_ac = 4.0 * torch.randn(
+                                    2, 96, 32, device=dev, dtype=torch.float32
+                                )
+                                dx_ac = torch.randn(
+                                    2, 96, 32, device=dev, dtype=torch.float32
+                                )
+                            with torch.amp.autocast(
+                                device_type=dev, dtype=torch.bfloat16
+                            ):
+                                eager_ac = torch.func.jvp(attn_cj, (x_ac,), (dx_ac,))
+                                comp_ac = compiled_jvp(x_ac, dx_ac)
+                            self.assertEqual(comp_ac[0].dtype, torch.bfloat16)
+                            self.assertEqual(comp_ac[1].dtype, torch.bfloat16)
+                            torch.testing.assert_close(
+                                comp_ac[0], eager_ac[0], rtol=0.0, atol=0.0
+                            )
+                            torch.testing.assert_close(
+                                comp_ac[1], eager_ac[1], rtol=0.0, atol=0.0
+                            )
                         finally:
                             torch._dynamo.reset()
 
@@ -472,20 +501,52 @@ class TestImageUNetSDPA(unittest.TestCase):
                         torch.testing.assert_close(y_act, y_ref, rtol=0.0, atol=0.0)
                         torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
 
-                # 2. Forward-only pinned MATH backend with backward outside must
-                # match native SDPA autograd bitwise.
-                dt_pin = torch.float16 if dev == "cuda" else torch.float32
-                with self.subTest(pinned_math_dev=dev):
-                    x_ref = qkv.to(dt_pin).clone().requires_grad_(True)
-                    with unet_mod._math_sdp_context():
-                        y_ref = _native_sdpa(x_ref, legacy=False)
-                    (g_ref,) = torch.autograd.grad(y_ref, (x_ref,), grad_out.to(dt_pin))
+                    # 2. Forward-only pinned MATH backend + BF16 autocast with TWO
+                    # backward passes (retain_graph=True) outside both contexts must
+                    # stay bitwise identical on both the 1st and 2nd VJP.
+                    for legacy, cls in (
+                        (True, unet_mod.QKVAttentionLegacy),
+                        (False, unet_mod.QKVAttention),
+                    ):
+                        with self.subTest(pinned_math_retain_dev=dev, legacy=legacy):
+                            x_ref = qkv.clone().requires_grad_(True)
+                            with (
+                                unet_mod._math_sdp_context(),
+                                torch.amp.autocast(
+                                    device_type=dev, dtype=torch.bfloat16
+                                ),
+                            ):
+                                y_ref = _native_sdpa(x_ref, legacy=legacy)
+                            (g_ref_1,) = torch.autograd.grad(
+                                y_ref, (x_ref,), grad_out.bfloat16(), retain_graph=True
+                            )
+                            (g_ref_2,) = torch.autograd.grad(
+                                y_ref, (x_ref,), grad_out.bfloat16()
+                            )
 
-                    x_act = qkv.to(dt_pin).clone().requires_grad_(True)
-                    with unet_mod._math_sdp_context():
-                        y_act = unet_mod.QKVAttention(n_heads=2)(x_act)
-                    (g_act,) = torch.autograd.grad(y_act, (x_act,), grad_out.to(dt_pin))
-                    torch.testing.assert_close(g_act, g_ref, rtol=0.0, atol=0.0)
+                            x_act = qkv.clone().requires_grad_(True)
+                            with (
+                                unet_mod._math_sdp_context(),
+                                torch.amp.autocast(
+                                    device_type=dev, dtype=torch.bfloat16
+                                ),
+                            ):
+                                y_act = cls(n_heads=2)(x_act)
+                            (g_act_1,) = torch.autograd.grad(
+                                y_act, (x_act,), grad_out.bfloat16(), retain_graph=True
+                            )
+                            (g_act_2,) = torch.autograd.grad(
+                                y_act, (x_act,), grad_out.bfloat16()
+                            )
+                            torch.testing.assert_close(
+                                g_act_1, g_ref_1, rtol=0.0, atol=0.0
+                            )
+                            torch.testing.assert_close(
+                                g_act_2, g_ref_2, rtol=0.0, atol=0.0
+                            )
+                            torch.testing.assert_close(
+                                g_act_2, g_act_1, rtol=0.0, atol=0.0
+                            )
 
 
 if __name__ == "__main__":

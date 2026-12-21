@@ -75,6 +75,45 @@ def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
     return (device_type, False, torch.float32)
 
 
+def _capture_sdpa_backends():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "SDPBackend"):
+        sb = torch.nn.attention.SDPBackend
+        backends = []
+        if torch.backends.cuda.flash_sdp_enabled():
+            backends.append(sb.FLASH_ATTENTION)
+        if torch.backends.cuda.mem_efficient_sdp_enabled():
+            backends.append(sb.EFFICIENT_ATTENTION)
+        if torch.backends.cuda.math_sdp_enabled():
+            backends.append(sb.MATH)
+        if (
+            hasattr(sb, "CUDNN_ATTENTION")
+            and hasattr(torch.backends.cuda, "cudnn_sdp_enabled")
+            and torch.backends.cuda.cudnn_sdp_enabled()
+        ):
+            backends.append(sb.CUDNN_ATTENTION)
+        return ("new", backends)
+    return (
+        "old",
+        (
+            bool(torch.backends.cuda.flash_sdp_enabled()),
+            bool(torch.backends.cuda.math_sdp_enabled()),
+            bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+        ),
+    )
+
+
+def _sdpa_backends_context(captured):
+    kind, spec = captured
+    if kind == "new":
+        return torch.nn.attention.sdpa_kernel(spec)
+    enable_flash, enable_math, enable_mem_efficient = spec
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=enable_flash,
+        enable_math=enable_math,
+        enable_mem_efficient=enable_mem_efficient,
+    )
+
+
 class _DoubleBackwardSafeSDPA(torch.autograd.Function):
     """Record fused SDPA once for 1st-order backward; route create_graph=True through MATH SDPA."""
 
@@ -82,6 +121,7 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
     def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(q, k, v)
         ctx.autocast_state = _capture_autocast_state(q.device.type)
+        ctx.sdpa_backends = _capture_sdpa_backends()
         # Record the SDPA graph once under the caller's exact autocast and
         # sdpa_kernel backend settings so 1st-order backward executes a single
         # forward pass and matches native SDPA autograd bitwise.
@@ -126,12 +166,13 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
             return None, None, None
         if forward_graph is None:
             # Second backward through a retained graph: recompute under the
-            # forward's autocast state.
+            # forward's exact autocast state AND SDPA backend selection.
             with (
                 torch.enable_grad(),
                 torch.amp.autocast(
                     device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
                 ),
+                _sdpa_backends_context(ctx.sdpa_backends),
             ):
                 inputs = tuple(
                     t.detach().requires_grad_(need) for t, need in zip((q, k, v), req)
@@ -157,17 +198,20 @@ def _has_forward_ad_or_functorch(
 
 def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
-    orig_dtype = q.dtype
-    acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+    dev_type, ac_enabled, ac_dtype = _capture_autocast_state(q.device.type)
+    eff_dtype = ac_dtype if (ac_enabled and q.dtype == torch.float32) else q.dtype
+    acc_dtype = torch.float64 if eff_dtype == torch.float64 else torch.float32
     s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
-    with torch.amp.autocast(device_type=q.device.type, enabled=False):
-        q_f = q.to(dtype=acc_dtype) * s_half
-        k_f = k.to(dtype=acc_dtype) * s_half
-        v_f = v.to(dtype=acc_dtype)
-        scores = torch.matmul(q_f, k_f.transpose(-2, -1))
-        weights = torch.softmax(scores, dim=-1)
-        out = torch.matmul(weights, v_f)
-    return out.to(dtype=orig_dtype)
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        q_eff = q.to(dtype=eff_dtype)
+        k_eff = k.to(dtype=eff_dtype)
+        v_eff = v.to(dtype=eff_dtype)
+        scores = torch.matmul(
+            q_eff.to(dtype=acc_dtype) * s_half,
+            k_eff.to(dtype=acc_dtype).transpose(-2, -1) * s_half,
+        )
+        weights = torch.softmax(scores, dim=-1).to(dtype=eff_dtype)
+        return torch.matmul(weights, v_eff)
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -180,8 +224,7 @@ def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     if torch._C._are_functorch_transforms_active() or _has_forward_ad_or_functorch(
         q, k, v
     ):
-        with _math_sdp_context():
-            return F.scaled_dot_product_attention(q, k, v)
+        return _math_sdpa(q, k, v)
     if not torch.is_grad_enabled():
         return F.scaled_dot_product_attention(q, k, v)
     return _DoubleBackwardSafeSDPA.apply(q, k, v)
