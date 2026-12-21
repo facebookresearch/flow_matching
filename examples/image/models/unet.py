@@ -31,6 +31,9 @@ from models.nn import (
 _TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
 )
+_TORCH_MAJOR_MINOR = tuple(
+    int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+)
 
 
 def _is_compiling() -> bool:
@@ -142,16 +145,16 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
             ctx.forward_graph = None
             # Double backward (e.g. ODESolver.compute_likelihood(enable_grad=True)
             # or GradScaler create_graph=True): keep q/k/v attached to the outer
-            # autograd graph and compute exact VJP under MATH SDPA with the
-            # saved forward autocast state restored.
-            with (
-                torch.enable_grad(),
-                torch.amp.autocast(
-                    device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
-                ),
-                _math_sdp_context(),
-            ):
-                out = F.scaled_dot_product_attention(q, k, v)
+            # autograd graph and scope autocast to the recomputed MATH forward
+            # only so the backward runs outside autocast like native autograd.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _math_sdp_context(),
+                ):
+                    out = F.scaled_dot_product_attention(q, k, v)
                 grads = torch.autograd.grad(
                     out,
                     (q, k, v),
@@ -165,19 +168,21 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
         if not any(req):
             return None, None, None
         if forward_graph is None:
-            # Second backward through a retained graph: recompute under the
-            # forward's exact autocast state AND SDPA backend selection.
-            with (
-                torch.enable_grad(),
-                torch.amp.autocast(
-                    device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
-                ),
-                _sdpa_backends_context(ctx.sdpa_backends),
-            ):
-                inputs = tuple(
-                    t.detach().requires_grad_(need) for t, need in zip((q, k, v), req)
-                )
-                out = F.scaled_dot_product_attention(*inputs)
+            # Second backward through a retained graph: recompute the forward
+            # under the saved autocast state and SDPA backend selection, then
+            # run autograd.grad outside autocast.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _sdpa_backends_context(ctx.sdpa_backends),
+                ):
+                    inputs = tuple(
+                        t.detach().requires_grad_(need)
+                        for t, need in zip((q, k, v), req)
+                    )
+                    out = F.scaled_dot_product_attention(*inputs)
         else:
             inputs, out = forward_graph
         req_inputs = [t for t, need in zip(inputs, req) if need]
@@ -220,7 +225,14 @@ def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tenso
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     if _is_compiling():
-        if torch._C._are_functorch_transforms_active():
+        if _TORCH_MAJOR_MINOR >= (2, 5):
+            use_math = torch._C._are_functorch_transforms_active()
+        else:
+            # Dynamo can trace _are_functorch_transforms_active() only on
+            # PyTorch 2.5+. PyTorch 2.4 can trace torch.func transforms and
+            # _math_sdpa; 2.1-2.3 can trace neither, so they keep fused SDPA.
+            use_math = _TORCH_MAJOR_MINOR >= (2, 4)
+        if use_math:
             return _math_sdpa(q, k, v)
         return F.scaled_dot_product_attention(q, k, v)
     if torch.jit.is_tracing():

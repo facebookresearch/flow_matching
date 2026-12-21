@@ -572,6 +572,40 @@ class TestImageUNetSDPA(unittest.TestCase):
                                 g_act_2, g_act_1, rtol=0.0, atol=0.0
                             )
 
+    def test_create_graph_backward_matches_native_sdpa_under_forward_only_autocast(
+        self,
+    ) -> None:
+        import torch.nn.functional as F
+
+        def _native(x: torch.Tensor) -> torch.Tensor:
+            q, k, v = (
+                x.reshape(2, 3, 2, 16, 32).permute(1, 0, 2, 4, 3).contiguous().unbind(0)
+            )
+            out = F.scaled_dot_product_attention(q, k, v)
+            return out.transpose(-2, -1).reshape(2, 32, 32)
+
+        with _scoped_image_path():
+            unet_mod = importlib.import_module("models.unet")
+            devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+            for dev in devices:
+                with self.subTest(device=dev):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(808)
+                        qkv = 4.0 * torch.randn(2, 96, 32)
+                    grads = []
+                    for fn in (_native, unet_mod.QKVAttention(n_heads=2)):
+                        x = qkv.to(dev).requires_grad_(True)
+                        with (
+                            unet_mod._math_sdp_context(),
+                            torch.amp.autocast(device_type=dev, dtype=torch.bfloat16),
+                        ):
+                            y = fn(x)
+                        (g,) = torch.autograd.grad(
+                            y.float().square().sum(), (x,), create_graph=True
+                        )
+                        grads.append(g)
+                    torch.testing.assert_close(grads[1], grads[0], rtol=0.0, atol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
