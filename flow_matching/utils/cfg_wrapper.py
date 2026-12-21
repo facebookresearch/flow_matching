@@ -205,12 +205,6 @@ class CFGModelWrapper(ModelWrapper):
                 and cond_val.device == uncond_val.device
             ):
                 cat_extras[key] = torch.cat((cond_val, uncond_val), dim=0)
-            elif (
-                not isinstance(cond_val, Tensor)
-                and not isinstance(uncond_val, Tensor)
-                and cond_val == uncond_val
-            ):
-                cat_extras[key] = cond_val
             else:
                 return None
 
