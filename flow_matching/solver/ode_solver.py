@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Callable, Optional, overload, Tuple, Union
+from typing import Callable, List, Optional, overload, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -67,6 +67,28 @@ class ODESolver(Solver):
                 < 0
             ).to(dtype=compute_dtype) * 2.0 - 1.0
 
+        # Precompute chunk basis views once outside odeint so batched exact
+        # divergence avoids per-chunk/per-NFE index and basis allocations.
+        divergence_chunks: List[Tuple[int, int, Tensor]] = []
+        if exact_divergence and batched_divergence:
+            bsz_init = x_start.shape[0]
+            n_coords_init = x_start.flatten(start_dim=1).shape[1]
+            if n_coords_init > 1:
+                for start in range(0, n_coords_init, _EXACT_DIVERGENCE_CHUNK_SIZE):
+                    end = min(start + _EXACT_DIVERGENCE_CHUNK_SIZE, n_coords_init)
+                    k = end - start
+                    basis = torch.zeros(
+                        k, n_coords_init, device=x_start.device, dtype=compute_dtype
+                    )
+                    basis[:, start:end].fill_diagonal_(1.0)
+                    divergence_chunks.append(
+                        (
+                            start,
+                            end,
+                            basis.unsqueeze(1).expand(k, bsz_init, n_coords_init),
+                        )
+                    )
+
         def ode_func(x, t):
             return self.velocity_model(x=x, t=t, **model_extras)
 
@@ -86,46 +108,27 @@ class ODESolver(Solver):
                     ut_flat = ut.flatten(start_dim=1)
                     bsz, n_coords = ut_flat.shape
                     div = torch.zeros(bsz, device=xt.device, dtype=compute_dtype)
-                    if batched_divergence and n_coords > 1:
-                        if allow_unused_x and not ut_flat.requires_grad:
-                            pass
-                        else:
-                            for start in range(
-                                0, n_coords, _EXACT_DIVERGENCE_CHUNK_SIZE
-                            ):
-                                end = min(
-                                    start + _EXACT_DIVERGENCE_CHUNK_SIZE, n_coords
-                                )
-                                k = end - start
-                                row_idx = torch.arange(k, device=ut_flat.device)
-                                col_idx = torch.arange(
-                                    start, end, device=ut_flat.device
-                                )
-                                basis = torch.zeros(
-                                    k,
-                                    n_coords,
-                                    device=ut_flat.device,
-                                    dtype=compute_dtype,
-                                )
-                                basis[row_idx, col_idx] = 1.0
-                                grad_outputs = basis.unsqueeze(1).expand(
-                                    k, bsz, n_coords
-                                )
-                                grads = torch.autograd.grad(
-                                    ut_flat,
-                                    xt,
-                                    grad_outputs=grad_outputs,
-                                    retain_graph=enable_grad or (end < n_coords),
-                                    create_graph=enable_grad,
-                                    allow_unused=allow_unused_x,
-                                    is_grads_batched=True,
-                                )[0]
-                                if grads is None:
-                                    break
-                                diag = grads.flatten(start_dim=2)[row_idx, :, col_idx]
-                                if not enable_grad:
-                                    diag = diag.detach()
-                                div = div + diag.sum(dim=0)
+                    if allow_unused_x and not ut_flat.requires_grad:
+                        pass
+                    elif batched_divergence and n_coords > 1:
+                        for start, end, grad_outputs in divergence_chunks:
+                            grads = torch.autograd.grad(
+                                ut_flat,
+                                xt,
+                                grad_outputs=grad_outputs,
+                                retain_graph=enable_grad or (end < n_coords),
+                                create_graph=enable_grad,
+                                allow_unused=allow_unused_x,
+                                is_grads_batched=True,
+                            )[0]
+                            if grads is None:
+                                break
+                            diag = grads.flatten(start_dim=2)[:, :, start:end].diagonal(
+                                dim1=0, dim2=2
+                            )
+                            if not enable_grad:
+                                diag = diag.detach()
+                            div = div + diag.sum(dim=1)
                     else:
                         for i in range(n_coords):
                             need_retain = enable_grad or (i < n_coords - 1)
@@ -142,20 +145,15 @@ class ODESolver(Solver):
                             div += g
                 else:
                     # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
-                    ut_dot_z = torch.einsum(
-                        "ij,ij->i", ut.flatten(start_dim=1), z.flatten(start_dim=1)
-                    )
+                    # via a direct VJP with grad_outputs=z (skipping forward/backward einsum).
                     grad_ut_dot_z = gradient(
-                        ut_dot_z,
+                        ut,
                         xt,
+                        grad_outputs=z,
                         create_graph=enable_grad,
                         allow_unused=allow_unused_x,
                     )
-                    div = torch.einsum(
-                        "ij,ij->i",
-                        grad_ut_dot_z.flatten(start_dim=1),
-                        z.flatten(start_dim=1),
-                    )
+                    div = (grad_ut_dot_z * z).flatten(start_dim=1).sum(dim=1)
 
             if not enable_grad:
                 ut = ut.detach()

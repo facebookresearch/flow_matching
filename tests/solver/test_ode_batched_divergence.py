@@ -291,6 +291,145 @@ class TestOdeBatchedDivergence(unittest.TestCase):
                         batched_divergence=bad,
                     )
 
+    def test_hutchinson_direct_vjp_precomputed_basis_and_unbatched_early_exit(
+        self,
+    ) -> None:
+        log_p0 = lambda x: -0.5 * x.flatten(start_dim=1).square().sum(dim=1)
+
+        # 1. Hutchinson divergence passes grad_outputs=z directly (0 einsum calls),
+        # preserves exact gradients with enable_grad=True across dtypes and 4-D states.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(740)
+            a_mat = torch.randn(16, 16, dtype=torch.float64) * 0.05
+            x_4d = torch.randn(2, 2, 2, 4, dtype=torch.float64)
+
+        model = _NonlinearField(a_mat)
+        solver = ODESolver(velocity_model=model)
+        einsum_calls = 0
+        orig_einsum = torch.einsum
+
+        def spy_einsum(*args: Any, **kwargs: Any) -> Any:
+            nonlocal einsum_calls
+            einsum_calls += 1
+            return orig_einsum(*args, **kwargs)
+
+        x_in = x_4d.clone().requires_grad_(True)
+        with patch("torch.einsum", side_effect=spy_einsum), torch.random.fork_rng(
+            devices=[]
+        ):
+            torch.default_generator.manual_seed(741)
+            _, ll_hutch = solver.compute_likelihood(
+                x_1=x_in,
+                log_p0=log_p0,
+                step_size=0.5,
+                method="euler",
+                time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+                exact_divergence=False,
+                enable_grad=True,
+            )
+        self.assertEqual(einsum_calls, 0)
+        gx_h, gw_h = torch.autograd.grad(ll_hutch.sum(), (x_in, model.weight))
+        self.assertTrue(torch.isfinite(gx_h).all() and torch.isfinite(gw_h).all())
+
+        # Independent oracle on linear diagonal field: for u(x) = diag(d) @ x,
+        # Rademacher z satisfies z^T diag(d) z == sum(d) identically for EVERY draw z.
+        diag_vals = torch.tensor([0.2, -0.3, 0.5, 0.1], dtype=torch.float64)
+        x_lin = torch.tensor([[[1.0, -2.0], [0.5, 1.5]]], dtype=torch.float64)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(hutch_dtype=dtype), torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(742)
+                w_dt = torch.nn.Parameter(diag_vals.to(dtype=dtype))
+                s_dt = ODESolver(
+                    velocity_model=lambda x, t, _w=w_dt, **extras: x * _w.view(1, 2, 2)
+                )
+                x_dt = x_lin.to(dtype=dtype)
+                x0_dt, ll_dt = s_dt.compute_likelihood(
+                    x_1=x_dt,
+                    log_p0=log_p0,
+                    step_size=1.0,
+                    method="euler",
+                    time_grid=torch.tensor([1.0, 0.0], dtype=dtype),
+                    exact_divergence=False,
+                    enable_grad=(dtype in (torch.float32, torch.float64)),
+                )
+                # 1 backward Euler step: x_0 = x_1 - u(x_1) = (1 - d) * x_1,
+                # log_det = -sum(d).
+                exp_x0 = (1.0 - diag_vals).view(1, 2, 2) * x_lin
+                exp_ll = log_p0(exp_x0) - diag_vals.sum()
+                tol = 5e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-5
+                torch.testing.assert_close(
+                    ll_dt.to(torch.float64), exp_ll, rtol=tol, atol=tol
+                )
+                if dtype == torch.float64:
+                    (gw_lin,) = torch.autograd.grad(ll_dt.sum(), (w_dt,))
+                    # d/dw [-0.5 * sum((1-w)^2 * x^2) - sum(w)] = (1 - w) * x^2 - 1
+                    exp_gw = (1.0 - diag_vals) * x_lin.flatten().square() - 1.0
+                    torch.testing.assert_close(gw_lin, exp_gw, rtol=1e-12, atol=1e-12)
+
+        # 2. Batched exact divergence precomputes chunk basis views once outside
+        # odeint and reuses those exact 2 tensor objects across all 4 Euler steps
+        # (2 unique grad_outputs objects vs 8 reallocated per step on baseline),
+        # and supports empty batches cleanly.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(743)
+            m80 = _NonlinearField(torch.randn(80, 80, dtype=torch.float64) * 0.02)
+            x80 = torch.randn(2, 80, dtype=torch.float64)
+        s80 = ODESolver(velocity_model=m80)
+        seen_grad_output_ids: List[int] = []
+        orig_grad_fn = torch.autograd.grad
+
+        def spy_grad_outputs(*args: Any, **kwargs: Any) -> Any:
+            go = kwargs.get("grad_outputs")
+            if isinstance(go, torch.Tensor):
+                seen_grad_output_ids.append(id(go))
+            return orig_grad_fn(*args, **kwargs)
+
+        with patch("torch.autograd.grad", side_effect=spy_grad_outputs):
+            _, ll_multi = s80.compute_likelihood(
+                x_1=x80,
+                log_p0=log_p0,
+                step_size=0.25,
+                method="euler",
+                time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+                exact_divergence=True,
+                batched_divergence=True,
+            )
+        self.assertEqual(len(seen_grad_output_ids), 8)
+        self.assertEqual(len(set(seen_grad_output_ids)), 2)
+        self.assertTrue(torch.isfinite(ll_multi).all())
+
+        x_emp, ll_emp = s80.compute_likelihood(
+            x_1=torch.empty(0, 80, dtype=torch.float64),
+            log_p0=log_p0,
+            step_size=None,
+            method="euler",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            exact_divergence=True,
+            batched_divergence=True,
+        )
+        self.assertEqual(x_emp.shape, (0, 80))
+        self.assertEqual(ll_emp.shape, (0,))
+
+        # 3. Unbatched exact divergence with allow_unused_x=True exits immediately
+        # when ut does not require grad (0 calls to gradient()).
+        trans_solver = ODESolver(
+            velocity_model=lambda x, t, **extras: torch.ones_like(x) * 0.5
+        )
+        with patch("flow_matching.solver.ode_solver.gradient") as mock_grad:
+            _, ll_u = trans_solver.compute_likelihood(
+                x_1=torch.ones(2, 16),
+                log_p0=log_p0,
+                step_size=None,
+                method="euler",
+                exact_divergence=True,
+                allow_unused_x=True,
+                batched_divergence=False,
+            )
+        mock_grad.assert_not_called()
+        torch.testing.assert_close(
+            ll_u, log_p0(torch.full((2, 16), 0.5)), rtol=1e-6, atol=1e-6
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
