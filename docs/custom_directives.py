@@ -51,6 +51,16 @@ def _validate_safe_url(url: str, *, field_name: str, allow_relative: bool) -> st
     parsed = urlparse(cleaned)
     scheme = parsed.scheme.lower()
     if scheme == "https":
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(f"{field_name} HTTPS URL must not contain credentials.")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} HTTPS URL contains an invalid port."
+            ) from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"{field_name} HTTPS URL port out of range: {port}.")
         if not parsed.hostname:
             raise ValueError(f"{field_name} HTTPS URL must include a valid host.")
         return cleaned
@@ -88,6 +98,13 @@ def _download(url, path):
             raise ValueError(
                 f"Expected HTTP 200 for shield download, got {response.status_code}."
             )
+        content_type = (
+            response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        )
+        if content_type != "image/svg+xml":
+            raise ValueError(
+                f"Expected Content-Type 'image/svg+xml' for shield download, got {content_type!r}."
+            )
         chunks = []
         total = 0
         for chunk in response.iter_content(chunk_size=8192):
@@ -100,13 +117,22 @@ def _download(url, path):
                 )
             chunks.append(chunk)
 
+    payload = b"".join(chunks)
+    payload_lower = payload.lower()
+    if (
+        b"<svg" not in payload_lower
+        or b"<script" in payload_lower
+        or b"<!doctype html" in payload_lower
+        or b"<html" in payload_lower
+    ):
+        raise ValueError("Shield download payload is not a safe SVG document.")
+
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as tmp_file:
-            for chunk in chunks:
-                tmp_file.write(chunk)
+            tmp_file.write(payload)
         os.replace(tmp_name, dest)
     except Exception:
         if os.path.exists(tmp_name):
