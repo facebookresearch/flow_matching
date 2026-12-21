@@ -208,7 +208,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         n = float(self.n)
-        if not n.is_integer():
+        if n % 1.0 != 0.0:
             alpha_t = _zero_safe_pow(t, n)
             sigma_t = 1 - _zero_safe_pow(t, n)
             if n < 1.0:
@@ -231,7 +231,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def kappa_inverse(self, kappa: Tensor) -> Tensor:
         inv_n = 1.0 / float(self.n)
-        if not inv_n.is_integer():
+        if inv_n % 1.0 != 0.0:
             return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
 
