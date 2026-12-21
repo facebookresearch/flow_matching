@@ -47,6 +47,18 @@ def _math_sdp_context():
 
 
 def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
+    # Prefer PyTorch 2.4+ device-qualified helpers (zero deprecation warnings)
+    # and fall back to PyTorch 2.1-2.3 helpers when unavailable.
+    get_dt = getattr(torch, "get_autocast_dtype", None)
+    if get_dt is not None:
+        try:
+            return (
+                device_type,
+                bool(torch.is_autocast_enabled(device_type)),
+                get_dt(device_type),
+            )
+        except TypeError:
+            pass
     if device_type == "cpu":
         return (
             "cpu",
@@ -59,14 +71,7 @@ def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
             bool(torch.is_autocast_enabled()),
             torch.get_autocast_gpu_dtype(),
         )
-    is_enabled = getattr(torch, "is_autocast_enabled", None)
-    get_dt = getattr(torch, "get_autocast_dtype", None)
-    try:
-        enabled = bool(is_enabled(device_type)) if is_enabled is not None else False
-    except TypeError:
-        enabled = False
-    dtype = get_dt(device_type) if get_dt is not None else torch.float32
-    return (device_type, enabled, dtype)
+    return (device_type, False, torch.float32)
 
 
 class _DoubleBackwardSafeSDPA(torch.autograd.Function):
