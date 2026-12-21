@@ -42,14 +42,21 @@ def _vee(skew: Tensor) -> Tensor:
 
 
 def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
-    """Solve symmetric 3x3 linear system ``m @ omega = rhs`` via exact adjugate inverse.
+    """Solve symmetric 3x3 linear system ``m @ omega = rhs`` via scale-normalized adjugate.
 
-    Avoids ``LinAlgError`` on singular/zero inputs (returns 0 when ``|det(m)| <= 1e-12``)
-    and remains smooth and exact for every well-conditioned matrix including ``m = 2 I``.
+    Normalizes ``m`` and ``rhs`` by ``max|m|`` before computing cofactors so
+    well-conditioned scaled matrices (e.g. ``1e-5 * I``) never trip an absolute
+    determinant cutoff, while truly singular/zero systems cleanly return 0.
     """
-    m00, m01, m02 = m[..., 0, 0], m[..., 0, 1], m[..., 0, 2]
-    m10, m11, m12 = m[..., 1, 0], m[..., 1, 1], m[..., 1, 2]
-    m20, m21, m22 = m[..., 2, 0], m[..., 2, 1], m[..., 2, 2]
+    scale = m.detach().abs().flatten(-2).amax(dim=-1)
+    non_zero = scale > 0.0
+    safe_scale = torch.where(non_zero, scale, torch.ones_like(scale))
+    mn = m / safe_scale.unsqueeze(-1).unsqueeze(-1)
+    rhsn = rhs / safe_scale.unsqueeze(-1)
+
+    m00, m01, m02 = mn[..., 0, 0], mn[..., 0, 1], mn[..., 0, 2]
+    m10, m11, m12 = mn[..., 1, 0], mn[..., 1, 1], mn[..., 1, 2]
+    m20, m21, m22 = mn[..., 2, 0], mn[..., 2, 1], mn[..., 2, 2]
 
     c00 = m11 * m22 - m12 * m21
     c01 = m12 * m20 - m10 * m22
@@ -62,10 +69,10 @@ def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
     c22 = m00 * m11 - m01 * m10
 
     det = m00 * c00 + m01 * c01 + m02 * c02
-    well_cond = det.abs() > 1e-12
+    well_cond = non_zero & (det.abs() > 1e-12)
     safe_det = torch.where(well_cond, det, torch.ones_like(det))
 
-    r0, r1, r2 = rhs[..., 0], rhs[..., 1], rhs[..., 2]
+    r0, r1, r2 = rhsn[..., 0], rhsn[..., 1], rhsn[..., 2]
     o0 = (c00 * r0 + c10 * r1 + c20 * r2) / safe_det
     o1 = (c01 * r0 + c11 * r1 + c21 * r2) / safe_det
     o2 = (c02 * r0 + c12 * r1 + c22 * r2) / safe_det
@@ -99,9 +106,9 @@ def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
 
 def _rot_rel_log_vec(r0: Tensor, r1: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     """Return ``(omega, safe_r0, non_finite)`` where ``safe_r0 @ exp(hat(omega)) == safe_r1``."""
-    non_finite = (~torch.isfinite(r0)).any(dim=(-2, -1)) | (~torch.isfinite(r1)).any(
-        dim=(-2, -1)
-    )
+    non_finite = (~torch.isfinite(r0)).flatten(-2).any(dim=-1) | (
+        ~torch.isfinite(r1)
+    ).any(dim=(-2, -1))
     eye = torch.eye(3, device=r0.device, dtype=r0.dtype).expand_as(r0)
     nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
     safe_r0 = torch.where(nf_mat, eye, r0)
@@ -226,7 +233,7 @@ class SO3(Manifold):
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         mat = _as_flat_so3(x.to(dtype=acc_dtype), "x")
 
-        non_finite = (~torch.isfinite(mat)).any(dim=(-2, -1))
+        non_finite = (~torch.isfinite(mat)).flatten(-2).any(dim=-1)
         eye = torch.eye(3, device=mat.device, dtype=acc_dtype).expand_as(mat)
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_mat = torch.where(nf_mat, eye, mat)
@@ -271,9 +278,9 @@ class SO3(Manifold):
             _as_flat_so3(x.to(dtype=acc_dtype), "x"),
             _as_flat_so3(u.to(dtype=acc_dtype), "u"),
         )
-        non_finite = (~torch.isfinite(r_mat)).any(dim=(-2, -1)) | (
+        non_finite = (~torch.isfinite(r_mat)).flatten(-2).any(dim=-1) | (
             ~torch.isfinite(u_mat)
-        ).any(dim=(-2, -1))
+        ).flatten(-2).any(dim=-1)
         eye = torch.eye(3, device=r_mat.device, dtype=acc_dtype).expand_as(r_mat)
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_r = torch.where(nf_mat, eye, r_mat)
@@ -301,9 +308,9 @@ class SO3(Manifold):
             _as_flat_so3(x.to(dtype=acc_dtype), "x"),
             _as_flat_so3(u.to(dtype=acc_dtype), "u"),
         )
-        non_finite = (~torch.isfinite(r_mat)).any(dim=(-2, -1)) | (
+        non_finite = (~torch.isfinite(r_mat)).flatten(-2).any(dim=-1) | (
             ~torch.isfinite(u_mat)
-        ).any(dim=(-2, -1))
+        ).flatten(-2).any(dim=-1)
         eye = torch.eye(3, device=r_mat.device, dtype=acc_dtype).expand_as(r_mat)
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_r = torch.where(nf_mat, eye, r_mat)
@@ -370,9 +377,9 @@ class SO3(Manifold):
             _as_flat_so3(x.to(dtype=acc_dtype), "x"),
             _as_flat_so3(y.to(dtype=acc_dtype), "y"),
         )
-        non_finite = (~torch.isfinite(r0)).any(dim=(-2, -1)) | (
+        non_finite = (~torch.isfinite(r0)).flatten(-2).any(dim=-1) | (
             ~torch.isfinite(r1)
-        ).any(dim=(-2, -1))
+        ).flatten(-2).any(dim=-1)
         eye = torch.eye(3, device=r0.device, dtype=acc_dtype).expand_as(r0)
         nf_mat = non_finite.unsqueeze(-1).unsqueeze(-1)
         safe_r0 = torch.where(nf_mat, eye, r0)

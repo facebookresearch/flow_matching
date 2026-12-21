@@ -111,33 +111,34 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 )
                 I3 = torch.eye(3, dtype=torch.float64, device=dev)
                 for w_val in (0.0, 0.5):
-                    w = torch.tensor(
-                        w_val, dtype=torch.float64, device=dev, requires_grad=True
-                    )
-                    expected_dw = (1.0 + w_val * w_val) ** (-1.5)
-                    r_p = so3.projx(SO3.from_matrix(I3 + w * K))
-                    (dw,) = torch.autograd.grad(SO3.to_matrix(r_p)[1, 0], (w,))
-                    torch.testing.assert_close(
-                        dw,
-                        torch.tensor(expected_dw, dtype=torch.float64, device=dev),
-                        rtol=1e-12,
-                        atol=1e-12,
-                    )
-                    # Also exact under forward-mode torch.func.jvp!
-                    jvp_res = torch.func.jvp(
-                        lambda ww: SO3.to_matrix(
-                            so3.projx(SO3.from_matrix(I3 + ww * K))
-                        )[1, 0],
-                        (torch.tensor(w_val, dtype=torch.float64, device=dev),),
-                        (torch.tensor(1.0, dtype=torch.float64, device=dev),),
-                    )
-                    jvp_out = jvp_res[1]
-                    torch.testing.assert_close(
-                        jvp_out,
-                        torch.tensor(expected_dw, dtype=torch.float64, device=dev),
-                        rtol=1e-12,
-                        atol=1e-12,
-                    )
+                    for scale_val in (1.0, 1e-5):
+                        w = torch.tensor(
+                            w_val, dtype=torch.float64, device=dev, requires_grad=True
+                        )
+                        expected_dw = (1.0 + w_val * w_val) ** (-1.5)
+                        r_p = so3.projx(SO3.from_matrix(scale_val * (I3 + w * K)))
+                        (dw,) = torch.autograd.grad(SO3.to_matrix(r_p)[1, 0], (w,))
+                        torch.testing.assert_close(
+                            dw,
+                            torch.tensor(expected_dw, dtype=torch.float64, device=dev),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
+                        # Also exact under forward-mode torch.func.jvp!
+                        jvp_res = torch.func.jvp(
+                            lambda ww, sc=scale_val: SO3.to_matrix(
+                                so3.projx(SO3.from_matrix(sc * (I3 + ww * K)))
+                            )[1, 0],
+                            (torch.tensor(w_val, dtype=torch.float64, device=dev),),
+                            (torch.tensor(1.0, dtype=torch.float64, device=dev),),
+                        )
+                        jvp_out = jvp_res[1]
+                        torch.testing.assert_close(
+                            jvp_out,
+                            torch.tensor(expected_dw, dtype=torch.float64, device=dev),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
 
                 # Real RiemannianODESolver(enable_grad=True, return_intermediates=True) on SO(3)!
                 w_param = nn.Parameter(
