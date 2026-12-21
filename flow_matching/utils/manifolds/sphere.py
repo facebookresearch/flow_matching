@@ -27,6 +27,20 @@ class Sphere(Manifold):
         torch.float64: 1e-7,
     }
 
+    @staticmethod
+    def _safe_pow2_scale(x: Tensor) -> Tensor:
+        # Power-of-two rescaling applies only outside the safe squaring range
+        # so ordinary norms stay bit-exact and huge/tiny norms avoid mantissa rounding.
+        scale = x.detach().abs().amax(dim=-1, keepdim=True)
+        huge = (1e150 if x.dtype == torch.float64 else 1e18) / (x.shape[-1] ** 0.5)
+        tiny = 1e-150 if x.dtype == torch.float64 else 1e-18
+        need = ((scale > huge) | ((scale > 0) & (scale < tiny))) & torch.isfinite(scale)
+        safe_in = torch.where(need, scale, torch.ones_like(scale))
+        _, exp = torch.frexp(safe_in)
+        return torch.where(
+            need, torch.ldexp(torch.ones_like(scale), exp - 1), torch.ones_like(scale)
+        )
+
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         if u.shape[-1] == 0:
             return x + u
@@ -47,10 +61,7 @@ class Sphere(Manifold):
         # Scale-safe detached norm avoids both sqrt(0) second-order NaNs at u=0
         # and squaring overflow on large finite tangents (e.g. 1e25 fp32).
         u_det = u_acc.detach()
-        s_det = u_det.abs().amax(dim=-1, keepdim=True)
-        safe_sd = torch.where(
-            (s_det > 0) & torch.isfinite(s_det), s_det, torch.ones_like(s_det)
-        )
+        safe_sd = self._safe_pow2_scale(u_det)
         norm_det = safe_sd * (u_det / safe_sd).norm(dim=-1, keepdim=True)
         cond = norm_det > eps
 
@@ -60,10 +71,7 @@ class Sphere(Manifold):
         # pi-division phase drift on huge tangents.
         is_large = cond & (norm_det > 1e-2)
         u_large = torch.where(is_large, u_acc, torch.ones_like(u_acc))
-        s = u_large.abs().amax(dim=-1, keepdim=True)
-        safe_s = torch.where(
-            (s > 0) & torch.isfinite(s), s.detach(), torch.ones_like(s)
-        )
+        safe_s = self._safe_pow2_scale(u_large)
         norm_u = safe_s * (u_large / safe_s).norm(dim=-1, keepdim=True)
         exp_large = x_acc * torch.cos(norm_u) + (u_acc / norm_u) * torch.sin(norm_u)
 
@@ -146,14 +154,15 @@ class Sphere(Manifold):
     def projx(self, x: Tensor) -> Tensor:
         if x.shape[-1] == 0:
             return x.clone()
-        scale = x.abs().amax(dim=-1, keepdim=True)
-        safe_s = torch.where(
-            (scale > 0) & torch.isfinite(scale),
-            scale.detach(),
-            torch.ones_like(scale),
-        )
-        x_scaled = x / safe_s
-        return x_scaled / x_scaled.norm(dim=-1, keepdim=True)
+        orig_dtype = x.dtype
+        # Promote float16 (5-bit exponent, max 65504) to float32 so large
+        # upstream gradients do not overflow in backward; bf16/fp32/fp64 keep
+        # native precision with zero extra cast overhead per solver step.
+        x_acc = x.to(dtype=torch.float32) if orig_dtype == torch.float16 else x
+        safe_s = self._safe_pow2_scale(x_acc)
+        x_scaled = x_acc / safe_s
+        out = x_scaled / x_scaled.norm(dim=-1, keepdim=True)
+        return out.to(dtype=orig_dtype) if orig_dtype == torch.float16 else out
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         return u - (x * u).sum(dim=-1, keepdim=True) * x

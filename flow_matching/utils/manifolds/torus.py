@@ -64,30 +64,31 @@ class FlatTorus(Manifold):
             if out_dtype == torch.float64 or not both_float
             else torch.float32
         )
-        if not x.is_floating_point() and not y.is_floating_point():
-            x_b, y_b = torch.broadcast_tensors(x, y)
-            diff = _exact_int_diff_to_float64(x_b, y_b)
-            return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
-        if not both_float:
-            x_b, y_b = torch.broadcast_tensors(x, y)
-            non_finite = (
-                (~torch.isfinite(x_b)).any(dim=-1, keepdim=True)
-                if x_b.is_floating_point()
-                else (~torch.isfinite(y_b)).any(dim=-1, keepdim=True)
-            )
-            safe_x = (
-                torch.where(non_finite, torch.zeros_like(x_b), x_b)
-                if x_b.is_floating_point()
-                else x_b
-            )
-            safe_y = (
-                torch.where(non_finite, torch.zeros_like(y_b), y_b)
-                if y_b.is_floating_point()
-                else y_b
-            )
-            diff = _exact_mixed_diff_to_float64(safe_x, safe_y)
-            out = torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
-            return torch.where(non_finite, torch.full_like(out, float("nan")), out)
+        if type(self).logmap is FlatTorus.logmap:
+            if not x.is_floating_point() and not y.is_floating_point():
+                x_b, y_b = torch.broadcast_tensors(x, y)
+                diff = _exact_int_diff_to_float64(x_b, y_b)
+                return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
+            if not both_float:
+                x_b, y_b = torch.broadcast_tensors(x, y)
+                non_finite = (
+                    (~torch.isfinite(x_b)).any(dim=-1, keepdim=True)
+                    if x_b.is_floating_point()
+                    else (~torch.isfinite(y_b)).any(dim=-1, keepdim=True)
+                )
+                safe_x = (
+                    torch.where(non_finite, torch.zeros_like(x_b), x_b)
+                    if x_b.is_floating_point()
+                    else x_b
+                )
+                safe_y = (
+                    torch.where(non_finite, torch.zeros_like(y_b), y_b)
+                    if y_b.is_floating_point()
+                    else y_b
+                )
+                diff = _exact_mixed_diff_to_float64(safe_x, safe_y)
+                out = torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=acc_dtype)
+                return torch.where(non_finite, torch.full_like(out, float("nan")), out)
         x_acc, y_acc = torch.broadcast_tensors(
             x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
         )

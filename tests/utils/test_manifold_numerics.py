@@ -10,7 +10,7 @@ import unittest
 import torch
 from flow_matching.path import GeodesicProbPath
 from flow_matching.path.scheduler import CondOTScheduler
-from flow_matching.utils.manifolds import Euclidean, FlatTorus, Sphere
+from flow_matching.utils.manifolds import Euclidean, FlatTorus, ProductManifold, Sphere
 
 
 class TestManifoldNumerics(unittest.TestCase):
@@ -105,6 +105,18 @@ class TestManifoldNumerics(unittest.TestCase):
                 expected = torch.tensor([[math.sqrt(0.5), math.sqrt(0.5), 0.0]])
                 torch.testing.assert_close(p, expected, rtol=1e-5, atol=1e-6)
 
+        # Direct projx in fp16 must not overflow backward under large upstream gradients.
+        x_p16 = torch.tensor([[4.0, 2.0]], dtype=torch.float16, requires_grad=True)
+        y_p16 = sphere.projx(x_p16)
+        (g_p16,) = torch.autograd.grad(y_p16, (x_p16,), torch.full_like(y_p16, 60000.0))
+        self.assertTrue(torch.isfinite(g_p16).all(), f"g_p16={g_p16}")
+        torch.testing.assert_close(
+            g_p16.float(),
+            torch.tensor([[-2683.2815, 5366.5630]]),
+            rtol=1e-2,
+            atol=10.0,
+        )
+
         x_fp32 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
         u_huge = torch.tensor([[0.0, 1e20, 0.0]], dtype=torch.float32)
         exp_big = sphere.expmap(x_fp32, u_huge)
@@ -119,6 +131,40 @@ class TestManifoldNumerics(unittest.TestCase):
             torch.testing.assert_close(
                 exp_big_cuda, expected_huge.cuda(), rtol=1e-5, atol=1e-5
             )
+
+        # Multi-coordinate representable large tangent (13, 84) * 2^18 has exact norm
+        # 85 * 2^18 = 22282240; power-of-two scaling preserves exact phase (no rounding).
+        u_pyth = torch.tensor([[0.0, 13.0, 84.0]], dtype=torch.float32) * (2**18)
+        exp_pyth = sphere.expmap(x_fp32, u_pyth)
+        self.assertAlmostEqual(
+            float(exp_pyth[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
+        )
+        if torch.cuda.is_available():
+            exp_pyth_g = sphere.expmap(x_fp32.cuda(), u_pyth.cuda())
+            self.assertAlmostEqual(
+                float(exp_pyth_g[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
+            )
+
+        # Top-binade inputs (>= 2^127 fp32/bf16, >= 2^1023 fp64) must not overflow
+        # ldexp to inf inside _safe_pow2_scale (uses exp - 1).
+        for tb_dtype, tb_val in (
+            (torch.float32, 2e38),
+            (torch.bfloat16, 2e38),
+            (torch.float64, 1e308),
+        ):
+            with self.subTest(top_binade_dtype=tb_dtype):
+                p_tb = sphere.projx(torch.tensor([[tb_val, 0.0]], dtype=tb_dtype))
+                torch.testing.assert_close(
+                    p_tb,
+                    torch.tensor([[1.0, 0.0]], dtype=tb_dtype),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                e_tb = sphere.expmap(
+                    torch.tensor([[1.0, 0.0, 0.0]], dtype=tb_dtype),
+                    torch.tensor([[0.0, tb_val, 0.0]], dtype=tb_dtype),
+                )
+                self.assertTrue(torch.isfinite(e_tb).all(), f"{tb_dtype}: {e_tb}")
 
         # Unselected retraction branch must not divide 0 / 0 in backward when x + u == 0.
         x_opp = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True)
@@ -309,6 +355,51 @@ class TestManifoldNumerics(unittest.TestCase):
                 torch.testing.assert_close(
                     d64, torch.tensor([1.0]), rtol=1e-5, atol=1e-6
                 )
+
+        # Subclass of FlatTorus overriding logmap must preserve override dispatch
+        # on mixed integer+float inputs in both direct dist() and ProductManifold.
+        class _DoubleLogTorus(FlatTorus):
+            def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return 2.0 * super().logmap(x, y)
+
+        sub_torus = _DoubleLogTorus()
+        for m_obj in (sub_torus, ProductManifold((sub_torus, 1))):
+            x_int = torch.tensor([[1]], dtype=torch.int64)
+            y_flt = torch.tensor([[2.0]], dtype=torch.float32, requires_grad=True)
+            d_sub = m_obj.dist(x_int, y_flt)
+            (g_sub,) = torch.autograd.grad(d_sub.sum(), (y_flt,))
+            torch.testing.assert_close(d_sub, torch.tensor([2.0]), rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(
+                g_sub, torch.tensor([[2.0]]), rtol=1e-5, atol=1e-6
+            )
+
+        # Small negative integer vs close fp64 value (-1 vs -1 + 2^-48) must preserve
+        # exact 53-bit precision and unit gradient in both operand orders on FlatTorus.
+        for swap in (False, True):
+            xi_neg = torch.tensor([[-1]], dtype=torch.int64)
+            yf_close = torch.tensor(
+                [[-1.0 + 2.0**-48]], dtype=torch.float64, requires_grad=True
+            )
+            a_arg, b_arg = (yf_close, xi_neg) if swap else (xi_neg, yf_close)
+            u_neg = torus.logmap(a_arg, b_arg)
+            d_neg = torus.dist(a_arg, b_arg)
+            (g_neg,) = torch.autograd.grad(d_neg.sum(), (yf_close,))
+            expected_u = -(2.0**-48) if swap else (2.0**-48)
+            torch.testing.assert_close(
+                u_neg,
+                torch.tensor([[expected_u]], dtype=torch.float64),
+                rtol=1e-6,
+                atol=1e-18,
+            )
+            torch.testing.assert_close(
+                d_neg,
+                torch.tensor([2.0**-48], dtype=torch.float64),
+                rtol=1e-6,
+                atol=1e-18,
+            )
+            torch.testing.assert_close(
+                g_neg, torch.tensor([[1.0]], dtype=torch.float64), rtol=1e-6, atol=1e-12
+            )
 
         # Mixed uint8 + float32 must also avoid wrap-around.
         u_mix = torus.logmap(

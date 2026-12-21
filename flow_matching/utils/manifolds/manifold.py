@@ -30,14 +30,26 @@ def _split_int_exact(z: Tensor) -> tuple[Tensor, Tensor]:
     """Split any integer tensor into exact float64 (hi, lo) parts with hi + lo == z."""
     if hasattr(torch, "uint64") and z.dtype == torch.uint64:
         s = z.to(dtype=torch.int64)
+        exact = (s >= 0) & (s <= (1 << 53))
         s_hi_i = (s >> 11) << 11
-        hi = s_hi_i.to(dtype=torch.float64)
-        hi = torch.where(s < 0, hi + float(1 << 64), hi)
-        lo = (s - s_hi_i).to(dtype=torch.float64)
-        return hi, lo
+        hi_big = s_hi_i.to(dtype=torch.float64)
+        hi_big = torch.where(s < 0, hi_big + float(1 << 64), hi_big)
+        lo_big = (s - s_hi_i).to(dtype=torch.float64)
+        hi_exact = s.to(dtype=torch.float64)
+        return (
+            torch.where(exact, hi_exact, hi_big),
+            torch.where(exact, torch.zeros_like(hi_exact), lo_big),
+        )
     z_i = z.to(dtype=torch.int64)
+    exact = (z_i >= -(1 << 53)) & (z_i <= (1 << 53))
     z_hi_i = (z_i >> 11) << 11
-    return z_hi_i.to(dtype=torch.float64), (z_i - z_hi_i).to(dtype=torch.float64)
+    hi_exact = z_i.to(dtype=torch.float64)
+    return (
+        torch.where(exact, hi_exact, z_hi_i.to(dtype=torch.float64)),
+        torch.where(
+            exact, torch.zeros_like(hi_exact), (z_i - z_hi_i).to(dtype=torch.float64)
+        ),
+    )
 
 
 def _exact_int_diff_to_float64(x: Tensor, y: Tensor) -> Tensor:
