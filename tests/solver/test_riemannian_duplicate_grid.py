@@ -4,10 +4,13 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import io
 import unittest
+from unittest import mock
+
+import flow_matching.solver.riemannian_ode_solver as ros
 
 import torch
-
 from flow_matching.solver import RiemannianODESolver
 from flow_matching.utils import ModelWrapper
 from flow_matching.utils.manifolds import Euclidean, FlatTorus, Sphere
@@ -237,6 +240,15 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
         torch.testing.assert_close(
             out64[1], torch.full_like(x0_64, 0.6), rtol=0.0, atol=1e-12
         )
+        m64_f = _CountingConstVelocity()
+        RiemannianODESolver(Euclidean(), m64_f).sample(
+            x_init=x0_64,
+            step_size=0.1,
+            method="euler",
+            time_grid=torch.tensor([0.3, 0.9], dtype=torch.float64),
+            return_intermediates=False,
+        )
+        self.assertEqual(m64_f.calls, 6)
 
     def test_column_time_grid_validation_vmap_compile_and_cuda_graph_capture(
         self,
@@ -447,6 +459,32 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     gx, torch.ones((1, 1), device=dev), rtol=0.0, atol=1e-6
                 )
 
+        # verbose=True tqdm bar must reach 100% (10/10, 2/2, 2/2) with return_intermediates=True.
+        solver_v = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
+        bars = []
+        real_tqdm = ros.tqdm
+
+        def _track_bar(it):
+            bar = real_tqdm(it, file=io.StringIO(), disable=False)
+            bars.append(bar)
+            return bar
+
+        with mock.patch.object(ros, "tqdm", _track_bar):
+            for step, grid, expected_total in (
+                (0.1, [0.0, 1.0], 10),
+                (None, [0.0, 0.5, 1.0], 2),
+                (None, [0.0, 1.0, 1.0], 2),
+            ):
+                solver_v.sample(
+                    torch.zeros(1, 2),
+                    step,
+                    time_grid=torch.tensor(grid),
+                    return_intermediates=True,
+                    verbose=True,
+                )
+                self.assertEqual(bars[-1].n, expected_total)
+                self.assertEqual(bars[-1].total, expected_total)
+
     def test_native_forward_ad_dual_time_grid_matches_right_finite_difference(
         self,
     ) -> None:
@@ -494,63 +532,145 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
     def test_fixed_shape_return_intermediates_handles_trailing_duplicate_under_capture_compile_and_vmap(
         self,
     ) -> None:
-        class CondOTTargetField(ModelWrapper):
-            def __init__(self) -> None:
+        class ScaledCondOTField(ModelWrapper):
+            def __init__(self, device: str) -> None:
                 super().__init__(torch.nn.Identity())
+                self.scale = torch.nn.Parameter(
+                    torch.tensor(1.0, device=device, dtype=torch.float32)
+                )
 
             def forward(
                 self, x: torch.Tensor, t: torch.Tensor, **extras
             ) -> torch.Tensor:
-                return (1.0 - x) / (1.0 - t)
+                return self.scale * (1.0 - x) / (1.0 - t)
 
-        solver = RiemannianODESolver(Euclidean(), CondOTTargetField())
+        class ScaledStateSingularField(ModelWrapper):
+            def __init__(self, device: str) -> None:
+                super().__init__(torch.nn.Identity())
+                self.scale = torch.nn.Parameter(
+                    torch.tensor(1.0, device=device, dtype=torch.float32)
+                )
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return self.scale / (1.0 - x + t)
+
+        ver_parts = torch.__version__.split("+", 1)[0].split(".")
+        torch_ver = (
+            (int(ver_parts[0]), int(ver_parts[1]))
+            if len(ver_parts) >= 2 and ver_parts[0].isdigit() and ver_parts[1].isdigit()
+            else (0, 0)
+        )
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
+                field_t = ScaledCondOTField(dev)
+                field_x = ScaledStateSingularField(dev)
+                solver = RiemannianODESolver(Euclidean(), field_t)
+                solver_x = RiemannianODESolver(Euclidean(), field_x)
                 x0 = torch.zeros((1, 1), device=dev, dtype=torch.float32)
                 g_dup = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float32)
                 exp_dup = torch.tensor([0.0, 1.0, 1.0], device=dev, dtype=torch.float32)
 
-                # vmap
-                out_v = torch.vmap(
-                    lambda g: solver.sample(
-                        x0, None, time_grid=g, return_intermediates=True
-                    )
-                )(g_dup.unsqueeze(0))
-                torch.testing.assert_close(
-                    out_v.flatten(), exp_dup, rtol=0.0, atol=1e-6
-                )
-
-                # fullgraph compile (forward and x-backward)
-                try:
-                    torch._dynamo.reset()
-                    f_c = torch.compile(
-                        lambda x, g: solver.sample(
-                            x,
+                # vmap: forward and parameter gradients for both safe_t0 and safe_xt substitutions.
+                for s_case, f_case in ((solver, field_t), (solver_x, field_x)):
+                    out_v = torch.vmap(
+                        lambda g: s_case.sample(
+                            x0,
                             None,
                             time_grid=g,
                             return_intermediates=True,
                             enable_grad=True,
+                        )
+                    )(g_dup.unsqueeze(0))
+                    torch.testing.assert_close(
+                        out_v.flatten(), exp_dup, rtol=0.0, atol=1e-6
+                    )
+                    (gs_v,) = torch.autograd.grad(out_v.sum(), (f_case.scale,))
+                    torch.testing.assert_close(
+                        gs_v,
+                        torch.tensor(2.0, device=dev, dtype=torch.float32),
+                        rtol=0.0,
+                        atol=1e-6,
+                    )
+
+                # Ordinary fullgraph compile on a smooth grid works on all PyTorch >= 2.1.
+                solver_ones = RiemannianODESolver(Euclidean(), _CountingConstVelocity())
+                try:
+                    torch._dynamo.reset()
+                    f_smooth = torch.compile(
+                        lambda x, g: solver_ones.sample(
+                            x, None, time_grid=g, return_intermediates=True
                         ),
                         backend="aot_eager",
                         fullgraph=True,
                     )
-                    x_req = torch.zeros(
-                        (1, 1), device=dev, dtype=torch.float32, requires_grad=True
+                    out_sm = f_smooth(
+                        x0,
+                        torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float32),
                     )
-                    out_c = f_c(x_req, g_dup)
                     torch.testing.assert_close(
-                        out_c.flatten(), exp_dup, rtol=0.0, atol=1e-6
-                    )
-                    (gx_c,) = torch.autograd.grad(out_c.sum(), (x_req,))
-                    torch.testing.assert_close(
-                        gx_c,
-                        torch.ones((1, 1), device=dev, dtype=torch.float32),
+                        out_sm.flatten(),
+                        torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float32),
                         rtol=0.0,
                         atol=1e-6,
                     )
                 finally:
                     torch._dynamo.reset()
+
+                # Compiled singular-field masking (forward, x-grad, and parameter grads for both
+                # safe_t0 and safe_xt) requires PyTorch >= 2.5 where functorch depth is Dynamo-safe.
+                if torch_ver >= (2, 5):
+                    for s_case, f_case in ((solver, field_t), (solver_x, field_x)):
+                        try:
+                            torch._dynamo.reset()
+                            f_c = torch.compile(
+                                lambda x, g: s_case.sample(
+                                    x,
+                                    None,
+                                    time_grid=g,
+                                    return_intermediates=True,
+                                    enable_grad=True,
+                                ),
+                                backend="aot_eager",
+                                fullgraph=True,
+                            )
+                            x_req = torch.zeros(
+                                (1, 1),
+                                device=dev,
+                                dtype=torch.float32,
+                                requires_grad=True,
+                            )
+                            out_c = f_c(x_req, g_dup)
+                            torch.testing.assert_close(
+                                out_c.flatten(), exp_dup, rtol=0.0, atol=1e-6
+                            )
+                            (gs_c,) = torch.autograd.grad(
+                                out_c.sum(), (f_case.scale,), retain_graph=True
+                            )
+                            torch.testing.assert_close(
+                                gs_c,
+                                torch.tensor(2.0, device=dev, dtype=torch.float32),
+                                rtol=0.0,
+                                atol=1e-6,
+                            )
+                            if s_case is solver:
+                                (gx_c,) = torch.autograd.grad(out_c.sum(), (x_req,))
+                                torch.testing.assert_close(
+                                    gx_c,
+                                    torch.ones((1, 1), device=dev, dtype=torch.float32),
+                                    rtol=0.0,
+                                    atol=1e-6,
+                                )
+                        finally:
+                            torch._dynamo.reset()
+
+        # Re-bind solver for the CUDA-graph replay block below.
+        solver = RiemannianODESolver(
+            Euclidean(),
+            ScaledCondOTField("cuda" if torch.cuda.is_available() else "cpu"),
+        )
 
         # CUDA-graph capture and replay across [0, 1, 1] -> [0, 0.5, 1] -> [0, 1, 1] in one buffer.
         if torch.cuda.is_available():

@@ -30,6 +30,7 @@ def _torch_major_minor() -> Tuple[int, int]:
 
 
 _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH = _torch_major_minor() >= (2, 5)
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
 class RiemannianODESolver(Solver):
@@ -152,24 +153,22 @@ class RiemannianODESolver(Solver):
         #   trailing zero-width steps).
         # - Under fixed-shape execution (CUDA-graph capture, torch.compile, vmap,
         #   tracing), mask zero-width steps with the on-trajectory (x_init, t[0])
-        #   pair before calling step_fn so trailing duplicates stay finite in both
-        #   forward and x-backward without GPU-CPU syncs.
+        #   pair before calling step_fn so trailing duplicates stay finite in
+        #   forward, x-backward, and model-parameter backward without GPU-CPU syncs.
         # Differentiable time_grid inputs (requires_grad, forward_ad dual, or
         # functorch grad) keep all zero-width steps unmasked so one-sided
         # finite-difference partials match exactly.
         use_eager_while = return_intermediates and step_size is not None
         mask_zero_width = False
         if return_intermediates and step_size is None and len(t_discretization) > 1:
-            is_compiling_fn = getattr(
-                getattr(torch, "compiler", None), "is_compiling", None
-            )
+            is_compiling_fn = _TORCH_IS_COMPILING
             if is_compiling_fn is None:
                 is_compiling_fn = torch._dynamo.is_compiling
             is_compiling = is_compiling_fn()
             if is_compiling:
                 in_functorch = (
-                    _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
-                    and torch._C._are_functorch_transforms_active()
+                    not _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
+                    or torch._C._are_functorch_transforms_active()
                 )
                 time_diff_active = (
                     in_functorch
@@ -215,6 +214,10 @@ class RiemannianODESolver(Solver):
                 if return_intermediates:
                     xts = [xt.clone() for _ in range(len(time_grid))]
             for t0, t1 in zip(t0s, t_discretization[1:]):
+                if use_eager_while and i_ret >= len(time_grid):
+                    # Every requested timestamp is emitted; skip remaining steps
+                    # without breaking so verbose tqdm finishes at 100%.
+                    continue
                 dt = t1 - t0
                 if mask_zero_width:
                     is_zero = dt == 0
@@ -260,8 +263,7 @@ class RiemannianODESolver(Solver):
                                 )
                             )
                             i_ret += 1
-                        if i_ret >= len(time_grid):
-                            break
+
                 xt = xt_next
 
         if return_intermediates:
