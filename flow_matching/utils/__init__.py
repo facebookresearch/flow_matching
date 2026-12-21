@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from .categorical_sampler import categorical
+from .cfg_wrapper import CFGModelWrapper
 from .model_wrapper import ModelWrapper
 from .utils import expand_tensor_like, gradient, unsqueeze_to_match
 
@@ -14,4 +15,5 @@ __all__ = [
     "gradient",
     "categorical",
     "ModelWrapper",
+    "CFGModelWrapper",
 ]

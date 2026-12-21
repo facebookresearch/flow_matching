@@ -1,0 +1,439 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import unittest
+from typing import Any, Optional
+
+import torch
+
+from flow_matching.solver import ODESolver
+from flow_matching.utils import CFGModelWrapper, ModelWrapper
+from torch import nn, Tensor
+
+
+class _CountingConditionalModel(nn.Module):
+    """Real linear-plus-condition velocity field that records call count & shapes."""
+
+    def __init__(self, dim: int = 4) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.linspace(0.5, 1.5, dim))
+        self.calls: int = 0
+        self.last_batch_size: int = 0
+
+    def forward(
+        self,
+        x: Tensor,
+        t: Tensor,
+        y: Optional[Tensor] = None,
+        aux: Optional[Tensor] = None,
+        scale_flag: float = 1.0,
+    ) -> Tensor:
+        self.calls += 1
+        self.last_batch_size = x.shape[0]
+        if t.ndim == 0:
+            t_b = t.to(device=x.device, dtype=x.dtype)
+        elif t.ndim == 1 and t.shape[0] == 1:
+            t_b = t.to(device=x.device, dtype=x.dtype).view(1, *([1] * (x.ndim - 1)))
+        else:
+            t_b = t.to(device=x.device, dtype=x.dtype).view(
+                x.shape[0], *([1] * (x.ndim - 1))
+            )
+        cond_term = torch.zeros_like(x) if y is None else y.to(dtype=x.dtype)
+        aux_term = torch.zeros_like(x) if aux is None else aux.to(dtype=x.dtype)
+        return scale_flag * (self.weight * x + (1.0 + t_b) * cond_term + 0.5 * aux_term)
+
+
+class TestCFGModelWrapper(unittest.TestCase):
+    def _devices(self) -> tuple[str, ...]:
+        return ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+
+    def test_cfg_formula_batching_fast_paths_and_gradients(self) -> None:
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                model = _CountingConditionalModel(dim=4).to(dev)
+                x = torch.tensor(
+                    [[1.0, -2.0, 0.5, 3.0], [-1.0, 0.25, 2.0, -0.5]],
+                    device=dev,
+                    requires_grad=True,
+                )
+                y_cond = torch.tensor(
+                    [[0.5, 1.0, -0.5, 2.0], [2.0, -1.0, 0.5, -0.25]],
+                    device=dev,
+                )
+                y_null = torch.zeros_like(y_cond)
+                aux = torch.ones_like(x) * 0.25
+                t_vec = torch.tensor([0.2, 0.8], device=dev)
+
+                # Reference analytic outputs.
+                u_c = model(x=x, t=t_vec, y=y_cond, aux=aux, scale_flag=1.5)
+                u_u = model(x=x, t=t_vec, y=y_null, aux=aux, scale_flag=1.5)
+
+                # 1. Batched guidance_scale=2.5 performs ONE forward pass of size 2*B.
+                cfg_batched = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=2.5,
+                    uncond_kwargs={"y": y_null},
+                    batched=True,
+                )
+                self.assertIsInstance(cfg_batched, ModelWrapper)
+                model.calls = 0
+                out_batched = cfg_batched(x, t_vec, y=y_cond, aux=aux, scale_flag=1.5)
+                self.assertEqual(model.calls, 1)
+                self.assertEqual(model.last_batch_size, 4)
+                expected = u_u + 2.5 * (u_c - u_u)
+                torch.testing.assert_close(out_batched, expected, rtol=1e-6, atol=1e-6)
+
+                # 2. Unbatched mode matches batched mode and performs TWO calls of size B.
+                cfg_seq = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=2.5,
+                    uncond_kwargs={"y": y_null},
+                    batched=False,
+                )
+                model.calls = 0
+                out_seq = cfg_seq(x, t_vec, y=y_cond, aux=aux, scale_flag=1.5)
+                self.assertEqual(model.calls, 2)
+                self.assertEqual(model.last_batch_size, 2)
+                torch.testing.assert_close(out_seq, out_batched, rtol=1e-6, atol=1e-6)
+
+                # 3. Fast paths: guidance_scale=1.0 (cond only) & 0.0 (uncond only).
+                model.calls = 0
+                out_w1 = cfg_batched(
+                    x, t_vec, guidance_scale=1.0, y=y_cond, aux=aux, scale_flag=1.5
+                )
+                self.assertEqual(model.calls, 1)
+                self.assertEqual(model.last_batch_size, 2)
+                self.assertTrue(torch.equal(out_w1, u_c))
+
+                model.calls = 0
+                out_w0 = cfg_batched(
+                    x, t_vec, guidance_scale=0.0, y=y_cond, aux=aux, scale_flag=1.5
+                )
+                self.assertEqual(model.calls, 1)
+                self.assertEqual(model.last_batch_size, 2)
+                self.assertTrue(torch.equal(out_w0, u_u))
+
+                # 4. Non-concatenable uncond_kwargs (y=None) cleanly falls back to 2 passes.
+                cfg_none = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=3.0,
+                    uncond_kwargs={"y": None},
+                    batched=True,
+                )
+                model.calls = 0
+                out_none = cfg_none(x, t_vec, y=y_cond, aux=aux, scale_flag=1.5)
+                self.assertEqual(model.calls, 2)
+                torch.testing.assert_close(
+                    out_none, u_u + 3.0 * (u_c - u_u), rtol=1e-6, atol=1e-6
+                )
+
+                # 5. Batch size 1 with 1-element t=(1,) concatenates t to (2,) when batching.
+                model.calls = 0
+                cfg_b1 = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=2.0,
+                    uncond_kwargs={"y": y_null[:1]},
+                    batched=True,
+                )
+                out_b1 = cfg_b1(x[:1], torch.tensor([0.5], device=dev), y=y_cond[:1])
+                self.assertEqual(model.calls, 1)
+                self.assertEqual(model.last_batch_size, 2)
+                self.assertEqual(out_b1.shape, (1, 4))
+
+                # 5b. Empty batch B=0 works cleanly in batched CFG mode without split(0) crash.
+                cfg_b0 = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=2.0,
+                    uncond_kwargs={"y": torch.empty(0, 4, device=dev)},
+                    batched=True,
+                )
+                out_b0 = cfg_b0(
+                    torch.empty(0, 4, device=dev),
+                    torch.empty(0, device=dev),
+                    y=torch.empty(0, 4, device=dev),
+                )
+                self.assertEqual(out_b0.shape, (0, 4))
+
+                # 5c. Tensor uncond_kwargs registered as buffers move with .to(device)!
+                if dev == "cuda":
+                    cfg_move = CFGModelWrapper(
+                        model=_CountingConditionalModel(dim=4),
+                        guidance_scale=2.0,
+                        uncond_kwargs={"y": torch.zeros(2, 4)},
+                        batched=True,
+                    ).to("cuda")
+                    self.assertEqual(cfg_move.uncond_kwargs["y"].device.type, "cuda")
+                    out_moved = cfg_move(x.detach(), t_vec, y=y_cond)
+                    self.assertEqual(out_moved.device.type, "cuda")
+                    self.assertEqual(out_moved.shape, (2, 4))
+
+                # 6. Gradients w.r.t. x and model parameters match analytic formula.
+                gx_b, gw_b = torch.autograd.grad(
+                    out_batched.square().sum(), (x, model.weight), retain_graph=True
+                )
+                gx_e, gw_e = torch.autograd.grad(
+                    expected.square().sum(), (x, model.weight)
+                )
+                torch.testing.assert_close(gx_b, gx_e, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(gw_b, gw_e, rtol=1e-5, atol=1e-5)
+
+    def test_guidance_interval_and_ode_solver_integration(self) -> None:
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                model = _CountingConditionalModel(dim=3).to(dev)
+                x = torch.tensor(
+                    [[1.0, 2.0, 3.0], [-1.0, 0.5, 2.0], [0.0, -2.0, 1.0]],
+                    device=dev,
+                )
+                y_cond = torch.tensor(
+                    [[1.0, 0.0, -1.0], [0.5, 0.5, 0.5], [-0.5, 1.0, 0.0]],
+                    device=dev,
+                )
+                y_null = torch.zeros_like(y_cond)
+                t_vec = torch.tensor([0.1, 0.5, 0.9], device=dev)
+
+                # Guidance active only on [0.25, 0.75]: rows 0 and 2 get exact u_cond!
+                cfg_int = CFGModelWrapper(
+                    model=model,
+                    guidance_scale=3.0,
+                    uncond_kwargs={"y": y_null},
+                    guidance_interval=(0.25, 0.75),
+                    batched=True,
+                )
+                u_c = model(x=x, t=t_vec, y=y_cond)
+                u_u = model(x=x, t=t_vec, y=y_null)
+                out_int = cfg_int(x, t_vec, y=y_cond)
+                self.assertTrue(torch.equal(out_int[0], u_c[0]))
+                self.assertTrue(torch.equal(out_int[2], u_c[2]))
+                torch.testing.assert_close(
+                    out_int[1], u_u[1] + 3.0 * (u_c[1] - u_u[1]), rtol=1e-6, atol=1e-6
+                )
+
+                # guidance_scale=0.0 with narrow interval STILL preserves u_cond outside!
+                out_w0_int = cfg_int(x, t_vec, guidance_scale=0.0, y=y_cond)
+                self.assertTrue(torch.equal(out_w0_int[0], u_c[0]))
+                self.assertTrue(torch.equal(out_w0_int[2], u_c[2]))
+                torch.testing.assert_close(out_w0_int[1], u_u[1], rtol=1e-6, atol=1e-6)
+
+                # Scalar 0-D time (as passed by ODESolver / torchdiffeq) works inside & outside.
+                out_t_out = cfg_int(x, torch.tensor(0.1, device=dev), y=y_cond)
+                self.assertTrue(
+                    torch.equal(
+                        out_t_out, model(x=x, t=torch.tensor(0.1, device=dev), y=y_cond)
+                    )
+                )
+                out_t_in = cfg_int(x, torch.tensor(0.5, device=dev), y=y_cond)
+                u_c_in = model(x=x, t=torch.tensor(0.5, device=dev), y=y_cond)
+                u_u_in = model(x=x, t=torch.tensor(0.5, device=dev), y=y_null)
+                torch.testing.assert_close(
+                    out_t_in, u_u_in + 3.0 * (u_c_in - u_u_in), rtol=1e-6, atol=1e-6
+                )
+
+                # FP16/BF16 large-opposite blend must not overflow (scale=0.5) or yield NaN (scale=0.0).
+                class _SumModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return x + y
+
+                for dt in (torch.float16, torch.bfloat16):
+                    x_f = torch.zeros(2, device=dev, dtype=dt)
+                    y_f = torch.tensor([40000.0, 20000.0], device=dev, dtype=dt)
+                    t_f = torch.tensor([0.5, 0.1], device=dev, dtype=dt)
+                    cfg_f = CFGModelWrapper(
+                        model=_SumModel(),
+                        guidance_scale=0.5,
+                        uncond_kwargs={"y": -y_f},
+                        guidance_interval=(0.25, 0.75),
+                    )
+                    out_half = cfg_f(x_f, t_f, y=y_f)
+                    self.assertEqual(out_half.dtype, dt)
+                    torch.testing.assert_close(
+                        out_half,
+                        torch.tensor([0.0, 20000.0], device=dev, dtype=dt),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+                    out_zero = cfg_f(x_f, t_f, guidance_scale=0.0, y=y_f)
+                    self.assertEqual(out_zero.dtype, dt)
+                    torch.testing.assert_close(
+                        out_zero,
+                        torch.tensor([-40000.0, 20000.0], device=dev, dtype=dt),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+
+                # t shaped (2, 1) with 1-D output (2,) must NOT expand output to (2, 2).
+                t_col = torch.tensor([[0.5], [0.1]], device=dev)
+                cfg_1d = CFGModelWrapper(
+                    model=_SumModel(),
+                    guidance_scale=2.0,
+                    uncond_kwargs={"y": torch.zeros(2, device=dev)},
+                    guidance_interval=(0.25, 0.75),
+                )
+                out_1d = cfg_1d(
+                    torch.zeros(2, device=dev),
+                    t_col,
+                    y=torch.tensor([3.0, 5.0], device=dev),
+                )
+                self.assertEqual(out_1d.shape, (2,))
+                torch.testing.assert_close(out_1d, torch.tensor([6.0, 5.0], device=dev))
+                with self.assertRaises(ValueError):
+                    cfg_1d(
+                        torch.zeros(2, device=dev),
+                        torch.tensor([[0.5, 0.5], [0.1, 0.1]], device=dev),
+                        y=torch.tensor([3.0, 5.0], device=dev),
+                    )
+
+                # End-to-end ODESolver integration (passing guidance_scale override via extras).
+                solver = ODESolver(velocity_model=cfg_int)
+                sol_w1 = solver.sample(
+                    x_init=x,
+                    step_size=0.25,
+                    method="midpoint",
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                    guidance_scale=1.0,
+                    y=y_cond,
+                )
+                sol_w3 = solver.sample(
+                    x_init=x,
+                    step_size=0.25,
+                    method="midpoint",
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                    guidance_scale=3.0,
+                    y=y_cond,
+                )
+                self.assertEqual(sol_w1.shape, x.shape)
+                self.assertEqual(sol_w3.shape, x.shape)
+                self.assertGreater((sol_w3 - sol_w1).abs().max().item(), 0.1)
+
+    def test_compile_fullgraph_and_zero_cuda_syncs(self) -> None:
+        all_cuda = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
+        try:
+            for dev in self._devices():
+                for dt in (torch.float16, torch.bfloat16, torch.float32):
+                    with self.subTest(device=dev, dtype=dt), torch.random.fork_rng(
+                        devices=all_cuda
+                    ):
+                        torch.manual_seed(7)
+                        model = _CountingConditionalModel(dim=4).to(
+                            device=dev, dtype=dt
+                        )
+                        x = torch.randn(4, 4, device=dev, dtype=dt)
+                        y_cond = torch.randn(4, 4, device=dev, dtype=dt)
+                        y_null = torch.zeros_like(y_cond)
+                        t_vec = torch.linspace(0.0, 1.0, 4, device=dev, dtype=dt)
+
+                        cfg = CFGModelWrapper(
+                            model=model,
+                            guidance_scale=2.0,
+                            uncond_kwargs={"y": y_null},
+                            guidance_interval=(0.2, 0.8),
+                            batched=True,
+                        )
+                        compiled = torch.compile(
+                            cfg, backend="aot_eager", fullgraph=True
+                        )
+                        out_eager = cfg(x, t_vec, y=y_cond)
+                        out_comp = compiled(x, t_vec, y=y_cond)
+                        torch.testing.assert_close(
+                            out_comp, out_eager, rtol=1e-3, atol=1e-3
+                        )
+
+                        if dev == "cuda" and dt == torch.float32:
+                            _ = cfg(x, t_vec, y=y_cond)
+                            torch.cuda.synchronize()
+                            torch.cuda.set_sync_debug_mode("error")
+                            try:
+                                _ = cfg(x, t_vec, y=y_cond)
+                            finally:
+                                torch.cuda.set_sync_debug_mode(0)
+        finally:
+            torch._dynamo.reset()
+
+    def test_state_dict_buffer_names_order_independent_and_edge_branches(self) -> None:
+        class _TwoCondModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, a: Tensor, b: Tensor) -> Tensor:
+                return x + a + 10.0 * b
+
+        src = CFGModelWrapper(
+            model=_TwoCondModel(),
+            guidance_scale=0.0,
+            uncond_kwargs={"a": torch.ones(2), "b": torch.full((2,), 2.0)},
+        )
+        dst_reordered = CFGModelWrapper(
+            model=_TwoCondModel(),
+            guidance_scale=0.0,
+            uncond_kwargs={"b": torch.zeros(2), "a": torch.zeros(2)},
+        )
+        dst_reordered.load_state_dict(src.state_dict(), strict=True)
+        out = dst_reordered(
+            torch.zeros(2), torch.tensor(0.5), a=torch.zeros(2), b=torch.zeros(2)
+        )
+        torch.testing.assert_close(out, torch.tensor([21.0, 21.0]))
+
+        dst_renamed = CFGModelWrapper(
+            model=_TwoCondModel(),
+            guidance_scale=0.0,
+            uncond_kwargs={"a": torch.zeros(2), "c": torch.zeros(2)},
+        )
+        with self.assertRaises(RuntimeError):
+            dst_renamed.load_state_dict(src.state_dict(), strict=True)
+
+        # Cover t=(1,) with B>1, 0-D shared extra, non-matching extra, and 0-D x fallback.
+        model = _CountingConditionalModel(dim=2)
+        cfg = CFGModelWrapper(
+            model=model,
+            guidance_scale=2.0,
+            uncond_kwargs={"y": torch.zeros(2, 2)},
+            batched=True,
+        )
+        out_t1 = cfg(
+            torch.ones(2, 2),
+            torch.tensor([0.5]),
+            y=torch.ones(2, 2),
+            aux=torch.tensor(0.5),
+        )
+        self.assertEqual(out_t1.shape, (2, 2))
+        out_bad_t = cfg(
+            torch.ones(2, 2),
+            torch.tensor([0.5]),
+            y=torch.ones(2, 2),
+            aux=torch.ones(1, 2),
+        )
+        self.assertEqual(out_bad_t.shape, (2, 2))
+        with self.assertRaises(ValueError):
+            CFGModelWrapper(model=model, guidance_scale=10**400)
+
+    def test_validation_and_defensive_copy(self) -> None:
+        model = _CountingConditionalModel(dim=2)
+        src_uncond: dict[str, Any] = {"y": None}
+        cfg = CFGModelWrapper(model=model, guidance_scale=2.0, uncond_kwargs=src_uncond)
+        src_uncond["y"] = torch.ones(2, 2)
+        self.assertIsNone(cfg.uncond_kwargs["y"])
+
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model="not_a_module")  # type: ignore[arg-type]
+        for bad_scale in (True, False, "2.0", object()):
+            with self.assertRaises(TypeError):
+                CFGModelWrapper(model=model, guidance_scale=bad_scale)  # type: ignore[arg-type]
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                CFGModelWrapper(model=model, guidance_scale=bad_val)
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model=model, uncond_kwargs={1: None})  # type: ignore[dict-item]
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(model=model, batched=1)  # type: ignore[arg-type]
+        for bad_int_type in ("01", (0.0,), (True, 1.0), (0.0, "1.0")):
+            with self.assertRaises(TypeError):
+                CFGModelWrapper(model=model, guidance_interval=bad_int_type)  # type: ignore[arg-type]
+        for bad_int_val in ((-0.1, 1.0), (0.0, 1.1), (0.7, 0.3), (float("nan"), 1.0)):
+            with self.assertRaises(ValueError):
+                CFGModelWrapper(model=model, guidance_interval=bad_int_val)
+
+
+if __name__ == "__main__":
+    unittest.main()

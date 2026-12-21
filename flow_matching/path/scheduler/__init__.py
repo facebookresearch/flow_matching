@@ -15,6 +15,12 @@ from .scheduler import (
     SchedulerOutput,
     VPScheduler,
 )
+from .time_samplers import (
+    edm_time_grid,
+    logsnr_time_grid,
+    sample_logit_normal,
+    sample_u_shaped,
+)
 
 __all__ = [
     "CondOTScheduler",
@@ -26,4 +32,8 @@ __all__ = [
     "VPScheduler",
     "LinearVPScheduler",
     "SchedulerOutput",
+    "sample_logit_normal",
+    "sample_u_shaped",
+    "edm_time_grid",
+    "logsnr_time_grid",
 ]
