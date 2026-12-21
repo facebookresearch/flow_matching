@@ -15,13 +15,16 @@ from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexSchedu
 
 
 class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
-    def test_aligned_tokens_near_one_preserve_low_precision_accuracy(self) -> None:
+    def test_aligned_tokens_near_one_and_near_zero_preserve_values_and_gradients(
+        self,
+    ) -> None:
         path = MixtureDiscreteProbPath(CondOTScheduler())
         loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
+            # 1. Near p = 1 in bf16/fp16 (4-class vocab exercises the general V > 2 branch).
             for dt, gap in ((torch.bfloat16, 8.0), (torch.float16, 10.0)):
-                with self.subTest(device=dev, dtype=dt, gap=gap):
+                with self.subTest(device=dev, dtype=dt, gap=gap, regime="near_one_v4"):
                     logits = torch.tensor(
                         [[[gap, 0.0, 0.0, 0.0]]],
                         device=dev,
@@ -34,9 +37,6 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     actual = loss_fn(logits, x, x, t)
                     self.assertEqual(actual.dtype, dt)
 
-                    # Independent float64 closed-form oracle:
-                    # l = - (d_kappa / (1 - kappa)) * (p(x_t) - 1) = 2 * (1 - p_0)
-                    #   = 2 * (3 / (exp(gap) + 3)).
                     lg64 = logits.detach().double().requires_grad_(True)
                     p64 = torch.softmax(lg64, dim=-1)[0, 0, 0]
                     ref = 2.0 * (1.0 - p64)
@@ -50,6 +50,252 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     torch.testing.assert_close(
                         act_g.double(), ref_g, rtol=0.05, atol=1e-4
                     )
+
+            # 2. Both signs of binary logit gap [+-17, 0] at t = nextafter(1, 0) in fp32
+            #    and [+-8, 0] bf16 / [+-10, 0] fp16 (near p = 1 dominant & near p = 0 small p).
+            t_near_fp32 = torch.nextafter(
+                torch.tensor([1.0], device=dev, dtype=torch.float32),
+                torch.tensor([0.0], device=dev, dtype=torch.float32),
+            )
+            a17 = math.exp(-17.0)
+            jc_fp32 = 1.0 / (1.0 - t_near_fp32.double().item())
+            # Exact analytic gradient for aligned binary [+-17, 0]: [-p*(1-p)/(1-t), +p*(1-p)/(1-t)]
+            exact_bin_g = jc_fp32 * (a17 / ((1.0 + a17) ** 2))
+            for gap, xt_v, exp_loss, exp_g0 in (
+                (17.0, 0, jc_fp32 * (a17 / (1.0 + a17)), -exact_bin_g),
+                (
+                    17.0,
+                    1,
+                    jc_fp32 * (math.log1p(a17) - a17 / (1.0 + a17)),
+                    -jc_fp32 * (a17 * a17 / ((1.0 + a17) ** 2)),
+                ),
+                (-17.0, 0, jc_fp32 * (1.0 / (1.0 + a17)), -exact_bin_g),
+            ):
+                with self.subTest(
+                    device=dev, gap=gap, xt=xt_v, regime="binary_fp32_extremes"
+                ):
+                    lg = torch.tensor(
+                        [[[gap, 0.0]]],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    x1 = torch.tensor([[0]], device=dev, dtype=torch.long)
+                    xt = torch.tensor([[xt_v]], device=dev, dtype=torch.long)
+                    out = loss_fn(lg, x1, xt, t_near_fp32)
+                    (g,) = torch.autograd.grad(out.sum(), (lg,))
+                    jv = torch.func.jvp(
+                        lambda z: loss_fn(z, x1, xt, t_near_fp32),
+                        (lg.detach(),),
+                        (
+                            torch.tensor(
+                                [[[1.0, 0.0]]], device=dev, dtype=torch.float32
+                            ),
+                        ),
+                    )
+                    torch.testing.assert_close(
+                        out.double().item(), exp_loss, rtol=1e-4, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        g[0, 0, 0].double().item(), exp_g0, rtol=1e-4, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        g[0, 0, 1].double().item(), -exp_g0, rtol=1e-4, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        jv[1].double().item(), exp_g0, rtol=1e-4, atol=1e-12
+                    )
+
+            # 3. Near p = 0 on V > 2 (general log_softmax + log_p > -0.5 split) preserves gradient.
+            with self.subTest(device=dev, regime="near_zero_v3_fp32"):
+                lg3 = torch.tensor(
+                    [[[-17.0, 0.0, -100.0]]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                x0 = torch.tensor([[0]], device=dev, dtype=torch.long)
+                out3 = loss_fn(lg3, x0, x0, t_near_fp32)
+                (g3,) = torch.autograd.grad(out3.sum(), (lg3,))
+                torch.testing.assert_close(
+                    g3[0, 0, 0].double().item(), -exact_bin_g, rtol=1e-4, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    g3[0, 0, 1].double().item(), exact_bin_g, rtol=1e-4, atol=1e-12
+                )
+
+            # 4. Near p = 0 on bf16 [-8, 0] and fp16 [-10, 0] (aligned binary and V=3).
+            for dt, neg_gap in ((torch.bfloat16, -8.0), (torch.float16, -10.0)):
+                with self.subTest(device=dev, dtype=dt, neg_gap=neg_gap):
+                    for vals in ([neg_gap, 0.0], [neg_gap, 0.0, -50.0]):
+                        lg_l = torch.tensor(
+                            [[vals]], device=dev, dtype=dt, requires_grad=True
+                        )
+                        x0 = torch.tensor([[0]], device=dev, dtype=torch.long)
+                        t_h = torch.tensor([0.5], device=dev, dtype=dt)
+                        out_l = loss_fn(lg_l, x0, x0, t_h)
+                        (g_l,) = torch.autograd.grad(out_l.sum(), (lg_l,))
+                        a_l = math.exp(neg_gap)
+                        exp_g_l = -2.0 * a_l / ((1.0 + a_l) ** 2)
+                        self.assertNotEqual(g_l[0, 0, 0].item(), 0.0)
+                        torch.testing.assert_close(
+                            g_l[0, 0, 0].double().item(), exp_g_l, rtol=0.05, atol=1e-5
+                        )
+
+    def test_polynomial_interior_near_one_and_t_one_aligned_point_mass(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        poly_path = MixtureDiscreteProbPath(PolynomialConvexScheduler(0.25))
+        poly_loss = MixturePathGeneralizedKL(path=poly_path, reduction="none")
+        cond_loss = MixturePathGeneralizedKL(
+            path=MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+        )
+        for dev in devices:
+            # 1. Poly(0.25) at t = nextafter(1, 0) in bf16 and fp32 stays finite and exact.
+            for dt in (torch.bfloat16, torch.float32):
+                with self.subTest(device=dev, dtype=dt, case="poly_025_near_one"):
+                    t_near = torch.nextafter(
+                        torch.tensor([1.0], device=dev, dtype=dt),
+                        torch.tensor([0.0], device=dev, dtype=dt),
+                    )
+                    lg = torch.zeros(
+                        (1, 1, 2), device=dev, dtype=dt, requires_grad=True
+                    )
+                    x0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                    out = poly_loss(lg, x0, x0, t_near)
+                    (g,) = torch.autograd.grad(out.sum(), (lg,))
+                    tf = t_near.double().item()
+                    # Exact: 0.5 * (0.25 * t^(-0.75)) / (-expm1(0.25 * log(t)))
+                    exp_val = (
+                        0.5 * (0.25 * (tf**-0.75)) / (-math.expm1(0.25 * math.log(tf)))
+                    )
+                    self.assertTrue(torch.isfinite(out).all())
+                    self.assertTrue(torch.isfinite(g).all())
+                    torch.testing.assert_close(
+                        out.double().item(),
+                        exp_val,
+                        rtol=1e-2 if dt == torch.bfloat16 else 1e-5,
+                        atol=0.0,
+                    )
+
+            # 2. Exact t = 1.0 with aligned point-mass [0, -inf] gives 0.0 loss AND 0.0 t-grad.
+            with self.subTest(device=dev, case="t_one_aligned_point_mass"):
+                for vals in ([0.0, float("-inf")], [100.0, -100.0, -100.0]):
+                    t1 = torch.tensor(
+                        [1.0], device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    lg = torch.tensor(
+                        [[vals]], device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    x0 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                    out = cond_loss(lg, x0, x0, t1)
+                    self.assertEqual(out.item(), 0.0)
+                    glg, gt1 = torch.autograd.grad(out.sum(), (lg, t1))
+                    self.assertTrue(torch.isfinite(glg).all())
+                    self.assertEqual(gt1.item(), 0.0)
+
+            # 3. Appending a masked -inf class to [17, 0] leaves loss & grads bitwise unchanged,
+            #    and fp16 logits + fp32 t stays finite without inf/NaN grads.
+            with self.subTest(
+                device=dev, case="masked_class_invariance_and_fp16_fp32t"
+            ):
+                t_near = torch.nextafter(
+                    torch.tensor([1.0], device=dev, dtype=torch.float32),
+                    torch.tensor([0.0], device=dev, dtype=torch.float32),
+                )
+                for xt_v in (0, 1):
+                    lg2 = torch.tensor(
+                        [[[17.0, 0.0]]],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    lg3 = torch.tensor(
+                        [[[17.0, 0.0, float("-inf")]]],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    x1 = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                    xt = torch.full((1, 1), xt_v, device=dev, dtype=torch.long)
+                    o2 = cond_loss(lg2, x1, xt, t_near)
+                    o3 = cond_loss(lg3, x1, xt, t_near)
+                    (g2,) = torch.autograd.grad(o2.sum(), (lg2,))
+                    (g3,) = torch.autograd.grad(o3.sum(), (lg3,))
+                    self.assertTrue(torch.equal(o2, o3))
+                    self.assertTrue(torch.equal(g2, g3[..., :2]))
+                    self.assertEqual(g3[0, 0, 2].item(), 0.0)
+
+                    lg16 = torch.tensor(
+                        [[[17.0, 0.0]]],
+                        device=dev,
+                        dtype=torch.float16,
+                        requires_grad=True,
+                    )
+                    o16 = cond_loss(lg16, x1, xt, t_near)
+                    (g16,) = torch.autograd.grad(o16.sum(), (lg16,))
+                    self.assertEqual(o16.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(o16).all())
+                    self.assertTrue(torch.isfinite(g16).all())
+
+            # 4. Out-of-bounds indices on V=2 and integer logits must raise errors loudly.
+            with self.subTest(device=dev, case="binary_oob_and_int_logits"):
+                t_half = torch.tensor([0.5], device=dev, dtype=torch.float32)
+                if dev == "cpu":
+                    lg_b = torch.tensor([[[2.0, 0.0]]], device="cpu")
+                    for x1_v, xt_v in ((2, 0), (0, -1)):
+                        with self.assertRaises((IndexError, RuntimeError)):
+                            cond_loss(
+                                lg_b,
+                                torch.tensor([[x1_v]], dtype=torch.long),
+                                torch.tensor([[xt_v]], dtype=torch.long),
+                                t_half.cpu(),
+                            )
+                with self.assertRaises(RuntimeError):
+                    cond_loss(
+                        torch.tensor([[[2, 0]]], device=dev, dtype=torch.int64),
+                        torch.ones((1, 1), device=dev, dtype=torch.long),
+                        torch.ones((1, 1), device=dev, dtype=torch.long),
+                        t_half,
+                    )
+
+            # 5. Constant logit offsets (1e8 fp32, 1024 bf16, 8192 fp16) stay exact
+            #    with zero-sum logit gradients (both eager and torch.compile).
+            for dt, off in (
+                (torch.float32, 1e8),
+                (torch.bfloat16, 1024.0),
+                (torch.float16, 8192.0),
+            ):
+                with self.subTest(device=dev, dtype=dt, offset=off):
+                    lg_off = torch.full(
+                        (2, 4), off, device=dev, dtype=dt, requires_grad=True
+                    )
+                    x1_o = torch.tensor([0, 0], device=dev, dtype=torch.long)
+                    xt_o = torch.tensor([0, 1], device=dev, dtype=torch.long)
+                    t_zero = torch.zeros((2,), device=dev, dtype=dt)
+                    out_o = cond_loss(lg_off, x1_o, xt_o, t_zero)
+                    (g_o,) = torch.autograd.grad(out_o.sum(), (lg_off,))
+                    exp_o = torch.tensor(
+                        [0.75, math.log(4.0) - 0.25], device=dev, dtype=dt
+                    )
+                    torch.testing.assert_close(out_o, exp_o, rtol=1e-2, atol=1e-2)
+                    torch.testing.assert_close(
+                        g_o.float().sum(dim=-1),
+                        torch.zeros((2,), device=dev),
+                        rtol=0.0,
+                        atol=1e-2,
+                    )
+                    if dt == torch.float32 and dev == "cpu":
+                        try:
+                            fn_c = torch.compile(
+                                lambda z: cond_loss(z, x1_o, xt_o, t_zero),
+                                backend="aot_eager",
+                                fullgraph=True,
+                            )
+                            torch.testing.assert_close(
+                                fn_c(lg_off.detach()), exp_o, rtol=1e-5, atol=1e-5
+                            )
+                        finally:
+                            torch._dynamo.reset()
 
     def test_zero_jump_rate_with_neg_inf_target_stays_zero(self) -> None:
         path = MixtureDiscreteProbPath(PolynomialConvexScheduler(2.0))
@@ -135,6 +381,11 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 with self.subTest(device=dev, dtype=dt):
                     out = loss_fn(logits, x1_ref.to(dt), xt_ref.to(dt), t)
                     torch.testing.assert_close(out, expected, rtol=0.0, atol=1e-12)
+                    # Also cover mixed integer pairs (e.g. uint16/uint32/uint64 x_1 with int64 x_t).
+                    out_mix1 = loss_fn(logits, x1_ref.to(dt), xt_ref, t)
+                    out_mix2 = loss_fn(logits, x1_ref, xt_ref.to(dt), t)
+                    torch.testing.assert_close(out_mix1, expected, rtol=0.0, atol=1e-12)
+                    torch.testing.assert_close(out_mix2, expected, rtol=0.0, atol=1e-12)
 
             for bad_dt in (torch.bool, torch.float32, torch.complex64):
                 with self.subTest(device=dev, bad_dtype=bad_dt):
@@ -151,21 +402,244 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
             with self.subTest(device=dev):
                 x = torch.zeros((2, 4), device=dev, dtype=torch.long)
                 t = torch.tensor([0.3, 0.7], device=dev)
-                # Oversized logits must raise instead of silently truncating rows 2..3.
                 with self.assertRaises(ValueError):
-                    loss_fn(torch.zeros(4, 8, 10, device=dev), x, x, t)
-                # Wrong rank logits.
+                    loss_fn(torch.zeros((4, 8, 10), device=dev), x, x, t)
                 with self.assertRaises(ValueError):
-                    loss_fn(torch.zeros(2, 10, device=dev), x, x, t)
-                # Mismatched x_t shape.
+                    loss_fn(torch.zeros((2, 10), device=dev), x, x, t)
                 with self.assertRaises(ValueError):
                     loss_fn(
-                        torch.zeros(2, 4, 10, device=dev),
+                        torch.zeros((2, 4, 10), device=dev),
                         x,
                         torch.zeros((2, 3), device=dev, dtype=torch.long),
                         t,
                     )
-                # Invalid reduction fails before computing log_softmax (even on invalid logits).
+                # Empty vocabulary dimension must raise even on an empty batch.
+                with self.assertRaises(ValueError):
+                    loss_fn(
+                        torch.empty((0, 4, 0), device=dev),
+                        torch.empty((0, 4), device=dev, dtype=torch.long),
+                        torch.empty((0, 4), device=dev, dtype=torch.long),
+                        torch.empty((0,), device=dev),
+                    )
                 bad_loss = MixturePathGeneralizedKL(path=path, reduction="bogus")
                 with self.assertRaises(ValueError):
-                    bad_loss(torch.zeros(4, 8, 10, device=dev), x, x, t)
+                    bad_loss(torch.zeros((4, 8, 10), device=dev), x, x, t)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_forward_and_backward_perform_zero_host_syncs(self) -> None:
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="mean")
+        logits = torch.tensor(
+            [[[17.0, 0.0, float("-inf")], [0.2, -0.5, 1.1]]],
+            device="cuda",
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        x_1 = torch.tensor([[0, 2]], device="cuda", dtype=torch.long)
+        x_t = torch.tensor([[1, 2]], device="cuda", dtype=torch.long)
+        t = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            loss = loss_fn(logits, x_1, x_t, t)
+            (g,) = torch.autograd.grad(loss, (logits,))
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        self.assertTrue(torch.isfinite(loss).all())
+        self.assertTrue(torch.isfinite(g).all())
+
+    def test_second_order_hessian_and_gradgradcheck_match_analytic(self) -> None:
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="sum")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        expected_h = torch.tensor(
+            [[0.09375, -0.09375], [-0.09375, 0.09375]], dtype=torch.float64
+        )
+        for dev in devices:
+            for xt_val in (0, 1):
+                with self.subTest(device=dev, xt=xt_val):
+                    z = torch.tensor(
+                        [[math.log(3.0), 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    x1 = torch.tensor([0], device=dev, dtype=torch.long)
+                    xt = torch.tensor([xt_val], device=dev, dtype=torch.long)
+                    t = torch.tensor(
+                        [0.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    loss = loss_fn(z, x1, xt, t)
+                    (gz,) = torch.autograd.grad(loss, (z,), create_graph=True)
+                    rows = [
+                        torch.autograd.grad(gz[0, j], (z,), retain_graph=True)[0][0]
+                        for j in range(2)
+                    ]
+                    hess = torch.stack(rows, dim=0)
+                    torch.testing.assert_close(
+                        hess, expected_h.to(device=dev), rtol=1e-12, atol=1e-12
+                    )
+                    (mixed_t,) = torch.autograd.grad(gz[0, 0], (t,))
+                    torch.testing.assert_close(
+                        mixed_t, gz[0, 0:1].detach(), rtol=1e-12, atol=1e-12
+                    )
+                    t_int = torch.tensor(
+                        [0.3], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    self.assertTrue(
+                        torch.autograd.gradgradcheck(
+                            lambda zz, tt: loss_fn(zz, x1, xt, tt),
+                            (z.detach().clone().requires_grad_(True), t_int),
+                            grad_outputs=(
+                                torch.tensor(1.0, device=dev, dtype=torch.float64),
+                            ),
+                            eps=1e-6,
+                            atol=1e-5,
+                            rtol=1e-4,
+                        )
+                    )
+                    # Verify all 4 functorch Hessian compositions (jacrev/jacfwd).
+                    z_det = z.detach()
+                    t_det = t.detach()
+                    for outer in (torch.func.jacrev, torch.func.jacfwd):
+                        for inner in (torch.func.jacrev, torch.func.jacfwd):
+                            h_ft = outer(inner(lambda zz: loss_fn(zz, x1, xt, t_det)))(
+                                z_det
+                            ).reshape(2, 2)
+                            torch.testing.assert_close(
+                                h_ft,
+                                expected_h.to(device=dev),
+                                rtol=1e-12,
+                                atol=1e-12,
+                            )
+
+                    # Verify torch.autograd.forward_ad dual tensors work cleanly.
+                    with torch.autograd.forward_ad.dual_level():
+                        dz = torch.tensor([[1.0, 0.0]], device=dev, dtype=torch.float64)
+                        dual_z = torch.autograd.forward_ad.make_dual(z_det, dz)
+                        dual_out = loss_fn(dual_z, x1, xt, t_det)
+                        unpacked = torch.autograd.forward_ad.unpack_dual(dual_out)
+                        self.assertIsNotNone(unpacked.tangent)
+                        torch.testing.assert_close(
+                            unpacked.tangent,
+                            gz[0, 0].detach(),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
+
+            # Verify fp16 [40000, -40000] does not overflow in _kl_bracket_pure under jvp.
+            with self.subTest(device=dev, case="fp16_wide_range_jvp"):
+                lg_wide = torch.tensor(
+                    [[40000.0, -40000.0]], device=dev, dtype=torch.float16
+                )
+                x1_w = torch.tensor([1], device=dev, dtype=torch.long)
+                xt_w = torch.tensor([0], device=dev, dtype=torch.long)
+                t_w = torch.tensor([0.0], device=dev, dtype=torch.float32)
+                jvp_res = torch.func.jvp(
+                    lambda zz: loss_fn(zz, x1_w, xt_w, t_w),
+                    (lg_wide,),
+                    (torch.tensor([[1.0, 0.0]], device=dev, dtype=torch.float16),),
+                )
+                primal, tang = jvp_res[0], jvp_res[1]
+                self.assertTrue(torch.isfinite(primal).all())
+                self.assertTrue(torch.isfinite(tang).all())
+                torch.testing.assert_close(primal.item(), 79999.0, rtol=1e-4, atol=1e-2)
+
+    def test_mixed_float32_logits_float64_t_and_float64_tail_parity(self) -> None:
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. float32 logits + float64 t (and fp16 logits + bf16 t) fwd & bwd.
+            for lg_dt, t_dt, exp_dt in (
+                (torch.float32, torch.float64, torch.float64),
+                (torch.float16, torch.bfloat16, torch.float32),
+            ):
+                with self.subTest(device=dev, lg_dt=lg_dt, t_dt=t_dt):
+                    lg = torch.tensor(
+                        [[[1.5, -0.5, 0.2], [-0.3, 0.9, 0.1]]],
+                        device=dev,
+                        dtype=lg_dt,
+                        requires_grad=True,
+                    )
+                    x1 = torch.tensor([[0, 2]], device=dev, dtype=torch.long)
+                    xt = torch.tensor([[0, 1]], device=dev, dtype=torch.long)
+                    t = torch.tensor([0.4], device=dev, dtype=t_dt, requires_grad=True)
+                    out = loss_fn(lg, x1, xt, t)
+                    self.assertEqual(out.dtype, exp_dt)
+                    glg, gt = torch.autograd.grad(out.sum(), (lg, t))
+                    self.assertEqual(glg.dtype, lg_dt)
+                    self.assertEqual(gt.dtype, t_dt)
+                    self.assertTrue(torch.isfinite(glg).all())
+                    self.assertTrue(torch.isfinite(gt).all())
+
+            # 2. float64 unaligned dominant tail parity between eager and torch.compile
+            #    around gap = 4.01 and 4.61 (full float64 precision).
+            for gap in (4.01, 4.61):
+                with self.subTest(device=dev, gap=gap, case="fp64_tail_parity"):
+                    lg64 = torch.tensor(
+                        [[gap, 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    x1 = torch.tensor([0], device=dev, dtype=torch.long)
+                    xt = torch.tensor([1], device=dev, dtype=torch.long)
+                    t64 = torch.tensor([0.9999], device=dev, dtype=torch.float64)
+                    out_e = loss_fn(lg64, x1, xt, t64)
+                    (ge,) = torch.autograd.grad(out_e.sum(), (lg64,))
+                    # Independent float64 analytic reference via log1p / exp.
+                    a = math.exp(-gap)
+                    p1 = a / (1.0 + a)
+                    ref = (math.log1p(a) - p1) / (1.0 - 0.9999)
+                    torch.testing.assert_close(
+                        out_e.item(), ref, rtol=1e-13, atol=1e-15
+                    )
+                    if dev == "cpu":
+                        try:
+                            fn_c = torch.compile(
+                                lambda z: loss_fn(z, x1, xt, t64),
+                                backend="aot_eager",
+                                fullgraph=True,
+                            )
+                            lg_c = lg64.detach().clone().requires_grad_(True)
+                            out_c = fn_c(lg_c)
+                            (gc,) = torch.autograd.grad(out_c.sum(), (lg_c,))
+                            torch.testing.assert_close(
+                                out_c, out_e.detach(), rtol=1e-12, atol=1e-14
+                            )
+                            torch.testing.assert_close(gc, ge, rtol=1e-13, atol=1e-15)
+                        finally:
+                            torch._dynamo.reset()
+
+    def test_compiled_inf_logits_backward_produces_nan_grads(self) -> None:
+        path = MixtureDiscreteProbPath(CondOTScheduler())
+        loss_fn = MixturePathGeneralizedKL(path=path, reduction="none")
+        for dev, backend in [("cpu", "aot_eager")] + (
+            [("cuda", "inductor")] if torch.cuda.is_available() else []
+        ):
+            for vals in ([0.0, float("inf")], [float("-inf"), float("-inf")]):
+                for x1_v, xt_v in ((0, 1), (1, 1)):
+                    with self.subTest(
+                        device=dev, backend=backend, vals=vals, x1=x1_v, xt=xt_v
+                    ):
+                        lg = torch.tensor(
+                            [[vals]],
+                            device=dev,
+                            dtype=torch.float32,
+                            requires_grad=True,
+                        )
+                        x1 = torch.tensor([[x1_v]], device=dev, dtype=torch.long)
+                        xt = torch.tensor([[xt_v]], device=dev, dtype=torch.long)
+                        t = torch.tensor([0.5], device=dev, dtype=torch.float32)
+                        try:
+                            fn_c = torch.compile(
+                                lambda z: loss_fn(z, x1, xt, t),
+                                backend=backend,
+                                fullgraph=True,
+                            )
+                            out_c = fn_c(lg)
+                            (g_c,) = torch.autograd.grad(out_c.sum(), (lg,))
+                        finally:
+                            torch._dynamo.reset()
+                        self.assertTrue(torch.isnan(out_c).all())
+                        self.assertTrue(torch.isnan(g_c).all())

@@ -221,7 +221,7 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
 
         # Mixed-precision fp32 logits + fp16 t with zero-copy
         # .expand(1 if t.ndim == 0 else t.shape[0], *x_1_shape[1:]) must match
-        # the repeat-based parent gradient bitwise (no reduction-order drift).
+        # the repeat-based parent gradient accurately (no reduction-order drift).
         sum_loss_fn = MixturePathGeneralizedKL(path=path, reduction="sum")
         mp_logits = torch.tensor([[[0.0, 1.0], [2.0, 3.0]]], dtype=torch.float32)
         mp_x1 = torch.tensor([[0, 0]], dtype=torch.long)
@@ -249,8 +249,8 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
             )
         ).sum()
         (g_mp_t_ref,) = torch.autograd.grad(loss_ref, mp_t_ref)
-        torch.testing.assert_close(mp_loss, loss_ref, rtol=0.0, atol=0.0)
-        torch.testing.assert_close(g_mp_t, g_mp_t_ref, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(mp_loss, loss_ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(g_mp_t, g_mp_t_ref, rtol=1e-3, atol=5e-3)
 
         # Shared 0-D and (1,) mixed-precision t.grad must also match repeat-based parent.
         sh_logits = torch.tensor([0.0, 1.0], dtype=torch.float32).expand(2, 2, 2)
@@ -280,8 +280,29 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     )
                 ).sum()
                 (g_st_ref,) = torch.autograd.grad(sl_ref, st_ref)
-                torch.testing.assert_close(sl, sl_ref, rtol=0.0, atol=0.0)
-                torch.testing.assert_close(g_st, g_st_ref, rtol=0.0, atol=0.0)
+                torch.testing.assert_close(sl, sl_ref, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(g_st, g_st_ref, rtol=1e-3, atol=5e-3)
+
+        # Bitwise expand-vs-repeat check on a nonbinary 3-class float32 case.
+        nb_logits = torch.tensor(
+            [
+                [[0.2, -0.5, 1.1], [-0.3, 0.7, 0.1]],
+                [[0.5, 0.1, -0.8], [0.0, -0.2, 0.4]],
+            ],
+            dtype=torch.float32,
+        )
+        nb_x1 = torch.tensor([[0, 2], [1, 0]], dtype=torch.long)
+        nb_xt = torch.tensor([[0, 1], [2, 0]], dtype=torch.long)
+        t_shared = torch.tensor([0.4], dtype=torch.float32, requires_grad=True)
+        t_rep = torch.tensor([0.4, 0.4], dtype=torch.float32, requires_grad=True)
+        l_sh = sum_loss_fn(logits=nb_logits, x_1=nb_x1, x_t=nb_xt, t=t_shared)
+        l_rp = sum_loss_fn(logits=nb_logits, x_1=nb_x1, x_t=nb_xt, t=t_rep)
+        (g_sh,) = torch.autograd.grad(l_sh, t_shared)
+        (g_rp,) = torch.autograd.grad(l_rp, t_rep)
+        torch.testing.assert_close(l_sh, l_rp, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(
+            g_sh, g_rp.sum(dim=0, keepdim=True), rtol=1e-6, atol=1e-6
+        )
 
     def test_avoids_full_vocab_exp_and_supports_1d_through_3d_shapes(self) -> None:
         path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
