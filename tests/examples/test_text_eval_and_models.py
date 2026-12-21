@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -144,6 +145,7 @@ class _TinyMaskedLogitModel(nn.Module):
 
 def _two_rank_gloo_worker(rank: int, world_size: int, tmpdir: str) -> None:
     """Top-level worker for real 2-rank CPU Gloo tests of train.py and scripts/eval.py."""
+    torch.set_num_threads(1)
     store_path = f"file://{tmpdir}/gloo_store"
     dist.init_process_group(
         "gloo", init_method=store_path, rank=rank, world_size=world_size
@@ -416,8 +418,13 @@ def _two_rank_gloo_worker(rank: int, world_size: int, tmpdir: str) -> None:
                 ppl_lines = [s for s in captured_prints if s.startswith("Perplexity:")]
                 if ppl_lines != ["Perplexity: 4.00, Entropy: 2.00"]:
                     raise AssertionError(f"Unexpected multi-rank average: {ppl_lines}")
+        # Release any DDP C++ Reducer handles while the process group is still alive
+        # and synchronize both ranks before tearing down Gloo.
+        gc.collect()
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 class TestTextEvalAndModelFixes(unittest.TestCase):
