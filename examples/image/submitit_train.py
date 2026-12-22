@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 def parse_args() -> argparse.Namespace:
     trainer_parser = train.get_args_parser(add_help=False)
-    parser = argparse.ArgumentParser(
+    parser = type(trainer_parser)(
         "Submitit launcher for flow_matching image training",
         parents=[trainer_parser],
     )

@@ -27,6 +27,16 @@ def _to_plain_container(obj: Any) -> Any:
     return obj
 
 
+_OWNED_HANDLER_ATTR = "_flow_matching_owned_handler"
+
+
+def _close_owned_handlers(logger: Logger) -> None:
+    for handler in list(logger.handlers):
+        if getattr(handler, _OWNED_HANDLER_ATTR, False):
+            logger.removeHandler(handler)
+            handler.close()
+
+
 def get_logger(log_path: Union[str, os.PathLike], rank: int):
     if rank != 0:
         return logging.getLogger("dummy")
@@ -34,8 +44,9 @@ def get_logger(log_path: Union[str, os.PathLike], rank: int):
     logger = logging.getLogger()
     default_level = logging.INFO
 
-    if logger.hasHandlers():
-        logger.handlers.clear()
+    # Only close and remove handlers created by get_logger so caller-owned root
+    # handlers (such as pytest --log-file) stay open and attached.
+    _close_owned_handlers(logger)
 
     logger.setLevel(default_level)
 
@@ -46,11 +57,13 @@ def get_logger(log_path: Union[str, os.PathLike], rank: int):
     info_file_handler = logging.FileHandler(log_path, mode="a")
     info_file_handler.setLevel(default_level)
     info_file_handler.setFormatter(formatter)
+    setattr(info_file_handler, _OWNED_HANDLER_ATTR, True)
     logger.addHandler(info_file_handler)
 
     console_handler = logging.StreamHandler()
     console_handler.setLevel(default_level)
     console_handler.setFormatter(formatter)
+    setattr(console_handler, _OWNED_HANDLER_ATTR, True)
     logger.addHandler(console_handler)
 
     return logger
@@ -86,6 +99,11 @@ class TrainLogger:
                 f"Normalized log path {joined_norm} escapes log directory {base_norm}."
             )
         self._logger = get_logger(log_path=Path(joined_norm), rank=rank)
+        self._owned_handlers = (
+            [h for h in self._logger.handlers if getattr(h, _OWNED_HANDLER_ATTR, False)]
+            if rank == 0
+            else []
+        )
 
     def _init_wandb(
         self,
@@ -134,9 +152,13 @@ class TrainLogger:
         self._logger.warning(msg)
 
     def finish(self) -> None:
-        for handler in self._logger.handlers:
-            if isinstance(handler, logging.FileHandler):
-                handler.close()
+        # Remove and close only the exact handlers installed by this TrainLogger instance
+        # so a stale or repeated finish() never removes a newer run's or caller's handlers.
+        for handler in list(self._owned_handlers):
+            if handler in self._logger.handlers:
+                self._logger.removeHandler(handler)
+            handler.close()
+        self._owned_handlers.clear()
 
         if self.enable_wandb:
             wandb.finish()
