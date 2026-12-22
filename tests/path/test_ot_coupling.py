@@ -298,7 +298,8 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 self.assertEqual(path_sample.x_t.shape, (n_b, 2))
                 self.assertTrue(torch.isfinite(path_sample.dx_t).all())
 
-                # 5. Determinism with explicit generator & replace=False joint sampling!
+                # 5. Determinism with explicit generator, replace=False side orientation (catches
+                #    i_idx/j_idx swap), fp16 sampling precision, and CUDA NaN context safety!
                 for rep in (True, False):
                     g1 = torch.Generator(device=dev).manual_seed(77)
                     g2 = torch.Generator(device=dev).manual_seed(77)
@@ -312,6 +313,48 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     self.assertTrue(torch.equal(b1, b2))
                     self.assertEqual(a1.shape, (16, 2))
                     self.assertEqual(b1.shape, (16, 2))
+                # Asymmetric permuted 3-point test catching any i_idx/j_idx swap under replace=False!
+                xa_3 = torch.tensor([[0.0], [10.0], [20.0]], device=dev)
+                xb_3 = torch.tensor([[10.0], [20.0], [0.0]], device=dev)
+                sa_3, sb_3 = sample_ot_coupling(
+                    xa_3,
+                    xb_3,
+                    reg=1e-3,
+                    normalize_cost=False,
+                    replace=False,
+                    generator=torch.Generator(device=dev).manual_seed(0),
+                )
+                torch.testing.assert_close(sa_3, sb_3, rtol=0.0, atol=1e-5)
+                # FP16 inputs sample cleanly from float32 plan and return fp16 tensors!
+                a_fp16, b_fp16 = sample_ot_coupling(
+                    src[:8].half(),
+                    tgt[:8].half(),
+                    reg=0.05,
+                    generator=torch.Generator(device=dev).manual_seed(1),
+                )
+                self.assertEqual(a_fp16.dtype, torch.float16)
+                self.assertEqual(b_fp16.dtype, torch.float16)
+                self.assertTrue(
+                    torch.isfinite(a_fp16).all() and torch.isfinite(b_fp16).all()
+                )
+                # CUDA non-finite input propagates NaN without crashing the CUDA context!
+                if dev == "cuda":
+                    bad_cu = torch.zeros((4, 2), device="cuda")
+                    bad_cu[0, 0] = float("nan")
+                    o0_cu, o1_cu = sample_ot_coupling(
+                        bad_cu,
+                        torch.zeros((4, 2), device="cuda"),
+                        generator=torch.Generator(device="cuda").manual_seed(0),
+                    )
+                    self.assertTrue(
+                        torch.isnan(o0_cu).all() and torch.isnan(o1_cu).all()
+                    )
+                    # Verify CUDA context is still healthy on subsequent calls!
+                    ok_cu = sinkhorn_plan(
+                        torch.zeros((2, 2), device="cuda"),
+                        torch.ones((2, 2), device="cuda"),
+                    )
+                    self.assertTrue(torch.isfinite(ok_cu).all())
 
     def test_riemannian_ot_manifolds_autograd_compile_and_zero_cuda_syncs(self) -> None:
         for dev in self._devices():

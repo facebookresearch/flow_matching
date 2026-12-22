@@ -186,15 +186,16 @@ def _pairwise_cost_matrix(
         total_scale = torch.where(raw_ok, safe_pre, safe_si * safe_pre)
 
     # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for non-grad
-    # large tensors; and chunked squared differences for grad-enabled or forward-AD (jvp)
-    # large tensors (zero dot-product cancellation and smooth exact 0 gradient at a_i == b_j;
-    # note autograd retains O(B^2 * D) intermediate activations until backward).
+    # large tensors (avoiding the D <= 32 memory cliff at large B); and chunked squared
+    # differences for grad-enabled or forward-AD (jvp) large tensors (zero dot-product
+    # cancellation and smooth exact 0 gradient at a_i == b_j; note autograd retains
+    # O(B^2 * D) intermediate activations until backward).
     has_fwd_ad = not _is_compiling() and (
         _UNPACK_DUAL(a_n).tangent is not None or _UNPACK_DUAL(b_n).tangent is not None
     )
     needs_grad = a_n.requires_grad or b_n.requires_grad or has_fwd_ad
     feat_dim = x0_flat.shape[1]
-    if feat_dim <= 32:
+    if batch_size * batch_size * feat_dim <= 4_000_000:
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
         sq_dist_n = (diff_n * diff_n).sum(dim=-1)
     elif not needs_grad:
@@ -424,10 +425,9 @@ def sample_ot_coupling(
     ``path.sample(x_0=..., x_1=..., t=...)``:
 
     - When ``replace=True`` (default): keeps every source sample ``x_0[i]``
-      exactly once and draws its partner ``x_1[j_i]`` from the conditional row
-      distribution :math:`P_{i, \cdot} / \sum_j P_{i, j}` (preserving exact
-      uniform marginals for both ``x_0`` and ``x_1`` while approaching a 1-to-1
-      optimal permutation as ``reg -> 0``).
+      once and draws its partner ``x_1[j_i]`` independently from row ``i`` of
+      :math:`P` (giving a uniform marginal over ``x_1`` in expectation, while
+      individual draws may repeat or omit some ``x_1`` elements).
     - When ``replace=False``: samples ``B`` distinct pairs ``(i_k, j_k)``
       jointly without replacement from the flattened coupling :math:`P`.
 
@@ -469,12 +469,23 @@ def sample_ot_coupling(
         raise TypeError(
             f"generator must be a torch.Generator or None, got {type(generator).__name__}."
         )
-    # Compute the discrete assignment indices under no_grad, then index the original
-    # tensors outside no_grad so gradients flow through x_0 / x_1 if they require grad.
+    # Compute the discrete assignment indices under no_grad in at least float32 (avoiding
+    # fp16/bf16 plan underflow before multinomial), then index the original tensors outside
+    # no_grad so gradients flow through x_0 / x_1 if they require grad.
     with torch.no_grad():
-        plan = sinkhorn_plan(
-            x_0,
-            x_1,
+        if not isinstance(x_0, Tensor) or not x_0.is_floating_point():
+            raise TypeError(
+                f"x_0 must be a floating-point tensor, got {type(x_0).__name__ if not isinstance(x_0, Tensor) else x_0.dtype}."
+            )
+        if not isinstance(x_1, Tensor) or not x_1.is_floating_point():
+            raise TypeError(
+                f"x_1 must be a floating-point tensor, got {type(x_1).__name__ if not isinstance(x_1, Tensor) else x_1.dtype}."
+            )
+        out_dtype = _promoted_float_dtype(x_0, x_1)
+        plan_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        plan_acc = sinkhorn_plan(
+            x_0.to(dtype=plan_dtype),
+            x_1.to(dtype=plan_dtype),
             reg=reg,
             num_iters=num_iters,
             cost=cost,
@@ -487,37 +498,41 @@ def sample_ot_coupling(
                 batch_size == 1
                 and x_0.device.type == "cpu"
                 and not _is_compiling()
-                and not bool(torch.isfinite(plan).all().item())
+                and not bool(torch.isfinite(plan_acc).all().item())
             ):
                 raise ValueError(
                     "sample_ot_coupling received non-finite values in x_0 or x_1."
                 )
             return x_0, x_1
 
-        acc_dtype = torch.float64 if plan.dtype == torch.float64 else torch.float32
-        plan_acc = plan.to(dtype=acc_dtype)
+        plan_valid = torch.isfinite(plan_acc).all()
         if (
             x_0.device.type == "cpu"
             and not _is_compiling()
-            and not bool(torch.isfinite(plan_acc).all().item())
+            and not bool(plan_valid.item())
         ):
             raise ValueError(
                 "sample_ot_coupling received non-finite values in x_0 or x_1."
             )
 
+        # Sanitize non-finite plans before torch.multinomial so CUDA never triggers a
+        # process-fatal device-side assert on invalid NaN/Inf inputs (zero CUDA syncs!).
+        unif_fallback = torch.full_like(plan_acc, 1.0 / float(batch_size * batch_size))
+        safe_plan = torch.where(plan_valid, plan_acc.clamp_min(0.0), unif_fallback)
+
         if replace:
-            row_sums = plan_acc.sum(dim=-1, keepdim=True).clamp_min(
-                float(torch.finfo(acc_dtype).tiny)
+            row_sums = safe_plan.sum(dim=-1, keepdim=True).clamp_min(
+                float(torch.finfo(plan_dtype).tiny)
             )
-            row_probs = plan_acc / row_sums
+            row_probs = safe_plan / row_sums
             j_idx = torch.multinomial(
                 row_probs, num_samples=1, replacement=True, generator=generator
             ).squeeze(-1)
             i_idx: Optional[Tensor] = None
         else:
-            flat_probs = plan_acc.reshape(-1)
+            flat_probs = safe_plan.reshape(-1)
             flat_probs = flat_probs / flat_probs.sum().clamp_min(
-                float(torch.finfo(acc_dtype).tiny)
+                float(torch.finfo(plan_dtype).tiny)
             )
             pair_idx = torch.multinomial(
                 flat_probs,
@@ -528,6 +543,9 @@ def sample_ot_coupling(
             i_idx = torch.div(pair_idx, batch_size, rounding_mode="floor")
             j_idx = pair_idx % batch_size
 
-    if i_idx is None:
-        return x_0, x_1.index_select(0, j_idx)
-    return x_0.index_select(0, i_idx), x_1.index_select(0, j_idx)
+    out_0 = x_0 if i_idx is None else x_0.index_select(0, i_idx)
+    out_1 = x_1.index_select(0, j_idx)
+    if x_0.device.type != "cpu" or _is_compiling():
+        out_0 = torch.where(plan_valid, out_0, torch.full_like(out_0, float("nan")))
+        out_1 = torch.where(plan_valid, out_1, torch.full_like(out_1, float("nan")))
+    return out_0, out_1
