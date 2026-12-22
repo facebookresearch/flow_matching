@@ -361,8 +361,11 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.solver.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.Solver.html">Solver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.ODESolver.html">ODESolver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.SDESolver.html">SDESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.MixtureDiscreteEulerSolver.html">MixtureDiscreteEulerSolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -454,19 +457,30 @@
 <dl class="py class">
 <dt class="sig sig-object py" id="flow_matching.loss.MixturePathGeneralizedKL">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.loss.</span></span><span class="sig-name descname"><span class="pre">MixturePathGeneralizedKL</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">path</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.mixture.MixtureDiscreteProbPath"><span class="pre">MixtureDiscreteProbPath</span></a></span></em>, <em class="sig-param"><span class="n"><span class="pre">reduction</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">'mean'</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/loss/generalized_loss.html#MixturePathGeneralizedKL"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.loss.MixturePathGeneralizedKL" title="Link to this definition">#</a></dt>
-<dd><p>A generalized KL loss for discrete flow matching.
-A class that measures the generalized KL of a discrete flow model <span class="math">\(p_{1|t}\)</span> w.r.t. a probability path given by <code class="docutils literal notranslate"><span class="pre">path</span></code>. Note: this class is assuming that the model is trained on the same path.</p>
-<p>For a model trained on a space <span class="math">\(\mathcal{S} = \mathcal{T}^d\)</span>, <span class="math">\(\mathcal{T} = [K] = \set{1,2,\ldots,K}\)</span>, the loss is given by</p>
+<dd><p>A generalized KL loss for discrete flow matching.</p>
+<p>Given a <a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.MixtureDiscreteProbPath"><code class="xref py py-class docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code></a>, evaluates</p>
 <div class="math">
-\[\ell_i(x_1, x_t, t) = -\frac{\dot{\kappa}_t}{1-\kappa_t} \biggr[  p_{1|t}(x_t^i|x_t) -\delta_{x^i_1}(x_t^i) + (1-\delta_{x^i_1}(x_t^i))\left(\log p_{1|t}(x_1^i|x_t)\right)\biggr],
+\[\ell_i(x_1, x_t, t) = -\frac{\dot{\kappa}_t}{1 - \kappa_t}
+\left[
+    p_{1|t}(x_t^i \mid x_t) - \delta_{x_1^i}(x_t^i)
+    + (1 - \delta_{x_1^i}(x_t^i)) \log p_{1|t}(x_1^i \mid x_t)
+\right].
 
 \]</div>
-<p>where <span class="math">\(\kappa_t\)</span> is the scheduler associated with <code class="docutils literal notranslate"><span class="pre">path</span></code>.</p>
+<p>In eager mode, evaluates the bracket via a single <code class="docutils literal notranslate"><span class="pre">softmax</span></code> pass (native
+dtype for <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>/<code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code>, promoted to <code class="docutils literal notranslate"><span class="pre">float32</span></code> for
+<code class="docutils literal notranslate"><span class="pre">float16</span></code> to avoid subnormal underflow) with zero full-vocabulary buffers
+saved for backward and exact tail summation in <code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code> (avoiding catastrophic cancellation and
+negative KL values near <span class="math">\(p_{1|t} \to 1\)</span> and gradient underflow near
+<span class="math">\(p_{1|t} \to 0\)</span>). Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, functorch transforms, or
+forward-mode AD, evaluates the equivalent <code class="docutils literal notranslate"><span class="pre">arange</span></code>-masked pure tensor
+formulation.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>path</strong> (<a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.MixtureDiscreteProbPath"><em>MixtureDiscreteProbPath</em></a>) – Probability path (x-prediction training).</p></li>
-<li><p><strong>reduction</strong> (<em>str</em><em>, </em><em>optional</em>) – Specify the reduction to apply to the output <code class="docutils literal notranslate"><span class="pre">'none'</span></code> | <code class="docutils literal notranslate"><span class="pre">'mean'</span></code> | <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>. <code class="docutils literal notranslate"><span class="pre">'none'</span></code>: no reduction is applied to the output, <code class="docutils literal notranslate"><span class="pre">'mean'</span></code>: the output is reduced by mean over sequence elements, <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>: the output is reduced by sum over sequence elements. Defaults to ‘mean’.</p></li>
+<li><p><strong>reduction</strong> (<em>str</em><em>, </em><em>optional</em>) – Reduction to apply to the output: <code class="docutils literal notranslate"><span class="pre">'none'</span></code> |
+<code class="docutils literal notranslate"><span class="pre">'mean'</span></code> | <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>. Defaults to <code class="docutils literal notranslate"><span class="pre">'mean'</span></code>.</p></li>
 </ul>
 </dd>
 </dl>
@@ -477,23 +491,28 @@ A class that measures the generalized KL of a discrete flow model <span class="m
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>logits</strong> (<em>Tensor</em>) – posterior model output (i.e., softmax(<code class="docutils literal notranslate"><span class="pre">logits</span></code>) <span class="math">\(=p_{1|t}(x|x_t)\)</span>), shape (batch, d, K).</p></li>
-<li><p><strong>x_1</strong> (<em>Tensor</em>) – target data point <span class="math">\(x_1 \sim q\)</span>, shape (batch, d).</p></li>
-<li><p><strong>x_t</strong> (<em>Tensor</em>) – conditional sample at <span class="math">\(x_t \sim p_t(\cdot|x_1)\)</span>, shape (batch, d).</p></li>
-<li><p><strong>t</strong> (<em>Tensor</em>) – times in <span class="math">\([0,1]\)</span>, shape <code class="docutils literal notranslate"><span class="pre">(batch,)</span></code> or shared
-<code class="docutils literal notranslate"><span class="pre">()</span></code> / <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>.</p></li>
+<li><p><strong>logits</strong> (<em>Tensor</em>) – Posterior prediction logits of shape <code class="docutils literal notranslate"><span class="pre">(batch,</span> <span class="pre">...,</span> <span class="pre">vocab_size)</span></code>.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target discrete data point of shape <code class="docutils literal notranslate"><span class="pre">(batch,</span> <span class="pre">...)</span></code>.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – Noisy discrete data point at time <code class="docutils literal notranslate"><span class="pre">t</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(batch,</span> <span class="pre">...)</span></code>.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – Times in <span class="math">\([0, 1]\)</span> of shape <code class="docutils literal notranslate"><span class="pre">(batch,)</span></code>, <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>, or <code class="docutils literal notranslate"><span class="pre">()</span></code>.</p></li>
 </ul>
 </dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Generalized KL loss (scalar for <code class="docutils literal notranslate"><span class="pre">'mean'</span></code> / <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>, or
+per-coordinate tensor matching <code class="docutils literal notranslate"><span class="pre">x_1.shape</span></code> for <code class="docutils literal notranslate"><span class="pre">'none'</span></code>).</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_1</span></code> is 0-D, if <code class="docutils literal notranslate"><span class="pre">t</span></code> is not 0-D or 1-D with length
-    1 or <code class="docutils literal notranslate"><span class="pre">x_1.shape[0]</span></code>, or if <code class="docutils literal notranslate"><span class="pre">reduction</span></code> is not one of
-    <code class="docutils literal notranslate"><span class="pre">'none'</span></code> | <code class="docutils literal notranslate"><span class="pre">'mean'</span></code> | <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>.</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Generalized KL loss.</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dd class="field-even"><ul class="simple">
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">logits</span></code> is not a floating-point tensor, or if <code class="docutils literal notranslate"><span class="pre">x_1</span></code> or
+    <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is boolean or non-integer.</p></li>
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">reduction</span></code> is invalid, <code class="docutils literal notranslate"><span class="pre">logits</span></code> has fewer than 2
+    dimensions or an empty vocabulary, <code class="docutils literal notranslate"><span class="pre">x_1</span></code> / <code class="docutils literal notranslate"><span class="pre">x_t</span></code> shapes do not
+    match <code class="docutils literal notranslate"><span class="pre">logits.shape[:-1]</span></code>, or <code class="docutils literal notranslate"><span class="pre">t</span></code> does not have shape <code class="docutils literal notranslate"><span class="pre">(batch,)</span></code>,
+    <code class="docutils literal notranslate"><span class="pre">(1,)</span></code>, or <code class="docutils literal notranslate"><span class="pre">()</span></code>.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>

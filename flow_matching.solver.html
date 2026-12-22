@@ -361,8 +361,11 @@
 <li class="toctree-l1 current active has-children"><a class="current reference internal" href="#"><code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code></a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.Solver.html">Solver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.ODESolver.html">ODESolver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.SDESolver.html">SDESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.MixtureDiscreteEulerSolver.html">MixtureDiscreteEulerSolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -458,11 +461,28 @@
 <tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.solver.ODESolver.html#flow_matching.solver.ODESolver" title="flow_matching.solver.ODESolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ODESolver</span></code></a></p></td>
 <td><p>A class to solve ordinary differential equations (ODEs) using a specified velocity model.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.solver.MixtureDiscreteEulerSolver.html#flow_matching.solver.MixtureDiscreteEulerSolver" title="flow_matching.solver.MixtureDiscreteEulerSolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.solver.SDESolver.html#flow_matching.solver.SDESolver" title="flow_matching.solver.SDESolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SDESolver</span></code></a></p></td>
+<td><p>Continuous-time stochastic differential equation (SDE) solver for affine flows.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.solver.MixtureDiscreteEulerSolver.html#flow_matching.solver.MixtureDiscreteEulerSolver" title="flow_matching.solver.MixtureDiscreteEulerSolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code></a></p></td>
 <td><p>Solver that simulates the CTMC process <span class="math">\((X_t)_{t_{\text{init}}\leq t\leq t_{\text{final}}}\)</span> defined by <span class="math">\(p_t\)</span> the marginal probability path of <code class="docutils literal notranslate"><span class="pre">path</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html#flow_matching.solver.RiemannianODESolver" title="flow_matching.solver.RiemannianODESolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html#flow_matching.solver.RiemannianODESolver" title="flow_matching.solver.RiemannianODESolver"><code class="xref py py-obj docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></a></p></td>
 <td><p>Riemannian ODE solver Initialize the <code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code>.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="score-velocity-conversions">
+<h2>Score-Velocity Conversions<a class="headerlink" href="#score-velocity-conversions" title="Link to this heading">#</a></h2>
+<div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.solver.velocity_to_score.html#flow_matching.solver.velocity_to_score" title="flow_matching.solver.velocity_to_score"><code class="xref py py-obj docutils literal notranslate"><span class="pre">velocity_to_score</span></code></a></p></td>
+<td><p>Convert a marginal velocity field <span class="math">\(u_t(x)\)</span> to the score <span class="math">\(\nabla \log p_t(x)\)</span>.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.solver.score_to_velocity.html#flow_matching.solver.score_to_velocity" title="flow_matching.solver.score_to_velocity"><code class="xref py py-obj docutils literal notranslate"><span class="pre">score_to_velocity</span></code></a></p></td>
+<td><p>Convert a score function <span class="math">\(\nabla \log p_t(x)\)</span> to the marginal velocity <span class="math">\(u_t(x)\)</span>.</p></td>
 </tr>
 </tbody>
 </table>
@@ -518,6 +538,7 @@
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#solvers">Solvers</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#score-velocity-conversions">Score-Velocity Conversions</a></li>
 </ul>
   </nav></div>
 
