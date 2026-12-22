@@ -352,6 +352,10 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.sample_u_shaped.html">sample_u_shaped</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.edm_time_grid.html">edm_time_grid</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.logsnr_time_grid.html">logsnr_time_grid</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.solver.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -366,6 +370,7 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.gradient.html">gradient</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.categorical.html">categorical</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.utils.CFGModelWrapper.html">CFGModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -531,6 +536,19 @@ The scheduler determines the flip probability using the parameter <span class="m
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is not an integer tensor.</p>
 </dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>For batched calls (<code class="docutils literal notranslate"><span class="pre">t.ndim</span> <span class="pre">&gt;=</span> <span class="pre">1</span></code>) with mixed-rank <code class="docutils literal notranslate"><span class="pre">posterior_logits</span></code>
+and <code class="docutils literal notranslate"><span class="pre">x_t</span></code>, the lower-rank operand is aligned along batch axis 0 only
+when batched alignment is the unique valid reading (equal leading sizes,
+or a higher-rank singleton batch axis <code class="docutils literal notranslate"><span class="pre">1</span></code> paired with
+<code class="docutils literal notranslate"><span class="pre">narrow[0]</span> <span class="pre">==</span> <span class="pre">t.shape[0]</span></code>); if both batched and right-aligned shared
+readings are valid (for example <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">==</span> <span class="pre">L</span></code>), a <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> is raised
+asking for explicit axes. With a 0-D scalar <code class="docutils literal notranslate"><span class="pre">t</span></code>, standard
+right-aligned broadcasting is used.</p>
+</div>
+<dl class="field-list simple">
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
 <dd class="field-odd"><p>velocity.</p>
 </dd>

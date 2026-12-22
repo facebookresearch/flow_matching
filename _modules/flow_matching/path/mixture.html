@@ -373,6 +373,7 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
@@ -383,7 +384,6 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">DiscretePathSample</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">ConvexScheduler</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">expand_tensor_like</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
 
 <span class="n">_compiler_is_compiling</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 <span class="n">_HAS_COMPILER_IS_COMPILING</span> <span class="o">=</span> <span class="n">_compiler_is_compiling</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -395,6 +395,53 @@
     <span class="k">if</span> <span class="s2">"torch._dynamo"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">False</span>
     <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">())</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_guard_or_false</span><span class="p">(</span><span class="n">cond</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""</span>
+    <span class="k">return</span> <span class="kc">True</span> <span class="k">if</span> <span class="n">cond</span> <span class="k">else</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_align_sample_axes</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Align event axes of batched sample endpoints (both have verified batch axis 0)."""</span>
+    <span class="k">while</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">while</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">y</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_align_logits_and_tokens</span><span class="p">(</span>
+    <span class="n">posterior</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Align the lower-rank operand to batch axis 0 only when that is the one valid reading."""</span>
+    <span class="n">p_batch_ndim</span> <span class="o">=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span>
+    <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">p_batch_ndim</span> <span class="o">==</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">or</span> <span class="n">p_batch_ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span>
+    <span class="n">wide</span> <span class="o">=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="k">if</span> <span class="n">p_batch_ndim</span> <span class="o">&gt;</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="k">else</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span>
+    <span class="n">narrow</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span> <span class="k">if</span> <span class="n">p_batch_ndim</span> <span class="o">&gt;</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="k">else</span> <span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">batched</span> <span class="o">=</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">wide</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">narrow</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span> <span class="ow">or</span> <span class="p">(</span>
+        <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">wide</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span> <span class="ow">and</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">narrow</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">batched</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">narrow</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span>
+    <span class="n">right_aligned</span> <span class="o">=</span> <span class="nb">all</span><span class="p">(</span>
+        <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">a</span> <span class="o">==</span> <span class="n">b</span><span class="p">)</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">a</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">wide</span><span class="p">[</span><span class="nb">len</span><span class="p">(</span><span class="n">wide</span><span class="p">)</span> <span class="o">-</span> <span class="nb">len</span><span class="p">(</span><span class="n">narrow</span><span class="p">)</span> <span class="p">:],</span> <span class="n">narrow</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">right_aligned</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"Ambiguous shapes: posterior batch shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="si">}</span><span class="s2"> and "</span>
+            <span class="sa">f</span><span class="s2">"x_t shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">. Insert the missing axes explicitly "</span>
+            <span class="s2">"(x[:, None] for a batch, x[None] for a shared tensor)."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">p_batch_ndim</span> <span class="o">&gt;</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="k">while</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">p_batch_ndim</span><span class="p">:</span>
+            <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="k">while</span> <span class="n">posterior</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">&lt;</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+            <span class="n">posterior</span> <span class="o">=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span>
 
 
 <div class="viewcode-block" id="MixtureDiscreteProbPath">
@@ -470,18 +517,25 @@
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">assert_sample_shape</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 
+        <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span> <span class="o">=</span> <span class="n">_align_sample_axes</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
+        <span class="n">sample_shape</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_shapes</span><span class="p">(</span><span class="n">x0</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">x1</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+
         <span class="n">sigma_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">sigma_t</span>
+        <span class="n">sigma_t</span> <span class="o">=</span> <span class="n">sigma_t</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">sample_shape</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)))</span>
 
-        <span class="n">sigma_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span><span class="n">input_tensor</span><span class="o">=</span><span class="n">sigma_t</span><span class="p">,</span> <span class="n">expand_to</span><span class="o">=</span><span class="n">x_1</span><span class="p">)</span>
-
-        <span class="n">source_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">size</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">sigma_t</span>
-        <span class="n">x_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">condition</span><span class="o">=</span><span class="n">source_indices</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">other</span><span class="o">=</span><span class="n">x_1</span><span class="p">)</span>
+        <span class="n">source_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">size</span><span class="o">=</span><span class="n">sample_shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">sigma_t</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">condition</span><span class="o">=</span><span class="n">source_indices</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="n">x0</span><span class="p">,</span> <span class="n">other</span><span class="o">=</span><span class="n">x1</span><span class="p">)</span>
 
         <span class="k">return</span> <span class="n">DiscretePathSample</span><span class="p">(</span><span class="n">x_t</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span></div>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_one_hot_velocity</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span> <span class="n">posterior</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_t_long</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">:</span> <span class="nb">int</span>
+        <span class="bp">self</span><span class="p">,</span>
+        <span class="n">posterior</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+        <span class="n">x_t_long</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+        <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+        <span class="n">vocabulary_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+        <span class="n">target_ndim</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="k">if</span> <span class="n">_HAS_COMPILER_IS_COMPILING</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">():</span>
             <span class="n">one_hot</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">x_t_long</span><span class="p">,</span> <span class="n">num_classes</span><span class="o">=</span><span class="n">vocabulary_size</span><span class="p">)</span>
@@ -490,7 +544,9 @@
             <span class="n">one_hot</span> <span class="o">=</span> <span class="n">x_t_long</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">((</span><span class="o">*</span><span class="n">x_t_long</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">))</span><span class="o">.</span><span class="n">scatter</span><span class="p">(</span>
                 <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">x_t_long</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mi">1</span>
             <span class="p">)</span>
-        <span class="n">t_aligned</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">source</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="n">target</span><span class="o">=</span><span class="n">one_hot</span><span class="p">)</span>
+        <span class="n">t_aligned</span> <span class="o">=</span> <span class="n">t</span>
+        <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">target_ndim</span> <span class="o">-</span> <span class="n">t</span><span class="o">.</span><span class="n">dim</span><span class="p">()):</span>
+            <span class="n">t_aligned</span> <span class="o">=</span> <span class="n">t_aligned</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
         <span class="n">scheduler_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t_aligned</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">))</span> <span class="o">*</span> <span class="p">(</span>
             <span class="n">posterior</span> <span class="o">-</span> <span class="n">one_hot</span>
@@ -514,6 +570,16 @@
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``x_t`` is not an integer tensor.</span>
 
+<span class="sd">        Note:</span>
+<span class="sd">            For batched calls (``t.ndim &gt;= 1``) with mixed-rank ``posterior_logits``</span>
+<span class="sd">            and ``x_t``, the lower-rank operand is aligned along batch axis 0 only</span>
+<span class="sd">            when batched alignment is the unique valid reading (equal leading sizes,</span>
+<span class="sd">            or a higher-rank singleton batch axis ``1`` paired with</span>
+<span class="sd">            ``narrow[0] == t.shape[0]``); if both batched and right-aligned shared</span>
+<span class="sd">            readings are valid (for example ``B == L``), a ``ValueError`` is raised</span>
+<span class="sd">            asking for explicit axes. With a 0-D scalar ``t``, standard</span>
+<span class="sd">            right-aligned broadcasting is used.</span>
+
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: velocity.</span>
 <span class="sd">        """</span>
@@ -528,15 +594,18 @@
 
         <span class="n">posterior</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">posterior_logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
         <span class="n">vocabulary_size</span> <span class="o">=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span> <span class="o">=</span> <span class="n">_align_logits_and_tokens</span><span class="p">(</span><span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">batch_shape</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_shapes</span><span class="p">(</span><span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+        <span class="n">t_target_ndim</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">batch_shape</span><span class="p">)</span> <span class="o">+</span> <span class="mi">1</span>
 
         <span class="c1"># Under torch.compile, F.one_hot handles symbolic/unbacked shapes without</span>
         <span class="c1"># data-dependent guards and fuses into a single output buffer under Inductor.</span>
         <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">():</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_one_hot_velocity</span><span class="p">(</span><span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">long</span><span class="p">(),</span> <span class="n">t</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_one_hot_velocity</span><span class="p">(</span>
+                <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">long</span><span class="p">(),</span> <span class="n">t</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">,</span> <span class="n">t_target_ndim</span>
+            <span class="p">)</span>
 
-        <span class="n">t_target_ndim</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">+</span> <span class="mi">1</span>
         <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span> <span class="o">!=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]:</span>
-            <span class="n">batch_shape</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_shapes</span><span class="p">(</span><span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="mi">0</span> <span class="ow">in</span> <span class="n">batch_shape</span><span class="p">:</span>
                 <span class="c1"># Rare empty-broadcast path: run both a 1-element zero gather (for</span>
                 <span class="c1"># vmap bounds checking) and F.one_hot to match eager/vmap bounds.</span>
@@ -551,7 +620,9 @@
                 <span class="p">)</span>
                 <span class="n">posterior</span> <span class="o">=</span> <span class="n">posterior</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="o">*</span><span class="n">batch_shape</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">)</span>
                 <span class="k">return</span> <span class="p">(</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">_one_hot_velocity</span><span class="p">(</span><span class="n">posterior</span><span class="p">,</span> <span class="n">x_t_long</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">)</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_one_hot_velocity</span><span class="p">(</span>
+                        <span class="n">posterior</span><span class="p">,</span> <span class="n">x_t_long</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">vocabulary_size</span><span class="p">,</span> <span class="n">t_target_ndim</span>
+                    <span class="p">)</span>
                     <span class="o">+</span> <span class="n">marker</span>
                 <span class="p">)</span>
             <span class="k">if</span> <span class="n">posterior</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="n">batch_shape</span><span class="p">:</span>
@@ -559,7 +630,6 @@
             <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">shape</span> <span class="o">!=</span> <span class="n">batch_shape</span><span class="p">:</span>
                 <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="o">*</span><span class="n">batch_shape</span><span class="p">)</span>
 
-        <span class="c1"># Preserve main's exact t alignment against the (..., V) one-hot shape of x_t.</span>
         <span class="n">t_aligned</span> <span class="o">=</span> <span class="n">t</span>
         <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">t_target_ndim</span> <span class="o">-</span> <span class="n">t</span><span class="o">.</span><span class="n">dim</span><span class="p">()):</span>
             <span class="n">t_aligned</span> <span class="o">=</span> <span class="n">t_aligned</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>

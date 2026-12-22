@@ -352,6 +352,10 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_u_shaped.html">sample_u_shaped</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.edm_time_grid.html">edm_time_grid</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.logsnr_time_grid.html">logsnr_time_grid</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.solver.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.solver</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -366,6 +370,7 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.expand_tensor_like.html">expand_tensor_like</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.gradient.html">gradient</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.categorical.html">categorical</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.utils.CFGModelWrapper.html">CFGModelWrapper</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.model_wrapper.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils.model_wrapper</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -487,6 +492,27 @@
 </table>
 </div>
 </section>
+<section id="time-samplers-grids">
+<h2>Time Samplers &amp; Grids<a class="headerlink" href="#time-samplers-grids" title="Link to this heading">#</a></h2>
+<p>Training time-sampling distributions and non-uniform inference time grids.</p>
+<div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_logit_normal.html#flow_matching.path.scheduler.sample_logit_normal" title="flow_matching.path.scheduler.sample_logit_normal"><code class="xref py py-obj docutils literal notranslate"><span class="pre">sample_logit_normal</span></code></a></p></td>
+<td><p>Sample training times <span class="math">\(t \in (0, 1)\)</span> from a logit-normal distribution.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_u_shaped.html#flow_matching.path.scheduler.sample_u_shaped" title="flow_matching.path.scheduler.sample_u_shaped"><code class="xref py py-obj docutils literal notranslate"><span class="pre">sample_u_shaped</span></code></a></p></td>
+<td><p>Sample training times <span class="math">\(t \in (0, 1)\)</span> from a symmetric <span class="math">\(\operatorname{Beta}(\alpha, \alpha)\)</span> distribution.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.edm_time_grid.html#flow_matching.path.scheduler.edm_time_grid" title="flow_matching.path.scheduler.edm_time_grid"><code class="xref py py-obj docutils literal notranslate"><span class="pre">edm_time_grid</span></code></a></p></td>
+<td><p>Build a strictly increasing EDM/Karras time discretization grid on <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">1]</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.logsnr_time_grid.html#flow_matching.path.scheduler.logsnr_time_grid" title="flow_matching.path.scheduler.logsnr_time_grid"><code class="xref py py-obj docutils literal notranslate"><span class="pre">logsnr_time_grid</span></code></a></p></td>
+<td><p>Build a strictly increasing time grid spaced uniformly in log signal-to-noise ratio.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
 </section>
 
 
@@ -538,6 +564,7 @@
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#schedulers">Schedulers</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scheduletransformedmodel">ScheduleTransformedModel</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#time-samplers-grids">Time Samplers &amp; Grids</a></li>
 </ul>
   </nav></div>
 
