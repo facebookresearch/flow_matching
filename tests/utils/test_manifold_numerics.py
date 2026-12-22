@@ -815,20 +815,6 @@ class TestManifoldNumerics(unittest.TestCase):
                     )
                     self.assertEqual(out_c.shape, (4, 3))
                     torch.testing.assert_close(out_b, out_c, rtol=1e-6, atol=1e-6)
-                    for x_sc in (
-                        torch.tensor([1.0, 0.0, 0.0], device=dev),
-                        torch.tensor([[1.0, 0.0, 0.0]], device=dev).expand(4, 3),
-                    ):
-                        u_sc = torch.tensor(0.25, device=dev)
-                        out_sc_ng = sp.expmap(x_sc, u_sc)
-                        out_sc_g = sp.expmap(
-                            x_sc.clone().requires_grad_(True),
-                            u_sc.clone().requires_grad_(True),
-                        ).detach()
-                        self.assertEqual(out_sc_ng.shape, x_sc.shape)
-                        torch.testing.assert_close(
-                            out_sc_ng, out_sc_g, rtol=1e-6, atol=1e-6
-                        )
                     self.assertEqual(
                         sp.expmap(
                             torch.empty(0, 3, device=dev),
@@ -836,6 +822,54 @@ class TestManifoldNumerics(unittest.TestCase):
                         ).shape,
                         (0, 3),
                     )
+
+                # Event-axis broadcast parity (0-D scalar u and singleton-event u=(1, 1))
+                # between no_grad and grad-enabled execution (must stay on unit sphere).
+                for x_sc, u_sc, dt_sc in (
+                    (
+                        torch.tensor([1.0, 0.0, 0.0], device=dev),
+                        torch.tensor(0.25, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, 0.0, 0.0]], device=dev).expand(4, 3),
+                        torch.tensor(0.25, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, -1.0, 0.0]], device=dev) / math.sqrt(2.0),
+                        torch.ones(1, 1, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, -1.0]], device=dev, dtype=torch.float64)
+                        / math.sqrt(2.0),
+                        torch.tensor([[0.5]], device=dev, dtype=torch.float64),
+                        torch.float64,
+                    ),
+                ):
+                    with torch.no_grad():
+                        out_sc_ng = sp.expmap(x_sc, u_sc)
+                    out_sc_g = sp.expmap(
+                        x_sc.clone().requires_grad_(True),
+                        u_sc.clone().requires_grad_(True),
+                    ).detach()
+                    self.assertEqual(out_sc_ng.shape, x_sc.shape)
+                    tol_sc = 1e-12 if dt_sc == torch.float64 else 1e-6
+                    torch.testing.assert_close(
+                        out_sc_ng, out_sc_g, rtol=tol_sc, atol=tol_sc
+                    )
+                    # For orthogonal broadcast tangents (<x, u_b> == 0), ||expmap|| == 1.
+                    if (
+                        x_sc.shape[-1] in (2, 3)
+                        and abs(float(x_sc.sum().item())) < 1e-6
+                    ):
+                        torch.testing.assert_close(
+                            out_sc_g.norm(dim=-1),
+                            torch.ones(out_sc_g.shape[:-1], device=dev, dtype=dt_sc),
+                            rtol=tol_sc,
+                            atol=tol_sc,
+                        )
 
                 # 2b. Large finite norm_u phase alignment (sin(r)/r vs cos(r) keeps
                 #     ||expmap|| == 1.0 even at norm_u = 1e3, 1e7 in fp32 and 1e15 in fp64).

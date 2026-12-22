@@ -67,19 +67,25 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             return (x + u).to(dtype=out_dtype)
         eps = self._get_eps(out_dtype)
         # Promote fp16/bf16 intermediates to fp32 so large tangents, small-angle
-        # second derivatives, and large upstream gradients do not overflow.
+        # second derivatives, and large upstream gradients do not overflow, and
+        # broadcast (x, u) before norm evaluation so singleton event-axis
+        # tangents (e.g. x=(1, 3), u=(1, 1)) have consistent norms across both
+        # no_grad and differentiable paths.
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-        x_acc = x.to(dtype=acc_dtype)
-        u_acc = u.to(dtype=acc_dtype)
+        x_acc, u_acc = torch.broadcast_tensors(
+            x.to(dtype=acc_dtype), u.to(dtype=acc_dtype)
+        )
 
-        # Eager non-differentiated fast path on CPU/CUDA with D > 1: uses fused
-        # L2 vector_norm, exact sin(r)/r phase alignment with cos(r), and
-        # in-place retraction/selection (~2.3x faster, 1.5x less HBM) while
-        # preserving bitwise retraction parity on degenerate/extreme x.
+        # Eager non-differentiated fast path on CPU/CUDA with D > 1: uses exact
+        # same sum-of-squares norm_u reduction as the differentiable path,
+        # exact sin(r)/r phase alignment with cos(r), and in-place retraction
+        # and selection (~2x faster, 1.5x less HBM).
         use_fast_expmap = (
             not _is_compiling()
             and not torch.jit.is_tracing()
             and x_acc.device.type in ("cpu", "cuda")
+            and x_acc.ndim > 0
+            and x_acc.shape[-1] > 1
             and not (
                 torch.is_grad_enabled() and (x_acc.requires_grad or u_acc.requires_grad)
             )
@@ -92,26 +98,21 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             and torch.autograd.forward_ad.unpack_dual(u_acc).tangent is None
         )
         if use_fast_expmap:
-            x_b, u_b = torch.broadcast_tensors(x_acc, u_acc)
-            if x_b.ndim > 0 and x_b.shape[-1] > 1:
-                last_dim = x_b.ndim - 1
-                # Use the same sum-of-squares reduction as the differentiable path
-                # so no_grad and grad compute bitwise-identical norm_u (avoiding
-                # 1-ULP phase divergence on large tangents such as ||u|| ~ 1e7).
-                u_norm_sq = (u_b * u_b).sum(dim=last_dim, keepdim=True)
-                norm_u = torch.sqrt(u_norm_sq)
-                del u_norm_sq
-                bad = ~torch.isfinite(norm_u)
-                cond = (~bad) & (norm_u > eps)
-                safe_norm_u = torch.where(cond, norm_u, norm_u.new_ones(()))
-                retr = x_b + u_b
-                retr.div_(torch.linalg.vector_norm(retr, dim=last_dim, keepdim=True))
-                exp = x_b * torch.cos(safe_norm_u)
-                exp.addcmul_(u_b, torch.sin(safe_norm_u) / safe_norm_u)
-                torch.where(cond, exp, retr, out=retr)
-                del exp
-                retr.masked_fill_(bad, float("nan"))
-                return retr.to(dtype=out_dtype)
+            last_dim = x_acc.ndim - 1
+            u_norm_sq = (u_acc * u_acc).sum(dim=last_dim, keepdim=True)
+            norm_u = torch.sqrt(u_norm_sq)
+            del u_norm_sq
+            bad = ~torch.isfinite(norm_u)
+            cond = (~bad) & (norm_u > eps)
+            safe_norm_u = torch.where(cond, norm_u, norm_u.new_ones(()))
+            retr = x_acc + u_acc
+            retr.div_(torch.linalg.vector_norm(retr, dim=last_dim, keepdim=True))
+            exp = x_acc * torch.cos(safe_norm_u)
+            exp.addcmul_(u_acc, torch.sin(safe_norm_u) / safe_norm_u)
+            torch.where(cond, exp, retr, out=retr)
+            del exp
+            retr.masked_fill_(bad, float("nan"))
+            return retr.to(dtype=out_dtype)
 
         # Detect non-finite or norm-square-overflowing rows on detached u_acc and
         # mask safe_u BEFORE squaring, trig, or retraction so bad rows return NaN
