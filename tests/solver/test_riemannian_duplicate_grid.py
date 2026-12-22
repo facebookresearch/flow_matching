@@ -962,7 +962,7 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                     (gq,) = torch.autograd.grad(out_q[1].sum(), (g_q,))
                     torch.testing.assert_close(
                         gq,
-                        torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                        torch.tensor([-1.0, 1.0, 0.0], device=dev, dtype=torch.float64),
                         rtol=0.0,
                         atol=1e-12,
                     )

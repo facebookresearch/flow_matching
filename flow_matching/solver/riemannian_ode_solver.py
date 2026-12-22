@@ -5,9 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import numbers
 import sys
 from typing import Callable, cast, List, Optional, Tuple
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -112,9 +114,11 @@ class RiemannianODESolver(Solver):
             AssertionError: If ``method`` is unknown or if ``step_size`` is not smaller
                 than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
+            TypeError: If ``time_grid`` has a boolean or complex dtype, or if
+                ``step_size`` is a boolean or not a real number.
             ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
-                dimensions, or contains ``NaN`` in eager intermediate mode, or if
-                ``step_size`` is not positive.
+                dimensions, or contains non-finite values where finite bounds are
+                required, or if ``step_size`` is not finite and positive.
         """
         step_fns = {
             "euler": _euler_step,
@@ -129,18 +133,28 @@ class RiemannianODESolver(Solver):
             return self.velocity_model(x=x, t=t, **model_extras)
 
         # --- Factor this out.
+        if time_grid.dtype == torch.bool or time_grid.dtype.is_complex:
+            raise TypeError(
+                f"time_grid must have a real numeric dtype, got {time_grid.dtype}."
+            )
         if time_grid.ndim == 0 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be non-empty with at least 1 dimension, got shape {tuple(time_grid.shape)}."
             )
         raw_time_grid = time_grid
-        if time_grid.ndim > 1:
-            if any(size != 1 for size in time_grid.shape[1:]):
-                raise ValueError(
-                    f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
-                )
-            time_grid = time_grid.reshape(-1)
-        time_grid = torch.sort(time_grid.to(device=x_init.device), stable=True).values
+        if time_grid.ndim > 1 and any(size != 1 for size in time_grid.shape[1:]):
+            raise ValueError(
+                f"time_grid must be 1-D or have singleton trailing dimensions, got shape {tuple(time_grid.shape)}."
+            )
+        time_grid_cpu_orig = (
+            time_grid.detach().reshape(-1) if time_grid.device.type == "cpu" else None
+        )
+        with torch.set_grad_enabled(enable_grad):
+            if time_grid.ndim > 1:
+                time_grid = time_grid.reshape(-1)
+            time_grid = torch.sort(
+                time_grid.to(device=x_init.device), stable=True
+            ).values
 
         is_compiling = False
         is_eager_concrete = False
@@ -172,10 +186,51 @@ class RiemannianODESolver(Solver):
             n_steps = len(time_grid) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
-            if not step_size > 0:
-                raise ValueError(f"step_size must be positive, got {step_size}.")
-            t_init = time_grid[0].item()
-            t_final = time_grid[-1].item()
+            if isinstance(step_size, Tensor):
+                if step_size.numel() != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element tensor, got shape {tuple(step_size.shape)}."
+                    )
+                if step_size.dtype == torch.bool or step_size.is_complex():
+                    raise TypeError(
+                        f"step_size must be a real number or None, got tensor dtype {step_size.dtype}."
+                    )
+                step_size = float(step_size.detach().item())
+            elif isinstance(step_size, np.ndarray):
+                if step_size.size != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element array, got shape {step_size.shape}."
+                    )
+                if step_size.dtype.kind in ("b", "c") or not np.issubdtype(
+                    step_size.dtype, np.number
+                ):
+                    raise TypeError(
+                        f"step_size must be a real number or None, got array dtype {step_size.dtype}."
+                    )
+                step_size = float(step_size.item())
+            elif isinstance(step_size, (bool, np.bool_)) or not isinstance(
+                step_size, numbers.Real
+            ):
+                raise TypeError(
+                    f"step_size must be a real number or None, got {type(step_size).__name__}."
+                )
+            else:
+                step_size = float(step_size)
+            if not math.isfinite(step_size) or not step_size > 0:
+                raise ValueError(
+                    f"step_size must be finite and positive, got {step_size}."
+                )
+            if time_grid_cpu_orig is not None:
+                tg_sorted_cpu = torch.sort(time_grid_cpu_orig, stable=True).values
+                t_init = float(tg_sorted_cpu[0].item())
+                t_final = float(tg_sorted_cpu[-1].item())
+            else:
+                t_init = float(time_grid[0].detach().item())
+                t_final = float(time_grid[-1].detach().item())
+            if not (math.isfinite(t_init) and math.isfinite(t_final)):
+                raise ValueError(
+                    f"time_grid must contain finite values when step_size is provided, got [{t_init}, {t_final}]."
+                )
             if not (t_final - t_init) > step_size:
                 raise AssertionError(
                     f"Time interval [min(time_grid), max(time_grid)] must be larger than step_size. Got a time interval [{t_init}, {t_final}] and step_size {step_size}."
@@ -183,16 +238,24 @@ class RiemannianODESolver(Solver):
 
             n_steps = math.ceil((t_final - t_init) / step_size)
             t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
-            time_grid = time_grid.to(dtype=t_dtype)
             grid_pts = [t_init + step_size * i for i in range(n_steps)]
             while len(grid_pts) > 1 and grid_pts[-1] >= t_final:
                 grid_pts.pop()
             t_cpu = torch.tensor(grid_pts + [t_final], dtype=t_dtype)
             while len(t_cpu) > 2 and t_cpu[-2].item() >= t_cpu[-1].item():
                 t_cpu = torch.cat([t_cpu[:-2], t_cpu[-1:]])
-            t_discretization = t_cpu.to(device=x_init.device)
+            # Keep the trimmed float64-derived t_cpu values bitwise intact so
+            # t_discretization[-2] < t_discretization[-1] always holds, while
+            # attaching live derivatives w.r.t. time_grid[0] and time_grid[-1].
+            with torch.set_grad_enabled(enable_grad):
+                time_grid = time_grid.to(dtype=t_dtype)
+                t_prefix = t_cpu[:-1].to(device=x_init.device) + (
+                    time_grid[:1] - time_grid[:1].detach()
+                )
+                t_discretization = torch.cat([t_prefix, time_grid[-1:]], dim=0)
         # ---
-        t0s = t_discretization[:-1]
+        with torch.set_grad_enabled(enable_grad):
+            t0s = t_discretization[:-1]
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -347,8 +410,19 @@ class RiemannianODESolver(Solver):
                         and (q_t != b or i_plan == 0)
                     ):
                         kind = 0
-                    elif allow_boundary_fast_path and q_t == b:
+                    elif q_t == b and (
+                        allow_boundary_fast_path
+                        or (
+                            projx
+                            and plan_idx == len(td_cpu) - 2
+                            and i_plan == n_query - 1
+                        )
+                    ):
                         kind = 1
+                    elif q_t == b and projx:
+                        kind = 3
+                    elif q_t == a and projx and (q_t != b or i_plan == 0):
+                        kind = 4
                     else:
                         kind = 2
                     entries.append((i_plan, kind))
@@ -458,6 +532,41 @@ class RiemannianODESolver(Solver):
                                     if xt_next.dtype != snap_dtype
                                     else xt_next.clone()
                                 )
+                            elif kind == 3:
+                                # Live snap + (interp(q) - interp(t1)) cancels primal
+                                # and pure state/param terms from interp at q == t1
+                                # while keeping integrated-state, parameter, query-time,
+                                # and mixed 2nd-order (d^2/dp dq) derivatives exact.
+                                interp_q = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[q_idx],
+                                )
+                                interp_b = interp(
+                                    self.manifold, xt, xt_next, t0, t1, t1
+                                )
+                                snap = xt_next.to(dtype=interp_q.dtype)
+                                xts.append(snap + (interp_q - interp_b))
+                            elif kind == 4:
+                                interp_q = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[q_idx],
+                                )
+                                interp_b = interp(
+                                    self.manifold, xt, xt_next, t0, t1, t0
+                                )
+                                base = xt.to(dtype=interp_q.dtype)
+                                snap = (
+                                    self.manifold.projx(base) if step_idx == 0 else base
+                                )
+                                xts.append(snap + (interp_q - interp_b))
                             else:
                                 xts.append(
                                     interp(
@@ -493,7 +602,13 @@ class RiemannianODESolver(Solver):
                             and t0 <= time_grid[i_ret]
                             and time_grid[i_ret] <= t1
                         ):
-                            if step_size is None and projx:
+                            if projx and (
+                                step_size is None
+                                or (
+                                    step_idx == len(t0s) - 1
+                                    and i_ret == len(time_grid) - 1
+                                )
+                            ):
                                 frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
                                     xt_next.new_empty(1) + frac_zero_t
@@ -507,22 +622,43 @@ class RiemannianODESolver(Solver):
                                 else:
                                     xts.append(xt_next.to(dtype=snap_dtype))
                             else:
-                                xts.append(
-                                    interp(
-                                        self.manifold,
-                                        xt,
-                                        xt_next,
-                                        t0,
-                                        t1,
-                                        time_grid[i_ret],
-                                    )
+                                interp_val = interp(
+                                    self.manifold,
+                                    xt,
+                                    xt_next,
+                                    t0,
+                                    t1,
+                                    time_grid[i_ret],
                                 )
+                                if projx:
+                                    interp_b_r = interp(
+                                        self.manifold, xt, xt_next, t0, t1, t1
+                                    )
+                                    interp_b_l = interp(
+                                        self.manifold, xt, xt_next, t0, t1, t0
+                                    )
+                                    snap_r = xt_next.to(dtype=interp_val.dtype)
+                                    st_r = snap_r + (interp_val - interp_b_r)
+                                    base_l = xt.to(dtype=interp_val.dtype)
+                                    snap_l = (
+                                        self.manifold.projx(base_l)
+                                        if step_idx == 0
+                                        else base_l
+                                    )
+                                    st_l = snap_l + (interp_val - interp_b_l)
+                                    interp_val = torch.where(
+                                        time_grid[i_ret] == t1,
+                                        st_r,
+                                        torch.where(
+                                            time_grid[i_ret] == t0, st_l, interp_val
+                                        ),
+                                    )
+                                xts.append(interp_val)
                             i_ret += 1
                 xt = xt_next
 
-        if return_intermediates:
-            return torch.stack(xts, dim=0)
-        else:
+            if return_intermediates:
+                return torch.stack(xts, dim=0)
             return xt
 
 

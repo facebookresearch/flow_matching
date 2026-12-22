@@ -1,0 +1,577 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import unittest
+
+import numpy as np
+
+import torch
+
+from flow_matching.solver import RiemannianODESolver
+from flow_matching.utils import ModelWrapper
+from flow_matching.utils.manifolds import Euclidean, Sphere
+
+
+class _LinearVelocity(ModelWrapper):
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+        self.scale = torch.nn.Parameter(torch.tensor(0.5, dtype=torch.float64))
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
+        return self.scale * x + 0.25 * t
+
+
+class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
+    def test_enable_grad_inside_no_grad_tracks_intermediates_and_time_grid(
+        self,
+    ) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for step_size in (None, 0.25):
+                with self.subTest(device=dev, step_size=step_size):
+                    model = _LinearVelocity().to(dev)
+                    solver = RiemannianODESolver(Euclidean(), model)
+                    x0 = torch.tensor(
+                        [[1.0, 2.0]],
+                        dtype=torch.float64,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    # Keep time_grid on CPU even when x0 is on CUDA to verify .to(device)
+                    # runs inside set_grad_enabled(True).
+                    tg = torch.tensor(
+                        [0.0, 0.5, 1.0], dtype=torch.float64, requires_grad=True
+                    )
+                    out_ref = solver.sample(
+                        x_init=x0,
+                        step_size=step_size,
+                        method="euler",
+                        time_grid=tg,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    g_ref = torch.autograd.grad(out_ref.sum(), (x0, model.scale, tg))
+
+                    x0_ng = x0.detach().clone().requires_grad_(True)
+                    tg_ng = tg.detach().clone().requires_grad_(True)
+                    with torch.no_grad():
+                        out_ng = solver.sample(
+                            x_init=x0_ng,
+                            step_size=step_size,
+                            method="euler",
+                            time_grid=tg_ng,
+                            return_intermediates=True,
+                            enable_grad=True,
+                        )
+                    self.assertTrue(out_ng.requires_grad)
+                    torch.testing.assert_close(out_ng, out_ref, rtol=0.0, atol=1e-12)
+                    g_ng = torch.autograd.grad(
+                        out_ng.sum(), (x0_ng, model.scale, tg_ng)
+                    )
+                    for actual_g, expected_g in zip(g_ng, g_ref):
+                        torch.testing.assert_close(
+                            actual_g, expected_g, rtol=0.0, atol=1e-12
+                        )
+
+    def test_step_size_and_time_grid_validation(self) -> None:
+        model = _LinearVelocity()
+        solver = RiemannianODESolver(Sphere(), model)
+        x0 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+
+        for bad_step in (True, False, "0.1"):
+            with self.subTest(bad_step=bad_step):
+                with self.assertRaises(TypeError):
+                    solver.sample(
+                        x0,
+                        step_size=bad_step,  # type: ignore[arg-type]
+                        time_grid=torch.tensor([0.0, 2.0]),
+                    )
+
+        for nonfin_step in (float("inf"), float("-inf"), float("nan"), 0.0, -0.1):
+            with self.subTest(nonfin_step=nonfin_step):
+                with self.assertRaises(ValueError):
+                    solver.sample(
+                        x0, step_size=nonfin_step, time_grid=torch.tensor([0.0, 2.0])
+                    )
+
+        for bad_grid in (
+            torch.tensor([0.0, float("inf")]),
+            torch.tensor([float("-inf"), 1.0]),
+            torch.tensor([0.0, float("nan")]),
+        ):
+            with self.subTest(bad_grid=bad_grid.tolist()):
+                with self.assertRaises(ValueError):
+                    solver.sample(x0, step_size=0.1, time_grid=bad_grid)
+
+        for bad_dtype_grid in (
+            torch.tensor([False, True]),
+            torch.tensor([0.0 + 0.0j, 1.0 + 0.0j]),
+        ):
+            with self.subTest(bad_dtype=bad_dtype_grid.dtype):
+                with self.assertRaises(TypeError):
+                    solver.sample(x0, step_size=None, time_grid=bad_dtype_grid)
+
+    def test_fixed_step_time_grid_gradients_match_analytic_oracles(self) -> None:
+        class _UnitVelocity(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.ones_like(x)
+
+        solver = RiemannianODESolver(Euclidean(), _UnitVelocity())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for wrap_no_grad in (False, True):
+                for return_intermediates, expected_gt in (
+                    (False, [-3.0, 0.0, 3.0]),
+                    (True, [-6.0, 3.0, 3.0]),
+                ):
+                    with self.subTest(
+                        device=dev,
+                        wrap_no_grad=wrap_no_grad,
+                        return_intermediates=return_intermediates,
+                    ):
+                        x0 = torch.zeros(
+                            (3, 1),
+                            dtype=torch.float64,
+                            device=dev,
+                            requires_grad=True,
+                        )
+                        # Keep trainable time_grid on CPU even for CUDA x0.
+                        tg = torch.tensor(
+                            [0.1, 0.42, 1.0],
+                            dtype=torch.float64,
+                            requires_grad=True,
+                        )
+                        if wrap_no_grad:
+                            with torch.no_grad():
+                                out = solver.sample(
+                                    x_init=x0,
+                                    step_size=0.26,
+                                    method="euler",
+                                    time_grid=tg,
+                                    return_intermediates=return_intermediates,
+                                    enable_grad=True,
+                                )
+                        else:
+                            out = solver.sample(
+                                x_init=x0,
+                                step_size=0.26,
+                                method="euler",
+                                time_grid=tg,
+                                return_intermediates=return_intermediates,
+                                enable_grad=True,
+                            )
+                        self.assertTrue(out.requires_grad)
+                        (gt,) = torch.autograd.grad(out.sum(), (tg,))
+                        torch.testing.assert_close(
+                            gt,
+                            torch.tensor(expected_gt, dtype=torch.float64),
+                            rtol=0.0,
+                            atol=1e-12,
+                        )
+
+    def test_float32_fixed_step_preserves_strictly_positive_terminal_step(self) -> None:
+        class _SingularAtEnd(ModelWrapper):
+            def __init__(self, t_end: float) -> None:
+                super().__init__(torch.nn.Identity())
+                self.t_end = t_end
+                self.seen_t: list[float] = []
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                self.seen_t.append(float(t.item()))
+                return (1.0 - x) / (self.t_end - t)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. float32 [0.0, 1.0] with step_size = 0.0099999995 must never hit t = 1.0.
+            with self.subTest(device=dev, case="zero_width_terminal_step"):
+                m = _SingularAtEnd(1.0)
+                s = RiemannianODESolver(Euclidean(), m)
+                x0 = torch.zeros((1, 2), dtype=torch.float32, device=dev)
+                tg = torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev)
+                out = s.sample(x0, step_size=0.0099999995, method="euler", time_grid=tg)
+                self.assertTrue(torch.isfinite(out).all())
+                self.assertLess(max(m.seen_t), 1.0)
+
+            # 2. float32 [0.1, 0.9571428894996643] with step_size = 1/7 must keep dt > 0
+            #    and never step past t_final.
+            with self.subTest(device=dev, case="negative_terminal_dt"):
+                t_end = 0.9571428894996643
+
+                class _StepPastField(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.seen_t: list[float] = []
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        self.seen_t.append(float(t.item()))
+                        return torch.where(
+                            t > t_end, torch.full_like(x, -10.0), torch.ones_like(x)
+                        )
+
+                mf = _StepPastField()
+                sf = RiemannianODESolver(Euclidean(), mf)
+                x0 = torch.zeros((1, 2), dtype=torch.float32, device=dev)
+                tg = torch.tensor([0.1, t_end], dtype=torch.float32, device=dev)
+                out_f = sf.sample(x0, step_size=1.0 / 7.0, method="euler", time_grid=tg)
+                out_i = sf.sample(
+                    x0,
+                    step_size=1.0 / 7.0,
+                    method="euler",
+                    time_grid=tg,
+                    return_intermediates=True,
+                )
+                self.assertLess(max(mf.seen_t), t_end)
+                torch.testing.assert_close(out_f, out_i[-1], rtol=0.0, atol=1e-6)
+
+    def test_step_size_accepts_numpy_and_0d_tensor_scalars(self) -> None:
+
+        class _ConstTwo(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.full_like(x, 2.0)
+
+        solver = RiemannianODESolver(Euclidean(), _ConstTwo())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            x0 = torch.zeros((1, 2), dtype=torch.float32, device=dev)
+            tg = torch.tensor([0.0, 1.0], dtype=torch.float32, device=dev)
+            ref = solver.sample(x0, step_size=0.25, method="euler", time_grid=tg)
+            for ss in (
+                np.float16(0.25),
+                np.float32(0.25),
+                np.float64(0.25),
+                np.array(0.25),
+                np.array([0.25]),
+                torch.tensor(0.25, device=dev),
+                torch.tensor([0.25], device=dev),
+            ):
+                with self.subTest(
+                    device=dev, ss=f"{type(ss).__name__}:{getattr(ss, 'shape', ())}"
+                ):
+                    out = solver.sample(
+                        x0,
+                        step_size=ss,  # type: ignore[arg-type]
+                        method="euler",
+                        time_grid=tg,
+                    )
+                    torch.testing.assert_close(out, ref, rtol=0.0, atol=1e-6)
+
+            for bad_t in (
+                np.bool_(True),
+                np.array(True),
+                torch.tensor(True, device=dev),
+                torch.tensor(1.0 + 0.0j, device=dev),
+                torch.tensor([0.25, 0.5], device=dev),
+                np.array([0.25, 0.5]),
+            ):
+                with self.subTest(device=dev, bad_type=repr(bad_t)):
+                    with self.assertRaises(TypeError):
+                        solver.sample(
+                            x0,
+                            step_size=bad_t,  # type: ignore[arg-type]
+                            method="euler",
+                            time_grid=tg,
+                        )
+
+    def test_fixed_step_antipodal_sphere_terminal_checkpoint_matches_final_and_ad(
+        self,
+    ) -> None:
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            v = torch.tensor(
+                [[0.0, 0.0], [0.0, 4.0], [-8.0, 8.0], [-36.0, -36.0]],
+                dtype=torch.float64,
+                device=dev,
+            )
+
+            class _PiecewiseVel(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(torch.nn.Identity())
+
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, **extras
+                ) -> torch.Tensor:
+                    idx = (12.0 * t - 6.0).round().long().clamp(0, 3)
+                    return v[idx].reshape_as(x)
+
+            s = RiemannianODESolver(Sphere(), _PiecewiseVel())
+            x0 = torch.tensor([[1.0, 0.0]], dtype=torch.float64, device=dev)
+            g = torch.tensor(
+                [0.0, 0.5, 0.75], dtype=torch.float64, device=dev, requires_grad=True
+            )
+            with torch.no_grad():
+                y_inter = s.sample(
+                    x0,
+                    step_size=0.5,
+                    method="rk4",
+                    time_grid=g,
+                    enable_grad=True,
+                    return_intermediates=True,
+                )
+                y_end = s.sample(
+                    x0,
+                    step_size=0.5,
+                    method="rk4",
+                    time_grid=g,
+                    enable_grad=True,
+                    return_intermediates=False,
+                )
+            torch.testing.assert_close(y_inter[-1], y_end, rtol=0.0, atol=1e-12)
+            torch.testing.assert_close(
+                y_inter[-1],
+                torch.tensor([[-1.0, 0.0]], dtype=torch.float64, device=dev),
+                rtol=0.0,
+                atol=1e-12,
+            )
+            (g_inter,) = torch.autograd.grad(y_inter[-1, 0, 1], (g,), retain_graph=True)
+            (g_end,) = torch.autograd.grad(y_end[0, 1], (g,))
+            torch.testing.assert_close(g_inter, g_end, rtol=0.0, atol=1e-12)
+            self.assertAlmostEqual(g_inter[-1].item(), -9.428571428571429, places=6)
+
+            g_j = torch.tensor([0.0, 0.5, 0.75], dtype=torch.float64, device=dev)
+            v_j = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64, device=dev)
+            j_inter = torch.func.jvp(
+                lambda tg: s.sample(
+                    x0,
+                    step_size=0.5,
+                    method="rk4",
+                    time_grid=tg,
+                    enable_grad=True,
+                    return_intermediates=True,
+                )[-1, 0, 1],
+                (g_j,),
+                (v_j,),
+            )[1]
+            self.assertAlmostEqual(j_inter.item(), -9.428571428571429, places=6)
+
+            # Repeated terminal timestamp [0.0, 0.5, 0.75, 0.75] must return [-1, 0]
+            # at BOTH terminal entries in reverse AD and JVP while preserving
+            # independent query-time derivatives on well-defined manifolds.
+            with self.subTest(device=dev, case="repeated_terminal_antipodal"):
+                g_dup = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                with torch.no_grad():
+                    y_dup = s.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=g_dup,
+                        enable_grad=True,
+                        return_intermediates=True,
+                    )
+                exp_neg = torch.tensor([[-1.0, 0.0]], dtype=torch.float64, device=dev)
+                torch.testing.assert_close(y_dup[-2], exp_neg, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(y_dup[-1], exp_neg, rtol=0.0, atol=1e-12)
+
+                # Forward-AD / JVP also returns [-1, 0] at both terminal entries.
+                g_dup_j = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75], dtype=torch.float64, device=dev
+                )
+                v_dup_j = torch.tensor(
+                    [0.0, 0.0, 0.0, 1.0], dtype=torch.float64, device=dev
+                )
+                jvp_dup = torch.func.jvp(
+                    lambda tg: s.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=tg,
+                        enable_grad=True,
+                        return_intermediates=True,
+                    ),
+                    (g_dup_j,),
+                    (v_dup_j,),
+                )
+                y_dup_p, j_dup = jvp_dup[0], jvp_dup[1]
+                torch.testing.assert_close(y_dup_p[-2], exp_neg, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(y_dup_p[-1], exp_neg, rtol=0.0, atol=1e-12)
+                self.assertAlmostEqual(
+                    j_dup[-1, 0, 1].item(), -9.428571428571429, places=6
+                )
+
+                # On Euclidean with constant velocity 2.0, duplicate terminal query g[-2]
+                # retains its independent query-time derivative d(y[-2])/d(g[-2]) == 2.0!
+                class _ConstTwoLocal(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.full_like(x, 2.0)
+
+                s_euc = RiemannianODESolver(Euclidean(), _ConstTwoLocal())
+                g_e = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                y_e = s_euc.sample(
+                    torch.zeros((1, 1), dtype=torch.float64, device=dev),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=g_e,
+                    enable_grad=True,
+                    return_intermediates=True,
+                )
+                (ge_penult,) = torch.autograd.grad(y_e[-2].sum(), (g_e,))
+                self.assertAlmostEqual(ge_penult[-2].item(), 2.0, places=12)
+
+    def test_duplicate_antipodal_terminal_preserves_parameter_grad(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev, case="antipodal_dup_param_grad"):
+                v_base = torch.tensor(
+                    [[0.0, 0.0], [0.0, 4.0], [-8.0, 8.0], [-36.0, -36.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                )
+                x0 = torch.tensor([[1.0, 0.0]], dtype=torch.float64, device=dev)
+
+                def _solve(p_val: torch.Tensor, g_val: torch.Tensor) -> torch.Tensor:
+                    class _PerturbedAntipodalVel(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            idx = (12.0 * t - 6.0).round().long().clamp(0, 3)
+                            base = v_base[idx].unsqueeze(0)
+                            pert = torch.where(
+                                idx == 3,
+                                torch.stack([torch.zeros_like(p_val), p_val]),
+                                torch.zeros(2, dtype=p_val.dtype, device=p_val.device),
+                            ).unsqueeze(0)
+                            return base + pert
+
+                    solver = RiemannianODESolver(Sphere(), _PerturbedAntipodalVel())
+                    return solver.sample(
+                        x0,
+                        step_size=0.5,
+                        method="rk4",
+                        time_grid=g_val,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+
+                p_param = torch.zeros(
+                    (), dtype=torch.float64, device=dev, requires_grad=True
+                )
+                g_dup = torch.tensor(
+                    [0.0, 0.5, 0.75, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                sol = _solve(p_param, g_dup)
+                antipode = torch.tensor([-1.0, 0.0], dtype=torch.float64, device=dev)
+                torch.testing.assert_close(sol[-2, 0], antipode, rtol=0.0, atol=1e-12)
+                torch.testing.assert_close(sol[-1, 0], antipode, rtol=0.0, atol=1e-12)
+
+                # Reverse-mode parameter gradients on BOTH duplicate terminal
+                # checkpoints equal exact 1/56 and match central differences.
+                (gp_pen,) = torch.autograd.grad(
+                    sol[-2, 0, 1], (p_param,), retain_graph=True
+                )
+                (gp_fin,) = torch.autograd.grad(sol[-1, 0, 1], (p_param,))
+                eps = 1e-5
+                with torch.no_grad():
+                    fd = (
+                        _solve(
+                            torch.tensor(eps, dtype=torch.float64, device=dev),
+                            g_dup.detach(),
+                        )[-2, 0, 1]
+                        - _solve(
+                            torch.tensor(-eps, dtype=torch.float64, device=dev),
+                            g_dup.detach(),
+                        )[-2, 0, 1]
+                    ) / (2.0 * eps)
+                expected_gp = 1.0 / 56.0
+                torch.testing.assert_close(
+                    gp_pen.item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    gp_fin.item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(fd.item(), expected_gp, rtol=1e-6, atol=1e-8)
+
+                # Forward-mode joint JVP over (p_param, g_dup) (exercising use_eager_while).
+                jvp_res = torch.func.jvp(
+                    _solve,
+                    (p_param.detach(), g_dup.detach()),
+                    (
+                        torch.ones_like(p_param),
+                        torch.zeros_like(g_dup),
+                    ),
+                )
+                torch.testing.assert_close(
+                    jvp_res[1][-2, 0, 1].item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    jvp_res[1][-1, 0, 1].item(), expected_gp, rtol=1e-12, atol=1e-12
+                )
+
+            with self.subTest(device=dev, case="euclidean_boundary_mixed_hessian"):
+
+                def _mid_state(pq: torch.Tensor) -> torch.Tensor:
+                    p_v, q_v = pq[0], pq[1]
+
+                    class _ParamVel(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            return p_v.expand_as(x)
+
+                    sol_e = RiemannianODESolver(Euclidean(), _ParamVel()).sample(
+                        torch.ones((1, 1), dtype=torch.float64, device=dev),
+                        step_size=0.5,
+                        method="euler",
+                        time_grid=torch.stack(
+                            [
+                                torch.zeros((), dtype=torch.float64, device=dev),
+                                q_v,
+                                torch.ones((), dtype=torch.float64, device=dev),
+                            ]
+                        ),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    return sol_e[1, 0, 0]
+
+                pq0 = torch.tensor([2.0, 0.5], dtype=torch.float64, device=dev)
+                expected_h = torch.tensor(
+                    [[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64, device=dev
+                )
+                for h_fn in (
+                    torch.func.hessian(_mid_state),
+                    torch.func.jacrev(torch.func.jacrev(_mid_state)),
+                ):
+                    torch.testing.assert_close(
+                        h_fn(pq0), expected_h, rtol=1e-12, atol=1e-12
+                    )
