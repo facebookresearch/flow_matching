@@ -4,8 +4,10 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import email.message
 import importlib
 import importlib.util
+import io
 import logging
 import os
 import pathlib
@@ -13,6 +15,8 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.request
+import urllib.response
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -55,8 +59,11 @@ class TestExamplesSecurity(unittest.TestCase):
         with _scoped_sys_path(_IMAGE_DIR, ("training", "models", "submitit_train")):
             ls_mod = importlib.import_module("training.load_and_save")
 
+            cd_mod = importlib.import_module("training.checkpoint_download")
             with patch.object(
-                torch.hub, "load_state_dict_from_url", return_value={"model": {}}
+                cd_mod,
+                "download_https_checkpoint",
+                side_effect=AssertionError("rejected URL reached the downloader"),
             ) as mock_bad_load:
                 for bad_url in (
                     "http://example.com/checkpoint.pth",
@@ -69,12 +76,40 @@ class TestExamplesSecurity(unittest.TestCase):
                     "https://:443/missing-host.pth",
                     "https://user@/missing-host.pth",
                     "https://huggingface.co@evil.example.com/ckpt.pth",
+                    "https://example.org/run1/ckpt.pth?X-Amz-Signature=SECRET123",
+                    "https://example.org/run1/ckpt.pth#fragment",
                     "https://example.com:notaport/ckpt.pth",
                     "https://example.com:99999/ckpt.pth",
                     "https://127.0.0.1/ckpt.pth",
+                    "https://127.1/ckpt.pth",
+                    "https://2130706433/ckpt.pth",
+                    "https://0x7f000001/ckpt.pth",
+                    "https://0177.0.0.1/ckpt.pth",
+                    "https://0/ckpt.pth",
+                    "https://0.0.0.1/ckpt.pth",
+                    "https://1/ckpt.pth",
+                    "https://100.100.100.200/latest/meta-data/",
                     "https://169.254.169.254/latest/meta-data/",
+                    "https://0xa9fea9fe/latest/meta-data/",
+                    "https://[::127.0.0.1]/ckpt.pth",
+                    "https://[::169.254.169.254]/latest/meta-data/",
                     "https://[::ffff:169.254.169.254]/latest/meta-data/",
                     "https://[::ffff:127.0.0.1]/ckpt.pth",
+                    "https://[::ffff:0:127.0.0.1]/ckpt.pth",
+                    "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+                    "https://[64:ff9b:1::127.0.0.1]/ckpt.pth",
+                    "https://[fd00:ec2::254]/latest/meta-data/",
+                    "https://[2002:7f00:0001::]/ckpt.pth",
+                    "https://[fe80::1%25eth0]/ckpt.pth",
+                    "https://127.0.0.\xb9/ckpt.pth",
+                    "https://\xb969.\xb254.\xb969.\xb254/latest/meta-data/",
+                    "https://169.254.169.254\xad/latest/meta-data/",
+                    "https://loc\xadalhost/ckpt.pth",
+                    "https://0x7f00000\xb9/ckpt.pth",
+                    "https://127\u30020\u30020\u30021/ckpt.pth",
+                    "https://metadata.google.internal/computeMetadata/v1/",
+                    "https://example.com/\x80ckpt.pth",
+                    "https://example.com/\x9fckpt.pth",
                     "https://localhost/ckpt.pth",
                     "https://localhost./ckpt.pth",
                     "https://sub.localhost./ckpt.pth",
@@ -84,17 +119,90 @@ class TestExamplesSecurity(unittest.TestCase):
                         ls_mod._load_checkpoint(bad_url)
                 mock_bad_load.assert_not_called()
 
-            with patch.object(
-                torch.hub, "load_state_dict_from_url", return_value={"model": {}}
-            ) as mock_load:
-                res = ls_mod._load_checkpoint("https://example.com/ckpt-12345678.pth")
-            self.assertEqual(res, {"model": {}})
-            mock_load.assert_called_once_with(
-                "https://example.com/ckpt-12345678.pth",
-                map_location="cpu",
-                check_hash=True,
-                weights_only=True,
+            with tempfile.TemporaryDirectory() as dl_tmpdir:
+                dl_ckpt = pathlib.Path(dl_tmpdir) / "ckpt-12345678.pth"
+                torch.save({"model": {}}, dl_ckpt)
+                with patch.object(
+                    cd_mod, "download_https_checkpoint", return_value=dl_ckpt
+                ) as mock_dl:
+                    res = ls_mod._load_checkpoint(
+                        "https://example.com/ckpt-12345678.pth"
+                    )
+                self.assertEqual(res, {"model": {}})
+                mock_dl.assert_called_once_with(
+                    "https://example.com/ckpt-12345678.pth",
+                    url_validator=ls_mod._validate_download_hop,
+                    ip_checker=ls_mod._is_disallowed_ip,
+                )
+
+            # End-to-end HTTPS -> HTTP downgrade redirect through the real urllib handler
+            # chain must raise ValueError before HTTPHandler.http_open is ever invoked,
+            # while HTTPS -> HTTPS redirects to server-issued signed CDN URLs (e.g.
+            # Hugging Face resolve/main or GitHub release assets) must succeed.
+            buf = io.BytesIO()
+            torch.save({"model": {}, "epoch": 3}, buf)
+            payload = buf.getvalue()
+
+            def _make_resp(
+                url: str, code: int, msg: str, body: bytes = b"", location=None
+            ):
+                hdrs = email.message.Message()
+                if location is not None:
+                    hdrs["Location"] = location
+                resp = urllib.response.addinfourl(io.BytesIO(body), hdrs, url, code)
+                setattr(resp, "msg", msg)
+                return resp
+
+            with (
+                tempfile.TemporaryDirectory() as torch_home,
+                patch.dict(os.environ, {"TORCH_HOME": torch_home}),
+                patch.object(
+                    urllib.request.HTTPSHandler,
+                    "https_open",
+                    lambda _self, req: _make_resp(
+                        req.full_url,
+                        302,
+                        "Found",
+                        location="http://example.org/downgraded.pth",
+                    ),
+                ),
+                patch.object(
+                    urllib.request.HTTPHandler,
+                    "http_open",
+                    lambda _self, req: _make_resp(
+                        req.full_url, 200, "OK", body=payload
+                    ),
+                ),
+            ):
+                with self.assertRaises(ValueError):
+                    ls_mod._load_checkpoint("https://example.org/run/checkpoint.pth")
+
+            signed_cdn = (
+                "https://cdn.example.org/obj/123?Expires=1&Signature=SIG&Key-Pair-Id=K"
             )
+
+            def _signed_https_open(_self, req):
+                if req.full_url.startswith("https://hub.example.org/"):
+                    return _make_resp(req.full_url, 302, "Found", location=signed_cdn)
+                return _make_resp(req.full_url, 200, "OK", body=payload)
+
+            with (
+                tempfile.TemporaryDirectory() as torch_home,
+                patch.dict(os.environ, {"TORCH_HOME": torch_home}),
+                patch.object(
+                    urllib.request.HTTPSHandler, "https_open", _signed_https_open
+                ),
+            ):
+                try:
+                    ckpt = ls_mod._load_checkpoint(
+                        "https://hub.example.org/org/model/resolve/main/checkpoint.pth"
+                    )
+                except ValueError as exc:
+                    self.fail(f"redirect to a signed URL was rejected: {exc}")
+                self.assertEqual(ckpt["epoch"], 3)
+                # Direct user-supplied URLs with query parameters remain rejected.
+                with self.assertRaises(ValueError):
+                    ls_mod._load_checkpoint(signed_cdn)
 
             # Local pathlib.Path and colon-containing relative paths must load cleanly.
             with tempfile.TemporaryDirectory() as tmpdir:
