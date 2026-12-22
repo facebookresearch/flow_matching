@@ -677,6 +677,83 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                     # Expected ~390 flips (SE ~20); old 1 - alpha_t == 1.0 gave 0 flips.
                     self.assertGreater(flips, 250)
 
+    def test_r3_fp16_small_t_poly_rate_and_jit_trace_broadcast_replay(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for n_val in (0.25, 0.3, 0.5):
+                with self.subTest(device=dev, n=n_val, case="fp16_small_t_poly_rate"):
+                    path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n_val))
+                    t = torch.tensor(
+                        [2.0**-24, 0.5],
+                        device=dev,
+                        dtype=torch.float16,
+                        requires_grad=True,
+                    )
+                    logits = torch.zeros((2, 2), device=dev, dtype=torch.float32)
+                    x_t = torch.zeros((2,), device=dev, dtype=torch.long)
+                    u = path.posterior_to_velocity(logits, x_t, t)
+                    t0 = 2.0**-24
+                    exp_u0 = 0.5 * (n_val * (t0 ** (n_val - 1.0))) / (1.0 - (t0**n_val))
+                    torch.testing.assert_close(
+                        u[0, 1].item(), exp_u0, rtol=1e-4, atol=1e-3
+                    )
+                    torch.testing.assert_close(
+                        u[0, 0].item(), -exp_u0, rtol=1e-4, atol=1e-3
+                    )
+                    (gt,) = torch.autograd.grad(u[1, 1], (t,))
+                    self.assertEqual(gt[0].item(), 0.0)
+
+                    try:
+                        c_fn = torch.compile(
+                            lambda lg, xt, tm: path.posterior_to_velocity(lg, xt, tm),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        t_c = torch.tensor(
+                            [2.0**-24, 0.5],
+                            device=dev,
+                            dtype=torch.float16,
+                            requires_grad=True,
+                        )
+                        u_c = c_fn(logits, x_t, t_c)
+                        torch.testing.assert_close(
+                            u_c[0, 1].item(), exp_u0, rtol=1e-4, atol=1e-3
+                        )
+                        (gt_c,) = torch.autograd.grad(u_c[1, 1], (t_c,))
+                        self.assertEqual(gt_c[0].item(), 0.0)
+                    finally:
+                        torch._dynamo.reset()
+
+                    if dev == "cuda" or tuple(
+                        int(p) for p in torch.__version__.split(".")[:2]
+                    ) >= (2, 2):
+                        logits_h = torch.zeros((2, 2), device=dev, dtype=torch.float16)
+                        u_h = path.posterior_to_velocity(logits_h, x_t, t.detach())
+                        self.assertEqual(u_h.dtype, torch.float16)
+                        if exp_u0 < 65504.0:
+                            torch.testing.assert_close(
+                                u_h[0, 1].float().item(), exp_u0, rtol=2e-2, atol=1.0
+                            )
+
+            if hasattr(torch.jit, "trace"):
+                with self.subTest(
+                    device=dev, case="jit_trace_singleton_broadcast_replay"
+                ):
+                    path_ot = MixtureDiscreteProbPath(CondOTScheduler())
+                    lg = torch.zeros((2, 3), device=dev)
+                    x = torch.zeros((2,), device=dev, dtype=torch.long)
+                    tm = torch.tensor([0.25, 0.5], device=dev)
+                    try:
+                        traced = torch.jit.trace(
+                            path_ot.posterior_to_velocity, (lg, x, tm)
+                        )
+                    except (RuntimeError, AttributeError):
+                        continue
+                    rep = traced(lg[:1], x[:1], tm)
+                    exp_rep = path_ot.posterior_to_velocity(lg[:1], x[:1], tm)
+                    self.assertEqual(tuple(rep.shape), (2, 3))
+                    torch.testing.assert_close(rep, exp_rep, rtol=1e-6, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

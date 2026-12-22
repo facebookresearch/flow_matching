@@ -5,7 +5,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
-from typing import Any
+
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -74,6 +75,21 @@ def _align_logits_and_tokens(
         while posterior.ndim - 1 < x_t.ndim:
             posterior = posterior.unsqueeze(1)
     return posterior, x_t
+
+
+def _promote_float_dtypes(dt1: torch.dtype, dt2: torch.dtype) -> torch.dtype:
+    """Return promoted floating dtype without torch.promote_types (PyTorch 2.1 fullgraph-safe)."""
+    if dt1 == dt2:
+        return dt1
+    if dt1 == torch.float64 or dt2 == torch.float64:
+        return torch.float64
+    if dt1 == torch.float32 or dt2 == torch.float32:
+        return torch.float32
+    if (dt1 == torch.float16 and dt2 == torch.bfloat16) or (
+        dt1 == torch.bfloat16 and dt2 == torch.float16
+    ):
+        return torch.float32
+    return dt1 if dt1.is_floating_point else dt2
 
 
 class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
@@ -162,39 +178,43 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
         return DiscretePathSample(x_t=x_t, x_1=x_1, x_0=x_0, t=t)
 
-    def _jump_rate_scale(self, t_aligned: Tensor) -> Tensor:
-        scheduler_output = self.scheduler(t_aligned)
-        raw_denom = 1 - scheduler_output.alpha_t
+    def _jump_rate_scale(
+        self, t_aligned: Tensor, target_dtype: Optional[torch.dtype] = None
+    ) -> Tensor:
         if (
             type(self.scheduler) is PolynomialConvexScheduler
             and t_aligned.dtype.is_floating_point
         ):
             n = float(self.scheduler.n)
             if n != 1.0:
-                out_dt = t_aligned.dtype
+                out_dt = (
+                    _promote_float_dtypes(t_aligned.dtype, target_dtype)
+                    if target_dtype is not None
+                    else t_aligned.dtype
+                )
+                scale_dt = torch.float32 if out_dt == torch.float16 else out_dt
                 work_dt = (
                     torch.float32 if t_aligned.device.type == "mps" else torch.float64
                 )
                 t_w = t_aligned.to(dtype=work_dt)
-                # Use -expm1(n * log(t)) whenever t is near 1 OR 1 - t**n underflows/cancels
-                # (e.g. tiny n = 1e-10 at t = 0.4), and mask inactive raw_denom BEFORE division
-                # so unselected near-1 rows never leak 0 / 0 = NaN into sibling time gradients.
-                use_expm1 = (
-                    (t_w > 0.0) & (t_w <= 1.0) & ((t_w > 0.9) | (raw_denom < 0.05))
-                )
-                safe_base_denom = torch.where(
-                    use_expm1, torch.ones_like(raw_denom), raw_denom
-                )
-                base_scale = scheduler_output.d_alpha_t / safe_base_denom
-                safe_t_w = torch.where(use_expm1, t_w, torch.ones_like(t_w))
+                in_pos = (t_w > 0.0) & (t_w <= 1.0)
+                safe_t_pos = torch.where(in_pos, t_w, torch.ones_like(t_w))
+                raw_denom_w = 1.0 - torch.pow(safe_t_pos, n)
+                # Use -expm1(n * log(t)) whenever t is near 1 OR 1 - t**n cancels
+                # (e.g. tiny n = 1e-10 at t = 0.4). For 0 < n < 1 with half-precision t,
+                # evaluate n * t^(n - 1) in float64/float32 across all t in (0, 1] so
+                # small-t rates (e.g. FP16 t = 2^-24, n = 0.25/0.3/0.5) never overflow
+                # or poison sibling grads, while keeping bitwise parity on regular fp32/bf16.
+                use_expm1 = in_pos & ((t_w > 0.9) | (raw_denom_w < 0.05))
+                if n < 1.0 and t_aligned.dtype in (torch.float16, torch.bfloat16):
+                    use_wide = in_pos
+                else:
+                    use_wide = use_expm1
+                gt_half = use_expm1 & (t_w > 0.5)
+                safe_dm1 = torch.where(gt_half, t_w - 1.0, torch.zeros_like(t_w))
+                safe_t_ex = torch.where(use_expm1, t_w, torch.ones_like(t_w))
                 log_t = torch.where(
-                    t_w > 0.5,
-                    torch.log1p(
-                        torch.where(
-                            use_expm1 & (t_w > 0.5), t_w - 1.0, torch.zeros_like(t_w)
-                        )
-                    ),
-                    torch.log(safe_t_w),
+                    gt_half, torch.log1p(safe_dm1), torch.log(safe_t_ex)
                 )
                 expm1_val = -torch.expm1(n * log_t)
                 expm1_pos0 = torch.where(
@@ -202,12 +222,25 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     torch.zeros_like(expm1_val) + (expm1_val - expm1_val.detach()),
                     expm1_val,
                 )
-                d_alpha_w = n * torch.pow(safe_t_w, n - 1.0)
-                safe_denom = torch.where(
-                    use_expm1, expm1_pos0, torch.ones_like(expm1_pos0)
+                denom_wide = torch.where(use_expm1, expm1_pos0, raw_denom_w)
+                safe_t_wide = torch.where(use_wide, t_w, torch.ones_like(t_w))
+                d_alpha_wide = n * torch.pow(safe_t_wide, n - 1.0)
+                safe_denom_wide = torch.where(
+                    use_wide, denom_wide, torch.ones_like(denom_wide)
                 )
-                near_scale = (d_alpha_w / safe_denom).to(dtype=out_dt)
-                return torch.where(use_expm1, near_scale, base_scale)
+                wide_scale = (d_alpha_wide / safe_denom_wide).to(dtype=scale_dt)
+                t_base = torch.where(
+                    use_wide, torch.full_like(t_aligned, 0.5), t_aligned
+                )
+                base_out = self.scheduler(t_base)
+                base_denom = 1 - base_out.alpha_t
+                safe_base_denom = torch.where(
+                    use_wide, torch.ones_like(base_denom), base_denom
+                )
+                base_scale = (base_out.d_alpha_t / safe_base_denom).to(dtype=scale_dt)
+                return torch.where(use_wide, wide_scale, base_scale)
+        scheduler_output = self.scheduler(t_aligned)
+        raw_denom = 1 - scheduler_output.alpha_t
         return scheduler_output.d_alpha_t / raw_denom
 
     def _one_hot_velocity(
@@ -228,7 +261,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         t_aligned = t
         for _ in range(target_ndim - t.dim()):
             t_aligned = t_aligned.unsqueeze(-1)
-        scale = self._jump_rate_scale(t_aligned)
+        scale = self._jump_rate_scale(t_aligned, target_dtype=posterior.dtype)
         one_hot_bool = one_hot.bool()
         p_xt = (posterior * one_hot_bool).sum(dim=-1, keepdim=True)
         off_diag = torch.where(one_hot_bool, torch.zeros_like(posterior), posterior)
@@ -240,6 +273,16 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             tail_diag = -off_diag.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
         delta = torch.where(one_hot_bool, diag, posterior)
+        out_dtype = _promote_float_dtypes(posterior.dtype, t_aligned.dtype)
+        if out_dtype == torch.float16 and scale.dtype != torch.float16:
+            s_div = torch.where(
+                scale.abs() > 32768.0,
+                torch.full_like(scale, 256.0),
+                torch.ones_like(scale),
+            )
+            return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
+                dtype=torch.float16
+            )
         return scale * delta
 
     def posterior_to_velocity(
@@ -328,7 +371,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         t_aligned = t
         for _ in range(t_target_ndim - t.dim()):
             t_aligned = t_aligned.unsqueeze(-1)
-        scale = self._jump_rate_scale(t_aligned)
+        scale = self._jump_rate_scale(t_aligned, target_dtype=posterior.dtype)
 
         # Preserve exact CTMC rate conservation (sum_j u_t = 0) and nonzero diagonal
         # gradients near p[x_t] -> 1 (p_xt > 0.75) by computing the diagonal from the
@@ -345,12 +388,28 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         else:
             tail_diag = -out.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
+        out_dtype = _promote_float_dtypes(posterior.dtype, t_aligned.dtype)
+        use_fp16_split = out_dtype == torch.float16 and scale.dtype != torch.float16
         if not (
             posterior.requires_grad
             or scale.requires_grad
             or torch._C._are_functorch_transforms_active()
+            or torch.jit.is_tracing()
         ):
             out.scatter_(-1, idx, diag)
+            if use_fp16_split:
+                s_div = torch.where(
+                    scale.abs() > 32768.0,
+                    torch.full_like(scale, 256.0),
+                    torch.ones_like(scale),
+                )
+                s_a = (scale / s_div).to(dtype=torch.float16)
+                s_b = s_div.to(dtype=torch.float16)
+                if out.shape == torch.broadcast_shapes(out.shape, s_a.shape):
+                    out.mul_(s_a)
+                    out.mul_(s_b)
+                    return out
+                return (out * s_a) * s_b
             if scale.dtype == out.dtype and out.shape == torch.broadcast_shapes(
                 out.shape, scale.shape
             ):
@@ -359,4 +418,13 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return scale * out
         delta = out.scatter(-1, idx, diag)
         del out
+        if use_fp16_split:
+            s_div = torch.where(
+                scale.abs() > 32768.0,
+                torch.full_like(scale, 256.0),
+                torch.ones_like(scale),
+            )
+            return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
+                dtype=torch.float16
+            )
         return scale * delta
