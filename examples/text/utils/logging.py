@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import inspect
 import logging
 import os
 import secrets
@@ -216,7 +217,7 @@ class TrainLogger:
     def warning(self, msg: str) -> None:
         self._logger.warning(msg)
 
-    def finish(self) -> None:
+    def finish(self, exit_code: Optional[int] = None) -> None:
         # Remove and close only the exact handlers installed by this TrainLogger instance
         # so a stale or repeated finish() never removes a newer run's or caller's handlers.
         for handler in list(self._owned_handlers):
@@ -226,6 +227,18 @@ class TrainLogger:
         self._owned_handlers.clear()
 
         if self.enable_wandb:
+            if exit_code is not None:
+                try:
+                    sig = inspect.signature(wandb.finish)
+                    accepts_exit_code = "exit_code" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_exit_code = True
+                if accepts_exit_code:
+                    wandb.finish(exit_code=exit_code)
+                    return
             wandb.finish()
 
     @staticmethod

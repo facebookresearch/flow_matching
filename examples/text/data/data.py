@@ -6,10 +6,9 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
-import multiprocessing
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import Dict, Iterable, Optional, Tuple
+from typing import Dict, Iterable, Tuple
 
 import torch
 from datasets import DatasetDict, load_dataset
@@ -76,11 +75,18 @@ def _get_hf_dataset(
         load_from_cache_file=True,
     )
 
-    cols_to_remove = [
-        k for k in list(tokenized_dataset.features.keys()) if k != "input_ids"
-    ]
-    if cols_to_remove:
-        tokenized_dataset = tokenized_dataset.remove_columns(cols_to_remove)
+    if name == "fineweb-edu":
+        features = tokenized_dataset.features.keys()
+        for k in features:
+            if k != "input_ids":
+                tokenized_dataset = tokenized_dataset.remove_columns(k)
+    else:
+        tokenized_dataset = tokenized_dataset.remove_columns("text")
+        extra_cols = [
+            k for k in list(tokenized_dataset.features.keys()) if k != "input_ids"
+        ]
+        if extra_cols:
+            tokenized_dataset = tokenized_dataset.remove_columns(extra_cols)
 
     def group_texts(examples: Dict):
         # Concatenate all texts.
@@ -179,28 +185,19 @@ def get_data_state(config: OmegaConf) -> DataState:
     return DataState(train=train, test=test)
 
 
-def _worker_mp_context(num_workers: int) -> Optional[str]:
-    if num_workers <= 0:
-        return None
-    methods = multiprocessing.get_all_start_methods()
-    if "forkserver" in methods:
-        return "forkserver"
-    return "spawn"
-
-
 def get_data_loaders(
     config: OmegaConf,
     data_state: DataState,
 ) -> Tuple[Iterable, Iterable]:
     # Use dedicated local generators so creating DataLoader iterators after
-    # restore_checkpoint does not consume the global CPU RNG stream.
+    # restore_checkpoint does not consume the global CPU RNG stream. Keep the
+    # platform default worker start method so killed runs never leak forkserver workers.
     seed = int(config.training.seed)
     train_gen = torch.Generator().manual_seed(seed)
     valid_gen = torch.Generator().manual_seed(seed + 1)
 
     pin_memory = torch.cuda.is_available()
     num_workers = config.data.num_workers
-    mp_context = _worker_mp_context(num_workers)
     train_loader = cycle_loader(
         DataLoader(
             data_state.train.dataset,
@@ -210,7 +207,6 @@ def get_data_loaders(
             pin_memory=pin_memory,
             shuffle=(data_state.train.sampler is None),
             persistent_workers=num_workers > 0,
-            multiprocessing_context=mp_context,
             generator=train_gen,
         )
     )
@@ -223,7 +219,6 @@ def get_data_loaders(
             num_workers=num_workers,
             pin_memory=pin_memory,
             shuffle=(data_state.test.sampler is None),
-            multiprocessing_context=mp_context,
             generator=valid_gen,
         )
     )

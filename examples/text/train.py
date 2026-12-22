@@ -434,8 +434,13 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             logger.info("Saving final checkpoint...", step=num_train_steps)
 
             state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
-    finally:
-        logger.finish()
+    except BaseException:
+        try:
+            logger.finish(exit_code=1)
+        except TypeError:
+            logger.finish()
+        raise
+    logger.finish()
 
 
 def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:

@@ -32,6 +32,7 @@ _HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
 _HAS_HYDRA = importlib.util.find_spec("hydra") is not None
 _HAS_EINOPS = importlib.util.find_spec("einops") is not None
 _HAS_TQDM = importlib.util.find_spec("tqdm") is not None
+_HAS_WANDB = importlib.util.find_spec("wandb") is not None
 
 
 @contextmanager
@@ -1039,6 +1040,45 @@ class TestTextR3Fixes(unittest.TestCase):
             ):
                 train_mod.run_train(rank=0, cfg=_base_cfg(td))
             self.assertEqual(gpt2_calls, 0)
+            self.assertEqual([h for h in root.handlers if h not in before_handlers], [])
+
+    @unittest.skipUnless(
+        _HAS_WANDB and _HAS_OMEGACONF, "Requires real wandb and omegaconf"
+    )
+    def test_real_wandb_offline_run_id_generation_and_relaunch_reuse(self) -> None:
+        OmegaConf = importlib.import_module("omegaconf").OmegaConf
+        root = logging.getLogger()
+        before_handlers = list(root.handlers)
+        self.addCleanup(root.setLevel, root.level)
+        with (
+            _scoped_text_env(),
+            tempfile.TemporaryDirectory() as td,
+            patch.dict(os.environ, {"WANDB_MODE": "offline"}, clear=False),
+        ):
+            log_mod = importlib.import_module("utils.logging")
+            cfg = OmegaConf.create(
+                {
+                    "logging": {
+                        "log_file_name": "stdout.log",
+                        "enable_wandb": True,
+                        "project": "fm-test",
+                        "group": None,
+                        "entity": None,
+                    }
+                }
+            )
+            tl1 = log_mod.TrainLogger(log_dir=td, rank=0, cfg=cfg)
+            try:
+                id1 = (pathlib.Path(td) / "wandb_run.id").read_text(encoding="utf-8")
+                self.assertTrue(len(id1) >= 8 and id1 == id1.strip())
+            finally:
+                tl1.finish()
+            tl2 = log_mod.TrainLogger(log_dir=td, rank=0, cfg=cfg)
+            try:
+                id2 = (pathlib.Path(td) / "wandb_run.id").read_text(encoding="utf-8")
+                self.assertEqual(id1, id2)
+            finally:
+                tl2.finish(exit_code=1)
             self.assertEqual([h for h in root.handlers if h not in before_handlers], [])
 
 
