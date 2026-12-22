@@ -79,6 +79,36 @@ class TestPackagingAndManifest(unittest.TestCase):
         )
         self.assertEqual(kw["package_data"], {"flow_matching": ["py.typed"]})
 
+    def test_init_version_is_valid_pep440_literal(self) -> None:
+        init_path = _REPO_ROOT / "flow_matching" / "__init__.py"
+        tree = ast.parse(
+            init_path.read_text(encoding="utf-8"),
+            filename=str(init_path),
+            feature_version=(3, 10),
+        )
+        versions = []
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "__version__"
+                for target in node.targets
+            ):
+                versions.append(ast.literal_eval(node.value))
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "__version__"
+                and node.value is not None
+            ):
+                versions.append(ast.literal_eval(node.value))
+        self.assertTrue(versions, "Missing __version__ in flow_matching/__init__.py")
+        version = versions[-1]
+        self.assertIsInstance(version, str)
+        self.assertRegex(
+            version,
+            r"^\d+\.\d+\.\d+((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$",
+            f"__version__ must follow PEP 440 semantic versioning, got {version!r}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

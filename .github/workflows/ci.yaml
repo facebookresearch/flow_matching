@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -79,7 +79,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm coverage pytest
+          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm coverage
           python -m pip install --no-deps --no-build-isolation -e .
 
       - name: Verify dev extra resolution
@@ -90,8 +90,11 @@ jobs:
           coverage run --source=flow_matching --branch -m unittest discover tests -v
           coverage report -m --fail-under=95
 
-      - name: Run pytest suite
-        run: pytest -q tests
+      - name: Run pytest suite (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install pytest
+          pytest -q tests
 
       - name: Verify compiler-free CPU torch.compile and test typing (Python 3.12)
         if: matrix.python-version == '3.12'
@@ -110,8 +113,12 @@ jobs:
           EOF
           mypy --ignore-missing-imports --follow-imports=silent \
             --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            --strict-equality --warn-unused-configs \
             flow_matching/
-          mypy --follow-imports=silent tests/
+          mypy --follow-imports=silent \
+            --warn-redundant-casts --no-implicit-optional \
+            --strict-equality --warn-unreachable \
+            tests/
           python - <<'EOF'
           import unittest
 
@@ -219,9 +226,15 @@ jobs:
           import torch
           from flow_matching.loss import MixturePathGeneralizedKL
           from flow_matching.path import AffineProbPath, CondOTProbPath, MixtureDiscreteProbPath
-          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
-          from flow_matching.solver import ODESolver
-          from flow_matching.utils import ModelWrapper
+          from flow_matching.path.scheduler import (
+              CondOTScheduler,
+              PolynomialConvexScheduler,
+              edm_time_grid,
+              sample_logit_normal,
+          )
+          from flow_matching.solver import ODESolver, SDESolver
+          from flow_matching.utils import CFGModelWrapper, ModelWrapper
+          from flow_matching.utils.manifolds import PoincareBall, SO3
 
           path = CondOTProbPath()
           sample = path.sample(x_0=torch.zeros(2, 3), x_1=torch.ones(2, 3), t=torch.tensor([0.25, 0.75]))
@@ -245,6 +258,32 @@ jobs:
               t=torch.tensor([0.2, 0.8]),
           )
           assert torch.isfinite(loss)
+
+          cfg_out = CFGModelWrapper(
+              ZeroModel(torch.nn.Identity()), uncond_kwargs={"y": None}, guidance_scale=1.5
+          )(torch.zeros(2, 3), torch.tensor([0.5, 0.5]), y=torch.zeros(2, dtype=torch.long))
+          assert cfg_out.shape == (2, 3)
+
+          ts = sample_logit_normal((4,))
+          assert ts.shape == (4,) and bool(((ts > 0) & (ts < 1)).all())
+          grid = edm_time_grid(4)
+          assert grid.ndim == 1 and grid.numel() >= 4
+
+          sde_out = SDESolver(
+              velocity_model=ZeroModel(torch.nn.Identity()),
+              scheduler=CondOTScheduler(),
+          ).sample(
+              x_init=torch.zeros(2, 3),
+              step_size=0.5,
+              method="euler_maruyama",
+              diffusion_coeff=0.1,
+          )
+          assert sde_out.shape == (2, 3) and bool(torch.isfinite(sde_out).all())
+
+          so3_eye = SO3.from_matrix(torch.eye(3).unsqueeze(0))
+          assert torch.allclose(SO3().projx(so3_eye), so3_eye)
+          pb_zero = torch.zeros(2, 3)
+          assert torch.allclose(PoincareBall().projx(pb_zero), pb_zero)
           print("Installed wheel smoke test passed.")
           EOF
 
@@ -319,17 +358,38 @@ jobs:
   deploy-docs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [lint, test-cpu, package, docs]
+    concurrency:
+      group: deploy-docs-gh-pages
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check that commit is still main HEAD
+        id: check_head
+        run: |
+          set -o pipefail
+          MAIN_SHA=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | awk '{print $1}')
+          if [ -z "$MAIN_SHA" ]; then
+            echo "Failed to resolve refs/heads/main." >&2
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$GITHUB_SHA" ]; then
+            echo "Skipping stale docs deploy ($GITHUB_SHA != main $MAIN_SHA)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.check_head.outputs.skip != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docs-html
           path: docs/build/html/
 
       - name: Deploy docs to GitHub Pages
+        if: steps.check_head.outputs.skip != 'true'
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
