@@ -125,6 +125,69 @@ def _ddp_digest_mismatch_worker(
         dist.destroy_process_group()
 
 
+def _ddp_same_path_diff_inode_worker(
+    rank: int,
+    world_size: int,
+    init_file: str,
+    cache_dir: str,
+    result_queue: Any,
+) -> None:
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=5),
+    )
+    try:
+        with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            # Simulate two nodes with the exact same pathname string ("local-model.pth")
+            # pointing to two different local files (distinct inodes & contents).
+            rank_dir = pathlib.Path(cache_dir) / f"node{rank}"
+            rank_dir.mkdir(parents=True, exist_ok=True)
+            local_file = rank_dir / "local-model.pth"
+            torch.save({"model": {"w": torch.tensor([float(rank + 11)])}}, local_file)
+            old_cwd = os.getcwd()
+            os.chdir(rank_dir)
+            try:
+                with (
+                    patch.object(
+                        cd_mod,
+                        "download_https_checkpoint",
+                        return_value=pathlib.Path("local-model.pth"),
+                    ),
+                    patch.object(
+                        pathlib.Path,
+                        "resolve",
+                        lambda self, strict=False: self,
+                    ),
+                    patch.object(
+                        ls_mod.socket,
+                        "gethostname",
+                        return_value=f"node-{rank}",
+                    ),
+                ):
+                    try:
+                        ls_mod._load_checkpoint(
+                            "https://example.org/multinode/local-model.pth"
+                        )
+                        err = "unexpected_success"
+                    except Exception as exc:
+                        err = f"{type(exc).__name__}: {exc}"
+            finally:
+                os.chdir(old_cwd)
+
+            probe = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(probe)
+            result_queue.put((rank, err, int(probe.item())))
+    finally:
+        dist.destroy_process_group()
+
+
 class TestCheckpointHardening(unittest.TestCase):
     def test_redirect_location_percent_encodes_spaces_and_utf8_while_blocking_controls(
         self,
@@ -254,18 +317,25 @@ class TestCheckpointHardening(unittest.TestCase):
             self.assertEqual(preexisting.read_bytes(), b"KEEP_ME")
             preexisting.unlink()
 
-            # Stale (>1h) partial .tmp files from killed saves are pruned on next save,
-            # while fresh (<1h) .tmp files remain untouched.
-            stale_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.stale0000001.tmp"
-            fresh_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.fresh0000001.tmp"
+            # Stale (>1h) owned .tmp files from killed saves are pruned on next save,
+            # while fresh (<1h) owned .tmp files and unrelated .tmp files (even >2h old)
+            # remain untouched.
+            stale_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.0123456789ab.tmp"
+            fresh_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.abcdef012345.tmp"
+            unrelated_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.notes.tmp"
             stale_tmp.write_bytes(b"stale")
             fresh_tmp.write_bytes(b"fresh")
+            unrelated_tmp.write_bytes(b"user-notes")
             old_ts = time.time() - 7200.0
             os.utime(stale_tmp, (old_ts, old_ts))
+            os.utime(unrelated_tmp, (old_ts, old_ts))
             ls_mod.save_on_master({"epoch": 3}, ckpt_path)
             self.assertFalse(stale_tmp.exists())
             self.assertTrue(fresh_tmp.exists())
+            self.assertTrue(unrelated_tmp.exists())
+            self.assertEqual(unrelated_tmp.read_bytes(), b"user-notes")
             fresh_tmp.unlink()
+            unrelated_tmp.unlink()
 
     def test_submitit_positive_bounds_requeue_redaction_and_empty_output_dir(
         self,
@@ -721,29 +791,38 @@ class TestCheckpointHardening(unittest.TestCase):
                 )
             self.assertNotIn("SIGLEAK", str(rc.exception))
 
-        # Multi-node DDP with separate local caches serving different weights must fail BOTH ranks.
+        # Multi-node DDP with separate local caches serving different weights must fail BOTH ranks
+        # (both when rank 1 downloads separately and when both nodes have distinct files at the
+        # exact same pathname string).
         if dist.is_available() and dist.is_gloo_available():
             ctx = mp.get_context("spawn")
-            with tempfile.TemporaryDirectory() as tmpdir:
-                init_file = str(pathlib.Path(tmpdir) / "ddp_digest_init")
-                cache_dir = str(pathlib.Path(tmpdir) / "cache")
-                q: Any = ctx.Queue()
-                procs = [
-                    ctx.Process(
-                        target=_ddp_digest_mismatch_worker,
-                        args=(rank, 2, init_file, cache_dir, q),
-                    )
-                    for rank in range(2)
-                ]
-                for p in procs:
-                    p.start()
-                for p in procs:
-                    p.join(timeout=20)
-                    self.assertEqual(p.exitcode, 0)
-                results = sorted([q.get(timeout=5), q.get(timeout=5)])
-                self.assertEqual([r[2] for r in results], [3, 3])
-                self.assertIn("digest mismatch", results[0][1])
-                self.assertIn("digest mismatch", results[1][1])
+            for worker_fn in (
+                _ddp_digest_mismatch_worker,
+                _ddp_same_path_diff_inode_worker,
+            ):
+                with (
+                    self.subTest(worker=worker_fn.__name__),
+                    tempfile.TemporaryDirectory() as tmpdir,
+                ):
+                    init_file = str(pathlib.Path(tmpdir) / "ddp_digest_init")
+                    cache_dir = str(pathlib.Path(tmpdir) / "cache")
+                    q: Any = ctx.Queue()
+                    procs = [
+                        ctx.Process(
+                            target=worker_fn,
+                            args=(rank, 2, init_file, cache_dir, q),
+                        )
+                        for rank in range(2)
+                    ]
+                    for p in procs:
+                        p.start()
+                    for p in procs:
+                        p.join(timeout=20)
+                        self.assertEqual(p.exitcode, 0)
+                    results = sorted([q.get(timeout=5), q.get(timeout=5)])
+                    self.assertEqual([r[2] for r in results], [3, 3])
+                    self.assertIn("digest mismatch", results[0][1])
+                    self.assertIn("digest mismatch", results[1][1])
 
 
 if __name__ == "__main__":

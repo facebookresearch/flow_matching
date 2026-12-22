@@ -7,6 +7,7 @@ import argparse
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import socket
 import time
@@ -183,49 +184,67 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     ip_checker=_is_disallowed_ip,
                 )
             else:
-                status: List[Optional[str]] = [None, None, None]
+                status: List[Any] = [None, None, None, None]
                 rank0_exc: Optional[BaseException] = None
+                local_host = socket.gethostname()
                 if is_main_process():
                     try:
                         dl_path = download_https_checkpoint(
                             resume_str,
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
-                        )
+                        ).resolve()
+                        st0 = dl_path.stat()
                         status[0] = str(dl_path)
                         status[1] = _sha256_file(dl_path)
+                        status[2] = (
+                            local_host,
+                            st0.st_dev,
+                            st0.st_ino,
+                            st0.st_size,
+                            st0.st_mtime_ns,
+                        )
                     except Exception as exc:
                         rank0_exc = exc
-                        status[2] = f"{type(exc).__name__}: {exc}"
+                        status[3] = f"{type(exc).__name__}: {exc}"
                 torch.distributed.broadcast_object_list(status, src=0)
-                if status[2] is not None:
+                if status[3] is not None:
                     if rank0_exc is not None:
                         raise rank0_exc
                     raise RuntimeError(
-                        f"Rank 0 failed to download checkpoint {_redact_checkpoint_url(resume_str)!r}: {status[2]}"
+                        f"Rank 0 failed to download checkpoint {_redact_checkpoint_url(resume_str)!r}: {status[3]}"
                     )
 
                 loaded: Optional[Dict[str, Any]] = None
                 local_exc: Optional[BaseException] = None
                 local_err: Optional[str] = None
                 try:
-                    downloaded_locally = False
+                    same_host_same_inode = False
                     if status[0] is not None and os.path.isfile(status[0]):
                         cached_path = Path(status[0])
+                        if status[2] is not None:
+                            st_local = cached_path.stat()
+                            local_id = (
+                                local_host,
+                                st_local.st_dev,
+                                st_local.st_ino,
+                                st_local.st_size,
+                                st_local.st_mtime_ns,
+                            )
+                            same_host_same_inode = local_id == status[2]
                     else:
                         cached_path = download_https_checkpoint(
                             resume_str,
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         )
-                        downloaded_locally = True
-                    # Only re-hash when a peer node downloaded its own copy to a
-                    # separate local cache; ranks sharing rank 0's file avoid a
-                    # redundant multi-GB pass over the same bytes.
+                    # Skip re-hashing only on rank 0 or on peer ranks on the same host
+                    # opening the exact same inode as rank 0. Any different node or
+                    # distinct inode (even at an identical pathname) verifies SHA-256.
                     expected_digest = status[1]
                     if (
-                        downloaded_locally
-                        and not is_main_process()
+                        not is_main_process()
+                        and not same_host_same_inode
                         and expected_digest is not None
                     ):
                         actual_digest = _sha256_file(cached_path)
@@ -282,7 +301,12 @@ def save_on_master(*args, **kwargs) -> None:
         target_path = Path(os.fspath(raw_target))
         target_path.parent.mkdir(parents=True, exist_ok=True)
         now = time.time()
+        owned_tmp_re = re.compile(
+            rf"^\.{re.escape(target_path.name)}\.[0-9]+\.[0-9a-f]{{12}}\.tmp$"
+        )
         for stale in target_path.parent.glob(f".{target_path.name}.*.tmp"):
+            if not owned_tmp_re.match(stale.name):
+                continue
             try:
                 if (
                     stale.is_file()
