@@ -1715,7 +1715,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     loss_c.item(), expected_c, rtol=1e-6, atol=1e-4
                 )
 
-                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 6):
+                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 2):
                     kl_vm = MixturePathGeneralizedKL(
                         MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
                     )

@@ -157,15 +157,11 @@ def _kl_bracket_pure(
 
     out = torch.where(an_s, float("nan"), bracket)
     in_ft_or_dual = (
-        (not compiling and torch._C._are_functorch_transforms_active())
-        or (
-            (not compiling or _TORCH_MM >= (2, 6))
-            and torch._C._functorch.is_batchedtensor(logits)
-        )
-        or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
-    )
+        not compiling and torch._C._are_functorch_transforms_active()
+    ) or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
     if (
-        not in_ft_or_dual
+        torch.is_grad_enabled()
+        and not in_ft_or_dual
         and not torch.jit.is_tracing()
         and not (compiling and _TORCH_MM < (2, 2))
     ):
@@ -340,31 +336,33 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
 class _ZeroSafeNanPropagateFn(torch.autograd.Function):
     """Propagate NaN to logits on invalid rows only when upstream grad_out != 0."""
 
+    generate_vmap_rule = True
+
     @staticmethod
-    def forward(ctx: Any, out: Tensor, logits_acc: Tensor, an_s: Tensor) -> Tensor:
+    def forward(out: Tensor, logits_acc: Tensor, an_s: Tensor) -> Tensor:
+        return out
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        _, logits_acc, an_s = inputs
         ctx.save_for_backward(an_s)
         ctx.vocab_size = logits_acc.shape[-1]
         ctx.logits_dtype = logits_acc.dtype
-        return out
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:
         (grad_out,) = grad_outputs
         (an_s,) = ctx.saved_tensors
         bad_active = (an_s & (grad_out != 0)).unsqueeze(-1)
+        base = (
+            grad_out.unsqueeze(-1)
+            .expand((*grad_out.shape, ctx.vocab_size))
+            .to(dtype=ctx.logits_dtype)
+        )
         grad_logits = torch.where(
             bad_active,
-            torch.full(
-                (*grad_out.shape, ctx.vocab_size),
-                float("nan"),
-                device=grad_out.device,
-                dtype=ctx.logits_dtype,
-            ),
-            torch.zeros(
-                (*grad_out.shape, ctx.vocab_size),
-                device=grad_out.device,
-                dtype=ctx.logits_dtype,
-            ),
+            torch.full_like(base, float("nan")),
+            torch.zeros_like(base),
         )
         return grad_out, grad_logits, None
 
@@ -377,10 +375,16 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
     operands preserve exact higher-order derivatives at ``grad_out == 0``.
     """
 
+    generate_vmap_rule = True
+
     @staticmethod
-    def forward(ctx: Any, d_kappa: Tensor, denom: Tensor, bracket: Tensor) -> Tensor:
-        ctx.save_for_backward(d_kappa, denom, bracket)
+    def forward(d_kappa: Tensor, denom: Tensor, bracket: Tensor) -> Tensor:
         return (-d_kappa / denom) * bracket
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        d_kappa, denom, bracket = inputs
+        ctx.save_for_backward(d_kappa, denom, bracket)
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -483,6 +487,12 @@ class MixturePathGeneralizedKL(_Loss):
     :math:`p_{1|t} \to 0`). Under ``torch.compile``, functorch transforms, or
     forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor
     formulation.
+
+    Note:
+        Unselected singular-endpoint and all-``-inf`` rows are isolated from
+        shared parameter and time gradients in eager mode on all supported
+        PyTorch versions and under ``torch.compile(..., fullgraph=True)`` on
+        PyTorch ``>= 2.2``.
 
     Args:
         path (MixtureDiscreteProbPath): Probability path (x-prediction training).
@@ -603,18 +613,12 @@ class MixturePathGeneralizedKL(_Loss):
         safe_bracket = torch.where(zero_out, torch.zeros_like(bracket), bracket)
         in_ft_or_dual = (
             (not compiling and torch._C._are_functorch_transforms_active())
-            or (
-                (not compiling or _TORCH_MM >= (2, 6))
-                and (
-                    torch._C._functorch.is_batchedtensor(logits)
-                    or torch._C._functorch.is_batchedtensor(t)
-                )
-            )
             or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
             or torch.autograd.forward_ad.unpack_dual(t).tangent is not None
         )
         if (
-            in_ft_or_dual
+            not torch.is_grad_enabled()
+            or in_ft_or_dual
             or torch.jit.is_tracing()
             or (compiling and _TORCH_MM < (2, 2))
         ):
