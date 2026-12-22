@@ -378,6 +378,10 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">Manifold</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_promoted_float_dtype</span><span class="p">,</span>
+    <span class="n">_promoted_geodesic_dtype</span><span class="p">,</span>
+<span class="p">)</span>
 
 
 <div class="viewcode-block" id="geodesic">
@@ -396,7 +400,13 @@
 <span class="sd">        Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.</span>
 <span class="sd">    """</span>
 
-    <span class="n">shooting_tangent_vec</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+    <span class="n">deferred_disp</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_build_geodesic_endpoints</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+    <span class="n">both_int</span> <span class="o">=</span> <span class="ow">not</span> <span class="n">start_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">end_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+    <span class="n">shooting_tangent_vec</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">deferred_disp</span>
+        <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="n">manifold</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+    <span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">path</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Generate parameterized function for geodesic curve.</span>
@@ -410,17 +420,28 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: geodesic path evaluated at time t.</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="n">tangent_vecs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
-                <span class="s2">"i,...k-&gt;...ik"</span><span class="p">,</span> <span class="n">t</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">shooting_tangent_vec</span>
+        <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">both_int</span>
+                <span class="k">else</span> <span class="n">_promoted_geodesic_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
             <span class="p">)</span>
-            <span class="k">return</span> <span class="n">manifold</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">start_point</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">tangent_vecs</span><span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">)</span>
+            <span class="n">base_pt</span> <span class="o">=</span> <span class="n">start_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">tangent</span> <span class="o">=</span> <span class="n">shooting_tangent_vec</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">t_eval</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">base_pt</span> <span class="o">=</span> <span class="n">start_point</span>
+            <span class="n">tangent</span> <span class="o">=</span> <span class="n">shooting_tangent_vec</span>
+            <span class="n">t_eval</span> <span class="o">=</span> <span class="n">t</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="n">tangent_vecs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">"i,...k-&gt;...ik"</span><span class="p">,</span> <span class="n">t_eval</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">tangent</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">manifold</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">base_pt</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">tangent_vecs</span><span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"t must be a 0-D scalar or 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="n">tangent_vecs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">"i,...k-&gt;...ik"</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">shooting_tangent_vec</span><span class="p">)</span>
-        <span class="n">points_at_time_t</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">start_point</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">tangent_vecs</span><span class="p">)</span>
+        <span class="n">tangent_vecs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">"i,...k-&gt;...ik"</span><span class="p">,</span> <span class="n">t_eval</span><span class="p">,</span> <span class="n">tangent</span><span class="p">)</span>
+        <span class="n">points_at_time_t</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">base_pt</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">tangent_vecs</span><span class="p">)</span>
 
         <span class="k">return</span> <span class="n">points_at_time_t</span>
 

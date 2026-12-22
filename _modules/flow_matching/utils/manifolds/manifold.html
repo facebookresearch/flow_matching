@@ -374,7 +374,7 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">abc</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
@@ -387,25 +387,37 @@
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-    <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">_COMPILER_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">())</span>
-    <span class="n">dynamo</span> <span class="o">=</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"torch._dynamo"</span><span class="p">)</span>
-    <span class="n">dyn_fn</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">dynamo</span><span class="p">,</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">dyn_fn</span><span class="p">())</span> <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">dyn_fn</span><span class="p">)</span> <span class="k">else</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="s2">"torch._dynamo"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">())</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_split_int_exact</span><span class="p">(</span><span class="n">z</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""Split any integer tensor into exact float64 (hi, lo) parts with hi + lo == z."""</span>
     <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"uint64"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">z</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">uint64</span><span class="p">:</span>
         <span class="n">s</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+        <span class="n">exact</span> <span class="o">=</span> <span class="p">(</span><span class="n">s</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">s</span> <span class="o">&lt;=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">53</span><span class="p">))</span>
         <span class="n">s_hi_i</span> <span class="o">=</span> <span class="p">(</span><span class="n">s</span> <span class="o">&gt;&gt;</span> <span class="mi">11</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="mi">11</span>
-        <span class="n">hi</span> <span class="o">=</span> <span class="n">s_hi_i</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
-        <span class="n">hi</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">s</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">hi</span> <span class="o">+</span> <span class="nb">float</span><span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">64</span><span class="p">),</span> <span class="n">hi</span><span class="p">)</span>
-        <span class="n">lo</span> <span class="o">=</span> <span class="p">(</span><span class="n">s</span> <span class="o">-</span> <span class="n">s_hi_i</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">hi</span><span class="p">,</span> <span class="n">lo</span>
+        <span class="n">hi_big</span> <span class="o">=</span> <span class="n">s_hi_i</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="n">hi_big</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">s</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">hi_big</span> <span class="o">+</span> <span class="nb">float</span><span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">64</span><span class="p">),</span> <span class="n">hi_big</span><span class="p">)</span>
+        <span class="n">lo_big</span> <span class="o">=</span> <span class="p">(</span><span class="n">s</span> <span class="o">-</span> <span class="n">s_hi_i</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="n">hi_exact</span> <span class="o">=</span> <span class="n">s</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">exact</span><span class="p">,</span> <span class="n">hi_exact</span><span class="p">,</span> <span class="n">hi_big</span><span class="p">),</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">exact</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">hi_exact</span><span class="p">),</span> <span class="n">lo_big</span><span class="p">),</span>
+        <span class="p">)</span>
     <span class="n">z_i</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+    <span class="n">exact</span> <span class="o">=</span> <span class="p">(</span><span class="n">z_i</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">53</span><span class="p">))</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">z_i</span> <span class="o">&lt;=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">53</span><span class="p">))</span>
     <span class="n">z_hi_i</span> <span class="o">=</span> <span class="p">(</span><span class="n">z_i</span> <span class="o">&gt;&gt;</span> <span class="mi">11</span><span class="p">)</span> <span class="o">&lt;&lt;</span> <span class="mi">11</span>
-    <span class="k">return</span> <span class="n">z_hi_i</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span> <span class="p">(</span><span class="n">z_i</span> <span class="o">-</span> <span class="n">z_hi_i</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+    <span class="n">hi_exact</span> <span class="o">=</span> <span class="n">z_i</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">exact</span><span class="p">,</span> <span class="n">hi_exact</span><span class="p">,</span> <span class="n">z_hi_i</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)),</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">exact</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">hi_exact</span><span class="p">),</span> <span class="p">(</span><span class="n">z_i</span> <span class="o">-</span> <span class="n">z_hi_i</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="p">),</span>
+    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_exact_int_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -424,6 +436,13 @@
     <span class="k">return</span> <span class="p">(</span><span class="n">y_hi</span> <span class="o">-</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span> <span class="o">+</span> <span class="n">y_lo</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Compute exact (y - x) in float64 for integer-pair or mixed int/float inputs."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+        <span class="k">return</span> <span class="n">_exact_int_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_exact_mixed_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Pure-Python real-to-float dtype promotion (avoids torch.promote_types Dynamo breaks)."""</span>
     <span class="n">dx</span><span class="p">,</span> <span class="n">dy</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">y</span><span class="o">.</span><span class="n">dtype</span>
@@ -440,6 +459,17 @@
     <span class="k">if</span> <span class="n">dx</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">dy</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_promoted_geodesic_dtype</span><span class="p">(</span>
+    <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Promote endpoints and geodesic coefficients to a shared floating dtype."""</span>
+    <span class="n">d_x</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
+    <span class="n">d_a</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">d_x</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">d_a</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+    <span class="k">return</span> <span class="n">d_x</span> <span class="k">if</span> <span class="n">d_x</span> <span class="o">==</span> <span class="n">d_a</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_safe_l2_norm_in_dtype</span><span class="p">(</span>
@@ -627,15 +657,21 @@
 <span class="sd">            Tensor: Geodesic distances with promoted floating-point dtype.</span>
 <span class="sd">        """</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+        <span class="n">both_float</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
         <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
-            <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
-            <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">())</span>
+            <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">both_float</span>
             <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
         <span class="p">)</span>
-        <span class="n">x_acc</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="n">y_acc</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="n">components</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x_acc</span><span class="p">,</span> <span class="n">y_acc</span><span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="n">both_float</span>
+            <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Manifold</span><span class="o">.</span><span class="n">_dist_components</span>
+        <span class="p">):</span>
+            <span class="n">components</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">x_acc</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">y_acc</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">components</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x_acc</span><span class="p">,</span> <span class="n">y_acc</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">_safe_l2_norm</span><span class="p">(</span><span class="n">components</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="n">keepdim</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span></div>
 
 
@@ -664,6 +700,12 @@
                     <span class="sa">f</span><span class="s2">"manifold point shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">coeff_target</span><span class="p">)</span><span class="si">}</span><span class="s2"> without expanding "</span>
                     <span class="sa">f</span><span class="s2">"point axes (would expand to </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">merged</span><span class="p">)</span><span class="si">}</span><span class="s2">)."</span>
                 <span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_build_geodesic_endpoints</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">start_point</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">end_point</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Return a deferred float64 displacement for geodesic(), or None to use logmap."""</span>
+        <span class="k">return</span> <span class="kc">None</span>
 
 <div class="viewcode-block" id="Manifold.geodesic_and_velocity">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Manifold.html#flow_matching.utils.manifolds.Manifold.geodesic_and_velocity">[docs]</a>
@@ -740,10 +782,55 @@
 
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">_TrackedOverrideMixin</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Track one instance-level attribute override via a Dynamo-guardable bool flag."""</span>
+
+    <span class="n">_TRACKED_ATTR</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+    <span class="n">_TRACKED_FLAG</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">_TRACKED_ATTR</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_TRACKED_FLAG</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__delattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__delattr__</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">_TRACKED_ATTR</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_TRACKED_FLAG</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__delattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_TRACKED_FLAG</span><span class="p">)</span>
+
+
 <div class="viewcode-block" id="Euclidean">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">Euclidean</span><span class="p">(</span><span class="n">Manifold</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""The Euclidean manifold."""</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">Euclidean</span><span class="p">(</span><span class="n">_TrackedOverrideMixin</span><span class="p">,</span> <span class="n">Manifold</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""The Euclidean manifold.</span>
+
+<span class="sd">    Note:</span>
+<span class="sd">        On PyTorch 2.1–2.3, instantiate ``Euclidean()`` outside a ``torch.compile``</span>
+<span class="sd">        region rather than constructing it inside the compiled function.</span>
+<span class="sd">    """</span>
+
+    <span class="n">_TRACKED_ATTR</span> <span class="o">=</span> <span class="s2">"logmap"</span>
+    <span class="n">_TRACKED_FLAG</span> <span class="o">=</span> <span class="s2">"_has_instance_logmap"</span>
+    <span class="n">_has_instance_logmap</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_has_default_logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_instance_logmap</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_build_geodesic_endpoints</span><span class="p">(</span>
+        <span class="bp">self</span><span class="p">,</span> <span class="n">start_point</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">end_point</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="n">Euclidean</span>
+            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">()</span>
+            <span class="ow">and</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">start_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">end_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+            <span class="p">)</span>
+        <span class="p">):</span>
+            <span class="c1"># Reject complex endpoints eagerly and return an exact float64</span>
+            <span class="c1"># displacement so geodesic() defers narrowing until t's dtype is known.</span>
+            <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+        <span class="k">return</span> <span class="kc">None</span>
 
 <div class="viewcode-block" id="Euclidean.expmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.expmap">[docs]</a>
@@ -754,6 +841,21 @@
 <div class="viewcode-block" id="Euclidean.logmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.logmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+            <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+                <span class="n">is_64bit</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">int64</span> <span class="ow">or</span> <span class="n">y</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
+                <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"uint64"</span><span class="p">):</span>
+                    <span class="n">is_64bit</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">is_64bit</span> <span class="ow">or</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">uint64</span> <span class="ow">or</span> <span class="n">y</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">uint64</span>
+                    <span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">is_64bit</span><span class="p">:</span>
+                    <span class="c1"># Narrow signed/unsigned integer differences fit exactly in</span>
+                    <span class="c1"># int64 without wrap-around and retain full precision if later</span>
+                    <span class="c1"># combined with float64 times in geodesic().</span>
+                    <span class="k">return</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span> <span class="o">-</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+                <span class="k">return</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">y</span> <span class="o">-</span> <span class="n">x</span></div>
 
 
@@ -770,11 +872,9 @@
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_dist_components</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">logmap</span><span class="p">:</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
-                <span class="k">return</span> <span class="n">_exact_int_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">():</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
-                <span class="k">return</span> <span class="n">_exact_mixed_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+                <span class="k">return</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
             <span class="k">return</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span> <span class="o">-</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
@@ -784,7 +884,7 @@
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.dist">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">dist</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">keepdim</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
-        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">and</span> <span class="p">(</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">()</span> <span class="ow">and</span> <span class="p">(</span>
             <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
         <span class="p">):</span>
             <span class="n">diff</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
@@ -797,11 +897,17 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
-        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Euclidean</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Euclidean</span> <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">():</span>
             <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
-        <span class="n">u</span> <span class="o">=</span> <span class="n">x_1</span> <span class="o">-</span> <span class="n">x_0</span>
-        <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_0</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">x_0</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">x_1</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+            <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">_promoted_geodesic_dtype</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+            <span class="n">u</span> <span class="o">=</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">x_0_base</span> <span class="o">=</span> <span class="n">x_0</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">u</span> <span class="o">=</span> <span class="n">x_1</span> <span class="o">-</span> <span class="n">x_0</span>
+            <span class="n">x_0_base</span> <span class="o">=</span> <span class="n">x_0</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="n">x_0_base</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span>
         <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">u</span>
         <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
             <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_t</span>
