@@ -67,7 +67,7 @@ class MixtureDiscreteEulerSolver(Solver):
             \end{cases}
         \end{align*}
 
-    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity is of the mixture probability path is:
+    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity of the mixture probability path is:
 
     .. math::
 
@@ -84,13 +84,13 @@ class MixtureDiscreteEulerSolver(Solver):
 
         \check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].
 
-    The source distribution :math:`p(x^i)` is given by ``p``.
+    The source distribution :math:`p(x^i)` is given by ``source_distribution_p``.
 
     Args:
         model (ModelWrapper): trained with x-prediction, outputting posterior probabilities (in the range :math:`[0,1]`), output must be [..., vocabulary_size].
         path (MixtureDiscreteProbPath): Probability path used for x-prediction training.
         vocabulary_size (int): size of the discrete vocabulary.
-        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.
+        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when ``div_free > 0``. Defaults to None.
 
     Raises:
         AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
@@ -186,20 +186,27 @@ class MixtureDiscreteEulerSolver(Solver):
         .. code-block:: python
 
             import torch
-            from flow_matching.utils import ModelWrapper
+            from flow_matching.path import MixtureDiscreteProbPath
+            from flow_matching.path.scheduler import PolynomialConvexScheduler
             from flow_matching.solver import MixtureDiscreteEulerSolver
+            from flow_matching.utils import ModelWrapper
+
+            vocab_size = 1024
 
             class DummyModel(ModelWrapper):
                 def __init__(self):
-                    super().__init__(None)
+                    super().__init__(torch.nn.Identity())
                 def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
-                    return ...
+                    return torch.full((*x.shape, vocab_size), 1.0 / vocab_size, device=x.device)
 
             model = DummyModel()
-            solver = MixtureDiscreteEulerSolver(model=model)
+            path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
+            solver = MixtureDiscreteEulerSolver(
+                model=model, path=path, vocabulary_size=vocab_size
+            )
 
-            x_init = torch.LongTensor([122, 725])
-            step_size = 0.001
+            x_init = torch.tensor([[122, 725]], dtype=torch.long)
+            step_size = 0.1
             time_grid = torch.tensor([0.0, 1.0])
 
             result = solver.sample(x_init=x_init, step_size=step_size, time_grid=time_grid)
@@ -225,7 +232,7 @@ class MixtureDiscreteEulerSolver(Solver):
             non-final step before sampling starts (before any model calls), so
             stateful callbacks see zero prior model evaluations and random
             callbacks draw before the sampling loop.
-            Custom :class:`ConvexScheduler` subclasses use their own
+            Custom :class:`~flow_matching.path.scheduler.ConvexScheduler` subclasses use their own
             ``scheduler_output.sigma_t`` directly in the jump rate
             ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
             ``sigma_t`` is not bitwise equal to ``1 - alpha_t``. Fixed-seed

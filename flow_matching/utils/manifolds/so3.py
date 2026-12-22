@@ -230,7 +230,7 @@ class SO3(Manifold):
 
     Points and tangent vectors use the flattened ``(..., 9)`` vector
     representation (matching the 1-D event-shape convention of :class:`Manifold`,
-    :class:`ProductManifold`, :func:`geodesic`, and :class:`RiemannianODESolver`,
+    :class:`ProductManifold`, :func:`geodesic`, and :class:`~flow_matching.solver.RiemannianODESolver`,
     e.g. ``ProductManifold((Euclidean(), 3), (SO3(), 9))`` for :math:`SE(3)`).
     Use :meth:`from_matrix` and :meth:`to_matrix` to convert between
     ``(..., 3, 3)`` and ``(..., 9)``.

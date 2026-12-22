@@ -30,11 +30,11 @@ class ModelWrapper(ABC, nn.Module):
             - call the wrapped model.
 
         | given x, t
-        | returns the model output for input x at time t, with extra information `extra`.
+        | returns the model output for input x at time t, with extra information ``extras``.
 
         Args:
             x (Tensor): input data to the model (batch_size, ...).
-            t (Tensor): time (batch_size).
+            t (Tensor): 0-D scalar ``()`` or 1-D ``(batch_size,)`` time tensor.
             **extras: additional information forwarded to the model, e.g., text condition.
 
         Returns:

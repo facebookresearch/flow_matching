@@ -89,12 +89,23 @@ class ScheduleTransformedModel(ModelWrapper):
     .. code-block:: python
 
         import torch
-        from flow_matching.path.scheduler import CondOTScheduler, CosineScheduler, ScheduleTransformedModel
+        from flow_matching.path.scheduler import (
+            CondOTScheduler,
+            CosineScheduler,
+            ScheduleTransformedModel,
+        )
         from flow_matching.solver import ODESolver
+        from flow_matching.utils import ModelWrapper
+
+        class ZeroVelocity(ModelWrapper):
+            def __init__(self):
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
+                return torch.zeros_like(x)
 
         # Initialize the model and schedulers
-        model = ...
-
+        model = ZeroVelocity()
         original_scheduler = CondOTScheduler()
         new_scheduler = CosineScheduler()
 
@@ -102,7 +113,7 @@ class ScheduleTransformedModel(ModelWrapper):
         transformed_model = ScheduleTransformedModel(
             velocity_model=model,
             original_scheduler=original_scheduler,
-            new_scheduler=new_scheduler
+            new_scheduler=new_scheduler,
         )
 
         # Set up the solver
@@ -113,7 +124,7 @@ class ScheduleTransformedModel(ModelWrapper):
         x_1 = solver.sample(
             time_grid=torch.tensor([0.0, 1.0]),
             x_init=x_0,
-            step_size=1 / 1000,
+            step_size=0.1,
         )
 
     Args:

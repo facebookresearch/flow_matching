@@ -32,6 +32,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         torch.float32: 1e-4,
         torch.float64: 1e-7,
     }
+    """Per-dtype small-angle threshold mapping used by ``expmap``, ``logmap``, and ``geodesic_and_velocity``."""
     # Dynamo before PyTorch 2.5 cannot index a dtype-keyed class dict on an nn.Module,
     # while instance-level m.EPS overrides trace cleanly on all versions.
     _DYNAMO_CANNOT_INDEX_EPS: bool = tuple(
@@ -57,6 +58,21 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return self.EPS[dtype]
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
+        r"""Compute the spherical exponential map :math:`\exp_x(u)`.
+
+        Uses normalized retraction for :math:`\|u\| \le \varepsilon`, an even
+        Taylor series for :math:`\varepsilon < \|u\| \le 0.02`, and
+        :math:`\cos(\|u\|) x + \operatorname{sinc}(\|u\| / \pi) u` for larger
+        norms, keeping 1st- and 2nd-order derivatives finite at :math:`u = 0`.
+
+        Args:
+            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.
+            u (Tensor): Tangent vector at ``x``.
+
+        Returns:
+            Tensor: Resulting point on :math:`\mathbb{S}^{D-1}` (``NaN`` on
+            non-finite or norm-overflowing rows).
+        """
         out_dtype = _promoted_float_dtype(x, u)
         if u.shape[-1] == 0:
             return (x + u).to(dtype=out_dtype)
@@ -107,6 +123,19 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return out.to(dtype=out_dtype)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        r"""Compute the spherical logarithmic map :math:`\log_x(y) \in T_x \mathbb{S}^{D-1}`.
+
+        Returns exact zero at antipodes and ``NaN`` on non-finite or
+        intermediate-overflowing rows without poisoning valid broadcast sibling
+        gradients.
+
+        Args:
+            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.
+            y (Tensor): Target point on :math:`\mathbb{S}^{D-1}`.
+
+        Returns:
+            Tensor: Tangent vector at ``x`` pointing toward ``y``.
+        """
         orig_dtype = _promoted_float_dtype(x, y)
         if x.shape[-1] == 0:
             return (x + y).to(dtype=orig_dtype)
@@ -161,6 +190,15 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return result.to(dtype=orig_dtype)
 
     def projx(self, x: Tensor) -> Tensor:
+        r"""Project ``x`` onto the unit hypersphere :math:`\mathbb{S}^{D-1}` by L2 normalization.
+
+        Args:
+            x (Tensor): Ambient point tensor.
+
+        Returns:
+            Tensor: Unit-norm projection along the last dimension for inputs with
+            finite nonzero representable L2 norms.
+        """
         if x.shape[-1] == 0:
             return x.clone()
         # Promote float16 (5-bit exponent, max 65504) to float32 so large
@@ -172,6 +210,15 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return x / x.norm(dim=-1, keepdim=True)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
+        r"""Project ambient vector ``u`` onto the tangent space :math:`T_x \mathbb{S}^{D-1}`.
+
+        Args:
+            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.
+            u (Tensor): Ambient vector to project.
+
+        Returns:
+            Tensor: Orthogonal projection :math:`u - \langle x, u \rangle x`.
+        """
         return u - (x * u).sum(dim=-1, keepdim=True) * x
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
@@ -252,6 +299,22 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return 2.0 * torch.atan2(norm_diff, norm_sum)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        r"""Compute the geodesic arc-length distance :math:`2 \operatorname{atan2}(\|x - y\|, \|x + y\|)`.
+
+        Handles coincident points and antipodes (:math:`d = \pi`) without NaN
+        gradients (returning finite zero subgradients at those cusps), rescales
+        large finite inputs to prevent overflow, and returns ``NaN`` for
+        non-finite rows.
+
+        Args:
+            x (Tensor): First point on :math:`\mathbb{S}^{D-1}`.
+            y (Tensor): Second point on :math:`\mathbb{S}^{D-1}`.
+            keepdim (bool): Whether to retain the reduced last dimension of size 1.
+                Defaults to ``False``.
+
+        Returns:
+            Tensor: Non-negative geodesic distances in :math:`[0, \pi]`.
+        """
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
         x_acc, y_acc = torch.broadcast_tensors(
@@ -289,6 +352,23 @@ class Sphere(_TrackedOverrideMixin, Manifold):
     def geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> Tuple[Tensor, Tensor]:
+        r"""Compute the closed-form great-circle geodesic point and velocity on :math:`\mathbb{S}^{D-1}`.
+
+        Evaluates :math:`x_t = \cos(\theta) x_0 + \alpha_t \operatorname{sinc}(\theta / \pi) u`
+        and its time derivative :math:`\dot{x}_t` where :math:`u = \log_{x_0}(x_1)`
+        and :math:`\theta = \alpha_t \|u\|` (delegating to
+        ``super().geodesic_and_velocity`` for subclasses or instance ``EPS`` overrides).
+
+        Args:
+            x_0 (Tensor): Source point on :math:`\mathbb{S}^{D-1}`.
+            x_1 (Tensor): Target point on :math:`\mathbb{S}^{D-1}`.
+            alpha_t (Tensor): Scalar-per-point schedule value.
+            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.
+
+        Returns:
+            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on :math:`\mathbb{S}^{D-1}`
+            and its tangent space.
+        """
         if type(self) is not Sphere or self._has_instance_eps:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)

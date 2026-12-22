@@ -56,6 +56,17 @@ class ProbPath(ABC, Generic[PathSampleT]):
         """
 
     def assert_sample_shape(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> None:
+        """Validate batch dimensions of ``x_0``, ``x_1``, and ``t``.
+
+        Args:
+            x_0 (Tensor): Source data tensor with shape ``(batch_size, ...)``.
+            x_1 (Tensor): Target data tensor with shape ``(batch_size, ...)``.
+            t (Tensor): 1-D time tensor with shape ``(batch_size,)``.
+
+        Raises:
+            AssertionError: If ``t`` is not 1-D, either endpoint is 0-D, or
+                the leading batch sizes do not match.
+        """
         if t.ndim != 1:
             raise AssertionError(
                 f"The time vector t must have shape [batch_size]. Got {t.shape}."

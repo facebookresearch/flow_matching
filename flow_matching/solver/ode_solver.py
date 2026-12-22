@@ -364,7 +364,7 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
-            time_grid (Tensor): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
+            time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
@@ -379,9 +379,10 @@ class ODESolver(Solver):
                 is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
                 empty/multi-element tensor or array, or ``time_grid`` does not have
                 a floating-point dtype.
-            ValueError: If ``step_size`` is non-positive or non-finite, or
+            ValueError: If ``step_size`` is non-positive or non-finite,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
-                monotonic (when length > 1).
+                monotonic (when length > 1), or ``log_p0`` returns a shape that
+                does not match the batch size.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
@@ -493,10 +494,10 @@ class ODESolver(Solver):
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
-            time_grid (Tensor): If step_size is None then time discretization is set by the time grid. Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
+            time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
-            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode).
-            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
+            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
+            enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
             **model_extras: Additional input for the model.
@@ -507,9 +508,10 @@ class ODESolver(Solver):
                 is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
                 empty/multi-element tensor or array, or ``time_grid`` does not have
                 a floating-point dtype.
-            ValueError: If ``step_size`` is non-positive or non-finite, or
+            ValueError: If ``step_size`` is non-positive or non-finite,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
-                monotonic (when length > 1).
+                monotonic (when length > 1), or ``log_p0`` returns a shape that
+                does not match the batch size.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:

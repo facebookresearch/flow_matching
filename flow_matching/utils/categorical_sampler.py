@@ -12,7 +12,7 @@ _TORCH_CHECK = getattr(torch, "_check", None)
 
 
 def categorical(probs: Tensor) -> Tensor:
-    r"""Categorical sampler according to weights in the last dimension of ``probs`` using :func:`torch.multinomial`.
+    r"""Categorical sampler according to weights in the last dimension of ``probs`` using ``torch.multinomial``.
 
     Args:
         probs (Tensor): Floating-point probabilities of shape

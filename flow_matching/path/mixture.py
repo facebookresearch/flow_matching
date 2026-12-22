@@ -79,40 +79,34 @@ def _align_logits_and_tokens(
 class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     r"""The ``MixtureDiscreteProbPath`` class defines a factorized discrete probability path.
 
-    This path remains constant at the source data point :math:`X_0` until a random time, determined by the scheduler, when it flips to the target data point :math:`X_1`.
-    The scheduler determines the flip probability using the parameter :math:`\sigma_t`, which is a function of time `t`. Specifically, :math:`\sigma_t` represents the probability of remaining at :math:`X_0`, while :math:`1 - \sigma_t` is the probability of flipping to :math:`X_1`:
+    Given endpoints :math:`(X_0, X_1)` and time :math:`t \in [0, 1]`, each coordinate
+    independently selects the source token :math:`X_0^i` with probability
+    :math:`\sigma_t` and the target token :math:`X_1^i` with probability
+    :math:`1 - \sigma_t = \kappa_t` (arXiv:2412.06264 Eq. 7.21):
 
     .. math::
 
-        P(X_t = X_0) = \sigma_t \quad \text{and} \quad  P(X_t = X_1) = 1 - \sigma_t,
+        p_t(x^i \mid X_0, X_1) = \sigma_t \delta_{X_0^i}(x^i) + (1 - \sigma_t) \delta_{X_1^i}(x^i),
 
-    where :math:`\sigma_t` is provided by the scheduler.
+    where :math:`\sigma_t` is provided by the scheduler. These are per-coordinate
+    selection probabilities (a coordinate with :math:`X_0^i = X_1^i` always equals both).
 
     Example:
 
     .. code-block:: python
 
-        >>> x_0 = torch.zeros((1, 3, 3))
-        >>> x_1 = torch.ones((1, 3, 3))
+        import torch
+        from flow_matching.path import MixtureDiscreteProbPath
+        from flow_matching.path.scheduler import PolynomialConvexScheduler
 
-        >>> path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
-        >>> result = path.sample(x_0, x_1, t=torch.tensor([0.1])).x_t
-        >>> result
-        tensor([[[0.0, 0.0, 0.0],
-                 [0.0, 0.0, 1.0],
-                 [0.0, 0.0, 0.0]]])
+        torch.manual_seed(0)
+        x_0 = torch.zeros((1, 3, 3), dtype=torch.long)
+        x_1 = torch.ones((1, 3, 3), dtype=torch.long)
 
-        >>> result = path.sample(x_0, x_1, t=torch.tensor([0.5])).x_t
-        >>> result
-        tensor([[[1.0, 0.0, 1.0],
-                 [0.0, 1.0, 0.0],
-                 [0.0, 1.0, 0.0]]])
-
-        >>> result = path.sample(x_0, x_1, t=torch.tensor([1.0])).x_t
-        >>> result
-        tensor([[[1.0, 1.0, 1.0],
-                 [1.0, 1.0, 1.0],
-                 [1.0, 1.0, 1.0]]])
+        path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
+        sample_early = path.sample(x_0, x_1, t=torch.tensor([0.1])).x_t
+        sample_mid = path.sample(x_0, x_1, t=torch.tensor([0.5])).x_t
+        sample_end = path.sample(x_0, x_1, t=torch.tensor([1.0])).x_t  # all ones
 
     Args:
         scheduler (ConvexScheduler): The scheduler that provides :math:`\sigma_t`.
