@@ -299,6 +299,15 @@ class TestMinibatchOTCoupling(unittest.TestCase):
     def test_validation_errors_and_nonfinite_handling(self) -> None:
         x = torch.zeros((4, 2))
         with self.assertRaises(TypeError):
+            sinkhorn_plan(x, None)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(
+                torch.ones((2, 2, 3)),
+                torch.ones((2, 2, 3)),
+                cost="manifold",
+                manifold=Euclidean(),
+            )
+        with self.assertRaises(TypeError):
             sinkhorn_plan(torch.zeros((4, 2), dtype=torch.int64), x)
         with self.assertRaises(TypeError):
             sinkhorn_plan(x, torch.zeros((4, 2), dtype=torch.int64))

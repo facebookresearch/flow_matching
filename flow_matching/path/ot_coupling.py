@@ -81,6 +81,10 @@ def _validate_ot_inputs(
             raise TypeError(
                 f"cost={cost!r} requires a Manifold instance, got {type(manifold).__name__}."
             )
+        if x_0.ndim != 2:
+            raise ValueError(
+                f"cost={cost!r} requires 2-D tensors of shape (B, D), got shape {tuple(x_0.shape)}."
+            )
     elif manifold is not None:
         raise ValueError(
             f"manifold can only be passed with cost='manifold' or 'manifold_sq', got cost={cost!r}."
@@ -95,45 +99,94 @@ def _pairwise_cost_matrix(
     cost: str,
     manifold: Optional[Manifold],
     acc_dtype: torch.dtype,
+    normalize_cost: bool,
 ) -> Tensor:
-    """Compute ``(B, B)`` pairwise ground cost matrix in ``acc_dtype``."""
+    """Compute scale-safe ``(B, B)`` pairwise ground cost matrix in ``acc_dtype``."""
     batch_size = x_0.shape[0]
     if cost in ("manifold_sq", "manifold"):
-        assert manifold is not None
+        if manifold is None:
+            raise ValueError(f"cost={cost!r} requires a Manifold instance.")
         x0_acc = x_0.to(dtype=acc_dtype)
         x1_acc = x_1.to(dtype=acc_dtype)
         d = manifold.dist(x0_acc.unsqueeze(1), x1_acc.unsqueeze(0)).to(dtype=acc_dtype)
-        return d.square() if cost == "manifold_sq" else d
+        raw_cost = d.square() if cost == "manifold_sq" else d
+        if not normalize_cost:
+            return raw_cost
+        mean_c = raw_cost.mean()
+        has_scale = mean_c.detach() > 0.0
+        scale_c = torch.where(has_scale, mean_c, torch.ones_like(mean_c))
+        return raw_cost / scale_c
 
     x0_flat = x_0.reshape(batch_size, -1).to(dtype=acc_dtype)
     x1_flat = x_1.reshape(batch_size, -1).to(dtype=acc_dtype)
     if x0_flat.shape[1] == 0:
         return torch.zeros((batch_size, batch_size), device=x_0.device, dtype=acc_dtype)
 
-    # Center by shared detached batch mean to avoid catastrophic cancellation on shifted inputs
-    # while keeping O(B^2) peak memory for high-dimensional tensors (e.g. images).
+    # Center by shared detached batch mean (translation invariance) AND pre-scale by detached
+    # L-inf magnitude BEFORE squaring so extreme scales (1e-25 or 1e20 in FP32) never underflow
+    # or overflow! When normalize_cost=True, the global pre-scale cancels identically!
+    center = 0.5 * (
+        x0_flat.detach().mean(dim=0, keepdim=True)
+        + x1_flat.detach().mean(dim=0, keepdim=True)
+    )
+    a = x0_flat - center
+    b = x1_flat - center
+    a_max = a.detach().abs().amax()
+    b_max = b.detach().abs().amax()
+    pre_scale = torch.maximum(a_max, b_max)
+    has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
+    safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
+    a_n = a / safe_pre
+    b_n = b / safe_pre
+
     if x0_flat.shape[1] <= 32:
-        diff = x0_flat.unsqueeze(1) - x1_flat.unsqueeze(0)
-        sq_dist = (diff * diff).sum(dim=-1)
+        diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
+        sq_dist_n = (diff_n * diff_n).sum(dim=-1)
     else:
-        center = 0.5 * (
-            x0_flat.detach().mean(dim=0, keepdim=True)
-            + x1_flat.detach().mean(dim=0, keepdim=True)
-        )
-        a = x0_flat - center
-        b = x1_flat - center
-        a_sq = (a * a).sum(dim=-1, keepdim=True)
-        b_sq = (b * b).sum(dim=-1).unsqueeze(0)
-        sq_dist = (a_sq + b_sq - 2.0 * torch.matmul(a, b.transpose(-2, -1))).clamp_min(
-            0.0
-        )
+        a_sq = (a_n * a_n).sum(dim=-1, keepdim=True)
+        b_sq = (b_n * b_n).sum(dim=-1).unsqueeze(0)
+        sq_dist_n = (
+            a_sq + b_sq - 2.0 * torch.matmul(a_n, b_n.transpose(-2, -1))
+        ).clamp_min(0.0)
 
     if cost == "sq_euclidean":
-        return sq_dist
-    pos = sq_dist > 0.0
-    return torch.where(
-        pos, torch.sqrt(torch.where(pos, sq_dist, torch.ones_like(sq_dist))), sq_dist
+        unit_cost = sq_dist_n
+    else:
+        pos = sq_dist_n > 0.0
+        unit_cost = torch.where(
+            pos,
+            torch.sqrt(torch.where(pos, sq_dist_n, torch.ones_like(sq_dist_n))),
+            sq_dist_n,
+        )
+
+    if normalize_cost:
+        mean_u = unit_cost.mean()
+        has_mean = mean_u.detach() > 0.0
+        scale_u = torch.where(has_mean, mean_u, torch.ones_like(mean_u))
+        return unit_cost / scale_u
+    return unit_cost * (safe_pre * safe_pre if cost == "sq_euclidean" else safe_pre)
+
+
+def _round_to_doubly_stochastic(plan: Tensor, target: float) -> Tensor:
+    """Altschuler-Weed-Rigollet (2017) exact projection onto ``U(target, target)``."""
+    tiny = float(torch.finfo(plan.dtype).tiny)
+    r_p = plan.sum(dim=1)
+    x_s = (target / r_p.clamp_min(tiny)).clamp(max=1.0)
+    p = plan * x_s.unsqueeze(1)
+    c_p = p.sum(dim=0)
+    y_s = (target / c_p.clamp_min(tiny)).clamp(max=1.0)
+    p = p * y_s.unsqueeze(0)
+    err_r = (target - p.sum(dim=1)).clamp_min(0.0)
+    err_c = (target - p.sum(dim=0)).clamp_min(0.0)
+    err_sum = err_r.sum()
+    has_err = err_sum.detach() > 0.0
+    safe_s = torch.where(has_err, err_sum, torch.ones_like(err_sum))
+    corr = torch.where(
+        has_err,
+        (err_r.unsqueeze(1) * err_c.unsqueeze(0)) / safe_s,
+        torch.zeros_like(p),
     )
+    return p + corr
 
 
 def sinkhorn_plan(
@@ -162,11 +215,14 @@ def sinkhorn_plan(
               \langle P, \tilde{C} \rangle + \varepsilon \sum_{i,j} P_{ij} (\log P_{ij} - 1),
 
     where :math:`\tilde{C} = C / \operatorname{mean}(C)` when ``normalize_cost=True``
-    (or :math:`\tilde{C} = C` when ``normalize_cost=False``), using stabilized
-    log-domain Sinkhorn updates so small ``reg`` values never underflow.
+    (or :math:`\tilde{C} = C` when ``normalize_cost=False``). Uses epsilon-scaling
+    log-domain Sinkhorn updates followed by Altschuler-Weed-Rigollet marginal
+    rounding so small ``reg`` values converge cleanly without underflow and both
+    row and column marginals equal :math:`1 / B`.
 
     Args:
-        x_0 (Tensor): Source minibatch tensor of shape ``(B, ...)``.
+        x_0 (Tensor): Source minibatch tensor of shape ``(B, ...)`` (must be
+            2-D ``(B, D)`` for manifold costs).
         x_1 (Tensor): Target minibatch tensor of shape ``(B, ...)`` matching
             ``x_0.shape`` and ``x_0.device``.
         reg (float): Positive entropic regularization strength
@@ -183,14 +239,15 @@ def sinkhorn_plan(
         manifold (Optional[Manifold]): Riemannian manifold used when ``cost`` is
             ``"manifold_sq"`` or ``"manifold"``. Defaults to ``None``.
         normalize_cost (bool): If ``True``, divide the pairwise cost matrix by
-            its detached mean (when positive) so ``reg`` is scale-invariant.
-            Defaults to ``True``.
+            its mean (when positive, keeping normalization differentiable) so
+            ``reg`` is scale-invariant across data scales. Defaults to ``True``.
 
     Raises:
         TypeError: If arguments have invalid types.
         ValueError: If shapes/devices do not match, ``reg <= 0``,
-            ``num_iters < 1``, ``cost`` is unknown, or ``manifold`` is passed
-            with a Euclidean cost.
+            ``num_iters < 1``, ``cost`` is unknown, ``manifold`` is passed
+            with a Euclidean cost, or non-2-D tensors are passed with a
+            manifold cost.
 
     Returns:
         Tensor: Doubly-stochastic coupling matrix ``P`` of shape ``(B, B)``
@@ -200,6 +257,10 @@ def sinkhorn_plan(
     if not isinstance(x_0, Tensor) or not x_0.is_floating_point():
         raise TypeError(
             f"x_0 must be a floating-point tensor, got {type(x_0).__name__ if not isinstance(x_0, Tensor) else x_0.dtype}."
+        )
+    if not isinstance(x_1, Tensor) or not x_1.is_floating_point():
+        raise TypeError(
+            f"x_1 must be a floating-point tensor, got {type(x_1).__name__ if not isinstance(x_1, Tensor) else x_1.dtype}."
         )
     if x_0.shape != x_1.shape:
         raise ValueError(
@@ -213,36 +274,50 @@ def sinkhorn_plan(
         return torch.empty((0, 0), device=x_0.device, dtype=out_dtype)
     if batch_size == 1:
         finite = torch.isfinite(x_0).all() & torch.isfinite(x_1).all()
-        val = torch.where(
+        return torch.where(
             finite,
             torch.ones((1, 1), device=x_0.device, dtype=out_dtype),
             torch.full((1, 1), float("nan"), device=x_0.device, dtype=out_dtype),
         )
-        return val
 
     acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-    cost_mat = _pairwise_cost_matrix(x_0, x_1, cost, manifold, acc_dtype)
-    non_finite = (~torch.isfinite(cost_mat)).any()
-    safe_cost = torch.where(non_finite, torch.zeros_like(cost_mat), cost_mat)
+    scaled_cost = _pairwise_cost_matrix(
+        x_0, x_1, cost, manifold, acc_dtype, normalize_cost
+    )
+    non_finite = (~torch.isfinite(scaled_cost)).any()
+    safe_cost = torch.where(non_finite, torch.zeros_like(scaled_cost), scaled_cost)
 
-    if normalize_cost:
-        mean_c = safe_cost.mean()
-        has_scale = mean_c.detach() > 0.0
-        scale_c = torch.where(has_scale, mean_c, torch.ones_like(mean_c))
-        scaled_cost = safe_cost / scale_c
-    else:
-        scaled_cost = safe_cost
-
-    log_k = -scaled_cost / reg_f
     log_marginal = -math.log(batch_size)
     u = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
     v = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
 
-    for _ in range(iters_i):
-        u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
-        v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
+    # Geometric epsilon-scaling warm start for small reg accelerates convergence
+    # on nearly-degenerate assignments (e.g. reg=1e-3, num_iters=100) while remaining smooth.
+    reg_init = max(reg_f, 0.5)
+    n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
+    if n_anneal == 0:
+        log_k = -safe_cost / reg_f
+        for _ in range(iters_i):
+            u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
+            v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
+    else:
+        for k in range(n_anneal):
+            rk = reg_init * ((reg_f / reg_init) ** ((k + 1) / float(n_anneal)))
+            log_k_step = -safe_cost / rk
+            u = log_marginal - torch.logsumexp(log_k_step + v.unsqueeze(0), dim=1)
+            v = log_marginal - torch.logsumexp(log_k_step + u.unsqueeze(1), dim=0)
+            if k + 1 < n_anneal:
+                rk_next = reg_init * ((reg_f / reg_init) ** ((k + 2) / float(n_anneal)))
+                scale_uv = rk / rk_next
+                u = u * scale_uv
+                v = v * scale_uv
+        log_k = -safe_cost / reg_f
+        for _ in range(iters_i - n_anneal):
+            u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
+            v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
 
     plan = torch.exp(log_k + u.unsqueeze(1) + v.unsqueeze(0))
+    plan = _round_to_doubly_stochastic(plan, 1.0 / float(batch_size))
     plan = torch.where(non_finite, torch.full_like(plan, float("nan")), plan)
     return plan.to(dtype=out_dtype)
 
@@ -261,8 +336,9 @@ def sample_ot_coupling(
 ) -> Tuple[Tensor, Tensor]:
     r"""Sample minibatch-OT-coupled pairs ``(x_0_paired, x_1_paired)`` for flow matching.
 
-    Computes the entropic OT plan :math:`P` via :func:`sinkhorn_plan` and draws
-    coupled pairs ready to pass directly into ``path.sample(x_0=..., x_1=..., t=...)``:
+    Computes the doubly-stochastic entropic OT plan :math:`P` via
+    :func:`sinkhorn_plan` and draws coupled pairs ready to pass directly into
+    ``path.sample(x_0=..., x_1=..., t=...)``:
 
     - When ``replace=True`` (default): keeps every source sample ``x_0[i]``
       exactly once and draws its partner ``x_1[j_i]`` from the conditional row
@@ -273,7 +349,8 @@ def sample_ot_coupling(
       jointly without replacement from the flattened coupling :math:`P`.
 
     Args:
-        x_0 (Tensor): Source minibatch tensor of shape ``(B, ...)``.
+        x_0 (Tensor): Source minibatch tensor of shape ``(B, ...)`` (must be
+            2-D ``(B, D)`` for manifold costs).
         x_1 (Tensor): Target minibatch tensor of shape ``(B, ...)`` matching
             ``x_0.shape`` and ``x_0.device``.
         reg (float): Positive entropic regularization strength. Defaults to
@@ -285,8 +362,8 @@ def sample_ot_coupling(
             ``"sq_euclidean"``.
         manifold (Optional[Manifold]): Riemannian manifold for manifold costs.
             Defaults to ``None``.
-        normalize_cost (bool): Whether to normalize the cost matrix by its
-            detached mean before applying ``reg``. Defaults to ``True``.
+        normalize_cost (bool): Whether to normalize the cost matrix by its mean
+            before applying ``reg``. Defaults to ``True``.
         replace (bool): If ``True``, sample conditional target indices per
             source row (with replacement across rows, preserving every ``x_0``
             element). If ``False``, sample ``B`` distinct pairs jointly from
@@ -296,8 +373,8 @@ def sample_ot_coupling(
 
     Raises:
         TypeError: If arguments have invalid types.
-        ValueError: If inputs fail validation or contain non-finite values in
-            eager mode.
+        ValueError: If inputs fail validation or contain non-finite values on
+            CPU in eager mode.
 
     Returns:
         Tuple[Tensor, Tensor]: Coupled tensors ``(x_0_paired, x_1_paired)`` with
