@@ -161,7 +161,7 @@ class ConvexScheduler(Scheduler):
             Concrete built-in subclasses (``CondOTScheduler``,
             ``PolynomialConvexScheduler``) promote ``float16``/``bfloat16``
             inputs to higher precision unless ``kappa_inverse`` is overridden.
-            Under ``torch.compile`` on PyTorch 2.1–2.3, instance-level
+            Under ``torch.compile`` on PyTorch < 2.9, instance-level
             monkey-patching of ``kappa_inverse`` on a concrete built-in is not
             inspected; use a subclass or mixin for compiled custom inverses.
         """
@@ -178,7 +178,7 @@ class ConvexScheduler(Scheduler):
             else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
         )
         promote = self._promote_half_kappa_inverse and (
-            (compiling and _TORCH_MM < (2, 4)) or "kappa_inverse" not in self.__dict__
+            (compiling and _TORCH_MM < (2, 9)) or "kappa_inverse" not in self.__dict__
         )
         work_dtype = _high_prec_dtype(snr.dtype, snr.device) if promote else snr.dtype
         snr_w = snr.to(dtype=work_dtype)
@@ -261,25 +261,37 @@ class PolynomialConvexScheduler(ConvexScheduler):
             d_alpha_t = n * (t ** (n - 1.0))
             d_sigma_t = -n * (t ** (n - 1.0))
 
-        # Near t = 1 (t > 0.5), evaluate 1 - t**n via -expm1(n * log1p(t - 1)) so
-        # sigma_t does not round to 0 for t < 1 (e.g. Poly(0.25) at t = 1 - 2^-24).
+        # In the cancellation regime (0 < t <= 1 and 1 - t**n < 0.05), evaluate
+        # sigma_t via -expm1(n * log(t)) (using log1p(t - 1) for t > 0.5) so both
+        # near-1 times (e.g. Poly(0.25) at t = 1 - 2^-24) and small n (e.g. n = 1e-8
+        # at t = 0.5) stay accurate, while large-n interior points (e.g. Poly(64) at
+        # t = 0.75 where expm1 rounds to -1 and would zero out AD) keep 1 - t**n.
         # Preserve IEEE +0.0 and exact derivatives at t == 1.0.
         if n != 1.0 and t.dtype.is_floating_point:
             out_dt = t.dtype
             work_dt = (
                 torch.float32 if out_dt in (torch.float16, torch.bfloat16) else out_dt
             )
-            t_w = t.to(dtype=work_dt)
-            near_one = (t_w > 0.5) & (t_w <= 1.0)
-            safe_dm1 = torch.where(near_one, t_w - 1.0, torch.zeros_like(t_w))
-            expm1_val = -torch.expm1(n * torch.log1p(safe_dm1))
-            at_one = t_w == 1.0
-            sigma_near = torch.where(
-                at_one,
-                torch.zeros_like(expm1_val) + (expm1_val - expm1_val.detach()),
-                expm1_val,
-            ).to(dtype=out_dt)
-            sigma_t = torch.where(near_one, sigma_near, sigma_pow)
+            if n <= torch.finfo(work_dt).max:
+                t_w = t.to(dtype=work_dt)
+                use_expm1 = (
+                    (t_w > 0.0) & (t_w <= 1.0) & (sigma_pow.to(dtype=work_dt) < 0.05)
+                )
+                gt_half = use_expm1 & (t_w > 0.5)
+                le_half = use_expm1 & (~gt_half)
+                safe_dm1 = torch.where(gt_half, t_w - 1.0, torch.zeros_like(t_w))
+                safe_t_l = torch.where(le_half, t_w, torch.ones_like(t_w))
+                log_t = torch.where(gt_half, torch.log1p(safe_dm1), torch.log(safe_t_l))
+                expm1_val = -torch.expm1(n * log_t)
+                at_one = t_w == 1.0
+                sigma_near = torch.where(
+                    at_one,
+                    torch.zeros_like(expm1_val) + (expm1_val - expm1_val.detach()),
+                    expm1_val,
+                ).to(dtype=out_dt)
+                sigma_t = torch.where(use_expm1, sigma_near, sigma_pow)
+            else:
+                sigma_t = sigma_pow
         else:
             sigma_t = sigma_pow
         return SchedulerOutput(

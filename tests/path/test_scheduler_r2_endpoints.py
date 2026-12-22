@@ -690,7 +690,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
             torch_mm = tuple(
                 int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
             )
-            if torch_mm >= (2, 4):
+            if torch_mm >= (2, 9):
                 with self.subTest(device=dev, case="compiled_monkey_patch_parity"):
                     s_mp = CondOTScheduler()
                     seen_dt: list[torch.dtype] = []
@@ -762,3 +762,77 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 torch.testing.assert_close(
                     g_cos.float().item(), expected_g_cos, rtol=1e-2, atol=0.0
                 )
+
+            # 9. Poly(64) at t=0.75 keeps exact AD/JVP/Hessian (no expm1 -> -1 zero grad),
+            #    and small-n Poly(0.001) bf16 / Poly(1e-8) fp32 at t=0.5 stay accurate without discontinuity
+            with self.subTest(device=dev, case="poly_large_n_ad_and_small_n_at_half"):
+                s64 = PolynomialConvexScheduler(64)
+                t64 = torch.tensor(
+                    [0.75], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                o64 = s64(t64)
+                (g1_64,) = torch.autograd.grad(
+                    o64.sigma_t.sum(), (t64,), create_graph=True
+                )
+                (g2_64,) = torch.autograd.grad(g1_64.sum(), (t64,))
+                exp_g1 = -64.0 * (0.75**63)
+                exp_g2 = -64.0 * 63.0 * (0.75**62)
+                torch.testing.assert_close(g1_64.item(), exp_g1, rtol=1e-5, atol=1e-12)
+                torch.testing.assert_close(g2_64.item(), exp_g2, rtol=1e-5, atol=1e-10)
+                jvp_out = torch.func.jvp(
+                    lambda z: s64(z).sigma_t, (t64.detach(),), (torch.ones_like(t64),)
+                )
+                jvp_64 = jvp_out[1]
+                torch.testing.assert_close(jvp_64.item(), exp_g1, rtol=1e-5, atol=1e-12)
+
+                for n_sm, dt_sm in (
+                    (0.001, torch.bfloat16),
+                    (1e-8, torch.float32),
+                ):
+                    t_sm = torch.tensor(
+                        [0.5], device=dev, dtype=dt_sm, requires_grad=True
+                    )
+                    o_sm = PolynomialConvexScheduler(n_sm)(t_sm)
+                    exp_sm = -math.expm1(n_sm * math.log(0.5))
+                    torch.testing.assert_close(
+                        o_sm.sigma_t.float().item(),
+                        exp_sm,
+                        rtol=2e-2 if dt_sm == torch.bfloat16 else 1e-5,
+                        atol=0.0,
+                    )
+                t_1e8 = torch.tensor(
+                    [1.0 - 3.0 * (2.0**-24)],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                (g_1e8,) = torch.autograd.grad(
+                    PolynomialConvexScheduler(1e8)(t_1e8).sigma_t.sum(), (t_1e8,)
+                )
+                torch.testing.assert_close(
+                    g_1e8.item(),
+                    -1e8 * ((1.0 - 3.0 * (2.0**-24)) ** (1e8 - 1.0)),
+                    rtol=1e-4,
+                    atol=1e-5,
+                )
+                t_3e8 = torch.tensor(
+                    [1.0 - (2.0**-24)],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                (g_3e8,) = torch.autograd.grad(
+                    PolynomialConvexScheduler(300_000_000)(t_3e8).sigma_t.sum(),
+                    (t_3e8,),
+                )
+                torch.testing.assert_close(
+                    g_3e8.item(),
+                    -300_000_000.0 * ((1.0 - (2.0**-24)) ** (300_000_000.0 - 1.0)),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                if dev == "cpu":
+                    o_1e39 = PolynomialConvexScheduler(1e39)(
+                        torch.tensor([1.0], device=dev, dtype=torch.float32)
+                    )
+                    self.assertEqual(o_1e39.sigma_t.item(), 0.0)
