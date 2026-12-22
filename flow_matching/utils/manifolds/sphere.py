@@ -70,8 +70,12 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             u (Tensor): Tangent vector at ``x``.
 
         Returns:
-            Tensor: Resulting point on :math:`\mathbb{S}^{D-1}` (``NaN`` on
-            non-finite or norm-overflowing rows).
+            Tensor: Resulting point on :math:`\mathbb{S}^{D-1}` (``NaN`` on rows
+            where ``u`` is non-finite or :math:`\|u\|^2` overflows; non-finite
+            ``x`` entries propagate element-wise).
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``u`` has a complex dtype.
         """
         out_dtype = _promoted_float_dtype(x, u)
         if u.shape[-1] == 0:
@@ -135,6 +139,9 @@ class Sphere(_TrackedOverrideMixin, Manifold):
 
         Returns:
             Tensor: Tangent vector at ``x`` pointing toward ``y``.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
         """
         orig_dtype = _promoted_float_dtype(x, y)
         if x.shape[-1] == 0:
@@ -314,6 +321,9 @@ class Sphere(_TrackedOverrideMixin, Manifold):
 
         Returns:
             Tensor: Non-negative geodesic distances in :math:`[0, \pi]`.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
         """
         orig_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
@@ -368,6 +378,11 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         Returns:
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on :math:`\mathbb{S}^{D-1}`
             and its tangent space.
+
+        Note:
+            Raises ``TypeError`` for complex inputs and ``ValueError`` if
+            ``alpha_t`` or ``d_alpha_t`` is not a scalar per manifold point or
+            does not broadcast cleanly to the point batch shape.
         """
         if type(self) is not Sphere or self._has_instance_eps:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)

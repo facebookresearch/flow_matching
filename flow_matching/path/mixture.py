@@ -82,7 +82,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     Given endpoints :math:`(X_0, X_1)` and time :math:`t \in [0, 1]`, each coordinate
     independently selects the source token :math:`X_0^i` with probability
     :math:`\sigma_t` and the target token :math:`X_1^i` with probability
-    :math:`1 - \sigma_t = \kappa_t` (arXiv:2412.06264 Eq. 7.21):
+    :math:`1 - \sigma_t = \kappa_t` (arXiv:2412.06264 §7.5.4 Eqs. 7.21–7.23):
 
     .. math::
 

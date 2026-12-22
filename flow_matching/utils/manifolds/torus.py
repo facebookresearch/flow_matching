@@ -56,6 +56,9 @@ class FlatTorus(Manifold):
 
         Returns:
             Tensor: Tangent vector in :math:`[-\pi, \pi]^D` pointing from ``x`` to ``y``.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
         """
         if not x.is_floating_point() or not y.is_floating_point():
             out_dtype = _promoted_float_dtype(x, y)
@@ -150,6 +153,11 @@ class FlatTorus(Manifold):
 
         Returns:
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on the flat torus and its tangent space.
+
+        Note:
+            Raises ``TypeError`` for complex inputs and ``ValueError`` if
+            ``alpha_t`` or ``d_alpha_t`` is not a scalar per manifold point or
+            does not broadcast cleanly to the point batch shape.
         """
         if type(self) is not FlatTorus:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)

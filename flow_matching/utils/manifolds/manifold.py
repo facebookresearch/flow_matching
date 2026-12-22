@@ -345,6 +345,11 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         Returns:
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the
             common broadcast shape of ``x_0`` and ``x_1``.
+
+        Note:
+            Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a
+            scalar per manifold point or does not broadcast cleanly to the
+            point batch shape.
         """
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not _is_compiling() and torch.is_inference_mode_enabled():
@@ -528,6 +533,9 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
 
         Returns:
             Tensor: Non-negative L2 distances.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
         """
         out_dtype = _promoted_float_dtype(x, y)
         if self._has_default_logmap() and (
@@ -555,6 +563,11 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
 
         Returns:
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` interpolated point and velocity.
+
+        Note:
+            Raises ``TypeError`` for complex inputs and ``ValueError`` if
+            ``alpha_t`` or ``d_alpha_t`` is not a scalar per manifold point or
+            does not broadcast cleanly to the point batch shape.
         """
         if type(self) is not Euclidean or not self._has_default_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
