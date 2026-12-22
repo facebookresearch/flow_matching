@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 import logging
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from torch.nn import Module, Parameter, ParameterList
@@ -266,12 +266,22 @@ class EMA(Module):
             tuple(group) for group in tracked_id_to_aliases.values() if len(group) > 1
         )
         with torch.inference_mode(False), torch.no_grad():
+            tracked_init = self._tracked_params()
+            # Place num_updates on the tracked parameters' device when all
+            # parameters share a single device so EMA(model.cuda()).update_ema()
+            # needs no host-to-device copy or sync even without calling ema.cuda().
+            if tracked_init and all(
+                p.device == tracked_init[0].device for p in tracked_init
+            ):
+                counter_device = tracked_init[0].device
+            else:
+                counter_device = torch.device("cpu")
             # Put this in a buffer so that it gets included in the state dict.
-            self.register_buffer("num_updates", torch.tensor(0))
+            self.register_buffer("num_updates", torch.tensor(0, device=counter_device))
             self.shadow_params: ParameterList = ParameterList(
                 [
                     Parameter(p.detach().clone(), requires_grad=False)
-                    for p in self._tracked_params()
+                    for p in tracked_init
                 ]
             )
         self.backup_params: List[torch.Tensor] = []
@@ -334,16 +344,171 @@ class EMA(Module):
     def update_ema(self) -> None:
         with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
             self.num_updates += 1
-        num_updates = self.num_updates.item()
-        decay = min(self.decay, (1 + num_updates) / (10 + num_updates))
-        for shadow, param in zip(self.shadow_params, self._tracked_params()):
+        # Compute lerp weight without GPU-CPU syncs:
+        # - when num_updates lives on CPU (CPU-only or multi-device model), read
+        #   it on host as a Python float so CUDA groups need no host-to-device copy;
+        # - when num_updates lives on an accelerator (single-device CUDA/MPS model),
+        #   compute weight_t directly on device from the authoritative buffer.
+        weight_host: Optional[float] = None
+        weight_t: Optional[torch.Tensor] = None
+        if self.num_updates.device.type == "cpu":
+            n_host = int(self.num_updates.item())
+            weight_host = 1.0 - min(self.decay, (1 + n_host) / (10 + n_host))
+        else:
+            calc_dtype = (
+                torch.float32
+                if self.num_updates.device.type == "mps"
+                else torch.float64
+            )
+            with torch.inference_mode(False), torch.no_grad():
+                num_updates_f = self.num_updates.detach().to(dtype=calc_dtype).clone()
+                decay_t = torch.clamp(
+                    (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
+                )
+                weight_t = 1.0 - decay_t
+
+        tracked = self._tracked_params()
+        pairs = list(zip(self.shadow_params, tracked))
+
+        # Verify no two strided tensors share underlying storage (e.g. overlapping
+        # views installed by load_state_dict(assign=True)) before using in-place
+        # multi-tensor foreach ops.
+        storage_counts: Dict[Tuple[torch.device, int], int] = {}
+        has_shared_storage = False
+        for shadow, param in pairs:
+            for t in (shadow, param):
+                if t.layout == torch.strided and t.numel() > 0:
+                    key_s = (t.device, t.untyped_storage().data_ptr())
+                    cnt = storage_counts.get(key_s, 0) + 1
+                    storage_counts[key_s] = cnt
+                    if cnt > 1:
+                        has_shared_storage = True
+                        break
+            if has_shared_storage:
+                break
+
+        if not has_shared_storage:
+            foreach_groups: Dict[
+                Tuple[torch.device, torch.dtype],
+                Tuple[List[torch.Tensor], List[torch.Tensor]],
+            ] = {}
+            fallback_pairs: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for shadow, param in pairs:
+                if (
+                    shadow.layout == torch.strided
+                    and param.layout == torch.strided
+                    and not shadow.is_inference()
+                    and not param.is_inference()
+                    and shadow.device == param.device
+                    and shadow.device.type in ("cpu", "cuda")
+                    and shadow.dtype == param.dtype
+                    and shadow.dtype.is_floating_point
+                ):
+                    key = (shadow.device, shadow.dtype)
+                    pair = foreach_groups.get(key)
+                    if pair is None:
+                        foreach_groups[key] = ([shadow], [param])
+                    else:
+                        pair[0].append(shadow)
+                        pair[1].append(param)
+                else:
+                    fallback_pairs.append((shadow, param))
+
+            if foreach_groups:
+                max_chunk_bytes = 64 * 1024 * 1024
+                with torch.inference_mode(False), torch.no_grad():
+                    for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
+                        is_low_prec = dt in (torch.float16, torch.bfloat16)
+                        work_dt = torch.float32 if is_low_prec else dt
+                        w_grp: Union[float, torch.Tensor]
+                        if weight_host is not None:
+                            w_grp = weight_host
+                        else:
+                            assert weight_t is not None
+                            w_grp = weight_t.to(device=dev, dtype=work_dt)
+                        # Budget temporary buffers at max(64 MiB, largest single
+                        # tensor's working scratch): 1x tensor bytes for fp32/fp64
+                        # diffs, or 3x fp32 copies (12 bytes/elem for s_f32, p_f32,
+                        # diffs) for fp16/bf16 so wide-range differences (e.g.
+                        # -40000 to +40000 in fp16) never overflow to inf while
+                        # preserving bitwise fixed points.
+                        bytes_per_elem = (
+                            12 if is_low_prec else shadows_grp[0].element_size()
+                        )
+
+                        def _flush_chunk(
+                            sc: List[torch.Tensor],
+                            pc: List[torch.Tensor],
+                            _low: bool = is_low_prec,
+                            _w: Union[float, torch.Tensor] = w_grp,
+                        ) -> None:
+                            if _low:
+                                s_f32 = [t.float() for t in sc]
+                                p_f32 = [t.float() for t in pc]
+                                diffs = torch._foreach_sub(s_f32, p_f32)
+                                torch._foreach_mul_(diffs, _w)
+                                torch._foreach_sub_(s_f32, diffs)
+                                if hasattr(torch, "_foreach_copy_"):
+                                    torch._foreach_copy_(sc, s_f32)
+                                else:
+                                    for dst, src in zip(sc, s_f32):
+                                        dst.copy_(src)
+                                del s_f32, p_f32, diffs
+                            else:
+                                diffs = torch._foreach_sub(sc, pc)
+                                torch._foreach_mul_(diffs, _w)
+                                torch._foreach_sub_(sc, diffs)
+                                del diffs
+
+                        s_chunk: List[torch.Tensor] = []
+                        p_chunk: List[torch.Tensor] = []
+                        chunk_bytes = 0
+                        for sh, pr in zip(shadows_grp, params_grp):
+                            nbytes = sh.numel() * bytes_per_elem
+                            if s_chunk and chunk_bytes + nbytes > max_chunk_bytes:
+                                _flush_chunk(s_chunk, p_chunk)
+                                s_chunk, p_chunk, chunk_bytes = [], [], 0
+                            s_chunk.append(sh)
+                            p_chunk.append(pr)
+                            chunk_bytes += nbytes
+                        if s_chunk:
+                            _flush_chunk(s_chunk, p_chunk)
+        else:
+            fallback_pairs = pairs
+
+        for shadow, param in fallback_pairs:
             with torch.inference_mode(shadow.is_inference()), torch.no_grad():
                 param_val = (
                     param.detach().clone()
                     if (param.is_inference() and not shadow.is_inference())
                     else param
                 )
-                shadow.sub_((1 - decay) * (shadow - param_val))
+                if shadow.dtype in (torch.float16, torch.bfloat16):
+                    w_local: Union[float, torch.Tensor]
+                    if weight_host is not None:
+                        w_local = weight_host
+                    else:
+                        assert weight_t is not None
+                        w_local = weight_t.to(device=shadow.device, dtype=torch.float32)
+                    s_f = shadow.float()
+                    shadow.copy_(
+                        s_f.sub_(
+                            w_local
+                            * (
+                                s_f
+                                - param_val.to(
+                                    device=shadow.device, dtype=torch.float32
+                                )
+                            )
+                        )
+                    )
+                else:
+                    if weight_host is not None:
+                        w_local = weight_host
+                    else:
+                        assert weight_t is not None
+                        w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
+                    shadow.sub_(w_local * (shadow - param_val))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)

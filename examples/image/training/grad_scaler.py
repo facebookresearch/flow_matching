@@ -3,10 +3,22 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
-from typing import Iterable, Optional, Union
+import math
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+
+
+def _is_autocast_active(device_type: str) -> bool:
+    try:
+        return bool(torch.is_autocast_enabled(device_type))
+    except TypeError:
+        if device_type == "cpu":
+            return bool(torch.is_autocast_cpu_enabled())
+        if device_type == "cuda":
+            return bool(torch.is_autocast_enabled())
+        return False
 
 
 def get_grad_norm_(
@@ -16,17 +28,64 @@ def get_grad_norm_(
         param_list = [parameters]
     else:
         param_list = list(parameters)
-    grads = [p.grad.detach() for p in param_list if p.grad is not None]
+    grads = [
+        p.grad.detach() for p in param_list if p.grad is not None and p.grad.numel() > 0
+    ]
     norm_type = float(norm_type)
     if len(grads) == 0:
         return torch.tensor(0.0)
     device = grads[0].device
-    if norm_type == torch.inf:
-        return max(g.abs().max().to(device) for g in grads)
-    return torch.norm(
-        torch.stack([torch.norm(g, norm_type).to(device) for g in grads]),
-        norm_type,
-    )
+
+    if norm_type == 0.0:
+        return (
+            torch.stack([torch.count_nonzero(g).to(device) for g in grads])
+            .sum()
+            .to(torch.float32)
+        )
+
+    # Use multi-tensor torch._foreach_norm per (device, dtype) group for
+    # non-empty real floating-point CPU/CUDA gradients with PyTorch 2.1+-portable
+    # norm orders (1.0, 2.0, inf) to avoid O(#params) kernel launches and
+    # per-tensor GPU-CPU syncs in Python max(). Under active autocast, promote
+    # fp16/bf16 gradients to float32 for L1/L2 norms to preserve torch.norm's
+    # autocast fp32 accumulation policy.
+    per_tensor_norms: List[Tensor] = []
+    if norm_type in (1.0, 2.0, math.inf):
+        groups: Dict[Tuple[torch.device, torch.dtype], List[Tensor]] = {}
+        fallback: List[Tensor] = []
+        for g in grads:
+            if (
+                g.dtype.is_floating_point
+                and not g.is_sparse
+                and g.device.type in ("cpu", "cuda")
+            ):
+                if (
+                    norm_type != math.inf
+                    and g.dtype in (torch.float16, torch.bfloat16)
+                    and _is_autocast_active(g.device.type)
+                ):
+                    g = g.float()
+                groups.setdefault((g.device, g.dtype), []).append(g)
+            else:
+                fallback.append(g)
+        for grp in groups.values():
+            grp_norms = torch._foreach_norm(grp, norm_type)
+            for n in grp_norms:
+                per_tensor_norms.append(n if n.device == device else n.to(device))
+        for g in fallback:
+            if norm_type == math.inf and not g.is_sparse:
+                per_tensor_norms.append(g.abs().max().to(device))
+            else:
+                per_tensor_norms.append(torch.norm(g, norm_type).to(device))
+    else:
+        for g in grads:
+            per_tensor_norms.append(torch.norm(g, norm_type).to(device))
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        stacked = torch.stack(per_tensor_norms)
+        if norm_type == math.inf:
+            return stacked.amax()
+        return torch.linalg.vector_norm(stacked, ord=norm_type)
 
 
 class NativeScalerWithGradNormCount:
