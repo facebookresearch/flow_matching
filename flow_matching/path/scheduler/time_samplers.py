@@ -191,7 +191,7 @@ def _validate_strictly_increasing_py(
             # In compiled float64 traces, leave an explicit ULP safety margin so
             # device-kernel exp/log1p rounding never collapses adjacent grid points.
             if out_dtype == torch.float64:
-                min_gap = ulp_margin * eps64 * max(abs(v), abs(prev), 1e-300)
+                min_gap = ulp_margin * eps64 * max(abs(v), abs(prev), 2.0**-1074)
                 ok = (v - prev) > min_gap
             else:
                 ok = v > prev
@@ -256,20 +256,6 @@ def _validate_grid_single_sync(
             f"(duplicate or collapsed grid points at num_steps={grid.shape[0] - 1}). "
             "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
         )
-
-
-def _needs_device_recheck_f64(grid_cpu: Tensor, out_dtype: torch.dtype) -> bool:
-    """Return True only when adjacent float64 points are within 4 ULPs (cross-libm boundary)."""
-    if out_dtype != torch.float64 or grid_cpu.shape[0] < 2:
-        return False
-    eps64 = float(torch.finfo(torch.float64).eps)
-    gaps = grid_cpu[1:] - grid_cpu[:-1]
-    scale = torch.maximum(grid_cpu[1:].abs(), torch.full_like(gaps, 1e-300))
-    return bool((gaps <= 4.0 * eps64 * scale).any().item())
-
-
-def _is_cpu_target(device: Optional[Union[torch.device, str]]) -> bool:
-    return torch.empty((), device=device).device.type == "cpu"
 
 
 def _py_softplus(x: float) -> float:
@@ -669,62 +655,26 @@ def edm_time_grid(
     context = f"EDM noise range ({s_min}, {s_max}) with rho={rho_f}"
 
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
-        if _is_compiling():
-            ulp_m = (
-                16.0 * max(1.0, 1.0 / float(sched.n))
-                if isinstance(sched, PolynomialConvexScheduler)
-                and sched.__class__ is PolynomialConvexScheduler
-                else 16.0
-            )
-            py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
-            py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
-            _validate_strictly_increasing_py(
-                py_t,
-                out_dtype,
-                "edm_time_grid",
-                require_positive_start=True,
-                ulp_margin=ulp_m,
-            )
-            logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
-            t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
-            return torch.cat(
-                (
-                    t_prefix,
-                    torch.ones((1,), device=t_prefix.device, dtype=torch.float64),
-                )
-            ).to(dtype=out_dtype)
-        # Single-source tensor validation on CPU: returned directly on CPU, and re-checked on
-        # non-CPU devices only if adjacent float64 points are within 4 ULPs (0 syncs normally!).
-        logsnrs_cpu = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, "cpu")
-        t_prefix_cpu = _eval_logsnr_tensor(sched, logsnrs_cpu)
-        grid_cpu = torch.cat(
-            (t_prefix_cpu, torch.ones((1,), device="cpu", dtype=torch.float64))
-        ).to(dtype=out_dtype)
-        _validate_grid_single_sync(
-            grid_cpu,
+        ulp_m = (
+            16.0 * max(1.0, 1.0 / float(sched.n))
+            if isinstance(sched, PolynomialConvexScheduler)
+            and sched.__class__ is PolynomialConvexScheduler
+            else 16.0
+        )
+        py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
+        py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
+        _validate_strictly_increasing_py(
+            py_t,
             out_dtype,
             "edm_time_grid",
-            context,
             require_positive_start=True,
-            t_raw=t_prefix_cpu,
-            expected_raw_shape=tuple(logsnrs_cpu.shape),
+            ulp_margin=ulp_m,
         )
-        if _is_cpu_target(device):
-            return grid_cpu
         logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
         t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
-        grid_dev = torch.cat(
+        return torch.cat(
             (t_prefix, torch.ones((1,), device=t_prefix.device, dtype=torch.float64))
         ).to(dtype=out_dtype)
-        if _needs_device_recheck_f64(grid_cpu, out_dtype):
-            _validate_grid_single_sync(
-                grid_dev,
-                out_dtype,
-                "edm_time_grid",
-                context,
-                require_positive_start=True,
-            )
-        return grid_dev
 
     if _is_compiling():
         raise NotImplementedError(
@@ -897,55 +847,39 @@ def logsnr_time_grid(
     context = f"logsnr range {(lo, hi)}"
 
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
-        if _is_compiling():
-            if include_endpoints:
-                if n_steps == 1:
-                    py_t = [0.0, 1.0]
-                else:
-                    n_int = n_steps - 1
-                    py_l = (
-                        [0.5 * (lo + hi)]
-                        if n_int == 1
-                        else [
-                            lo + (hi - lo) * i / float(n_int - 1) for i in range(n_int)
-                        ]
-                    )
-                    py_t = [0.0, *_eval_builtin_logsnrs_py(sched, py_l, context), 1.0]
+        ulp_m = (
+            16.0 * max(1.0, 1.0 / float(sched.n))
+            if isinstance(sched, PolynomialConvexScheduler)
+            and sched.__class__ is PolynomialConvexScheduler
+            else 16.0
+        )
+        if include_endpoints:
+            if n_steps == 1:
+                py_t = [0.0, 1.0]
             else:
-                py_l = [lo + (hi - lo) * i / float(n_steps) for i in range(n_steps + 1)]
-                py_t = _eval_builtin_logsnrs_py(sched, py_l, context)
-            ulp_m = (
-                16.0 * max(1.0, 1.0 / float(sched.n))
-                if isinstance(sched, PolynomialConvexScheduler)
-                and sched.__class__ is PolynomialConvexScheduler
-                else 16.0
-            )
-            _validate_strictly_increasing_py(
-                py_t, out_dtype, "logsnr_time_grid", ulp_margin=ulp_m
-            )
-            return _logsnr_grid_on_device(
-                n_steps,
-                sched,
-                lo,
-                hi,
-                include_endpoints,
-                device,
-                out_dtype,
-                validate=False,
-            )
-        # Single-source tensor validation on CPU: returned directly on CPU, and re-checked on
-        # non-CPU devices only when adjacent float64 points are within 4 ULPs (0 syncs normally!).
-        grid_cpu = _logsnr_grid_on_device(
-            n_steps, sched, lo, hi, include_endpoints, "cpu", out_dtype, validate=True
+                n_int = n_steps - 1
+                py_l = (
+                    [0.5 * (lo + hi)]
+                    if n_int == 1
+                    else [lo + (hi - lo) * i / float(n_int - 1) for i in range(n_int)]
+                )
+                py_t = [0.0, *_eval_builtin_logsnrs_py(sched, py_l, context), 1.0]
+        else:
+            py_l = [lo + (hi - lo) * i / float(n_steps) for i in range(n_steps + 1)]
+            py_t = _eval_builtin_logsnrs_py(sched, py_l, context)
+        _validate_strictly_increasing_py(
+            py_t, out_dtype, "logsnr_time_grid", ulp_margin=ulp_m
         )
-        if _is_cpu_target(device):
-            return grid_cpu
-        grid_dev = _logsnr_grid_on_device(
-            n_steps, sched, lo, hi, include_endpoints, device, out_dtype, validate=False
+        return _logsnr_grid_on_device(
+            n_steps,
+            sched,
+            lo,
+            hi,
+            include_endpoints,
+            device,
+            out_dtype,
+            validate=False,
         )
-        if _needs_device_recheck_f64(grid_cpu, out_dtype):
-            _validate_grid_single_sync(grid_dev, out_dtype, "logsnr_time_grid", context)
-        return grid_dev
 
     if _is_compiling():
         raise NotImplementedError(
