@@ -53,23 +53,30 @@ class TestUtils(unittest.TestCase):
             expand_to = torch.randn(3, 4, 5)
         result = expand_tensor_like(input_tensor, expand_to)
         self.assertEqual(result.shape, (3, 4, 5))
-        # Must return a zero-copy broadcast view sharing storage with input_tensor.
-        self.assertEqual(result.data_ptr(), input_tensor.data_ptr())
         for b in range(3):
             torch.testing.assert_close(
                 result[b], torch.full((4, 5), input_tensor[b].item())
             )
-        # Non-contiguous 1-D slices must also return a zero-copy broadcast view.
-        strided = torch.arange(6, dtype=torch.float32)[::2]
-        self.assertFalse(strided.is_contiguous())
-        result_strided = expand_tensor_like(strided, expand_to)
-        self.assertEqual(result_strided.shape, (3, 4, 5))
-        self.assertEqual(result_strided.data_ptr(), strided.data_ptr())
-        for b in range(3):
-            torch.testing.assert_close(
-                result_strided[b], torch.full((4, 5), strided[b].item())
-            )
-        # Autograd gradients through the zero-copy view must match independent sum.
+        # Under no_grad / inference_mode, must return a zero-copy broadcast view
+        # sharing storage with input_tensor (including non-contiguous 1-D slices
+        # and 1-D dim_diff == 0 targets).
+        with torch.no_grad():
+            result_ng = expand_tensor_like(input_tensor, expand_to)
+            self.assertEqual(result_ng.data_ptr(), input_tensor.data_ptr())
+            strided = torch.arange(6, dtype=torch.float32)[::2]
+            self.assertFalse(strided.is_contiguous())
+            result_strided = expand_tensor_like(strided, expand_to)
+            self.assertEqual(result_strided.shape, (3, 4, 5))
+            self.assertEqual(result_strided.data_ptr(), strided.data_ptr())
+            for b in range(3):
+                torch.testing.assert_close(
+                    result_strided[b], torch.full((4, 5), strided[b].item())
+                )
+            out_1d = expand_tensor_like(input_tensor, torch.empty(3))
+            self.assertEqual(out_1d.shape, (3,))
+            self.assertEqual(out_1d.data_ptr(), input_tensor.data_ptr())
+        # Autograd gradients through expand_tensor_like match independent sum,
+        # and mutating t in-place after CondOTProbPath.sample does not break backward.
         t_grad = torch.tensor([0.2, 0.5, 0.8], requires_grad=True)
         (g_t,) = torch.autograd.grad(
             (expand_tensor_like(t_grad, expand_to) * expand_to).sum(), (t_grad,)
@@ -96,15 +103,28 @@ class TestUtils(unittest.TestCase):
             (3, 3, 1),
         )
         # Inference-mode time tensor reused in differentiable CondOTProbPath.sample
-        # must remain backward-saveable (while inside inference_mode stays zero-copy).
+        # (and in-place caller mutation t.add_(0.1) before backward) stay valid.
         from flow_matching.path import CondOTProbPath
+
+        cond_ot = CondOTProbPath()
+        t_mut = torch.tensor([0.25, 0.75])
+        x_mut = torch.ones(2, 3, requires_grad=True)
+        y_mut = cond_ot.sample(x_mut * 0.0, x_mut, t_mut).x_t
+        t_mut.add_(0.1)
+        (g_mut,) = torch.autograd.grad(y_mut.sum(), (x_mut,))
+        torch.testing.assert_close(
+            g_mut,
+            torch.tensor([[0.25, 0.25, 0.25], [0.75, 0.75, 0.75]]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
 
         with torch.inference_mode():
             t_inf = torch.tensor([0.2, 0.5])
             out_in_inf = expand_tensor_like(t_inf, torch.empty(2, 3))
             self.assertEqual(out_in_inf.data_ptr(), t_inf.data_ptr())
         x_req = torch.ones(2, 3, requires_grad=True)
-        y_inf = CondOTProbPath().sample(torch.zeros_like(x_req), x_req, t_inf).x_t
+        y_inf = cond_ot.sample(torch.zeros_like(x_req), x_req, t_inf).x_t
         (g_x_inf,) = torch.autograd.grad(y_inf.sum(), (x_req,))
         torch.testing.assert_close(
             g_x_inf,
@@ -115,7 +135,6 @@ class TestUtils(unittest.TestCase):
         # Warm torch.compile(backend="eager", fullgraph=True) and torch.jit.trace
         # replayed with an inference-mode t outside inference_mode must also save
         # alpha_t cleanly for backward.
-        cond_ot = CondOTProbPath()
         expected_inf_g = torch.tensor([[0.2, 0.2, 0.2], [0.5, 0.5, 0.5]])
 
         def _sample_xt(x_in: torch.Tensor, time_in: torch.Tensor) -> torch.Tensor:
@@ -136,11 +155,7 @@ class TestUtils(unittest.TestCase):
             y_tr = traced_xt(x_req, t_inf)
             (g_tr,) = torch.autograd.grad(y_tr.sum(), (x_req,))
             torch.testing.assert_close(g_tr, expected_inf_g, rtol=1e-6, atol=1e-6)
-        # dim_diff == 0 (1-D target), torch.vmap (incl. empty batch V == 0), and
-        # torch.compile(dynamic=True, fullgraph=True).
-        out_1d = expand_tensor_like(input_tensor, torch.empty(3))
-        self.assertEqual(out_1d.shape, (3,))
-        self.assertEqual(out_1d.data_ptr(), input_tensor.data_ptr())
+        # torch.vmap (incl. empty batch V == 0) and torch.compile(dynamic=True, fullgraph=True).
         vm_out = torch.vmap(expand_tensor_like)(
             torch.arange(6, dtype=torch.float32).reshape(2, 3),
             torch.empty(2, 3, 4, 5),
@@ -180,14 +195,15 @@ class TestUtils(unittest.TestCase):
         if torch.cuda.is_available():
             t_cu = torch.linspace(0.0, 1.0, 65536, device="cuda")
             tgt_cu = torch.empty(65536, 4, 4, device="cuda")
-            _ = expand_tensor_like(t_cu, tgt_cu)
-            torch.cuda.synchronize()
-            base_mem = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
-            out_cu = expand_tensor_like(t_cu, tgt_cu)
-            torch.cuda.synchronize()
-            self.assertEqual(torch.cuda.max_memory_allocated() - base_mem, 0)
-            self.assertEqual(out_cu.data_ptr(), t_cu.data_ptr())
+            with torch.no_grad():
+                _ = expand_tensor_like(t_cu, tgt_cu)
+                torch.cuda.synchronize()
+                base_mem = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                out_cu = expand_tensor_like(t_cu, tgt_cu)
+                torch.cuda.synchronize()
+                self.assertEqual(torch.cuda.max_memory_allocated() - base_mem, 0)
+                self.assertEqual(out_cu.data_ptr(), t_cu.data_ptr())
 
     def test_expand_tensor_like_validation_errors(self) -> None:
         with self.assertRaises(AssertionError):

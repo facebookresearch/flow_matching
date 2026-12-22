@@ -4,19 +4,10 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import sys
 from typing import Optional
 
 import torch
 from torch import Tensor
-
-_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-
-
-def _is_compiling() -> bool:
-    if _TORCH_IS_COMPILING is not None:
-        return bool(_TORCH_IS_COMPILING())
-    return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
 
 
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
@@ -66,7 +57,10 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
             if its leading dimension does not match ``expand_to.shape[0]``.
 
     Returns:
-        Tensor: Broadcast view with shape matching ``expand_to``.
+        Tensor: Broadcast tensor with shape matching ``expand_to`` (a zero-copy
+            view when autograd is disabled, or a cloned-base broadcast view when
+            autograd is enabled so downstream backward passes stay isolated from
+            in-place caller mutations and inference-mode inputs).
     """
     if input_tensor.ndim != 1:
         raise AssertionError("Input tensor must be a 1d vector.")
@@ -80,17 +74,12 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
-    # Preserve backward-saveability for inference-mode tensors entering
-    # differentiable execution (eagerly when an inference tensor is passed
-    # outside inference_mode, and inside captured grad-enabled graphs where
-    # runtime is_inference() cannot be checked without a graph break); ordinary
-    # eager calls and inference_mode/no_grad calls remain zero-copy views.
-    in_capture = _is_compiling() or torch.jit.is_tracing()
-    if (in_capture and torch.is_grad_enabled()) or (
-        not in_capture
-        and input_tensor.is_inference()
-        and not torch.is_inference_mode_enabled()
-    ):
+    # Keep a compact O(B) snapshot when autograd is enabled so downstream
+    # differentiable callers (e.g. CondOTProbPath.sample) stay isolated from
+    # subsequent in-place mutations to input_tensor and can save inference-mode
+    # time grids for backward across eager, torch.compile, and torch.jit.trace.
+    # Under no_grad / inference_mode, return a true zero-copy broadcast view.
+    if torch.is_grad_enabled():
         input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to
