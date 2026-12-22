@@ -1786,7 +1786,61 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 self.assertTrue(torch.isfinite(pb_hi.dist(z_hi, z_hi)).all())
                 pb_lo = PoincareBall(c=1e-40)
                 tiny_lo = torch.tensor([[1e-27, 0.0]], dtype=torch.float32, device=dev)
+                z_lo = torch.zeros_like(tiny_lo)
                 self.assertTrue(torch.equal(pb_lo.projx(tiny_lo), tiny_lo))
+                torch.testing.assert_close(
+                    pb_lo.expmap(tiny_lo, z_lo), tiny_lo, rtol=1e-6, atol=0.0
+                )
+                torch.testing.assert_close(
+                    pb_lo.expmap(z_lo, tiny_lo), tiny_lo, rtol=1e-6, atol=0.0
+                )
+                torch.testing.assert_close(
+                    pb_lo.logmap(z_lo, tiny_lo), tiny_lo, rtol=1e-6, atol=0.0
+                )
+                pb_96 = PoincareBall(c=1e-96)
+                x_96 = torch.tensor([[0.125, 0.0]], dtype=torch.float32, device=dev)
+                z_96 = torch.zeros_like(x_96)
+                torch.testing.assert_close(
+                    pb_96.expmap(x_96, z_96), x_96, rtol=1e-6, atol=0.0
+                )
+                torch.testing.assert_close(
+                    pb_96.expmap(z_96, x_96), x_96, rtol=1e-6, atol=0.0
+                )
+                torch.testing.assert_close(
+                    pb_96.logmap(z_96, x_96), x_96, rtol=1e-6, atol=0.0
+                )
+                self.assertAlmostEqual(
+                    float(pb_96.dist(z_96, x_96).item()), 0.25, delta=1e-6
+                )
+                # Tiny FP32 u = 1e-20 preserves exact finite 2nd derivatives in projx & expmap!
+                u_20 = torch.tensor(
+                    [[1e-20, 0.0]], dtype=torch.float32, device=dev, requires_grad=True
+                )
+                (g1_p20,) = torch.autograd.grad(
+                    pb1.projx(u_20)[0, 0], (u_20,), create_graph=True
+                )
+                (g2_p20,) = torch.autograd.grad(g1_p20[0, 0], (u_20,))
+                torch.testing.assert_close(
+                    g2_p20, torch.zeros_like(u_20), rtol=0.0, atol=1e-20
+                )
+                (g1_e20,) = torch.autograd.grad(
+                    pb1.expmap(torch.zeros_like(u_20), u_20)[0, 0],
+                    (u_20,),
+                    create_graph=True,
+                )
+                (g2_e20,) = torch.autograd.grad(g1_e20[0, 0], (u_20,))
+                torch.testing.assert_close(
+                    g2_e20,
+                    torch.tensor([[-2e-20, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=1e-26,
+                )
+                # Empty last dimension (3, 0) works cleanly across projx/expmap/logmap/dist!
+                e30 = torch.empty((3, 0), dtype=torch.float32, device=dev)
+                self.assertEqual(pb1.projx(e30).shape, (3, 0))
+                self.assertEqual(pb1.expmap(e30, e30).shape, (3, 0))
+                self.assertEqual(pb1.logmap(e30, e30).shape, (3, 0))
+                self.assertEqual(pb1.dist(e30, e30).shape, (3,))
                 mid_lo = torch.tensor([[0.5e20, 0.0]], dtype=torch.float32, device=dev)
                 self.assertTrue(torch.isfinite(pb_lo.projx(mid_lo)).all())
                 self.assertTrue(torch.isfinite(pb_lo.logmap(z_hi, mid_lo)).all())
