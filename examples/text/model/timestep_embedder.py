@@ -226,6 +226,10 @@ class TimestepEmbedder(nn.Module):
             unexpected_keys,
             error_msgs,
         )
+        # Validate effective _time_factor AFTER super()._load_from_state_dict runs
+        # any user-registered migration pre-hooks on self and BEFORE PyTorch
+        # recurses into child submodules (TimestepEmbedder owns no direct parameters).
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
         if key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)

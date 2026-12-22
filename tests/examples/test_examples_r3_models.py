@@ -269,6 +269,98 @@ class TestExamplesR3Models(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "numeric scalar"):
                 u.load_state_dict(bad_cplx)
 
+            # User migration pre-hook renaming legacy_scale -> _time_factor on
+            # nn.Sequential(UNetModel) must reject mismatched value before copying weights.
+            u_mig = unet_mod.UNetModel(**kw)
+            with torch.no_grad():
+                for p in u_mig.parameters():
+                    p.fill_(5.0)
+
+            def _migrate_child_key(_mod, sd, prefix, *_):
+                if prefix + "legacy_scale" in sd:
+                    sd[prefix + "_time_factor"] = sd.pop(prefix + "legacy_scale")
+
+            u_mig.register_load_state_dict_pre_hook(_migrate_child_key)
+            seq_mig = nn.Sequential(u_mig)
+            mig_bad = {
+                k: (
+                    torch.full_like(v, 77.0)
+                    if not k.endswith("_time_factor")
+                    else v.clone()
+                )
+                for k, v in seq_mig.state_dict().items()
+            }
+            mig_bad.pop("0._time_factor")
+            mig_bad["0.legacy_scale"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                seq_mig.load_state_dict(mig_bad, strict=True)
+            self.assertEqual(
+                float(u_mig.input_blocks[0][0].weight.detach().view(-1)[0]), 5.0
+            )
+
+            # EMA(nn.Sequential(Linear, UNetModel)) with container migration pre-hook:
+            # matching migrated key succeeds; mismatching migrated key rolls back EMA & Linear cleanly.
+            def _migrate_container_key(_mod, sd, prefix, *_):
+                src = prefix + "1.legacy_scale"
+                if src in sd:
+                    sd[prefix + "1._time_factor"] = sd.pop(src)
+
+            lin_m = nn.Linear(4, 4, bias=False)
+            unet_m = unet_mod.UNetModel(**kw)
+            with torch.no_grad():
+                lin_m.weight.fill_(10.0)
+                for p in unet_m.parameters():
+                    p.fill_(10.0)
+            seq_inner = nn.Sequential(lin_m, unet_m)
+            seq_inner.register_load_state_dict_pre_hook(_migrate_container_key)
+            ema_mig = ema_mod.EMA(seq_inner)
+            with torch.no_grad():
+                ema_mig.num_updates.fill_(3)
+                for sp in ema_mig.shadow_params:
+                    sp.fill_(2.0)
+            ema_mig.eval()
+
+            # (a) Mismatched migrated key raises ValueError AND leaves EMA/Linear untouched.
+            sd_ema_bad = {
+                k: (
+                    torch.full_like(v, 88.0)
+                    if (k != "num_updates" and not k.endswith("_time_factor"))
+                    else v.clone()
+                )
+                for k, v in ema_mig.state_dict().items()
+            }
+            sd_ema_bad["num_updates"] = torch.tensor(
+                99, dtype=ema_mig.num_updates.dtype
+            )
+            sd_ema_bad.pop("model.1._time_factor")
+            sd_ema_bad["model.1.legacy_scale"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                ema_mig.load_state_dict(sd_ema_bad, strict=True)
+            self.assertEqual(int(ema_mig.num_updates.item()), 3)
+            self.assertEqual(float(ema_mig.shadow_params[0].view(-1)[0]), 2.0)
+            self.assertEqual(float(lin_m.weight.detach().view(-1)[0]), 2.0)
+            self.assertEqual(float(ema_mig.backup_params[0].view(-1)[0]), 10.0)
+            self.assertFalse(hasattr(ema_mig, "_pending_load_info"))
+
+            # (b) Matching migrated key (1000.0) succeeds cleanly!
+            sd_ema_ok = {
+                k: (
+                    torch.full_like(v, 42.0)
+                    if (k != "num_updates" and not k.endswith("_time_factor"))
+                    else v.clone()
+                )
+                for k, v in ema_mig.state_dict().items()
+            }
+            sd_ema_ok["num_updates"] = torch.tensor(7, dtype=ema_mig.num_updates.dtype)
+            sd_ema_ok.pop("model.1._time_factor")
+            sd_ema_ok["model.1.legacy_scale"] = torch.tensor(
+                1000.0, dtype=torch.float64
+            )
+            ema_mig.load_state_dict(sd_ema_ok, strict=True)
+            self.assertEqual(int(ema_mig.num_updates.item()), 7)
+            self.assertEqual(float(ema_mig.shadow_params[0].view(-1)[0]), 42.0)
+            self.assertEqual(float(lin_m.weight.detach().view(-1)[0]), 42.0)
+
         with _scoped_dir(_TEXT_DIR, ("model",)), torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(20)
             te_mod = _load_timestep_embedder_module()
@@ -279,6 +371,26 @@ class TestExamplesR3Models(unittest.TestCase):
             bad_te["_time_factor"] = torch.tensor(1000.0 + 0j)
             with self.assertRaisesRegex(RuntimeError, "numeric scalar"):
                 te.load_state_dict(bad_te)
+
+            # User migration pre-hook on nn.Sequential(TimestepEmbedder) rejects mismatch atomically.
+            with torch.no_grad():
+                for p in te.parameters():
+                    p.fill_(6.0)
+            te.register_load_state_dict_pre_hook(_migrate_child_key)
+            seq_te = nn.Sequential(te)
+            te_mig_bad = {
+                k: (
+                    torch.full_like(v, 55.0)
+                    if not k.endswith("_time_factor")
+                    else v.clone()
+                )
+                for k, v in seq_te.state_dict().items()
+            }
+            te_mig_bad.pop("0._time_factor")
+            te_mig_bad["0.legacy_scale"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                seq_te.load_state_dict(te_mig_bad, strict=True)
+            self.assertEqual(float(te.mlp[0].weight.detach().view(-1)[0]), 6.0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
     def test_ema_cross_device_update_float32_and_float64(self) -> None:
@@ -343,6 +455,17 @@ class TestExamplesR3Models(unittest.TestCase):
             )
             self.assertEqual(got_fp16.dtype, torch.float16)
             self.assertTrue(bool(torch.isfinite(got_fp16).all()))
+            # Integral inputs must stay floating (float32), never truncated to uint8 zeros.
+            got_u8 = unet_mod.base2_fourier_features(
+                torch.tensor([[[[127, 255]]]], dtype=torch.uint8), start=6, stop=8
+            )
+            self.assertEqual(got_u8.dtype, torch.float32)
+            torch.testing.assert_close(
+                got_u8[:, 4:, :, :],
+                torch.ones_like(got_u8[:, 4:, :, :]),
+                rtol=0.0,
+                atol=1e-4,
+            )
 
             # GroupNorm32 preserves float64 precision (passes gradcheck).
             gn = nn_mod.GroupNorm32(2, 4).double()
@@ -467,6 +590,38 @@ class TestExamplesR3Models(unittest.TestCase):
                         gq.square().sum() + gv.square().sum(), (q,)
                     )
                     self.assertTrue(bool(torch.isfinite(g2q).all()))
+
+                    # Aliased/dependent inputs (_sdpa(q, q, frozen_v) and k = 2 * q) must
+                    # match explicit math oracle for BOTH 1st-order grad and 2nd-order HVP.
+                    def _explicit_attn(qi, ki, vi):
+                        scale = qi.shape[-1] ** -0.5
+                        return (qi @ ki.transpose(-2, -1) * scale).softmax(dim=-1) @ vi
+
+                    q0 = torch.tensor(
+                        [0.0, 1.0], device=dev, dtype=torch.float64
+                    ).reshape(1, 1, 2, 1)
+                    v0 = torch.tensor(
+                        [1.0, 3.0], device=dev, dtype=torch.float64
+                    ).reshape(1, 1, 2, 1)
+                    for mode in ("aliased_qq", "scaled_2q"):
+                        q_act = q0.clone().requires_grad_(True)
+                        q_ref = q0.clone().requires_grad_(True)
+                        k_act = q_act if mode == "aliased_qq" else 2.0 * q_act
+                        k_ref = q_ref if mode == "aliased_qq" else 2.0 * q_ref
+                        (g1_act,) = torch.autograd.grad(
+                            unet_mod._sdpa(q_act, k_act, v0).sum(),
+                            (q_act,),
+                            create_graph=True,
+                        )
+                        (g1_ref,) = torch.autograd.grad(
+                            _explicit_attn(q_ref, k_ref, v0).sum(),
+                            (q_ref,),
+                            create_graph=True,
+                        )
+                        torch.testing.assert_close(g1_act, g1_ref, rtol=0.0, atol=1e-12)
+                        (g2_act,) = torch.autograd.grad(g1_act.square().sum(), (q_act,))
+                        (g2_ref,) = torch.autograd.grad(g1_ref.square().sum(), (q_ref,))
+                        torch.testing.assert_close(g2_act, g2_ref, rtol=0.0, atol=1e-12)
 
             with self.assertRaises(ValueError):
                 unet_mod.AttentionBlock(96, num_head_channels=64)

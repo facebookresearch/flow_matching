@@ -49,15 +49,49 @@ def _ema_state_dict_hook(
                         destination[key] = cloned
 
 
+_BUILTIN_PRE_HOOK_NAMES = {
+    "_validate_time_factor_pre_hook",
+    "_ema_pre_load_state_dict",
+}
+
+
+def _is_builtin_pre_hook(hook: Any) -> bool:
+    for candidate in (
+        hook,
+        getattr(hook, "hook", None),
+        getattr(hook, "func", None),
+    ):
+        if getattr(candidate, "__name__", None) in _BUILTIN_PRE_HOOK_NAMES:
+            return True
+    return False
+
+
+def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
+    for _, sub_mod in root.named_modules(remove_duplicate=False):
+        hooks = getattr(sub_mod, "_load_state_dict_pre_hooks", None)
+        if hooks and any(not _is_builtin_pre_hook(h) for h in hooks.values()):
+            return True
+    return False
+
+
 def _preflight_time_factor_submodules(
     root: torch.nn.Module, state_dict, base_prefix: str, strict: bool
-) -> None:
-    """Validate _time_factor on root and every nested submodule (incl. aliases) before copying weights."""
+) -> bool:
+    """Validate _time_factor on root and every nested submodule (incl. aliases).
+
+    Returns True if any submodule carries user-registered load pre-hooks (e.g.
+    key-migration hooks), in which case explicit mismatched/malformed metadata is
+    still rejected early while pre-migration absence of a key is deferred until
+    after user pre-hooks execute.
+    """
+    has_user_hooks = _has_user_load_pre_hooks(root)
+    effective_strict = strict and not has_user_hooks
     for sub_name, sub_mod in root.named_modules(remove_duplicate=False):
         check_tf = getattr(sub_mod, "_check_time_factor_state_dict", None)
         if callable(check_tf):
             sub_prefix = f"{base_prefix}{sub_name}." if sub_name else base_prefix
-            check_tf(state_dict, sub_prefix, strict=strict)
+            check_tf(state_dict, sub_prefix, strict=effective_strict)
+    return has_user_hooks
 
 
 def _ema_pre_load_state_dict(
@@ -533,11 +567,68 @@ class EMA(Module):
                 param.copy_(shadow)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        _preflight_time_factor_submodules(
+        has_user_hooks = _preflight_time_factor_submodules(
             self.model, state_dict, "model.", strict=strict
         )
+        # When user migration pre-hooks exist on self.model or its descendants,
+        # snapshot EMA + model bindings and tensor values so a post-migration
+        # mismatch/missing key rolls back cleanly under both assign=False and
+        # assign=True without leaving partial EMA state updates.
+        rollback_state = None
+        if has_user_hooks:
+            with torch.inference_mode(False), torch.no_grad():
+                saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor]]] = []
+                seen_ids: Set[int] = set()
+                for name, param in self.named_parameters(remove_duplicate=False):
+                    clone_val = (
+                        None
+                        if (id(param) in seen_ids or param.is_meta)
+                        else param.detach().clone()
+                    )
+                    seen_ids.add(id(param))
+                    saved_params.append((name, param, clone_val))
+                saved_buffers: List[
+                    Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]
+                ] = []
+                for name, buf in self.named_buffers(remove_duplicate=False):
+                    clone_val = (
+                        None
+                        if (buf is None or id(buf) in seen_ids or buf.is_meta)
+                        else buf.detach().clone()
+                    )
+                    if buf is not None:
+                        seen_ids.add(id(buf))
+                    saved_buffers.append((name, buf, clone_val))
+                saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
+                    (b, None if b.is_meta else b.detach().clone())
+                    for b in self.backup_params
+                ]
+                rollback_state = (saved_params, saved_buffers, saved_backups)
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        except BaseException:
+            load_info = getattr(self, "_pending_load_info", None)
+            if load_info is not None:
+                orig_sd, orig_entries = load_info[6], load_info[7]
+                for key, orig_val in orig_entries.items():
+                    orig_sd[key] = orig_val
+            if rollback_state is not None:
+                saved_params, saved_buffers, saved_backups = rollback_state
+                with torch.inference_mode(False), torch.no_grad():
+                    for name, orig_param, saved_val in saved_params:
+                        _set_submodule_param(self, name, orig_param)
+                        if saved_val is not None:
+                            orig_param.copy_(saved_val)
+                    for name, orig_buf, saved_val in saved_buffers:
+                        if orig_buf is not None:
+                            _set_submodule_buffer(self, name, orig_buf)
+                            if saved_val is not None:
+                                orig_buf.copy_(saved_val)
+                    for orig_backup, saved_val in saved_backups:
+                        if saved_val is not None:
+                            orig_backup.copy_(saved_val)
+                    self.backup_params = [b for b, _ in saved_backups]
+            raise
         finally:
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")

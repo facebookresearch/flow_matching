@@ -147,18 +147,26 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
             # or GradScaler create_graph=True): keep q/k/v attached to the outer
             # autograd graph and scope autocast to the recomputed MATH forward
             # only so the backward runs outside autocast like native autograd.
+            req = ctx.needs_input_grad
+            if not any(req):
+                return None, None, None
             with torch.enable_grad():
+                # Fresh identity views give each positional slot an independent
+                # graph-connected intermediate so shared/aliased dependencies
+                # (e.g. _sdpa(q, q, v) or k = 2 * q) return exact partial
+                # derivatives without double-counting in the outer autograd graph.
+                inputs = tuple(
+                    t.view_as(t) if need else t.detach()
+                    for t, need in zip((q, k, v), req)
+                )
                 with (
                     torch.amp.autocast(
                         device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
                     ),
                     _math_sdp_context(),
                 ):
-                    out = F.scaled_dot_product_attention(q, k, v)
-                req = ctx.needs_input_grad
-                if not any(req):
-                    return None, None, None
-                req_inputs = [t for t, need in zip((q, k, v), req) if need]
+                    out = F.scaled_dot_product_attention(*inputs)
+                req_inputs = [t for t, need in zip(inputs, req) if need]
                 req_grads = iter(
                     torch.autograd.grad(
                         out,
@@ -767,6 +775,10 @@ class UNetModel(nn.Module):
             unexpected_keys,
             error_msgs,
         )
+        # Validate effective _time_factor AFTER super()._load_from_state_dict runs
+        # any user-registered migration pre-hooks on self and BEFORE PyTorch
+        # recurses into child submodules (UNetModel owns no direct parameters).
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
         if key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
@@ -1120,4 +1132,4 @@ def base2_fourier_features(
         h = torch.repeat_interleave(inputs.to(dtype=compute_dtype), len(freqs), dim=1)
         h = w.view(1, -1, *([1] * (inputs.ndim - 2))) * h
         h = torch.cat([torch.sin(h), torch.cos(h)], dim=1)
-    return h.to(dtype=inputs.dtype)
+    return h.to(dtype=inputs.dtype) if inputs.is_floating_point() else h
