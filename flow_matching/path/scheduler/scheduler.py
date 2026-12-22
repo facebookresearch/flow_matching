@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -14,6 +15,8 @@ from typing import Union
 import torch
 
 from torch import Tensor
+
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
 class _InvalidSchedulerArgument(ValueError, AssertionError):
@@ -112,10 +115,10 @@ class ConvexScheduler(Scheduler):
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        if (
-            "kappa_inverse" in cls.__dict__
-            and "_promote_half_kappa_inverse" not in cls.__dict__
-        ):
+        # Keep promotion opt-in per concrete built-in class so custom subclasses
+        # (including MRO mixins and instance-bound overrides) default to False
+        # without defining __setattr__ (which blocks PyTorch 2.1 Dynamo construction).
+        if "_promote_half_kappa_inverse" not in cls.__dict__:
             cls._promote_half_kappa_inverse = False
 
     @abstractmethod
@@ -160,11 +163,15 @@ class ConvexScheduler(Scheduler):
                 is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
             )
             return self.kappa_inverse(kappa=kappa_t)
-        work_dtype = (
-            _high_prec_dtype(snr.dtype, snr.device)
-            if self._promote_half_kappa_inverse
-            else snr.dtype
+        compiling = (
+            _TORCH_IS_COMPILING()
+            if _TORCH_IS_COMPILING is not None
+            else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
         )
+        promote = self._promote_half_kappa_inverse and (
+            compiling or "kappa_inverse" not in self.__dict__
+        )
+        work_dtype = _high_prec_dtype(snr.dtype, snr.device) if promote else snr.dtype
         snr_w = snr.to(dtype=work_dtype)
         is_inf = torch.isinf(snr_w)
         is_neg_one = snr_w == -1.0
@@ -177,7 +184,7 @@ class ConvexScheduler(Scheduler):
             torch.where(is_neg_one, torch.full_like(kappa_t, float("-inf")), kappa_t),
         )
         res = self.kappa_inverse(kappa=kappa_t)
-        return res.to(dtype=snr.dtype) if self._promote_half_kappa_inverse else res
+        return res.to(dtype=snr.dtype) if promote else res
 
 
 class CondOTScheduler(ConvexScheduler):

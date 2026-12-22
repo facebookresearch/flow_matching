@@ -488,7 +488,7 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                         self.assertGreater(len(buf), 0)
 
     def test_custom_convex_scheduler_preserves_kappa_inverse_dtype(self) -> None:
-        """Custom kappa_inverse overrides receive snr.dtype and keep their return dtype."""
+        """Custom kappa_inverse overrides (direct, mixin MRO, instance-bound) receive snr.dtype."""
 
         class _CustomConvex(ConvexScheduler):
             def __init__(self) -> None:
@@ -522,6 +522,27 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 self.seen_dtypes.append(kappa.dtype)
                 return kappa.to(dtype=torch.float64)
 
+        class _InverseMixin:
+            seen_dtypes: list[torch.dtype]
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                self.seen_dtypes.append(kappa.dtype)
+                return kappa
+
+        class _MixinCondOT(_InverseMixin, CondOTScheduler):
+            def __init__(self) -> None:
+                self.seen_dtypes = []
+
+        class _InstanceBoundPoly(PolynomialConvexScheduler):
+            def __init__(self) -> None:
+                super().__init__(n=1.0)
+                self.seen_dtypes: list[torch.dtype] = []
+                self.kappa_inverse = self._typed_inverse  # type: ignore[method-assign]
+
+            def _typed_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                self.seen_dtypes.append(kappa.dtype)
+                return kappa
+
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             for dt in (torch.float32, torch.bfloat16, torch.float16):
@@ -530,12 +551,45 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                     (_CustomConvex, dt),
                     (_CustomCondOT, dt),
                     (_CustomPoly, torch.float64),
+                    (_MixinCondOT, dt),
+                    (_InstanceBoundPoly, dt),
                 ):
                     with self.subTest(device=dev, dtype=dt, cls=cls.__name__):
                         sched = cls()
                         out = sched.snr_inverse(snr)
                         self.assertEqual(sched.seen_dtypes, [dt])
                         self.assertEqual(out.dtype, exp_out_dt)
+                # Direct monkey-patch on a concrete built-in instance also receives snr.dtype.
+                with self.subTest(device=dev, dtype=dt, cls="monkey_patched_condot"):
+                    seen_mp: list[torch.dtype] = []
+
+                    def _mp_inv(kappa: torch.Tensor) -> torch.Tensor:
+                        seen_mp.append(kappa.dtype)
+                        return kappa
+
+                    mp = CondOTScheduler()
+                    mp.kappa_inverse = _mp_inv  # type: ignore[method-assign]
+                    out_mp = mp.snr_inverse(snr)
+                    self.assertEqual(seen_mp, [dt])
+                    self.assertEqual(out_mp.dtype, dt)
+            # Concrete built-in construction inside torch.compile(fullgraph=True) stays supported.
+            with self.subTest(device=dev, cls="compile_in_graph_condot_construct"):
+                self.assertIs(CondOTScheduler.__setattr__, object.__setattr__)
+                fn_c = torch.compile(
+                    lambda x: CondOTScheduler().snr_inverse(x),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                try:
+                    x_c = torch.tensor([0.25, 0.5, 1.0], device=dev)
+                    torch.testing.assert_close(
+                        fn_c(x_c),
+                        CondOTScheduler().snr_inverse(x_c),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                finally:
+                    torch._dynamo.reset()
 
     def test_vp_half_sigma_is_correctly_rounded(self) -> None:
         b, big_b, t = 0.1, 20.0, 0.75
