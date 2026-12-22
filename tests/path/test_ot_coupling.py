@@ -88,6 +88,63 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     100.0 * x0, 100.0 * x1, reg=0.05, num_iters=80, normalize_cost=True
                 )
                 torch.testing.assert_close(p_orig, p_scaled, rtol=1e-10, atol=1e-10)
+                # Extreme FP32 scale invariance (1e-25 and 1e20) & tiny reg=1e-9 mass == 1.0!
+                base_2 = torch.tensor([[0.0], [1.0]], dtype=torch.float32, device=dev)
+                p_base2 = sinkhorn_plan(base_2, base_2, reg=0.05, num_iters=80)
+                for scale_ext in (1e-25, 1e20):
+                    p_ext = sinkhorn_plan(
+                        base_2 * scale_ext, base_2 * scale_ext, reg=0.05, num_iters=80
+                    )
+                    self.assertTrue(torch.isfinite(p_ext).all())
+                    torch.testing.assert_close(p_ext, p_base2, rtol=1e-5, atol=1e-5)
+                p_tiny_reg = sinkhorn_plan(
+                    base_2, base_2 + 10.0, reg=1e-9, num_iters=100
+                )
+                self.assertAlmostEqual(float(p_tiny_reg.sum().item()), 1.0, delta=1e-6)
+                # Imbalanced duplicates [0,0,1] -> [0,1,1] & near-tied [0,0.01,1] -> [0,0.99,1]:
+                # exact doubly-stochastic 1/3 marginals!
+                for xa_vals, xb_vals, r_val in (
+                    ([[0.0], [0.0], [1.0]], [[0.0], [1.0], [1.0]], 0.01),
+                    ([[0.0], [0.01], [1.0]], [[0.0], [0.99], [1.0]], 1e-3),
+                ):
+                    xa_t = torch.tensor(xa_vals, dtype=torch.float64, device=dev)
+                    xb_t = torch.tensor(xb_vals, dtype=torch.float64, device=dev)
+                    p_t = sinkhorn_plan(xa_t, xb_t, reg=r_val, num_iters=100)
+                    marg3 = torch.full((3,), 1.0 / 3.0, dtype=torch.float64, device=dev)
+                    torch.testing.assert_close(
+                        p_t.sum(dim=1), marg3, rtol=1e-12, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        p_t.sum(dim=0), marg3, rtol=1e-12, atol=1e-12
+                    )
+                    row_norm_col_mean = (p_t / p_t.sum(dim=1, keepdim=True)).mean(dim=0)
+                    torch.testing.assert_close(
+                        row_norm_col_mean, marg3, rtol=1e-12, atol=1e-12
+                    )
+                # D=32 vs D=33 zero-padded feature parity (zero dot-product cancellation) + CUDA FP16 autocast!
+                x32 = torch.zeros((3, 32), dtype=torch.float32, device=dev)
+                x32[1, 0], x32[2, 0] = 1.0, 1e4
+                x33 = torch.zeros((3, 33), dtype=torch.float32, device=dev)
+                x33[1, 0], x33[2, 0] = 1.0, 1e4
+                p32 = sinkhorn_plan(x32, x32, reg=1.0, normalize_cost=False)
+                p33 = sinkhorn_plan(x33, x33, reg=1.0, normalize_cost=False)
+                torch.testing.assert_close(p32, p33, rtol=1e-5, atol=1e-6)
+                if dev == "cuda":
+                    a64 = torch.stack(
+                        (
+                            torch.zeros(64, device="cuda"),
+                            torch.full((64,), 100.0, device="cuda"),
+                        )
+                    )
+                    with torch.autocast("cuda", dtype=torch.float16):
+                        p_amp = sinkhorn_plan(a64, a64, reg=0.05)
+                    self.assertTrue(torch.isfinite(p_amp).all())
+                    torch.testing.assert_close(
+                        p_amp,
+                        torch.diag(torch.full((2,), 0.5, device="cuda")),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
                 p_unif = sinkhorn_plan(
                     x0, x1, reg=1e6, num_iters=20, normalize_cost=False
                 )

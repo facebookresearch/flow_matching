@@ -12,7 +12,8 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
-from flow_matching.utils.manifolds.manifold import _is_compiling
+from flow_matching.utils.manifolds.manifold import _is_compiling, _promoted_float_dtype
+from flow_matching.utils.manifolds.so3 import _autocast_disabled
 
 _VALID_OT_COSTS = ("sq_euclidean", "euclidean", "manifold_sq", "manifold")
 
@@ -89,7 +90,7 @@ def _validate_ot_inputs(
         raise ValueError(
             f"manifold can only be passed with cost='manifold' or 'manifold_sq', got cost={cost!r}."
         )
-    out_dtype = torch.promote_types(x_0.dtype, x_1.dtype)
+    out_dtype = _promoted_float_dtype(x_0, x_1)
     return reg_f, iters_i, out_dtype
 
 
@@ -139,9 +140,18 @@ def _pairwise_cost_matrix(
     a_n = a / safe_pre
     b_n = b / safe_pre
 
-    if x0_flat.shape[1] <= 32:
+    # Direct differences for small tensors or grad-enabled paths; exact non-MM cdist
+    # for large non-grad tensors keeps O(B^2) memory with ZERO dot-product cancellation!
+    needs_grad = a_n.requires_grad or b_n.requires_grad
+    if x0_flat.shape[1] <= 32 or (
+        needs_grad and batch_size * batch_size * x0_flat.shape[1] <= 4_000_000
+    ):
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
         sq_dist_n = (diff_n * diff_n).sum(dim=-1)
+    elif not needs_grad:
+        sq_dist_n = torch.cdist(
+            a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+        ).square()
     else:
         a_sq = (a_n * a_n).sum(dim=-1, keepdim=True)
         b_sq = (b_n * b_n).sum(dim=-1).unsqueeze(0)
@@ -281,44 +291,47 @@ def sinkhorn_plan(
         )
 
     acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-    scaled_cost = _pairwise_cost_matrix(
-        x_0, x_1, cost, manifold, acc_dtype, normalize_cost
-    )
-    non_finite = (~torch.isfinite(scaled_cost)).any()
-    safe_cost = torch.where(non_finite, torch.zeros_like(scaled_cost), scaled_cost)
+    with _autocast_disabled(x_0.device.type):
+        scaled_cost = _pairwise_cost_matrix(
+            x_0, x_1, cost, manifold, acc_dtype, normalize_cost
+        )
+        non_finite = (~torch.isfinite(scaled_cost)).any()
+        safe_cost = torch.where(non_finite, torch.zeros_like(scaled_cost), scaled_cost)
 
-    log_marginal = -math.log(batch_size)
-    u = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
-    v = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
+        log_marginal = -math.log(batch_size)
+        u = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
+        v = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
 
-    # Geometric epsilon-scaling warm start for small reg accelerates convergence
-    # on nearly-degenerate assignments (e.g. reg=1e-3, num_iters=100) while remaining smooth.
-    reg_init = max(reg_f, 0.5)
-    n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
-    if n_anneal == 0:
-        log_k = -safe_cost / reg_f
-        for _ in range(iters_i):
-            u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
-            v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
-    else:
-        for k in range(n_anneal):
-            rk = reg_init * ((reg_f / reg_init) ** ((k + 1) / float(n_anneal)))
-            log_k_step = -safe_cost / rk
-            u = log_marginal - torch.logsumexp(log_k_step + v.unsqueeze(0), dim=1)
-            v = log_marginal - torch.logsumexp(log_k_step + u.unsqueeze(1), dim=0)
-            if k + 1 < n_anneal:
-                rk_next = reg_init * ((reg_f / reg_init) ** ((k + 2) / float(n_anneal)))
-                scale_uv = rk / rk_next
-                u = u * scale_uv
-                v = v * scale_uv
-        log_k = -safe_cost / reg_f
-        for _ in range(iters_i - n_anneal):
-            u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
-            v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
+        # Geometric epsilon-scaling warm start for small reg accelerates convergence
+        # on nearly-degenerate assignments (e.g. reg=1e-3, num_iters=100) while remaining smooth.
+        reg_init = max(reg_f, 0.5)
+        n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
+        if n_anneal == 0:
+            log_k = -safe_cost / reg_f
+            for _ in range(iters_i):
+                u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
+                v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
+        else:
+            for k in range(n_anneal):
+                rk = reg_init * ((reg_f / reg_init) ** ((k + 1) / float(n_anneal)))
+                log_k_step = -safe_cost / rk
+                u = log_marginal - torch.logsumexp(log_k_step + v.unsqueeze(0), dim=1)
+                v = log_marginal - torch.logsumexp(log_k_step + u.unsqueeze(1), dim=0)
+                if k + 1 < n_anneal:
+                    rk_next = reg_init * (
+                        (reg_f / reg_init) ** ((k + 2) / float(n_anneal))
+                    )
+                    scale_uv = rk / rk_next
+                    u = u * scale_uv
+                    v = v * scale_uv
+            log_k = -safe_cost / reg_f
+            for _ in range(iters_i - n_anneal):
+                u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
+                v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
 
-    plan = torch.exp(log_k + u.unsqueeze(1) + v.unsqueeze(0))
-    plan = _round_to_doubly_stochastic(plan, 1.0 / float(batch_size))
-    plan = torch.where(non_finite, torch.full_like(plan, float("nan")), plan)
+        plan = torch.exp(log_k + u.unsqueeze(1) + v.unsqueeze(0))
+        plan = _round_to_doubly_stochastic(plan, 1.0 / float(batch_size))
+        plan = torch.where(non_finite, torch.full_like(plan, float("nan")), plan)
     return plan.to(dtype=out_dtype)
 
 
