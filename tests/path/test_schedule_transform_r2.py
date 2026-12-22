@@ -903,6 +903,45 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     atol=1e-12,
                 )
 
+                # Trainable constant (param-dependent, x-independent) also keeps zero x-grad
+                # AND exact parameter gradients in ODESolver exact_divergence!
+                class _ParamConst(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.bias = torch.nn.Parameter(
+                            torch.tensor(1.0, device=dev, dtype=torch.float64)
+                        )
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return self.bias.expand_as(x)
+
+                pm = _ParamConst()
+                sol_p = ODESolver(
+                    ScheduleTransformedModel(pm, CondOTScheduler(), CondOTScheduler())
+                )
+                yf_p, lpf_p = sol_p.sample(
+                    x_c,
+                    step_size=0.5,
+                    method="euler",
+                    enable_grad=True,
+                    log_p0=lp_fn,
+                    exact_divergence=True,
+                )
+                (gb_f,) = torch.autograd.grad(yf_p.sum(), (pm.bias,))
+                torch.testing.assert_close(gb_f.item(), 2.0, rtol=0.0, atol=1e-12)
+                xb_p, lpb_p = sol_p.compute_likelihood(
+                    x_c,
+                    log_p0=lp_fn,
+                    step_size=0.5,
+                    method="euler",
+                    enable_grad=True,
+                    exact_divergence=True,
+                )
+                (gb_b,) = torch.autograd.grad(xb_p.sum(), (pm.bias,))
+                torch.testing.assert_close(gb_b.item(), -2.0, rtol=0.0, atol=1e-12)
+
             # 4. LinearVP -> VP(b>0) stays smooth and finite at r = 1.0 (value, grad, and RK4),
             #    and declining-VP disc <= 0 guards isolate unselected out-of-domain rows
             with self.subTest(

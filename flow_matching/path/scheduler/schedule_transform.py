@@ -265,7 +265,7 @@ class ScheduleTransformedModel(ModelWrapper):
             # time-independent models via boolean-true torch.where, which
             # preserves -0.0 signbits, +-inf outputs, and zero gradients on
             # +-inf rows without arithmetic.
-            if x_in.requires_grad and not u_out.requires_grad:
+            if x_in.requires_grad:
                 u_out = torch.where(
                     torch.ones((), device=u_out.device, dtype=torch.bool),
                     u_out,
