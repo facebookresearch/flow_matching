@@ -96,6 +96,59 @@ class NativeScalerWithGradNormCount:
         if enabled is None:
             enabled = device_type == "cuda" and torch.cuda.is_available()
         self._scaler = torch.amp.GradScaler(device_type, enabled=enabled)
+        self.last_step_skipped = False
+
+    def _unscale_and_step(
+        self,
+        optimizer: torch.optim.Optimizer,
+        clip_grad: Optional[float] = None,
+        parameters: Optional[Iterable[Tensor]] = None,
+        grad_scale_factor: float = 1.0,
+    ) -> Optional[Tensor]:
+        norm: Optional[Tensor] = None
+        if parameters is not None:
+            param_list = list(parameters)
+            self._scaler.unscale_(optimizer)
+            if grad_scale_factor != 1.0:
+                for p in param_list:
+                    if p.grad is not None:
+                        p.grad.mul_(grad_scale_factor)
+            if clip_grad is not None:
+                norm = torch.nn.utils.clip_grad_norm_(param_list, clip_grad)
+            else:
+                norm = get_grad_norm_(param_list)
+        elif clip_grad is not None:
+            raise ValueError("`parameters` must be provided when `clip_grad` is set.")
+
+        if not self._scaler.is_enabled():
+            self._scaler.step(optimizer)
+            self._scaler.update()
+            self.last_step_skipped = False
+        elif not getattr(optimizer, "_step_supports_amp_scaling", False):
+            # Standard optimizers skip optimizer.step() on inf/nan inside
+            # GradScaler.step(), so a post-step hook detects skips with zero
+            # extra CUDA scalar reads.
+            stepped = False
+
+            def _on_step(*_args, **_kwargs) -> None:
+                nonlocal stepped
+                stepped = True
+
+            handle = optimizer.register_step_post_hook(_on_step)
+            try:
+                self._scaler.step(optimizer)
+            finally:
+                handle.remove()
+            self._scaler.update()
+            self.last_step_skipped = not stepped
+        else:
+            # Fused AMP-aware optimizers execute optimizer.step() unconditionally
+            # and skip updates inside the kernel; fall back to scale backoff.
+            scale_before = self._scaler.get_scale()
+            self._scaler.step(optimizer)
+            self._scaler.update()
+            self.last_step_skipped = self._scaler.get_scale() < scale_before
+        return norm
 
     def __call__(
         self,
@@ -108,22 +161,26 @@ class NativeScalerWithGradNormCount:
     ) -> Optional[Tensor]:
         self._scaler.scale(loss).backward(create_graph=create_graph)
         if not update_grad:
+            self.last_step_skipped = False
             return None
+        return self._unscale_and_step(
+            optimizer, clip_grad=clip_grad, parameters=parameters
+        )
 
-        norm: Optional[Tensor] = None
-        if parameters is not None:
-            param_list = list(parameters)
-            self._scaler.unscale_(optimizer)
-            if clip_grad is not None:
-                norm = torch.nn.utils.clip_grad_norm_(param_list, clip_grad)
-            else:
-                norm = get_grad_norm_(param_list)
-        elif clip_grad is not None:
-            raise ValueError("`parameters` must be provided when `clip_grad` is set.")
-
-        self._scaler.step(optimizer)
-        self._scaler.update()
-        return norm
+    def finalize_step(
+        self,
+        optimizer: torch.optim.Optimizer,
+        clip_grad: Optional[float] = None,
+        parameters: Optional[Iterable[Tensor]] = None,
+        grad_scale_factor: float = 1.0,
+    ) -> Optional[Tensor]:
+        """Unscale, optionally rescale/clip, and step already-accumulated gradients."""
+        return self._unscale_and_step(
+            optimizer,
+            clip_grad=clip_grad,
+            parameters=parameters,
+            grad_scale_factor=grad_scale_factor,
+        )
 
     def state_dict(self):
         return self._scaler.state_dict()

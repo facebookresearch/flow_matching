@@ -11,6 +11,7 @@ from typing import Dict, Iterable, Union
 
 import PIL.Image
 import torch
+import torch.distributed as dist
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import PolynomialConvexScheduler
 from flow_matching.solver import MixtureDiscreteEulerSolver
@@ -22,7 +23,10 @@ from torch.nn.modules import Module
 from torch.nn.parallel import DistributedDataParallel
 from torchvision.utils import save_image
 from training import distributed_mode
-from training.edm_time_discretization import get_time_discretization
+from training.edm_time_discretization import (
+    get_time_discretization,
+    validate_edm_options,
+)
 from training.train_loop import MASK_TOKEN, VOCAB_SIZE
 
 logger = logging.getLogger(__name__)
@@ -39,35 +43,41 @@ class CFGScaledModel(ModelWrapper):
         super().__init__(model)
         self.nfe_counter = 0
 
-    def _is_discrete(self) -> bool:
+    def _unwrap_inner_model(self) -> Module:
         module = (
             self.model.module
             if isinstance(self.model, DistributedDataParallel)
             else self.model
         )
-        return isinstance(module, DiscreteUNetModel) or (
-            isinstance(module, EMA) and isinstance(module.model, DiscreteUNetModel)
-        )
+        return module.model if isinstance(module, EMA) else module
+
+    def _is_discrete(self) -> bool:
+        return isinstance(self._unwrap_inner_model(), DiscreteUNetModel)
+
+    def _is_class_conditional(self) -> bool:
+        return getattr(self._unwrap_inner_model(), "num_classes", None) is not None
 
     def forward(
         self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float, label: torch.Tensor
     ) -> torch.Tensor:
         is_discrete = self._is_discrete()
-        assert cfg_scale == 0.0 or not is_discrete, (
-            "CFG scaling does not work for the logit outputs of discrete models. "
-            f"Got cfg_scale={cfg_scale} and model {type(self.model)}."
-        )
+        if cfg_scale != 0.0 and is_discrete:
+            raise ValueError(
+                "CFG scaling does not work for the logit outputs of discrete models. "
+                f"Got cfg_scale={cfg_scale} and model {type(self.model)}."
+            )
         if t.ndim == 0:
             t_batch = t.to(device=x.device).expand(x.shape[0])
         else:
             t_batch = t.to(device=x.device)
 
         use_autocast = x.device.type == "cuda"
+        apply_cfg = cfg_scale != 0.0 and self._is_class_conditional()
         with torch.amp.autocast(
             device_type=x.device.type, enabled=use_autocast
         ), torch.no_grad():
             conditional = self.model(x, t_batch, extra={"label": label})
-            if cfg_scale != 0.0:
+            if apply_cfg:
                 unconditional = self.model(x, t_batch, extra={})
                 result = (1.0 + cfg_scale) * conditional - cfg_scale * unconditional
             else:
@@ -108,7 +118,14 @@ def _sample_batch(
     args: Namespace,
 ) -> torch.Tensor:
     if args.discrete_flow_matching:
-        assert isinstance(solver, MixtureDiscreteEulerSolver)
+        if not isinstance(solver, MixtureDiscreteEulerSolver):
+            raise TypeError(
+                f"Expected MixtureDiscreteEulerSolver, got {type(solver).__name__}."
+            )
+        if args.discrete_fm_steps <= 0:
+            raise ValueError(
+                f"discrete_fm_steps must be positive, got {args.discrete_fm_steps}."
+            )
         x_0 = torch.full(sample_shape, MASK_TOKEN, dtype=torch.long, device=device)
         div_free = _default_sym_func if args.sym_func else args.sym
         dtype = torch.float64 if args.sampling_dtype == "float64" else torch.float32
@@ -123,13 +140,17 @@ def _sample_batch(
         )
         return samples.clamp(0, 255).to(torch.float32) / 255.0
 
-    assert isinstance(solver, ODESolver)
+    if not isinstance(solver, ODESolver):
+        raise TypeError(f"Expected ODESolver, got {type(solver).__name__}.")
     ode_opts = args.ode_options
     x_0 = torch.randn(sample_shape, dtype=torch.float32, device=device)
     if args.edm_schedule:
-        time_grid = get_time_discretization(nfes=ode_opts["nfe"]).to(device=device)
+        nfe = validate_edm_options(ode_opts)
+        time_grid = get_time_discretization(nfes=nfe).to(device=device)
+        step_size = None
     else:
         time_grid = torch.tensor([0.0, 1.0], device=device)
+        step_size = ode_opts.get("step_size")
 
     samples = solver.sample(
         time_grid=time_grid,
@@ -138,7 +159,7 @@ def _sample_batch(
         return_intermediates=False,
         atol=ode_opts.get("atol", 1e-5),
         rtol=ode_opts.get("rtol", 1e-5),
-        step_size=ode_opts.get("step_size"),
+        step_size=step_size,
         label=labels,
         cfg_scale=args.cfg_scale,
     )
@@ -190,34 +211,45 @@ def eval_model(
             device=device, non_blocking=True
         )
 
+    num_real = 0
     num_synthetic = 0
     snapshots_saved = False
+    last_sample_shape = None
+    last_labels = None
+    last_step = -1
+    try:
+        num_batches = len(data_loader)
+    except TypeError:
+        num_batches = None
     if args.output_dir and distributed_mode.is_main_process():
         (Path(args.output_dir) / "snapshots").mkdir(parents=True, exist_ok=True)
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
+        last_step = data_iter_step
         samples = samples.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
+        last_sample_shape = samples.shape
+        last_labels = labels
         if fid_metric is not None:
             fid_metric.update(samples, real=True)
+            num_real += samples.shape[0]
 
         if num_synthetic < fid_samples:
             cfg_scaled_model.reset_nfe_counter()
+            cur_batch = min(samples.shape[0], fid_samples - num_synthetic)
+            gen_shape = torch.Size((cur_batch, *samples.shape[1:]))
             synthetic_samples = _sample_batch(
                 solver=solver,
-                sample_shape=samples.shape,
-                labels=labels,
+                sample_shape=gen_shape,
+                labels=labels[:cur_batch],
                 device=device,
                 args=args,
             )
             logger.info(
                 "%d samples generated in %d evaluations.",
-                samples.shape[0],
+                cur_batch,
                 cfg_scaled_model.get_nfe(),
             )
-            remaining = fid_samples - num_synthetic
-            if synthetic_samples.shape[0] > remaining:
-                synthetic_samples = synthetic_samples[:remaining]
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
@@ -239,23 +271,87 @@ def eval_model(
                 _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
 
         if fid_metric is None:
-            return {}
+            if (
+                not args.save_fid_samples
+                or num_synthetic >= fid_samples
+                or args.test_run
+            ):
+                return {}
+            continue
 
         if data_iter_step % PRINT_FREQUENCY == 0:
             gc.collect()
-            running_fid = fid_metric.compute()
             logger.info(
-                "Evaluating [%d/%d] samples generated [%d/%d] running fid %.4f",
+                "Evaluating [%d/%s] samples generated [%d/%d]",
                 data_iter_step,
-                len(data_loader),
+                num_batches if num_batches is not None else "?",
                 num_synthetic,
                 fid_samples,
-                running_fid.item(),
             )
 
         if args.test_run:
             break
 
+    # If fid_samples exceeds the dataset pass length, re-iterate data_loader for
+    # synthetic generation only (keeping full batch sizes and label diversity,
+    # without adding duplicate real samples). Fall back to the last seen batch
+    # only if data_loader is a single-pass exhausted iterator.
+    extra_step = last_step + 1
+    while (
+        not args.test_run
+        and num_synthetic < fid_samples
+        and last_sample_shape is not None
+        and last_labels is not None
+    ):
+        yielded_any = False
+        for extra_samples, extra_labels in data_loader:
+            yielded_any = True
+            if num_synthetic >= fid_samples:
+                break
+            cur_batch = min(extra_samples.shape[0], fid_samples - num_synthetic)
+            gen_shape = torch.Size((cur_batch, *extra_samples.shape[1:]))
+            cfg_scaled_model.reset_nfe_counter()
+            synthetic_samples = _sample_batch(
+                solver=solver,
+                sample_shape=gen_shape,
+                labels=extra_labels[:cur_batch].to(device, non_blocking=True),
+                device=device,
+                args=args,
+            )
+            if fid_metric is not None:
+                fid_metric.update(synthetic_samples, real=False)
+            num_synthetic += synthetic_samples.shape[0]
+            if args.save_fid_samples and args.output_dir:
+                _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+            extra_step += 1
+        if not yielded_any:
+            cur_batch = min(last_sample_shape[0], fid_samples - num_synthetic)
+            gen_shape = torch.Size((cur_batch, *last_sample_shape[1:]))
+            cfg_scaled_model.reset_nfe_counter()
+            synthetic_samples = _sample_batch(
+                solver=solver,
+                sample_shape=gen_shape,
+                labels=last_labels[:cur_batch],
+                device=device,
+                args=args,
+            )
+            if fid_metric is not None:
+                fid_metric.update(synthetic_samples, real=False)
+            num_synthetic += synthetic_samples.shape[0]
+            if args.save_fid_samples and args.output_dir:
+                _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+            extra_step += 1
+
     if fid_metric is None:
         return {}
+
+    counts = torch.tensor([num_real, num_synthetic], dtype=torch.long, device=device)
+    if distributed_mode.is_dist_avail_and_initialized():
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    total_real, total_synthetic = int(counts[0].item()), int(counts[1].item())
+    if total_real < 2 or total_synthetic < 2:
+        raise ValueError(
+            "FID requires at least 2 real and 2 synthetic samples globally; "
+            f"got real={total_real}, synthetic={total_synthetic}."
+        )
     return {"fid": float(fid_metric.compute().detach().cpu())}

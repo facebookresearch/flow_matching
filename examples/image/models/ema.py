@@ -60,6 +60,9 @@ def _ema_pre_load_state_dict(
     error_msgs,
 ) -> None:
     module._check_tracked_aliases()
+    check_tf = getattr(module.model, "_check_time_factor_state_dict", None)
+    if callable(check_tf):
+        check_tf(state_dict, f"{prefix}model.", strict=False)
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -518,10 +521,21 @@ class EMA(Module):
             with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(shadow)
 
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        check_tf = getattr(self.model, "_check_time_factor_state_dict", None)
+        if callable(check_tf):
+            check_tf(state_dict, "model.", strict=strict)
+        try:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        finally:
+            if hasattr(self, "_pending_load_info"):
+                delattr(self, "_pending_load_info")
+
     def backup(self) -> None:
-        assert (
-            self.training
-        ), "Backup can only be created in train mode to avoid backing-up ema weights."
+        if not self.training:
+            raise RuntimeError(
+                "Backup can only be created in train mode to avoid backing-up ema weights."
+            )
         tracked = self._tracked_params()
         with torch.inference_mode(False), torch.no_grad():
             if len(self.backup_params) == len(tracked) and all(

@@ -7,7 +7,7 @@ import argparse
 import gc
 import logging
 import math
-from typing import Dict, Iterable, Mapping
+from typing import Dict, Iterable, Mapping, Optional
 
 import torch
 import torch.nn.functional as F
@@ -94,6 +94,12 @@ def train_one_epoch(
     epoch_loss = MeanMetric().to(device, non_blocking=True)
 
     accum_iter = args.accum_iter
+    if (
+        isinstance(accum_iter, bool)
+        or not isinstance(accum_iter, int)
+        or accum_iter < 1
+    ):
+        raise ValueError(f"accum_iter must be a positive integer, got {accum_iter!r}.")
     if args.discrete_flow_matching:
         path: ProbPath = MixtureDiscreteProbPath(
             scheduler=PolynomialConvexScheduler(n=3.0)
@@ -101,12 +107,19 @@ def train_one_epoch(
     else:
         path = CondOTProbPath()
 
+    try:
+        num_batches: Optional[int] = len(data_loader)  # type: ignore[arg-type]
+    except TypeError:
+        num_batches = None
     optimizer.zero_grad()
+    any_optimizer_step = False
+    pending_microbatches = 0
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
         if data_iter_step % accum_iter == 0:
             optimizer.zero_grad()
             batch_loss.reset()
+            pending_microbatches = 0
 
         samples = samples.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
@@ -137,15 +150,20 @@ def train_one_epoch(
             update_grad=apply_update,
         )
         if apply_update:
-            _update_ema(model)
+            pending_microbatches = 0
+            if not loss_scaler.last_step_skipped:
+                _update_ema(model)
+                any_optimizer_step = True
+        else:
+            pending_microbatches += 1
 
         if data_iter_step % PRINT_FREQUENCY == 0:
             lr = optimizer.param_groups[0]["lr"]
             logger.info(
-                "Epoch %d [%d/%d]: loss = %.6f, lr = %.2e",
+                "Epoch %d [%d/%s]: loss = %.6f, lr = %.2e",
                 epoch,
                 data_iter_step,
-                len(data_loader),
+                num_batches if num_batches is not None else "?",
                 batch_loss.compute().item(),
                 lr,
             )
@@ -153,5 +171,19 @@ def train_one_epoch(
         if args.test_run and apply_update:
             break
 
-    lr_schedule.step()
+    # Flush trailing partial accumulation window based on actual yielded microbatches
+    # rather than estimated len(data_loader) (which can be inaccurate for multi-worker
+    # IterableDataset loaders).
+    if pending_microbatches > 0:
+        loss_scaler.finalize_step(
+            optimizer,
+            parameters=model.parameters(),
+            grad_scale_factor=accum_iter / pending_microbatches,
+        )
+        if not loss_scaler.last_step_skipped:
+            _update_ema(model)
+            any_optimizer_step = True
+
+    if any_optimizer_step:
+        lr_schedule.step()
     return {"loss": float(epoch_loss.compute().detach().cpu())}

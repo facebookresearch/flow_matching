@@ -131,6 +131,7 @@ class Trainer:
 
 def main() -> None:
     args = parse_args()
+    args.shared_dir = str(Path(args.shared_dir).resolve())
     if args.job_dir == "":
         args.job_dir = str(get_shared_folder(args.shared_dir) / "%j")
 
@@ -163,7 +164,8 @@ def main() -> None:
     )
 
     args.dist_url = get_init_file(args.shared_dir).as_uri()
-    args.output_dir = args.job_dir
+    if args.output_dir == "./output_dir":
+        args.output_dir = args.job_dir
 
     trainer = Trainer(args)
     job = executor.submit(trainer)
