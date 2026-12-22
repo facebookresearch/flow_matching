@@ -4,7 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast, Iterator, Tuple
+import sys
+from typing import cast, Iterator, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -18,6 +19,26 @@ from flow_matching.utils.manifolds.manifold import (
 )
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
+
+_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    if _COMPILER_IS_COMPILING is not None:
+        return bool(_COMPILER_IS_COMPILING())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
+
+
+_BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere)
+_MAX_SPHERE_RUN_COUNT = 8
+_MANIFOLD_ATTRS = frozenset(
+    name
+    for cls in (*_BATCHABLE_BUILTINS, Manifold)
+    for name in cls.__dict__
+    if not (name.startswith("__") and name.endswith("__"))
+)
 
 
 class ProductManifold(Manifold):
@@ -90,6 +111,17 @@ class ProductManifold(Manifold):
         self.dims: Tuple[int, ...] = tuple(dims)
         self.total_dim: int = sum(dims)
 
+    @staticmethod
+    def _is_batchable_builtin(manifold: Manifold) -> bool:
+        if _is_compiling():
+            # Avoid inspecting nn.Module.__dict__ inside torch.compile (unsupported
+            # by Dynamo on PyTorch 2.1 and guard emission on PyTorch 2.6) while
+            # preserving exact dispatch semantics for overrides and subclasses.
+            return False
+        return type(manifold) in _BATCHABLE_BUILTINS and _MANIFOLD_ATTRS.isdisjoint(
+            manifold.__dict__
+        )
+
     def _iter_manifolds(self) -> Iterator[Manifold]:
         if len(self.manifolds) != len(self.dims):
             raise ValueError(
@@ -98,30 +130,77 @@ class ProductManifold(Manifold):
         for m in self.manifolds:
             yield cast(Manifold, m)
 
-    def _split(self, x: Tensor) -> Tuple[Tensor, ...]:
+    def _factor_runs(self) -> List[Tuple[Manifold, int, int, int]]:
+        runs: List[Tuple[Manifold, int, int, int]] = []
+        for m, d in zip(self._iter_manifolds(), self.dims):
+            if runs:
+                prev_m, prev_width, prev_count, prev_dim = runs[-1]
+                if (
+                    type(prev_m) is type(m)
+                    and self._is_batchable_builtin(prev_m)
+                    and self._is_batchable_builtin(m)
+                ):
+                    if type(m) is Sphere:
+                        if prev_dim == d and prev_count < _MAX_SPHERE_RUN_COUNT:
+                            runs[-1] = (prev_m, prev_width + d, prev_count + 1, d)
+                            continue
+                    else:
+                        # Euclidean and FlatTorus operations are coordinate-wise.
+                        merged_width = prev_width + d
+                        runs[-1] = (prev_m, merged_width, 1, merged_width)
+                        continue
+            runs.append((m, d, 1, d))
+        return runs
+
+    def _validate_last_dim(self, x: Tensor) -> None:
         if x.ndim < 1 or x.shape[-1] != self.total_dim:
             raise ValueError(
                 f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(x.shape)}."
             )
-        return torch.split(x, list(self.dims), dim=-1)
+
+    def _split_for_runs(
+        self, x: Tensor, runs: List[Tuple[Manifold, int, int, int]]
+    ) -> Tuple[Tensor, ...]:
+        self._validate_last_dim(x)
+        if len(runs) == 1:
+            return (x,)
+        return torch.split(x, [width for _, width, _, _ in runs], dim=-1)
 
     def _split_pair(
         self, a: Tensor, b: Tensor
     ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
-        if a.ndim < 1 or a.shape[-1] != self.total_dim:
-            raise ValueError(
-                f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(a.shape)}."
-            )
-        if b.ndim < 1 or b.shape[-1] != self.total_dim:
-            raise ValueError(
-                f"Expected tensor with last dimension {self.total_dim}, got shape {tuple(b.shape)}."
-            )
+        per_factor = [(m, d, 1, d) for m, d in zip(self._iter_manifolds(), self.dims)]
+        return self._split_pair_for_runs(a, b, per_factor)
+
+    def _split_pair_for_runs(
+        self, a: Tensor, b: Tensor, runs: List[Tuple[Manifold, int, int, int]]
+    ) -> Tuple[Tuple[Tensor, ...], Tuple[Tensor, ...]]:
+        self._validate_last_dim(a)
+        self._validate_last_dim(b)
         a_b, b_b = torch.broadcast_tensors(a, b)
-        split_sizes = list(self.dims)
+        if len(runs) == 1:
+            return (a_b,), (b_b,)
+        split_sizes = [width for _, width, _, _ in runs]
         return (
             torch.split(a_b, split_sizes, dim=-1),
             torch.split(b_b, split_sizes, dim=-1),
         )
+
+    def _apply_binary_runs(self, a: Tensor, b: Tensor, method: str) -> Tensor:
+        runs = self._factor_runs()
+        xs, ys = self._split_pair_for_runs(a, b, runs)
+        outs = []
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+            fn = getattr(m, method)
+            if count > 1:
+                out = fn(
+                    xi.unflatten(-1, (count, factor_dim)),
+                    yi.unflatten(-1, (count, factor_dim)),
+                ).flatten(-2)
+            else:
+                out = fn(xi, yi)
+            outs.append(out)
+        return torch.cat(outs, dim=-1)
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         r"""Compute the product exponential map component-wise.
@@ -133,11 +212,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Transported point on the product manifold.
         """
-        xs, us = self._split_pair(x, u)
-        return torch.cat(
-            [m.expmap(xi, ui) for m, xi, ui in zip(self._iter_manifolds(), xs, us)],
-            dim=-1,
-        )
+        return self._apply_binary_runs(x, u, "expmap")
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
         r"""Compute the product logarithmic map component-wise.
@@ -149,11 +224,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Tangent vector at ``x`` pointing toward ``y``.
         """
-        xs, ys = self._split_pair(x, y)
-        return torch.cat(
-            [m.logmap(xi, yi) for m, xi, yi in zip(self._iter_manifolds(), xs, ys)],
-            dim=-1,
-        )
+        return self._apply_binary_runs(x, y, "logmap")
 
     def projx(self, x: Tensor) -> Tensor:
         """Project a point onto the product manifold component-wise.
@@ -164,10 +235,16 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Projected point on the product manifold.
         """
-        xs = self._split(x)
-        return torch.cat(
-            [m.projx(xi) for m, xi in zip(self._iter_manifolds(), xs)], dim=-1
-        )
+        runs = self._factor_runs()
+        xs = self._split_for_runs(x, runs)
+        outs = []
+        for (m, _, count, factor_dim), xi in zip(runs, xs):
+            if count > 1:
+                out = m.projx(xi.unflatten(-1, (count, factor_dim))).flatten(-2)
+            else:
+                out = m.projx(xi)
+            outs.append(out)
+        return torch.cat(outs, dim=-1)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         """Project a vector onto the product tangent space at ``x`` component-wise.
@@ -179,11 +256,7 @@ class ProductManifold(Manifold):
         Returns:
             Tensor: Projected tangent vector at ``x``.
         """
-        xs, us = self._split_pair(x, u)
-        return torch.cat(
-            [m.proju(xi, ui) for m, xi, ui in zip(self._iter_manifolds(), xs, us)],
-            dim=-1,
-        )
+        return self._apply_binary_runs(x, u, "proju")
 
     @staticmethod
     def _uses_custom_dist(manifold: Manifold) -> bool:
@@ -211,24 +284,25 @@ class ProductManifold(Manifold):
             if out_dtype == torch.float64 or not both_float
             else torch.float32
         )
-        xs, ys = self._split_pair(x, y)
+        runs = self._factor_runs()
+        xs, ys = self._split_pair_for_runs(x, y, runs)
         parts = []
-        for m, xi, yi in zip(self._iter_manifolds(), xs, ys):
-            if self._uses_custom_dist(m):
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+            xi_in = xi.to(dtype=acc_dtype) if both_float else xi
+            yi_in = yi.to(dtype=acc_dtype) if both_float else yi
+            if count > 1:
+                part = m._dist_components(
+                    xi_in.unflatten(-1, (count, factor_dim)),
+                    yi_in.unflatten(-1, (count, factor_dim)),
+                ).flatten(-2)
+            elif self._uses_custom_dist(m):
                 # Honor custom dist() overrides (including subclasses of built-ins
                 # like Euclidean or Sphere) when no matching _dist_components exists.
-                part = m.dist(
-                    xi.to(dtype=acc_dtype) if both_float else xi,
-                    yi.to(dtype=acc_dtype) if both_float else yi,
-                    keepdim=True,
-                )
+                part = m.dist(xi_in, yi_in, keepdim=True)
             else:
-                part = m._dist_components(
-                    xi.to(dtype=acc_dtype) if both_float else xi,
-                    yi.to(dtype=acc_dtype) if both_float else yi,
-                )
+                part = m._dist_components(xi_in, yi_in)
             parts.append(part.to(dtype=acc_dtype))
-        return torch.cat(parts, dim=-1)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute the product geodesic distance :math:`\sqrt{\sum_i d_i(x_i, y_i)^2}`.
@@ -273,12 +347,24 @@ class ProductManifold(Manifold):
         if type(self) is not ProductManifold:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        xs, ys = self._split_pair(x_0, x_1)
-        pairs = [
-            m.geodesic_and_velocity(xi, yi, alpha_t, d_alpha_t)
-            for m, xi, yi in zip(self._iter_manifolds(), xs, ys)
-        ]
-        return (
-            torch.cat([p[0] for p in pairs], dim=-1),
-            torch.cat([p[1] for p in pairs], dim=-1),
-        )
+        runs = self._factor_runs()
+        xs, ys = self._split_pair_for_runs(x_0, x_1, runs)
+        alpha_batched = alpha_t.unsqueeze(-2) if alpha_t.ndim > 0 else alpha_t
+        d_alpha_batched = d_alpha_t.unsqueeze(-2) if d_alpha_t.ndim > 0 else d_alpha_t
+        xs_out = []
+        dxs_out = []
+        for (m, _, count, factor_dim), xi, yi in zip(runs, xs, ys):
+            if count > 1:
+                xt_b, dxt_b = m.geodesic_and_velocity(
+                    xi.unflatten(-1, (count, factor_dim)),
+                    yi.unflatten(-1, (count, factor_dim)),
+                    alpha_batched,
+                    d_alpha_batched,
+                )
+                xs_out.append(xt_b.flatten(-2))
+                dxs_out.append(dxt_b.flatten(-2))
+            else:
+                xt_i, dxt_i = m.geodesic_and_velocity(xi, yi, alpha_t, d_alpha_t)
+                xs_out.append(xt_i)
+                dxs_out.append(dxt_i)
+        return torch.cat(xs_out, dim=-1), torch.cat(dxs_out, dim=-1)
