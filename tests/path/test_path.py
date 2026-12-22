@@ -1090,7 +1090,7 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
 
                 p_pkl = pickle.loads(pickle.dumps(p_re))
                 p_pkl.__setstate__({"scheduler": VPScheduler(0.1, 20.0)})
-                self.assertIs(p_pkl._builtin_scheduler_kind, VPScheduler)
+                self.assertEqual(p_pkl._builtin_scheduler_kind, "vp")
 
                 # CondOT subclasses (plain and with unrelated n=3.0 attribute) use n=1.0
                 class _SubCondOT(CondOTScheduler):
@@ -1115,6 +1115,30 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         rtol=0.0,
                         atol=1e-12,
                     )
+
+                # Reassigning path.scheduler on a compiled path must re-guard (PyTorch 2.1-2.2 Dynamo)
+                p_mut = AffineProbPath(LinearVPScheduler())
+                try:
+                    c_v2t = torch.compile(
+                        lambda v, x, tm: p_mut.velocity_to_target(v, x, tm),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    t_m = torch.tensor([0.5], device=dev, dtype=torch.float64)
+                    for new_s in (
+                        LinearVPScheduler(),
+                        VPScheduler(0.1, 20.0),
+                        CondOTScheduler(),
+                    ):
+                        p_mut.scheduler = new_s
+                        torch.testing.assert_close(
+                            c_v2t(u_s, x_s, t_m),
+                            p_mut.velocity_to_target(u_s, x_s, t_m),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
+                finally:
+                    torch._dynamo.reset()
 
 
 if __name__ == "__main__":
