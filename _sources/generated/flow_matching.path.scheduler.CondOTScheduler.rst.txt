@@ -8,6 +8,7 @@ CondOTScheduler
 
 .. autoclass:: CondOTScheduler
     :members:
+    :special-members: __call__
 
 
 ..

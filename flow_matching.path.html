@@ -335,9 +335,9 @@
 <li class="toctree-l1 current active has-children"><a class="current reference internal" href="#"><code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code></a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.ProbPath.html">ProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.AffineProbPath.html">AffineProbPath</a></li>
-<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.MixtureDiscreteProbPath.html">MixtureDiscreteProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.GeodesicProbPath.html">GeodesicProbPath</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.path_sample.PathSample.html">PathSample</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.path_sample.DiscretePathSample.html">DiscretePathSample</a></li>
 </ul>
@@ -366,6 +366,8 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.utils.get_nearest_times.html">get_nearest_times</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.riemannian_ode_solver.interp.html">interp</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -463,14 +465,19 @@
 <tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.AffineProbPath.html#flow_matching.path.AffineProbPath" title="flow_matching.path.AffineProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">AffineProbPath</span></code></a></p></td>
 <td><p>The <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> class represents a specific type of probability path where the transformation between distributions is affine.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html#flow_matching.path.CondOTProbPath" title="flow_matching.path.CondOTProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CondOTProbPath</span></code></a></p></td>
-<td><p>The <code class="docutils literal notranslate"><span class="pre">CondOTProbPath</span></code> class represents a conditional optimal transport probability path.</p></td>
-</tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.MixtureDiscreteProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.MixtureDiscreteProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code></a></p></td>
 <td><p>The <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code> class defines a factorized discrete probability path.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.GeodesicProbPath.html#flow_matching.path.GeodesicProbPath" title="flow_matching.path.GeodesicProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.GeodesicProbPath.html#flow_matching.path.GeodesicProbPath" title="flow_matching.path.GeodesicProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code></a></p></td>
 <td><p>The <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code> class represents a specific type of probability path where the transformation between distributions is defined through the geodesic path.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html#flow_matching.path.CondOTProbPath" title="flow_matching.path.CondOTProbPath"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CondOTProbPath</span></code></a></p></td>
+<td><p>The <code class="docutils literal notranslate"><span class="pre">CondOTProbPath</span></code> class represents a conditional optimal transport probability path.</p></td>
 </tr>
 </tbody>
 </table>
@@ -540,7 +547,9 @@
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#probability-paths">Probability Paths</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#probability-paths">Probability Paths</a><ul class="nav section-nav flex-column">
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#path-sample">Path Sample</a></li>
 </ul>
   </nav></div>

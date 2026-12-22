@@ -8,6 +8,7 @@ CFGModelWrapper
 
 .. autoclass:: CFGModelWrapper
     :members:
+    :special-members: __call__
 
 
 ..

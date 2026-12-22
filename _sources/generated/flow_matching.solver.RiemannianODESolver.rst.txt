@@ -8,6 +8,7 @@ RiemannianODESolver
 
 .. autoclass:: RiemannianODESolver
     :members:
+    :special-members: __call__
 
 
 ..

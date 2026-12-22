@@ -52,8 +52,8 @@
     <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="MixtureDiscreteProbPath" href="flow_matching.path.MixtureDiscreteProbPath.html" />
-    <link rel="prev" title="AffineProbPath" href="flow_matching.path.AffineProbPath.html" />
+    <link rel="next" title="PathSample" href="flow_matching.path.path_sample.PathSample.html" />
+    <link rel="prev" title="GeodesicProbPath" href="flow_matching.path.GeodesicProbPath.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="" />
@@ -335,9 +335,9 @@
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="../flow_matching.path.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code></a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.ProbPath.html">ProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.AffineProbPath.html">AffineProbPath</a></li>
-<li class="toctree-l2 current active"><a class="current reference internal" href="#">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html">MixtureDiscreteProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.GeodesicProbPath.html">GeodesicProbPath</a></li>
+<li class="toctree-l2 current active"><a class="current reference internal" href="#">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html">PathSample</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.DiscretePathSample.html">DiscretePathSample</a></li>
 </ul>
@@ -366,6 +366,8 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.utils.get_nearest_times.html">get_nearest_times</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.riemannian_ode_solver.interp.html">interp</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -464,6 +466,181 @@
 <p>The parameters <span class="math">\(\alpha_t\)</span> and <span class="math">\(\sigma_t\)</span> for the conditional optimal transport path are defined as:</p>
 <div class="math">
 \[\alpha_t = t \quad \text{and} \quad \sigma_t = 1 - t.\]</div>
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.epsilon_to_target">
+<span class="sig-name descname"><span class="pre">epsilon_to_target</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">epsilon</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.epsilon_to_target" title="Link to this definition">#</a></dt>
+<dd><p>Convert from epsilon representation to x_1 representation.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(\epsilon\)</span>.</div>
+<div class="line">return <span class="math">\(X_1\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>epsilon</strong> (<em>Tensor</em>) – noise in the path sample.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>target data point.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.epsilon_to_velocity">
+<span class="sig-name descname"><span class="pre">epsilon_to_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">epsilon</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.epsilon_to_velocity" title="Link to this definition">#</a></dt>
+<dd><p>Convert from epsilon representation to velocity.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(\epsilon\)</span>.</div>
+<div class="line">return <span class="math">\(\dot{X}_t\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>epsilon</strong> (<em>Tensor</em>) – noise in the path sample.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>velocity.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.sample">
+<span class="sig-name descname"><span class="pre">sample</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html#flow_matching.path.path_sample.PathSample" title="flow_matching.path.path_sample.PathSample"><span class="pre">PathSample</span></a></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.sample" title="Link to this definition">#</a></dt>
+<dd><p>Sample from the affine probability path:</p>
+<div class="line-block">
+<div class="line">given <span class="math">\((X_0,X_1) \sim \pi(X_0,X_1)\)</span> and a scheduler <span class="math">\((\alpha_t,\sigma_t)\)</span>.</div>
+<div class="line">return <span class="math">\(X_0, X_1, X_t = \alpha_t X_1 + \sigma_t X_0\)</span>, and the conditional velocity at <span class="math">\(X_t, \dot{X}_t = \dot{\alpha}_t X_1 + \dot{\sigma}_t X_0\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – source data point, shape (batch_size, …).</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – target data point, shape (batch_size, …).</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – times in [0,1], shape (batch_size).</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>a conditional sample at <span class="math">\(X_t \sim p_t\)</span>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html#flow_matching.path.path_sample.PathSample" title="flow_matching.path.path_sample.PathSample">PathSample</a></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.target_to_epsilon">
+<span class="sig-name descname"><span class="pre">target_to_epsilon</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.target_to_epsilon" title="Link to this definition">#</a></dt>
+<dd><p>Convert from x_1 representation to epsilon.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(X_1\)</span>.</div>
+<div class="line">return <span class="math">\(\epsilon\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – target data point.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>noise in the path sample.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.target_to_velocity">
+<span class="sig-name descname"><span class="pre">target_to_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.target_to_velocity" title="Link to this definition">#</a></dt>
+<dd><p>Convert from x_1 representation to velocity.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(X_1\)</span>.</div>
+<div class="line">return <span class="math">\(\dot{X}_t\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – target data point.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>velocity.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.velocity_to_epsilon">
+<span class="sig-name descname"><span class="pre">velocity_to_epsilon</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">velocity</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.velocity_to_epsilon" title="Link to this definition">#</a></dt>
+<dd><p>Convert from velocity to noise representation.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(\dot{X}_t\)</span>.</div>
+<div class="line">return <span class="math">\(\epsilon\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>velocity</strong> (<em>Tensor</em>) – velocity at the path sample.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>noise in the path sample.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.velocity_to_target">
+<span class="sig-name descname"><span class="pre">velocity_to_target</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">velocity</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.velocity_to_target" title="Link to this definition">#</a></dt>
+<dd><p>Convert from velocity to x_1 representation.</p>
+<div class="line-block">
+<div class="line">given <span class="math">\(\dot{X}_t\)</span>.</div>
+<div class="line">return <span class="math">\(X_1\)</span>.</div>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>velocity</strong> (<em>Tensor</em>) – velocity at the path sample.</p></li>
+<li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>target data point.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
 </dd></dl>
 
 </section>
@@ -479,20 +656,20 @@
                   
 <div class="prev-next-area">
     <a class="left-prev"
-       href="flow_matching.path.AffineProbPath.html"
+       href="flow_matching.path.GeodesicProbPath.html"
        title="previous page">
       <i class="fa-solid fa-angle-left"></i>
       <div class="prev-next-info">
         <p class="prev-next-subtitle">previous</p>
-        <p class="prev-next-title">AffineProbPath</p>
+        <p class="prev-next-title">GeodesicProbPath</p>
       </div>
     </a>
     <a class="right-next"
-       href="flow_matching.path.MixtureDiscreteProbPath.html"
+       href="flow_matching.path.path_sample.PathSample.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">MixtureDiscreteProbPath</p>
+        <p class="prev-next-title">PathSample</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>
@@ -515,7 +692,16 @@
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.epsilon_to_target"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.epsilon_to_target()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.epsilon_to_velocity"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.epsilon_to_velocity()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.sample"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.sample()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.target_to_epsilon"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.target_to_epsilon()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.target_to_velocity"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.target_to_velocity()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.velocity_to_epsilon"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.velocity_to_epsilon()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.velocity_to_target"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.velocity_to_target()</span></code></a></li>
+</ul>
+</li>
 </ul>
   </nav></div>
 

@@ -8,6 +8,7 @@ MixtureDiscreteEulerSolver
 
 .. autoclass:: MixtureDiscreteEulerSolver
     :members:
+    :special-members: __call__
 
 
 ..

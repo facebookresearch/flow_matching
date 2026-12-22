@@ -8,6 +8,7 @@ ProbPath
 
 .. autoclass:: ProbPath
     :members:
+    :special-members: __call__
 
 
 ..

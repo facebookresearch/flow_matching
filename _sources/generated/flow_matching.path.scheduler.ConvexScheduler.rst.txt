@@ -8,6 +8,7 @@ ConvexScheduler
 
 .. autoclass:: ConvexScheduler
     :members:
+    :special-members: __call__
 
 
 ..

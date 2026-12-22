@@ -335,9 +335,9 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.path.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.ProbPath.html">ProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.AffineProbPath.html">AffineProbPath</a></li>
-<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html">MixtureDiscreteProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.GeodesicProbPath.html">GeodesicProbPath</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html">PathSample</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.DiscretePathSample.html">DiscretePathSample</a></li>
 </ul>
@@ -366,6 +366,8 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.utils.get_nearest_times.html">get_nearest_times</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.riemannian_ode_solver.interp.html">interp</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -469,6 +471,23 @@ so unselected boundary rows never contaminate sibling gradients across
 reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vmap</span></code>, <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, or <code class="docutils literal notranslate"><span class="pre">torch.jit.trace</span></code>.</p>
 </div>
 <dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.scheduler.PolynomialConvexScheduler.__call__">
+<span class="sig-name descname"><span class="pre">__call__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput" title="flow_matching.path.scheduler.scheduler.SchedulerOutput"><span class="pre">SchedulerOutput</span></a></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/scheduler.html#PolynomialConvexScheduler.__call__"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.__call__" title="Link to this definition">#</a></dt>
+<dd><p>Scheduler for convex paths.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>t</strong> (<em>Tensor</em>) – times in [0,1], shape (…).</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><span class="math">\(\alpha_t,\sigma_t,\frac{\partial}{\partial t}\alpha_t,\frac{\partial}{\partial t}\sigma_t\)</span></p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput" title="flow_matching.path.scheduler.SchedulerOutput">SchedulerOutput</a></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.PolynomialConvexScheduler.kappa_inverse">
 <span class="sig-name descname"><span class="pre">kappa_inverse</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">kappa</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/scheduler.html#PolynomialConvexScheduler.kappa_inverse"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.kappa_inverse" title="Link to this definition">#</a></dt>
 <dd><p>Computes <span class="math">\(t\)</span> from <span class="math">\(\kappa_t\)</span>.</p>
@@ -537,6 +556,7 @@ reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vm
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.__call__"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler.__call__()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.kappa_inverse"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler.kappa_inverse()</span></code></a></li>
 </ul>
 </li>

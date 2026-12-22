@@ -8,6 +8,7 @@ MixturePathGeneralizedKL
 
 .. autoclass:: MixturePathGeneralizedKL
     :members:
+    :special-members: __call__
 
 
 ..

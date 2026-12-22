@@ -448,6 +448,8 @@
 <span class="k">class</span><span class="w"> </span><span class="nc">Scheduler</span><span class="p">(</span><span class="n">ABC</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Base Scheduler class."""</span>
 
+<div class="viewcode-block" id="Scheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler.__call__">[docs]</a>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""</span>
@@ -457,7 +459,8 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            SchedulerOutput: :math:`\alpha_t,\sigma_t,\frac{\partial}{\partial t}\alpha_t,\frac{\partial}{\partial t}\sigma_t`</span>
 <span class="sd">        """</span>
-        <span class="o">...</span>
+        <span class="o">...</span></div>
+
 
 <div class="viewcode-block" id="Scheduler.snr_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler.snr_inverse">[docs]</a>
@@ -500,6 +503,8 @@
         <span class="k">if</span> <span class="s2">"_promote_half_kappa_inverse"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">:</span>
             <span class="bp">cls</span><span class="o">.</span><span class="n">_promote_half_kappa_inverse</span> <span class="o">=</span> <span class="kc">False</span>
 
+<div class="viewcode-block" id="ConvexScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler.__call__">[docs]</a>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Scheduler for convex paths.</span>
@@ -510,7 +515,8 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            SchedulerOutput: :math:`\alpha_t,\sigma_t,\frac{\partial}{\partial t}\alpha_t,\frac{\partial}{\partial t}\sigma_t`</span>
 <span class="sd">        """</span>
-        <span class="o">...</span>
+        <span class="o">...</span></div>
+
 
 <div class="viewcode-block" id="ConvexScheduler.kappa_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler.kappa_inverse">[docs]</a>
@@ -580,13 +586,16 @@
 
     <span class="n">_promote_half_kappa_inverse</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
 
+<div class="viewcode-block" id="CondOTScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler.__call__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">SchedulerOutput</span><span class="p">(</span>
             <span class="n">alpha_t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span>
             <span class="n">sigma_t</span><span class="o">=</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">,</span>
             <span class="n">d_alpha_t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t</span><span class="p">),</span>
             <span class="n">d_sigma_t</span><span class="o">=-</span><span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t</span><span class="p">),</span>
-        <span class="p">)</span>
+        <span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="CondOTScheduler.kappa_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler.kappa_inverse">[docs]</a>
@@ -629,6 +638,8 @@
 
         <span class="bp">self</span><span class="o">.</span><span class="n">n</span> <span class="o">=</span> <span class="n">n</span>
 
+<div class="viewcode-block" id="PolynomialConvexScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler.__call__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
         <span class="n">n</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">n</span> <span class="o">%</span> <span class="mf">1.0</span> <span class="o">!=</span> <span class="mf">0.0</span><span class="p">:</span>
@@ -650,7 +661,8 @@
             <span class="n">sigma_t</span><span class="o">=</span><span class="n">sigma_t</span><span class="p">,</span>
             <span class="n">d_alpha_t</span><span class="o">=</span><span class="n">d_alpha_t</span><span class="p">,</span>
             <span class="n">d_sigma_t</span><span class="o">=</span><span class="n">d_sigma_t</span><span class="p">,</span>
-        <span class="p">)</span>
+        <span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="PolynomialConvexScheduler.kappa_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler.kappa_inverse">[docs]</a>
@@ -723,6 +735,8 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">beta_max</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">beta_max_f</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
 
+<div class="viewcode-block" id="VPScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler.__call__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
         <span class="n">b</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">beta_min</span>
         <span class="n">B</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">beta_max</span>
@@ -859,7 +873,8 @@
             <span class="n">sigma_t</span><span class="o">=</span><span class="n">sigma_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">),</span>
             <span class="n">d_alpha_t</span><span class="o">=</span><span class="n">d_alpha_t</span><span class="p">,</span>
             <span class="n">d_sigma_t</span><span class="o">=</span><span class="n">d_sigma_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">),</span>
-        <span class="p">)</span>
+        <span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="VPScheduler.snr_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler.snr_inverse">[docs]</a>
@@ -930,6 +945,8 @@
 <span class="sd">        ``torch.jit.trace``.</span>
 <span class="sd">    """</span>
 
+<div class="viewcode-block" id="LinearVPScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler.__call__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
         <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">:</span>
             <span class="n">sigma_t</span> <span class="o">=</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="o">**</span><span class="mi">2</span><span class="p">)</span> <span class="o">**</span> <span class="mf">0.5</span>
@@ -965,7 +982,8 @@
             <span class="n">sigma_t</span><span class="o">=</span><span class="n">sigma_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">),</span>
             <span class="n">d_alpha_t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t</span><span class="p">),</span>
             <span class="n">d_sigma_t</span><span class="o">=</span><span class="n">d_sigma_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">),</span>
-        <span class="p">)</span>
+        <span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="LinearVPScheduler.snr_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler.snr_inverse">[docs]</a>
@@ -989,6 +1007,8 @@
 <span class="k">class</span><span class="w"> </span><span class="nc">CosineScheduler</span><span class="p">(</span><span class="n">Scheduler</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Cosine Scheduler."""</span>
 
+<div class="viewcode-block" id="CosineScheduler.__call__">
+<a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.CosineScheduler.html#flow_matching.path.scheduler.CosineScheduler.__call__">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="fm">__call__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">SchedulerOutput</span><span class="p">:</span>
         <span class="n">pi</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">pi</span>
         <span class="k">return</span> <span class="n">SchedulerOutput</span><span class="p">(</span>
@@ -996,7 +1016,8 @@
             <span class="n">sigma_t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">)),</span>
             <span class="n">d_alpha_t</span><span class="o">=</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">t</span><span class="p">)),</span>
             <span class="n">d_sigma_t</span><span class="o">=-</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">pi</span> <span class="o">/</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">t</span><span class="p">),</span>
-        <span class="p">)</span>
+        <span class="p">)</span></div>
+
 
 <div class="viewcode-block" id="CosineScheduler.snr_inverse">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.CosineScheduler.html#flow_matching.path.scheduler.CosineScheduler.snr_inverse">[docs]</a>

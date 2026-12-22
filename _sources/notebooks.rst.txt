@@ -47,6 +47,12 @@ Notebooks
    :link: notebooks/2d_riemannian_flow_matching_flat_torus.html
 
 .. customcarditem::
+   :header: Riemannian Flow Matching (Product Manifold)
+   :card_description: Riemannian Flow Matching on a Cartesian product manifold (S^2 x S^1) using ProductManifold.
+   :image: _static/riemannian_product_manifold.png
+   :link: notebooks/2d_riemannian_flow_matching_product_manifold.html
+
+.. customcarditem::
    :header: 2D MeanFlows (Few-Step Generation)
    :card_description: Train a 2D MeanFlow model via the MeanFlow JVP identity for 1-step and few-step sampling.
    :image: _static/mean_flows.png

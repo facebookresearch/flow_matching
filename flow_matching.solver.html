@@ -335,9 +335,9 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.path.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.ProbPath.html">ProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.AffineProbPath.html">AffineProbPath</a></li>
-<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.MixtureDiscreteProbPath.html">MixtureDiscreteProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.GeodesicProbPath.html">GeodesicProbPath</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.path_sample.PathSample.html">PathSample</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.path_sample.DiscretePathSample.html">DiscretePathSample</a></li>
 </ul>
@@ -366,6 +366,8 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.utils.get_nearest_times.html">get_nearest_times</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.solver.riemannian_ode_solver.interp.html">interp</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -490,6 +492,20 @@
 </table>
 </div>
 </section>
+<section id="utility-functions">
+<h2>Utility Functions<a class="headerlink" href="#utility-functions" title="Link to this heading">#</a></h2>
+<div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.solver.utils.get_nearest_times.html#flow_matching.solver.utils.get_nearest_times" title="flow_matching.solver.utils.get_nearest_times"><code class="xref py py-obj docutils literal notranslate"><span class="pre">utils.get_nearest_times</span></code></a></p></td>
+<td><p>Snap each requested time in <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> to its nearest point in <code class="docutils literal notranslate"><span class="pre">t_discretization</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.solver.riemannian_ode_solver.interp.html#flow_matching.solver.riemannian_ode_solver.interp" title="flow_matching.solver.riemannian_ode_solver.interp"><code class="xref py py-obj docutils literal notranslate"><span class="pre">riemannian_ode_solver.interp</span></code></a></p></td>
+<td><p>Interpolate geodesically along <code class="docutils literal notranslate"><span class="pre">manifold</span></code> between <code class="docutils literal notranslate"><span class="pre">xt</span></code> at <code class="docutils literal notranslate"><span class="pre">t</span></code> and <code class="docutils literal notranslate"><span class="pre">xt_next</span></code> at <code class="docutils literal notranslate"><span class="pre">t_next</span></code>.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
 </section>
 
 
@@ -541,6 +557,7 @@
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#solvers">Solvers</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#score-velocity-conversions">Score-Velocity Conversions</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#utility-functions">Utility Functions</a></li>
 </ul>
   </nav></div>
 

@@ -394,18 +394,18 @@
 
 <span class="sd">    .. code-block:: python</span>
 
-<span class="sd">        # Instantiate a probability path</span>
-<span class="sd">        my_path = ProbPath(...)</span>
+<span class="sd">        # Instantiate a probability path (e.g., AffineProbPath(CondOTScheduler()))</span>
+<span class="sd">        my_path = AffineProbPath(scheduler=CondOTScheduler())</span>
 
 <span class="sd">        for x_0, x_1 in dataset:</span>
-<span class="sd">            # Sets t to a random value in [0,1]</span>
-<span class="sd">            t = torch.rand()</span>
+<span class="sd">            # Sets t to random per-sample times in [0, 1]</span>
+<span class="sd">            t = torch.rand(x_1.shape[0], device=x_1.device, dtype=x_1.dtype)</span>
 
 <span class="sd">            # Samples the conditional path X_t ~ p_t(X_t|X_0,X_1)</span>
 <span class="sd">            path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)</span>
 
 <span class="sd">            # Optimizes the model. The loss function varies, depending on model and path.</span>
-<span class="sd">            loss(path_sample, my_model(x_t, t)).backward()</span>
+<span class="sd">            loss(path_sample, my_model(path_sample.x_t, path_sample.t)).backward()</span>
 
 <span class="sd">    """</span>
 

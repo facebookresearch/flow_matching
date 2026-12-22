@@ -8,6 +8,7 @@ DiscretePathSample
 
 .. autoclass:: DiscretePathSample
     :members:
+    :special-members: __call__
 
 
 ..

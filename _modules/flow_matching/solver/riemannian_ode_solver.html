@@ -1036,6 +1036,8 @@
 
 
 
+<div class="viewcode-block" id="interp">
+<a class="viewcode-back" href="../../../generated/flow_matching.solver.riemannian_ode_solver.interp.html#flow_matching.solver.interp">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">interp</span><span class="p">(</span>
     <span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">,</span>
     <span class="n">xt</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
@@ -1062,7 +1064,8 @@
     <span class="n">safe_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">dt</span><span class="p">),</span> <span class="n">dt</span><span class="p">)</span>
     <span class="n">ratio</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_ret</span> <span class="o">-</span> <span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="n">safe_dt</span>
     <span class="n">frac</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">ratio</span><span class="p">),</span> <span class="n">ratio</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">geodesic</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)(</span><span class="n">frac</span><span class="p">)</span><span class="o">.</span><span class="n">reshape_as</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">geodesic</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">xt</span><span class="p">,</span> <span class="n">xt_next</span><span class="p">)(</span><span class="n">frac</span><span class="p">)</span><span class="o">.</span><span class="n">reshape_as</span><span class="p">(</span><span class="n">xt</span><span class="p">)</span></div>
+
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_euler_step</span><span class="p">(</span>

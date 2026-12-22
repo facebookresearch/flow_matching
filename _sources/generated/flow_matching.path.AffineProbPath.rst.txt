@@ -8,6 +8,7 @@ AffineProbPath
 
 .. autoclass:: AffineProbPath
     :members:
+    :special-members: __call__
 
 
 ..

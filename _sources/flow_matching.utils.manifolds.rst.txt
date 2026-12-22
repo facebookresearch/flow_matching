@@ -12,7 +12,7 @@ Manifold classes for logarithmic and exponential map projections.
 .. autosummary::
    :toctree: generated
    :nosignatures:
-   :template: classtemplate.rst
+   :template: inheritedclasstemplate.rst
 
    Manifold
    Euclidean

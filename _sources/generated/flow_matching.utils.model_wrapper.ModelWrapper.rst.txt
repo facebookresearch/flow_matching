@@ -8,6 +8,7 @@ ModelWrapper
 
 .. autoclass:: ModelWrapper
     :members:
+    :special-members: __call__
 
 
 ..

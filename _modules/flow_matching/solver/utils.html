@@ -1,0 +1,667 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="../../../" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>flow_matching.solver.utils &#8212; Flow Matching  documentation</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="../../../_static/styles/theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
+<link href="../../../_static/styles/pydata-sphinx-theme.css?digest=a95f357e85573c9b56d5" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/css/custom.css?v=a47e71e3" />
+    <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css" />
+    <link rel="stylesheet" type="text/css" href="../../../_static/katex-math.css?v=05624691" />
+  
+  <!-- So that users can add custom icons -->
+  <script defer src="../../../_static/scripts/fontawesome.js?digest=a95f357e85573c9b56d5"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5" />
+<link rel="preload" as="script" href="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5" />
+
+    <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
+    <script src="../../../_static/doctools.js?v=9bcbadda"></script>
+    <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../../_static/katex.min.js?v=5cc8ed51"></script>
+    <script src="../../../_static/auto-render.min.js?v=af98beb9"></script>
+    <script src="../../../_static/katex_autorenderer.js?v=bebc588a"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = '_modules/flow_matching/solver/utils';</script>
+    <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  
+    
+    <script src="../../../_static/searchtools.js"></script>
+    <script src="../../../_static/language_data.js"></script>
+    <script src="../../../searchindex.js"></script>
+  
+  </head>
+  <body data-default-mode="">
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+  
+  
+  
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="../../../search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header id="pst-header" class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="../../../index.html">
+  
+  
+  
+  
+  
+  
+    <p class="title logo__title">Flow Matching  documentation</p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../modules.html">
+    API Reference
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../notebooks.html">
+    Notebooks
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../references.html">
+    References
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+        
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar hide-on-wide">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../user_guide.html">
+    User Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../modules.html">
+    API Reference
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../notebooks.html">
+    Notebooks
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="../../../references.html">
+    References
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<div class="theme-switch-container dropdown pst-js-only" data-bs-toggle="tooltip" data-bs-placement="bottom" title="Color mode">
+  <button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button dropdown-toggle" aria-label="Color mode" data-bs-toggle="dropdown">
+    <i class="theme-switch fa-solid fa-sun fa-lg fa-fw" data-mode="light" title="Light"></i>
+    <i class="theme-switch fa-solid fa-moon fa-lg fa-fw" data-mode="dark" title="Dark"></i>
+    <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg fa-fw" data-mode="auto" title="System Settings"></i>
+  </button>
+  <ul class="dropdown-menu dropdown-menu-end">
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="auto"><i class="fa-solid fa-circle-half-stroke fa-lg fa-fw me-1"></i>System Settings</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="light"><i class="fa-solid fa-sun fa-lg fa-fw me-1"></i>Light</button></li>
+    <li><button class="dropdown-item d-flex align-items-center theme-change-button" data-mode="dark"><i class="fa-solid fa-moon fa-lg fa-fw me-1"></i>Dark</button></li>
+  </ul>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="../../../index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    
+    <li class="breadcrumb-item"><a href="../../index.html" class="nav-link">Module code</a></li>
+    
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">flow_matching.solver.utils</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <h1>Source code for flow_matching.solver.utils</h1><div class="highlight"><pre>
+<span></span><span class="c1"># Copyright (c) Meta Platforms, Inc. and affiliates.</span>
+<span class="c1"># All rights reserved.</span>
+<span class="c1">#</span>
+<span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
+<span class="c1"># LICENSE file in the root directory of this source tree.</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tuple</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
+
+<span class="n">_EXACT_FLOAT64_INT_LIMIT</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">&lt;&lt;</span> <span class="mi">53</span>
+<span class="n">_UINT64_DTYPE</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"uint64"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="n">_UINT16_32_DTYPES</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
+    <span class="n">dt</span>
+    <span class="k">for</span> <span class="n">dt</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"uint16"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"uint32"</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
+    <span class="k">if</span> <span class="n">dt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+<span class="p">)</span>
+
+
+<span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span>
+    <span class="c1"># PyTorch &lt; 2.3: compilation implies torch._dynamo is already imported.</span>
+    <span class="k">return</span> <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_fake_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="n">sub</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_subclasses"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">ft</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">sub</span><span class="p">,</span> <span class="s2">"fake_tensor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">sub</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="n">is_fake</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">ft</span><span class="p">,</span> <span class="s2">"is_fake"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">ft</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">is_fake</span><span class="p">(</span><span class="n">tensor</span><span class="p">))</span> <span class="k">if</span> <span class="n">is_fake</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_has_active_proxy_mode</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="n">fx_mod</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"fx"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="n">exp_mod</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">fx_mod</span><span class="p">,</span> <span class="s2">"experimental"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">fx_mod</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="n">pt_mod</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">exp_mod</span><span class="p">,</span> <span class="s2">"proxy_tensor"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="k">if</span> <span class="n">exp_mod</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="n">pt_mod</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="k">for</span> <span class="n">getter_name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"get_proxy_mode"</span><span class="p">,</span> <span class="s2">"get_innermost_proxy_mode"</span><span class="p">):</span>
+        <span class="n">getter</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">pt_mod</span><span class="p">,</span> <span class="n">getter_name</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">getter</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">getter</span><span class="p">()</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_in_transform</span><span class="p">(</span><span class="n">tensor</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">or</span> <span class="n">_has_active_proxy_mode</span><span class="p">():</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">tensor</span><span class="o">.</span><span class="n">is_meta</span>
+        <span class="ow">or</span> <span class="n">_is_fake_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+        <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="p">(</span><span class="n">tensor</span><span class="o">.</span><span class="n">is_cuda</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">())</span>
+    <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_exact_abs_diff_f64</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Return exact IEEE-754 TwoSum representation ``(s, err)`` of ``|a - b|``."""</span>
+    <span class="n">hi</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>
+    <span class="n">lo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">minimum</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>
+    <span class="n">s</span> <span class="o">=</span> <span class="n">hi</span> <span class="o">-</span> <span class="n">lo</span>
+    <span class="n">b_virt</span> <span class="o">=</span> <span class="n">hi</span> <span class="o">-</span> <span class="n">s</span>
+    <span class="n">a_virt</span> <span class="o">=</span> <span class="n">s</span> <span class="o">+</span> <span class="n">b_virt</span>
+    <span class="n">err</span> <span class="o">=</span> <span class="p">(</span><span class="n">hi</span> <span class="o">-</span> <span class="n">a_virt</span><span class="p">)</span> <span class="o">-</span> <span class="p">(</span><span class="n">lo</span> <span class="o">-</span> <span class="n">b_virt</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">s</span><span class="p">,</span> <span class="n">err</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_int64_distance_scores</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return overflow-free monotone distance scores for int64 tensors broadcast as (N, M)."""</span>
+    <span class="n">hi</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>
+    <span class="n">lo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">minimum</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span>
+    <span class="c1"># Exact unsigned 64-bit difference: hi - lo = 2 * ((hi &gt;&gt; 1) - (lo &gt;&gt; 1)) + ((hi &amp; 1) - (lo &amp; 1)).</span>
+    <span class="c1"># (hi &gt;&gt; 1) - (lo &gt;&gt; 1) lies in [0, 2**63 - 1] and never overflows signed int64.</span>
+    <span class="n">half_dist</span> <span class="o">=</span> <span class="p">(</span><span class="n">hi</span> <span class="o">&gt;&gt;</span> <span class="mi">1</span><span class="p">)</span> <span class="o">-</span> <span class="p">(</span><span class="n">lo</span> <span class="o">&gt;&gt;</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">rem</span> <span class="o">=</span> <span class="p">(</span><span class="n">hi</span> <span class="o">&amp;</span> <span class="mi">1</span><span class="p">)</span> <span class="o">-</span> <span class="p">(</span><span class="n">lo</span> <span class="o">&amp;</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">delta_half</span> <span class="o">=</span> <span class="p">(</span><span class="n">half_dist</span> <span class="o">-</span> <span class="n">half_dist</span><span class="o">.</span><span class="n">amin</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">))</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
+    <span class="k">return</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">delta_half</span> <span class="o">+</span> <span class="n">rem</span>
+
+
+<div class="viewcode-block" id="get_nearest_times">
+<a class="viewcode-back" href="../../../generated/flow_matching.solver.utils.get_nearest_times.html#flow_matching.solver.utils.get_nearest_times">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">get_nearest_times</span><span class="p">(</span><span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t_discretization</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Snap each requested time in ``time_grid`` to its nearest point in ``t_discretization``.</span>
+
+<span class="sd">    Pure real integer pairs (excluding ``uint64``) compare exact 64-bit signed</span>
+<span class="sd">    distances without overflow. Pure floating-point pairs compare exact</span>
+<span class="sd">    ``float64`` distances between the two sorted bracketing neighbors using</span>
+<span class="sd">    compensated TwoSum residuals (selecting the mathematically closer neighbor</span>
+<span class="sd">    even across ``float64`` subtraction rounding plateaus, and breaking exact</span>
+<span class="sd">    duplicate and midpoint ties by first original index). Mixed floating-point</span>
+<span class="sd">    and integer pairs require all integer values to lie within ``[-2**53, 2**53]``</span>
+<span class="sd">    across all execution modes (eager, ``torch.vmap``, and ``torch.compile``) so</span>
+<span class="sd">    conversion to ``float64`` is exact. Eager mode enforces finiteness for</span>
+<span class="sd">    floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed</span>
+<span class="sd">    ``int64`` inputs at runtime, while transformed or compiled execution</span>
+<span class="sd">    cannot perform data-dependent raises and assumes callers satisfy those</span>
+<span class="sd">    preconditions beforehand. When traced via ``make_fx(..., tracing_mode="real")``,</span>
+<span class="sd">    the resulting FX graph specializes on ``t_discretization.shape[0]``.</span>
+
+<span class="sd">    Args:</span>
+<span class="sd">        time_grid (Tensor): 1-D real tensor of requested evaluation times.</span>
+<span class="sd">        t_discretization (Tensor): 1-D real tensor of solver discretization times.</span>
+
+<span class="sd">    Raises:</span>
+<span class="sd">        TypeError: If ``time_grid`` or ``t_discretization`` is complex or boolean.</span>
+<span class="sd">        ValueError: If ``time_grid`` or ``t_discretization`` is not 1-D, if</span>
+<span class="sd">            ``t_discretization`` is empty, if either input has dtype</span>
+<span class="sd">            ``uint64``, or (in eager mode) if a floating-point input contains</span>
+<span class="sd">            non-finite values or a mixed float/``int64`` call contains integer</span>
+<span class="sd">            values outside ``[-2**53, 2**53]``.</span>
+
+<span class="sd">    Returns:</span>
+<span class="sd">        Tensor: 1-D tensor of nearest times from ``t_discretization``, matching ``time_grid.shape``.</span>
+<span class="sd">    """</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+        <span class="ow">or</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+        <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span>
+        <span class="ow">or</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span>
+    <span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"get_nearest_times requires real floating-point or integer tensors, "</span>
+            <span class="sa">f</span><span class="s2">"got </span><span class="si">{</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"time_grid must be 1-D, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"t_discretization must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t_discretization</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">_UINT64_DTYPE</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span>
+        <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">_UINT64_DTYPE</span> <span class="ow">or</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">_UINT64_DTYPE</span>
+    <span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"uint64 tensors are not supported by get_nearest_times."</span><span class="p">)</span>
+    <span class="n">q_float</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span>
+    <span class="n">d_float</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span>
+    <span class="k">if</span> <span class="n">q_float</span> <span class="ow">or</span> <span class="n">d_float</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">q_float</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">):</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must contain only finite values."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">d_float</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">):</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">t_discretization</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"t_discretization must contain only finite values."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">q_float</span> <span class="o">!=</span> <span class="n">d_float</span><span class="p">:</span>
+            <span class="n">int_tensor</span> <span class="o">=</span> <span class="n">t_discretization</span> <span class="k">if</span> <span class="n">q_float</span> <span class="k">else</span> <span class="n">time_grid</span>
+            <span class="k">if</span> <span class="n">int_tensor</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">int64</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">int_tensor</span><span class="p">):</span>
+                <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span>
+                    <span class="p">(</span>
+                        <span class="p">(</span><span class="n">int_tensor</span> <span class="o">&lt;</span> <span class="o">-</span><span class="n">_EXACT_FLOAT64_INT_LIMIT</span><span class="p">)</span>
+                        <span class="o">|</span> <span class="p">(</span><span class="n">int_tensor</span> <span class="o">&gt;</span> <span class="n">_EXACT_FLOAT64_INT_LIMIT</span><span class="p">)</span>
+                    <span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
+                <span class="p">):</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="s2">"Mixed float/integer get_nearest_times requires int64 values "</span>
+                        <span class="s2">"within [-2**53, 2**53] for exact float64 representation."</span>
+                    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">t_discretization</span><span class="p">[:</span><span class="mi">0</span><span class="p">]</span>
+
+    <span class="n">dev</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">device</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">q_float</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_float</span><span class="p">:</span>
+        <span class="n">q</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">dev</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+        <span class="n">d</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+    <span class="k">elif</span> <span class="n">dev</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span><span class="p">:</span>
+        <span class="c1"># MPS does not support float64; move to CPU before casting to float64</span>
+        <span class="c1"># and move only the 1-D int64 index vector back to MPS.</span>
+        <span class="n">q</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="n">d</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">q</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">dev</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="n">d</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+
+    <span class="c1"># O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.</span>
+    <span class="c1"># Adding a 1-element zero tensor from d_sorted ensures q stays contiguous</span>
+    <span class="c1"># when vmapped over d_sorted with in_dims=(None, 0) (avoiding PyTorch's</span>
+    <span class="c1"># non-contiguous searchsorted UserWarning). Resolve v_lo to the leftmost</span>
+    <span class="c1"># index of its equal run so stable=True order[] yields the exact first</span>
+    <span class="c1"># original index; pos is already the leftmost index for v_hi (and when pos</span>
+    <span class="c1"># clamps to M - 1, v_lo == v_hi so orig_lo wins the tie).</span>
+    <span class="n">d_sorted</span><span class="p">,</span> <span class="n">order</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">stable</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">m_len</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="n">pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">q</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">[:</span><span class="mi">1</span><span class="p">]),</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">lo_pos</span> <span class="o">=</span> <span class="p">(</span><span class="n">pos</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+    <span class="n">hi_pos</span> <span class="o">=</span> <span class="n">pos</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="n">m_len</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">v_lo</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="p">[</span><span class="n">lo_pos</span><span class="p">]</span>
+    <span class="n">v_hi</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="p">[</span><span class="n">hi_pos</span><span class="p">]</span>
+    <span class="n">orig_lo</span> <span class="o">=</span> <span class="n">order</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">v_lo</span><span class="p">,</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)]</span>
+    <span class="n">orig_hi</span> <span class="o">=</span> <span class="n">order</span><span class="p">[</span><span class="n">hi_pos</span><span class="p">]</span>
+
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">q_float</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_float</span><span class="p">:</span>
+        <span class="n">pair_scores</span> <span class="o">=</span> <span class="n">_int64_distance_scores</span><span class="p">(</span>
+            <span class="n">q</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">((</span><span class="n">v_lo</span><span class="p">,</span> <span class="n">v_hi</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="n">s_lo</span> <span class="o">=</span> <span class="n">pair_scores</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span>
+        <span class="n">s_hi</span> <span class="o">=</span> <span class="n">pair_scores</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span>
+        <span class="n">pick_lo</span> <span class="o">=</span> <span class="p">(</span><span class="n">s_lo</span> <span class="o">&lt;</span> <span class="n">s_hi</span><span class="p">)</span> <span class="o">|</span> <span class="p">((</span><span class="n">s_lo</span> <span class="o">==</span> <span class="n">s_hi</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">orig_lo</span> <span class="o">&lt;=</span> <span class="n">orig_hi</span><span class="p">))</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="c1"># When q lies inside [min(d), max(d)], at most one of |q - v_lo| and</span>
+        <span class="c1"># |q - v_hi| can overflow float64 (and the overflowing side is strictly</span>
+        <span class="c1"># farther). When q lies outside [min(d), max(d)], v_lo == v_hi (which</span>
+        <span class="c1"># can overflow both distances and yield NaN residuals); counting</span>
+        <span class="c1"># v_lo == v_hi as an exact tie ensures orig_lo (first duplicate) wins.</span>
+        <span class="n">s_lo</span><span class="p">,</span> <span class="n">e_lo</span> <span class="o">=</span> <span class="n">_exact_abs_diff_f64</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">v_lo</span><span class="p">)</span>
+        <span class="n">s_hi</span><span class="p">,</span> <span class="n">e_hi</span> <span class="o">=</span> <span class="n">_exact_abs_diff_f64</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">v_hi</span><span class="p">)</span>
+        <span class="n">closer_lo</span> <span class="o">=</span> <span class="p">(</span><span class="n">s_lo</span> <span class="o">&lt;</span> <span class="n">s_hi</span><span class="p">)</span> <span class="o">|</span> <span class="p">((</span><span class="n">s_lo</span> <span class="o">==</span> <span class="n">s_hi</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">e_lo</span> <span class="o">&lt;</span> <span class="n">e_hi</span><span class="p">))</span>
+        <span class="n">exact_tie</span> <span class="o">=</span> <span class="p">((</span><span class="n">s_lo</span> <span class="o">==</span> <span class="n">s_hi</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">e_lo</span> <span class="o">==</span> <span class="n">e_hi</span><span class="p">))</span> <span class="o">|</span> <span class="p">(</span><span class="n">v_lo</span> <span class="o">==</span> <span class="n">v_hi</span><span class="p">)</span>
+        <span class="n">pick_lo</span> <span class="o">=</span> <span class="n">closer_lo</span> <span class="o">|</span> <span class="p">(</span><span class="n">exact_tie</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">orig_lo</span> <span class="o">&lt;=</span> <span class="n">orig_hi</span><span class="p">))</span>
+
+    <span class="n">nearest_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pick_lo</span><span class="p">,</span> <span class="n">orig_lo</span><span class="p">,</span> <span class="n">orig_hi</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">nearest_indices</span><span class="o">.</span><span class="n">device</span> <span class="o">!=</span> <span class="n">dev</span><span class="p">:</span>
+        <span class="n">nearest_indices</span> <span class="o">=</span> <span class="n">nearest_indices</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">dev</span><span class="p">)</span>
+
+    <span class="k">if</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="n">_UINT16_32_DTYPES</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)[</span><span class="n">nearest_indices</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+            <span class="n">dtype</span><span class="o">=</span><span class="n">t_discretization</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="p">)</span>
+    <span class="k">return</span> <span class="n">t_discretization</span><span class="p">[</span><span class="n">nearest_indices</span><span class="p">]</span></div>
+
+</pre></div>
+
+                </article>
+              
+              
+              
+              
+              
+                <footer class="prev-next-footer d-print-none">
+                  
+<div class="prev-next-area">
+</div>
+                </footer>
+              
+            </div>
+            
+            
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="../../../_static/scripts/bootstrap.js?digest=a95f357e85573c9b56d5"></script>
+<script defer src="../../../_static/scripts/pydata-sphinx-theme.js?digest=a95f357e85573c9b56d5"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2024-2026 Meta Platforms, Inc..
+      <br/>
+    
+  </p>
+</div>
+      
+        <div class="footer-item">
+
+  <p class="sphinx-version">
+    Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 8.1.3.
+    <br/>
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.19.0.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>

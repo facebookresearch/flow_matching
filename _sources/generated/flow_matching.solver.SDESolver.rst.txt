@@ -8,6 +8,7 @@ SDESolver
 
 .. autoclass:: SDESolver
     :members:
+    :special-members: __call__
 
 
 ..

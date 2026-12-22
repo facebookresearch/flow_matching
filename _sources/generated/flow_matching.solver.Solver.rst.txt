@@ -8,6 +8,7 @@ Solver
 
 .. autoclass:: Solver
     :members:
+    :special-members: __call__
 
 
 ..

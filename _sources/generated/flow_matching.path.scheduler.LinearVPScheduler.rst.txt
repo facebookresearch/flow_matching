@@ -8,6 +8,7 @@ LinearVPScheduler
 
 .. autoclass:: LinearVPScheduler
     :members:
+    :special-members: __call__
 
 
 ..

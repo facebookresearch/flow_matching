@@ -8,6 +8,7 @@ ScheduleTransformedModel
 
 .. autoclass:: ScheduleTransformedModel
     :members:
+    :special-members: __call__
 
 
 ..

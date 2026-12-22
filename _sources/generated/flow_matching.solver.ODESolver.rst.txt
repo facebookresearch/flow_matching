@@ -8,6 +8,7 @@ ODESolver
 
 .. autoclass:: ODESolver
     :members:
+    :special-members: __call__
 
 
 ..

@@ -8,6 +8,7 @@ PolynomialConvexScheduler
 
 .. autoclass:: PolynomialConvexScheduler
     :members:
+    :special-members: __call__
 
 
 ..

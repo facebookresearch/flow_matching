@@ -335,9 +335,9 @@
 <li class="toctree-l1 current active has-children"><a class="reference internal" href="../flow_matching.path.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.path</span></code></a><details open="open"><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul class="current">
 <li class="toctree-l2 current active"><a class="current reference internal" href="#">ProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.AffineProbPath.html">AffineProbPath</a></li>
-<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html">MixtureDiscreteProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.GeodesicProbPath.html">GeodesicProbPath</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.CondOTProbPath.html">CondOTProbPath</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.PathSample.html">PathSample</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.path_sample.DiscretePathSample.html">DiscretePathSample</a></li>
 </ul>
@@ -366,6 +366,8 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.RiemannianODESolver.html">RiemannianODESolver</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.velocity_to_score.html">velocity_to_score</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.score_to_velocity.html">score_to_velocity</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.utils.get_nearest_times.html">get_nearest_times</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.solver.riemannian_ode_solver.interp.html">interp</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../flow_matching.utils.html"><code class="docutils literal notranslate"><span class="pre">flow_matching.utils</span></code></a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -463,18 +465,18 @@
 <p>A probability path transforms the distribution <span class="math">\(p(X_0)\)</span> into <span class="math">\(p(X_1)\)</span> over <span class="math">\(t=0\rightarrow 1\)</span>.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">ProbPath</span></code> class is designed to support model training in the flow matching framework. It supports two key functionalities: (1) sampling the conditional probability path and (2) conversion between various training objectives.
 Here is a high-level example</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiate a probability path</span>
-<span class="n">my_path</span> <span class="o">=</span> <span class="n">ProbPath</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiate a probability path (e.g., AffineProbPath(CondOTScheduler()))</span>
+<span class="n">my_path</span> <span class="o">=</span> <span class="n">AffineProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">())</span>
 
 <span class="k">for</span> <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span> <span class="ow">in</span> <span class="n">dataset</span><span class="p">:</span>
-    <span class="c1"># Sets t to a random value in [0,1]</span>
-    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">()</span>
+    <span class="c1"># Sets t to random per-sample times in [0, 1]</span>
+    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">x_1</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
 
     <span class="c1"># Samples the conditional path X_t ~ p_t(X_t|X_0,X_1)</span>
     <span class="n">path_sample</span> <span class="o">=</span> <span class="n">my_path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 
     <span class="c1"># Optimizes the model. The loss function varies, depending on model and path.</span>
-    <span class="n">loss</span><span class="p">(</span><span class="n">path_sample</span><span class="p">,</span> <span class="n">my_model</span><span class="p">(</span><span class="n">x_t</span><span class="p">,</span> <span class="n">t</span><span class="p">))</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
+    <span class="n">loss</span><span class="p">(</span><span class="n">path_sample</span><span class="p">,</span> <span class="n">my_model</span><span class="p">(</span><span class="n">path_sample</span><span class="o">.</span><span class="n">x_t</span><span class="p">,</span> <span class="n">path_sample</span><span class="o">.</span><span class="n">t</span><span class="p">))</span><span class="o">.</span><span class="n">backward</span><span class="p">()</span>
 </pre></div>
 </div>
 <dl class="py method">
