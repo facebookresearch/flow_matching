@@ -7,6 +7,7 @@
 import ast
 import importlib
 import importlib.util
+import logging
 import os
 import sys
 import tempfile
@@ -1343,6 +1344,17 @@ class TestTextExampleFixes(unittest.TestCase):
 
     def test_run_train_interrupted_periodic_resume_runs_each_step_once(self) -> None:
         """Behavioral loop test: real train.run_train executes [1..5] once across snapshot resume."""
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+
+        def _restore_root_handlers() -> None:
+            for handler in list(root_logger.handlers):
+                if handler not in orig_handlers:
+                    root_logger.removeHandler(handler)
+                    handler.close()
+            root_logger.handlers[:] = orig_handlers
+
+        self.addCleanup(_restore_root_handlers)
 
         class _AttrDict(dict):
             def __getattr__(self, name: str) -> Any:
