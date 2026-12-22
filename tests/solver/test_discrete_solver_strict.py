@@ -852,6 +852,30 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                     n_jumps = int((traj_p[1] != 0).sum().item())
                     self.assertLess(n_jumps, 20)
 
+                    # Subnormal start t = 2^-1074 with h = 0.5 overflows both hazards
+                    # and exercises the scale-free fallback_ratio (~0.983 target rate)
+                    p0_f = torch.tensor(
+                        [0.9, 0.0, 0.1], device=dev, dtype=torch.float64
+                    )
+                    sol_1074 = MixtureDiscreteEulerSolver(
+                        model=_TargetOne(),
+                        path=MixtureDiscreteProbPath(PolynomialConvexScheduler(0.01)),
+                        vocabulary_size=3,
+                        source_distribution_p=p0_f,
+                    )
+                    traj_1074 = sol_1074.sample(
+                        torch.zeros((4096, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        div_free=1e-4,
+                        time_grid=torch.tensor(
+                            [2.0**-1074, 0.5, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                    self.assertGreater(
+                        int((traj_1074[1] == 1).sum().item()) / 4096.0, 0.95
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,7 +52,9 @@ def _validate_div_free_value(val: Any) -> float:
     return scalar_f
 
 
-def _safe_hazard_coef(h_r: Tensor, factor: float, num: Tensor, den: Tensor) -> Tensor:
+def _safe_hazard_coef(
+    h_r: Tensor, factor: Union[float, Tensor], num: Tensor, den: Tensor
+) -> Tensor:
     """Compute non-negative dimensionless hazard ``h_r * factor * num / den`` safely.
 
     Falls back to log-space arithmetic when all operands are positive and finite
@@ -61,8 +63,12 @@ def _safe_hazard_coef(h_r: Tensor, factor: float, num: Tensor, den: Tensor) -> T
     den = 2^-1040``).
     """
     direct = (h_r * factor) * (num / den)
-    if factor <= 0.0 or not math.isfinite(factor):
-        return direct
+    if isinstance(factor, Tensor):
+        pos_f: Optional[Tensor] = (factor > 0) & torch.isfinite(factor)
+    else:
+        if factor <= 0.0 or not math.isfinite(factor):
+            return direct
+        pos_f = None
     pos_all = (
         (h_r > 0)
         & (num > 0)
@@ -71,12 +77,19 @@ def _safe_hazard_coef(h_r: Tensor, factor: float, num: Tensor, den: Tensor) -> T
         & torch.isfinite(num)
         & torch.isfinite(den)
     )
+    if pos_f is not None:
+        pos_all = pos_all & pos_f
     need_log = pos_all & ((~torch.isfinite(direct)) | (direct == 0))
     safe_h = torch.where(need_log, h_r, torch.ones_like(h_r))
     safe_n = torch.where(need_log, num, torch.ones_like(num))
     safe_d = torch.where(need_log, den, torch.ones_like(den))
+    if isinstance(factor, Tensor):
+        safe_f = torch.where(need_log, factor, torch.ones_like(factor))
+        log_f: Union[float, Tensor] = torch.log(safe_f)
+    else:
+        log_f = math.log(factor)
     log_val = torch.exp(
-        torch.log(safe_h) + math.log(factor) + torch.log(safe_n) - torch.log(safe_d)
+        torch.log(safe_h) + log_f + torch.log(safe_n) - torch.log(safe_d)
     )
     return torch.where(need_log, log_val, direct)
 
@@ -519,6 +532,10 @@ class MixtureDiscreteEulerSolver(Solver):
         zero_df_jump_prob_all: Optional[Tensor] = None
         k_is_zero_cpu: Optional[List[bool]] = None
         k_is_pos_cpu: Optional[List[bool]] = None
+        h1_coef_all: Optional[Tensor] = None
+        h0_coef_all: Optional[Tensor] = None
+        need_fallback_cpu: Optional[List[bool]] = None
+        pre_rate_dtype: Optional[torch.dtype] = None
         if n_steps > 1 and type(scheduler) in (
             CondOTScheduler,
             PolynomialConvexScheduler,
@@ -555,6 +572,45 @@ class MixtureDiscreteEulerSolver(Solver):
                 else:
                     k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
                     k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
+                # Vectorized once-per-call precomputation of div_free > 0 jump
+                # hazards across all n_steps - 1 steps (eliminating per-step
+                # log/exp/where hazard and fallback dispatch overhead).
+                p0_left_excl_pre = cast(Tensor, p0_left_excl)
+                pre_rate_dtype = torch.promote_types(
+                    fwd_num_all.dtype, p0_left_excl_pre.dtype
+                )
+                h_all_r = h_all[:-1].to(dtype=pre_rate_dtype)
+                if div_free_vals_cpu is not None:
+                    df_t = torch.tensor(
+                        div_free_vals_cpu,
+                        device=x_init.device,
+                        dtype=pre_rate_dtype,
+                    )
+                    sc_t = torch.clamp(df_t, min=1.0)
+                    f1_all: Union[float, Tensor] = (1.0 / sc_t) + (df_t / sc_t)
+                    f0_all: Union[float, Tensor] = df_t / sc_t
+                else:
+                    df_s = cast(float, div_free_const)
+                    sc_s = max(1.0, df_s)
+                    f1_all = (1.0 / sc_s) + (df_s / sc_s)
+                    f0_all = df_s / sc_s
+                h1_coef_all = _safe_hazard_coef(
+                    h_all_r,
+                    f1_all,
+                    fwd_num_all[:-1].to(dtype=pre_rate_dtype),
+                    fwd_den_all[:-1].to(dtype=pre_rate_dtype),
+                ).to(dtype=pre_rate_dtype)
+                h0_coef_all = _safe_hazard_coef(
+                    h_all_r,
+                    f0_all,
+                    rev_num_all[:-1].to(dtype=pre_rate_dtype),
+                    rev_den_all[:-1].to(dtype=pre_rate_dtype),
+                ).to(dtype=pre_rate_dtype)
+                need_fallback_cpu = (
+                    (torch.isinf(h1_coef_all) | torch.isinf(h0_coef_all))
+                    .to(device="cpu")
+                    .tolist()
+                )
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -627,9 +683,7 @@ class MixtureDiscreteEulerSolver(Solver):
                         if zero_df_jump_prob_all is not None:
                             jump_prob = zero_df_jump_prob_all[i : i + 1]
                         else:
-                            h_fwd = _safe_hazard_coef(
-                                h.to(dtype=fwd_num.dtype), 1.0, fwd_num, fwd_den
-                            )
+                            h_fwd = h.to(dtype=fwd_num.dtype) * (fwd_num / fwd_den)
                             jump_prob = (-torch.expm1(-h_fwd)).to(dtype=k_t.dtype)
                             if need_singular_guard:
                                 # At singular initial points where the forward hazard
@@ -699,29 +753,36 @@ class MixtureDiscreteEulerSolver(Solver):
                         #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
                         # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
                         # b = div_free_t * d_k_t / k_t.
-                        rate_dtype = torch.promote_types(
-                            fwd_num.dtype, p0_left_excl_t.dtype
-                        )
                         div_free_scalar: float = div_free_t
-                        # Form overflow-safe dimensionless jump hazards
-                        # (H_1_norm, H_0_norm) before drawing mask_jump while
-                        # factoring out scale_c = max(1, div_free) so large
-                        # finite div_free (e.g. 9e307) and subnormal t (e.g.
-                        # 2^-1025 or 2^-1040) never overflow intermediate products.
-                        h_r = h.to(dtype=rate_dtype).reshape(())
                         scale_c: float = max(1.0, div_free_scalar)
-                        h1_coef = _safe_hazard_coef(
-                            h_r,
-                            (1.0 / scale_c) + (div_free_scalar / scale_c),
-                            fwd_num.to(dtype=rate_dtype).reshape(()),
-                            fwd_den.to(dtype=rate_dtype).reshape(()),
-                        ).to(dtype=rate_dtype)
-                        h0_coef = _safe_hazard_coef(
-                            h_r,
-                            div_free_scalar / scale_c,
-                            rev_num.to(dtype=rate_dtype).reshape(()),
-                            rev_den.to(dtype=rate_dtype).reshape(()),
-                        ).to(dtype=rate_dtype)
+                        if (
+                            h1_coef_all is not None
+                            and h0_coef_all is not None
+                            and pre_rate_dtype is not None
+                            and need_fallback_cpu is not None
+                        ):
+                            rate_dtype = pre_rate_dtype
+                            h1_coef = h1_coef_all[i]
+                            h0_coef = h0_coef_all[i]
+                            check_fallback = need_fallback_cpu[i]
+                        else:
+                            rate_dtype = torch.promote_types(
+                                fwd_num.dtype, p0_left_excl_t.dtype
+                            )
+                            h_r = h.to(dtype=rate_dtype).reshape(())
+                            h1_coef = _safe_hazard_coef(
+                                h_r,
+                                (1.0 / scale_c) + (div_free_scalar / scale_c),
+                                fwd_num.to(dtype=rate_dtype).reshape(()),
+                                fwd_den.to(dtype=rate_dtype).reshape(()),
+                            ).to(dtype=rate_dtype)
+                            h0_coef = _safe_hazard_coef(
+                                h_r,
+                                div_free_scalar / scale_c,
+                                rev_num.to(dtype=rate_dtype).reshape(()),
+                                rev_den.to(dtype=rate_dtype).reshape(()),
+                            ).to(dtype=rate_dtype)
+                            check_fallback = True
                         left_mass = p0_left_excl_t[x_t]
                         right_mass = p0_right_excl_t[x_t]
                         other_mass = left_mass + right_mass
@@ -743,33 +804,37 @@ class MixtureDiscreteEulerSolver(Solver):
 
                         # Conditional on jumping: pick x_1 with probability
                         # h1_norm / (h1_norm + h0_norm) = 1 / (1 + h0_norm / h1_norm).
-                        # Keep finite hazards directly (so subnormal t = 2^-1025 paired
-                        # with div_free = 2^-1025 stays exact without overflowing 1 / k_t),
-                        # falling back to the cancelled scale-free ratio when both
-                        # hazards overflow to +inf or one hazard overflows with finite
-                        # odds_r (avoiding inf / inf = NaN and one-sided overflow).
+                        # On finite steps (check_fallback=False), use std_ratio directly
+                        # with zero extra fallback ops; when a hazard overflows, fall back
+                        # to the cancelled scale-free ratio to avoid inf / inf = NaN.
                         std_ratio = 1.0 / (1.0 + h0_norm / h1_norm)
-                        odds_r = odds_t.to(dtype=rate_dtype).reshape(())
-                        any_inf = torch.isinf(h0_norm) | torch.isinf(h1_norm)
-                        both_inf = torch.isinf(h0_norm) & torch.isinf(h1_norm)
-                        use_fallback = both_inf | (any_inf & torch.isfinite(odds_r))
-                        c_frac = (div_free_scalar / scale_c) / (
-                            (1.0 / scale_c) + (div_free_scalar / scale_c)
-                        )
-                        fallback_ratio = torch.where(
-                            x_1 != x_t,
-                            1.0
-                            / (
+                        if check_fallback:
+                            odds_r = odds_t.to(dtype=rate_dtype).reshape(())
+                            any_inf = torch.isinf(h0_norm) | torch.isinf(h1_norm)
+                            both_inf = torch.isinf(h0_norm) & torch.isinf(h1_norm)
+                            use_fallback = both_inf | (any_inf & torch.isfinite(odds_r))
+                            c_frac = (div_free_scalar / scale_c) / (
+                                (1.0 / scale_c) + (div_free_scalar / scale_c)
+                            )
+                            fallback_ratio = torch.where(
+                                x_1 != x_t,
                                 1.0
-                                + torch.where(
-                                    other_mass > 0,
-                                    (c_frac * odds_r) * other_mass.to(dtype=rate_dtype),
-                                    zero_rate,
-                                )
-                            ),
-                            zero_rate,
-                        )
-                        ratio_x1 = torch.where(use_fallback, fallback_ratio, std_ratio)
+                                / (
+                                    1.0
+                                    + torch.where(
+                                        other_mass > 0,
+                                        (c_frac * odds_r)
+                                        * other_mass.to(dtype=rate_dtype),
+                                        zero_rate,
+                                    )
+                                ),
+                                zero_rate,
+                            )
+                            ratio_x1 = torch.where(
+                                use_fallback, fallback_ratio, std_ratio
+                            )
+                        else:
+                            ratio_x1 = std_ratio
                         choose_x1 = (
                             torch.rand(
                                 size=x_t.shape, device=x_t.device, dtype=rate_dtype
