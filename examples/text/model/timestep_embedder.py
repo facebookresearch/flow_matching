@@ -120,6 +120,71 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+
+    def _check_time_factor_state_dict(
+        self, state_dict, prefix: str, strict: bool
+    ) -> None:
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        if key in state_dict:
+            loaded_val = state_dict[key]
+            if (
+                not isinstance(loaded_val, Tensor)
+                or loaded_val.numel() != 1
+                or loaded_val.dtype == torch.bool
+            ):
+                raise RuntimeError(
+                    f"Invalid {key} in state_dict: expected numeric scalar tensor."
+                )
+            if loaded_val.is_meta:
+                has_real_weights = any(
+                    isinstance(state_dict.get(prefix + k), Tensor)
+                    and not state_dict[prefix + k].is_meta
+                    for k in self._LEGACY_MLP_KEYS
+                )
+                if has_real_weights:
+                    raise RuntimeError(
+                        f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
+                    )
+                return
+            loaded_tf = float(loaded_val.item())
+            _, validated_tf = _validate_embedding_params(
+                dim=self.frequency_embedding_size,
+                max_period=self.max_period,
+                time_factor=loaded_tf,
+            )
+            if validated_tf != self.time_factor:
+                raise ValueError(
+                    f"Checkpoint time_factor ({validated_tf}) does not match "
+                    f"configured TimestepEmbedder time_factor ({self.time_factor})."
+                )
+            return
+
+        if strict and self.time_factor != 1.0:
+            has_full_legacy_mlp = all(
+                (prefix + k) in state_dict for k in self._LEGACY_MLP_KEYS
+            )
+            if has_full_legacy_mlp:
+                raise RuntimeError(
+                    f"Missing key(s) in state_dict: {key!r} "
+                    f"(legacy checkpoint cannot load strictly with time_factor={self.time_factor})."
+                )
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self._check_time_factor_state_dict(state_dict, "", strict=strict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
@@ -228,6 +293,6 @@ class TimestepEmbedder(nn.Module):
             dim=self.frequency_embedding_size,
             max_period=self.max_period,
             time_factor=self.time_factor,
-        )
+        ).to(dtype=self.mlp[0].weight.dtype)
         t_emb = self.mlp(t_freq)
         return t_emb

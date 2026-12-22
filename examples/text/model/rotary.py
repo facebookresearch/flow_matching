@@ -31,6 +31,10 @@ class Rotary(torch.nn.Module):
 
     def __init__(self, dim: int, base: int = 10_000):
         super().__init__()
+        if type(dim) is not int or dim <= 0 or dim % 2 != 0:
+            raise ValueError(
+                f"Rotary dim must be a positive even integer, got {dim!r}."
+            )
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
         # Keep one authoritative registered `inv_freq` buffer in >= float32 so
         # DDP buffer broadcasts, checkpoints, and low-precision casts never

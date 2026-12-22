@@ -208,7 +208,8 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     num_parameters = sum(p.numel() for p in model.parameters())
     logger.info(f"Number of parameters in the model: {num_parameters}")
 
-    model = DDP(model, device_ids=[rank], static_graph=True)
+    ddp_kwargs = {"device_ids": [rank]} if device.type == "cuda" else {}
+    model = DDP(model, static_graph=True, **ddp_kwargs)
     logger.info(model)
 
     # Optimizer initialization
@@ -296,10 +297,9 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
         # Train logging
         if state.step % cfg.logging.log_freq == 0:
-            agg_train_loss_values = torch.tensor(
-                train_loss_values, device=device
-            ).mean()
-            dist.all_reduce(agg_train_loss_values, dist.ReduceOp.AVG)
+            agg_train_loss_values = _all_reduce_mean(
+                torch.tensor(train_loss_values, device=device).mean()
+            )
             logger.log_metric(
                 value=agg_train_loss_values, name="Loss", stage="Train", step=state.step
             )
@@ -323,7 +323,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 time_epsilon=time_epsilon,
             )
 
-            dist.all_reduce(eval_loss, dist.ReduceOp.AVG)
+            eval_loss = _all_reduce_mean(eval_loss)
             logger.log_metric(
                 value=eval_loss.item(), name="Loss", stage="Evaluation", step=state.step
             )
@@ -350,17 +350,17 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 time_epsilon=time_epsilon,
             )
 
-            perplexity = evaluate.compute_perplexity(
-                samples=samples,
-                perplexity_batch_size=cfg.eval.perplexity_batch_size,
+            perplexity = _all_reduce_mean(
+                evaluate.compute_perplexity(
+                    samples=samples,
+                    perplexity_batch_size=cfg.eval.perplexity_batch_size,
+                )
             )
-            dist.all_reduce(perplexity, dist.ReduceOp.AVG)
             logger.log_metric(
                 value=perplexity, name="Perplexity", stage="Evaluation", step=state.step
             )
 
-            entropy = evaluate.compute_entropy(samples=samples)
-            dist.all_reduce(entropy, dist.ReduceOp.AVG)
+            entropy = _all_reduce_mean(evaluate.compute_entropy(samples=samples))
 
             logger.log_metric(
                 value=entropy, name="Entropy", stage="Evaluation", step=state.step
@@ -387,23 +387,32 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     logger.finish()
 
 
+def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
+    dist.all_reduce(tensor, dist.ReduceOp.SUM)
+    return tensor / dist.get_world_size()
+
+
 def setup(rank: int, world_size: int, port: int) -> None:
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
 
-    torch.cuda.set_device(rank)
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.set_device(rank)
 
     timeout = datetime.timedelta(minutes=30)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=timeout)
+    backend = "nccl" if use_cuda else "gloo"
+    dist.init_process_group(backend, rank=rank, world_size=world_size, timeout=timeout)
 
 
 def cleanup() -> None:
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def run_mp_training(rank: int, world_size: int, cfg: OmegaConf, port: int) -> None:
+    setup(rank=rank, world_size=world_size, port=port)
     try:
-        setup(rank=rank, world_size=world_size, port=port)
         run_train(rank=rank, cfg=cfg)
     finally:
         cleanup()

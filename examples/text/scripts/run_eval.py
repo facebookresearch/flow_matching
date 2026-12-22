@@ -7,17 +7,38 @@
 # which is released under MIT license
 
 import argparse
+import sys
+from pathlib import Path
 
 import torch.multiprocessing as mp
 
-from eval import run_mp_eval
+_TEXT_ROOT = str(Path(__file__).resolve().parents[1])
+if _TEXT_ROOT not in sys.path:
+    sys.path.insert(0, _TEXT_ROOT)
+
+from scripts.eval import run_mp_eval  # noqa: E402
 
 
 def main(args: argparse.Namespace):
     port = 12346
 
-    assert args.perplexity_n_samples % args.ngpus == 0
-    assert args.batch_size % args.ngpus == 0
+    if args.ngpus <= 0:
+        raise ValueError(f"ngpus must be positive, got {args.ngpus}.")
+    if args.batch_size <= 0 or args.batch_size % args.ngpus != 0:
+        raise ValueError(
+            f"batch_size ({args.batch_size}) must be positive and divisible by "
+            f"ngpus ({args.ngpus})."
+        )
+    if args.eval_perplexity and (
+        args.perplexity_n_samples <= 0 or args.perplexity_n_samples % args.ngpus != 0
+    ):
+        raise ValueError(
+            f"perplexity_n_samples ({args.perplexity_n_samples}) must be positive "
+            f"and divisible by ngpus ({args.ngpus}) when --eval_perplexity is enabled."
+        )
+    per_gpu_perplexity_samples = (
+        args.perplexity_n_samples // args.ngpus if args.eval_perplexity else 0
+    )
 
     if args.ngpus == 1:
         run_mp_eval(
@@ -30,7 +51,7 @@ def main(args: argparse.Namespace):
             eval_elbo=args.eval_elbo,
             eval_perplexity=args.eval_perplexity,
             elbo_data=args.elbo_data,
-            perplexity_n_samples=args.perplexity_n_samples // args.ngpus,
+            perplexity_n_samples=per_gpu_perplexity_samples,
             port=port,
         )
     else:
@@ -47,7 +68,7 @@ def main(args: argparse.Namespace):
                 args.eval_elbo,
                 args.eval_perplexity,
                 args.elbo_data,
-                args.perplexity_n_samples // args.ngpus,
+                per_gpu_perplexity_samples,
                 port,
             ),
             nprocs=args.ngpus,
