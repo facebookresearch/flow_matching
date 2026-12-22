@@ -18,7 +18,7 @@ git clone git@github.com:PatrykChrabaszcz/Imagenet32_Scripts.git
 python Imagenet32_Scripts/image_resizer_imagent.py -i ${IMAGENET_DIR}train_blurred -o ${IMAGENET_DIR}train_blurred_$IMAGENET_RES -s $IMAGENET_RES -a box  -r -j 10 
 ```
 
-3. Set up the virtual environment. First, set up the virtual environment by following the steps in the repository's `README.md`. Then,
+3. Set up the virtual environment. First, set up the virtual environment by following the steps in the repository's `README.md` (note: the image trainer uses `torch.amp.GradScaler`, which is not available on the `2.1.2` core floor; CI verifies this example with `torch==2.5.1` and `torchvision==0.20.1`). Then,
 
 ```
 conda activate flow_matching
@@ -39,16 +39,18 @@ python train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/ --te
 torchrun --standalone --nproc_per_node=8 train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/
 ```
 
-   Or launch on a SLURM cluster with `submitit`:
+   Or launch on a SLURM cluster with `submitit` (create `--shared_dir`, which defaults to `./checkpoints`, first):
 
 ```
+mkdir -p ./checkpoints
 python submitit_train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/
 ```
 
-6. Evaluate the model using the `--eval_only` flag. The evaluation script will generate snapshots under the `/snapshots` folder. Specify the `--compute_fid` flag to also compute the FID with respect to the training set. Make sure to specify your most recent checkpoint to resume from. The results are printed to `log.txt`.
+6. Evaluate the model using the `--eval_only` flag. The evaluation script generates snapshots under `<output_dir>/snapshots`. Specify the `--compute_fid` flag to also compute the FID with respect to the training set. Pass the checkpoint from your training run's `<output_dir>` (for `submitit_train.py`, `<shared_dir>/<user>/experiments/<job_id>/checkpoint-899.pth`). The results are printed to `log.txt`.
 
 ```
-python submitit_train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/ --resume=./output_dir/checkpoint-899.pth --compute_fid --eval_only
+JOB_ID=12345  # replace with your SLURM job ID
+python submitit_train.py --data_path=${IMAGENET_DIR}train_blurred_$IMAGENET_RES/box/ --resume="./checkpoints/$USER/experiments/$JOB_ID/checkpoint-899.pth" --compute_fid --eval_only
 ```
 
 

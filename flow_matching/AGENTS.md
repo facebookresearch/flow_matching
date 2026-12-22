@@ -16,7 +16,7 @@ path/ (depends on utils/)
   ├── path.py                # ProbPath(ABC) + assert_sample_shape
   ├── path_sample.py         # PathSample, DiscretePathSample dataclasses
   ├── scheduler/
-  │     ├── scheduler.py           # Scheduler, ConvexScheduler, CondOT, PolynomialConvex, VP, LinearVP, Cosine
+  │     ├── scheduler.py           # Scheduler, ConvexScheduler, SchedulerOutput, CondOT, PolynomialConvex, VP, LinearVP, Cosine
   │     ├── schedule_transform.py  # ScheduleTransformedModel(ModelWrapper)
   │     └── time_samplers.py       # sample_logit_normal, sample_u_shaped, edm_time_grid, logsnr_time_grid
   ├── affine.py              # AffineProbPath, CondOTProbPath + 6 representation conversions
@@ -24,7 +24,7 @@ path/ (depends on utils/)
   └── mixture.py             # MixtureDiscreteProbPath + posterior_to_velocity
         ┌───────────────────────────────────────┴───────────────────────────────────────┐
         ↓                                                                               ↓
-loss/ (depends on path/)                                                 solver/ (depends on path/, utils/)
+loss/ (depends on path/, utils/)                                         solver/ (depends on path/, utils/)
   └── generalized_loss.py    # MixturePathGeneralizedKL(_Loss)             ├── solver.py                # Solver(ABC, nn.Module)
                                                                            ├── utils.py                 # get_nearest_times
                                                                            ├── ode_solver.py            # ODESolver (torchdiffeq.odeint, exact & Hutchinson likelihood)
@@ -46,18 +46,18 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 - **Watch out for endpoints:** `CosineScheduler` uses the complementary sine formula $\sin(\frac{\pi}{2}(1 - t))$ for exact zero at $t = 1.0$; `VPScheduler` validates parameters, handles `beta_min == 0` at $t = 1$ and declining schedules, and uses `-torch.expm1(-T)` and `torch.logaddexp(0, -2 * log(snr))` for stability; `LinearVPScheduler.snr_inverse` uses `torch.hypot` / sign-preserving asymptotics to avoid overflow at large `snr`; concrete `CondOTScheduler`/`PolynomialConvexScheduler` promote half-precision `snr_inverse` (and `#187` isolates endpoint backward graphs for `PolynomialConvexScheduler`, `VPScheduler`, and `LinearVPScheduler`; implement custom compiled `kappa_inverse` via a subclass or mixin rather than monkey-patching a concrete instance, which is eager-only).
 
 ### `flow_matching/path/`
-- `ProbPath.sample(x_0, x_1, t)` validates `t.ndim == 1` and `t.shape[0] == x_0.shape[0] == x_1.shape[0]`.
+- `ProbPath.assert_sample_shape(x_0, x_1, t)` validates `x_0.ndim >= 1`, `x_1.ndim >= 1`, `t.ndim == 1`, and `t.shape[0] == x_0.shape[0] == x_1.shape[0]` (raising `AssertionError`).
 - `AffineProbPath` provides 6 conversions between `(x_1, epsilon, velocity)`: `target_to_velocity`, `epsilon_to_velocity`, `velocity_to_target`, `epsilon_to_target`, `velocity_to_epsilon`, `target_to_epsilon`. `AffineProbPath.sample` aligns schedule coefficients with `expand_tensor_like` (which requires `expand_to.ndim >= 1` via `AssertionError`) while `MixtureDiscreteProbPath.sample` reshapes `sigma_t` directly; both `sample()` methods preserve batch axis 0 even when `B == L`. `AffineProbPath` conversions and `MixtureDiscreteProbPath.posterior_to_velocity` align schedule coefficients directly to target rank, raise `ValueError` for ambiguous mixed-rank operand shapes when `t` is non-scalar (pass explicit axes such as `v[:, None]` or `v[None]`; scalar `t` keeps right-aligned broadcasting), and reject unbacked data-dependent mixed-rank shapes at trace time.
-- `GeodesicProbPath` shoots from `x_0` to `x_1` (`expmap(x_0, alpha_t * logmap(x_0, x_1))`) and supports batched tensor events `(B, ..., D)` via `t.unsqueeze(-1).clone()`.
+- `GeodesicProbPath` shoots from `x_0` to `x_1` (`expmap(x_0, alpha_t * logmap(x_0, x_1))`) and aligns batched tensor events `(B, ..., D)` via `unsqueeze_to_match` (keeping `sample.t` as `t.unsqueeze(-1).clone()` in the autograd graph).
 - `MixtureDiscreteProbPath` requires a `ConvexScheduler`. `posterior_to_velocity(posterior_logits, x_t, t)` applies softmax to logits and returns a CTMC rate tensor whose last-axis sum is 0.
 
 ### `flow_matching/loss/generalized_loss.py`
 - `MixturePathGeneralizedKL` evaluates:
   $$\ell_i(x_1, x_t, t) = -\frac{\dot{\kappa}_t}{1 - \kappa_t}\left[p_{1|t}(x_t^i \mid x_t) - \delta_{x_1^i}(x_t^i) + \bigl(1 - \delta_{x_1^i}(x_t^i)\bigr)\log p_{1|t}(x_1^i \mid x_t)\right].$$
 - **Performance & numerics traps:**
-  - When you need only indexed probabilities, gather the log probabilities before `exp`. A full probability buffer costs `B * L * V * element_size` bytes. Verify peak allocation, values, and gradients at the target shape and dtype.
-  - Masked targets use `torch.where(x_t != x_1, log_p_1t_x1, 0)` before arithmetic to avoid `0 * (-inf)`.
-  - In `bfloat16`, a probability near one can round to one. Compare against `float32` when checking the aligned-token penalty near the endpoint.
+  - Eager mode (`_OnePassSoftmaxKLBracketFn`) runs one `F.softmax` per forward pass (`float16` promoted to `float32`; `bfloat16`/`float32`/`float64` native), reuses the buffer in place via `scatter_` to accumulate tail sums `s_other`/`s_rest` in `acc_dtype`, frees `p` before backward (saving zero full-vocab buffers), and recomputes one `F.softmax` in backward; compiled/JIT/functorch/forward-AD calls use `_kl_bracket_pure` with shifted `exp` and masked tail sums.
+  - Aligned vs unaligned branches are selected via `torch.where(aligned, al_val, un_val)`, and jump-rate `0 / 0` and `0 * (-inf)` hazards are masked in `forward()` via `zero_over_zero` and `zero_rate_inf`.
+  - For aligned tokens with `x_t == argmax`, the loss sums `-s_other` in `acc_dtype` (`float32` for `float16`/`bfloat16`) to avoid `p_xt - 1.0` cancellation near `1.0`.
 
 ### `flow_matching/solver/`
 - `ODESolver`: wraps `torchdiffeq.odeint`.
@@ -66,7 +66,7 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 - `SDESolver`: continuous-time stochastic differential equation sampler with `velocity_to_score` / `score_to_velocity` conversions (for affine Gaussian paths with standard Gaussian source $X_0 \sim \mathcal{N}(0, I)$ independent of $X_1$, arXiv:2412.06264 §4.8.3).
 - `MixtureDiscreteEulerSolver`: runs `@torch.no_grad()` Euler CTMC sampling.
   - `model` must return **probabilities** (post-softmax), not raw logits.
-  - `source_distribution_p` (shape `[vocabulary_size]`) is required whenever `div_free != 0`; precomputed prefix/suffix CDFs are transferred once from CPU to `x_init.device` per `sample()` call.
+  - `source_distribution_p` (shape `[vocabulary_size]`) is required whenever `div_free > 0` (negative `div_free` raises `ValueError`); precomputed prefix/suffix CDFs are transferred once from CPU to `x_init.device` per `sample()` call.
   - At `k_t == 0` with `div_free > 0`, samples the per-coordinate entrance marginal `(1 - k_next) * p0 + k_next * p_{1|0}` on non-final steps (note the final step `i == n_steps - 1` still assigns `x_t = x_1` before the entrance branch). Consecutive duplicate integration times are collapsed via `torch.unique_consecutive` and checkpoint indices are planned once on CPU via `torch.searchsorted`; decreasing explicit `time_grid` (`step_size=None`) raises `ValueError`.
   - Uses an $O(1)$ `div_free == 0` fast path, eliminates per-step CUDA syncs on built-in schedules, and avoids allocating vocab-sized rate buffers for `div_free > 0`; keep new changes free of per-step GPU-CPU syncs and `(B, L, V)` temporary buffers.
 - `RiemannianODESolver`: supports `method` in `{"euler", "midpoint", "rk4"}` with optional `projx` / `proju` projections, `step_size: Optional[float]`, duplicate-checkpoint interpolation handling, CPU checkpoint planning, boundary bypass for geodesic `interp`, and `torch.promote_types(time_grid.dtype, torch.float32)` fixed-step promotion.
@@ -74,8 +74,8 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 
 ### `flow_matching/utils/manifolds/`
 - Every `Manifold` subclass implements `expmap`, `logmap`, `projx`, `proju` (plus gradient-safe `dist()` and optional closed-form `geodesic_and_velocity()`) and must remain compatible with `torch.func.vmap` and `torch.func.jvp`.
-- Built-in manifolds include `Euclidean`, `Sphere`, `FlatTorus`, `SO3`, `PoincareBall`, and `ProductManifold` (which batches contiguous homogeneous runs of unmodified built-in factors in eager mode).
-- `Sphere`: `dist` uses `2 * atan2` (`Sphere._angle`) rather than `acos` clamping; `expmap` uses a scalar Taylor series for $r \le 0.02$ and `torch.sinc(r / torch.pi)` above it for finite 2nd-order gradients; `EPS` overrides apply consistently across `expmap`, `logmap`, and `geodesic_and_velocity` (post-class `cls.EPS` reassignment is tracked under `torch.compile` on PyTorch `>= 2.5`).
+- Built-in manifolds include `Euclidean`, `Sphere`, `FlatTorus`, `SO3`, `PoincareBall`, and `ProductManifold` (which batches contiguous runs of unmodified `Euclidean`, `FlatTorus`, and equal-dimension `Sphere` factors—up to 8 per `Sphere` chunk—in eager mode; `SO3` and `PoincareBall` are not batched).
+- `Sphere`: `dist` uses `2 * atan2` (`Sphere._angle`) rather than `acos` clamping; `expmap` uses normalized retraction `(x + u) / ||x + u||` for $r \le \text{eps}$, a scalar Taylor series for $\text{eps} < r \le 0.02$, and `torch.cos`/`torch.sinc(r / torch.pi)` for $r > 0.02$ for finite 2nd-order gradients; `EPS` overrides apply consistently across `expmap`, `logmap`, and `geodesic_and_velocity` (post-class `cls.EPS` reassignment is tracked under `torch.compile` on PyTorch `>= 2.5`).
 - `FlatTorus`: lives on half-open $[0, 2\pi)^D$; `logmap` uses `atan2(sin(y - x), cos(y - x))` for shortest signed displacement across the $0 / 2\pi$ seam.
 - **Older PyTorch `torch.compile` construction note:** Instantiate `Sphere()` / `Euclidean()` outside compiled functions on PyTorch `2.1–2.3` and `SO3()` / `PoincareBall()` outside compiled functions on PyTorch `2.1–2.4`.
 
