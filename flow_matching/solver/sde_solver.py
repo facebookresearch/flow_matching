@@ -876,8 +876,15 @@ class SDESolver(Solver):
 
             x = x_init.to(dtype=acc_dtype)
             snapshots: List[Tensor] = []
-            if return_intermediates and 0 in snap_indices:
+            snap_pos = 0
+            n_snaps = len(snap_indices)
+            if (
+                return_intermediates
+                and snap_pos < n_snaps
+                and snap_indices[snap_pos] == 0
+            ):
                 snapshots.append(x.to(dtype=state_dtype))
+                snap_pos += 1
 
             singular_hit: Optional[Tensor] = None
             inv_sqrt2 = 1.0 / math.sqrt(2.0)
@@ -981,8 +988,13 @@ class SDESolver(Solver):
                         )
                         x = x + 0.5 * dt * (b0 + b1) + g_rms * sqrt_dt * eps
 
-                if return_intermediates and (i + 1) in snap_indices:
+                if (
+                    return_intermediates
+                    and snap_pos < n_snaps
+                    and snap_indices[snap_pos] == i + 1
+                ):
                     snapshots.append(x.to(dtype=state_dtype))
+                    snap_pos += 1
 
             if singular_hit is not None and bool(singular_hit.item()):
                 raise ValueError(

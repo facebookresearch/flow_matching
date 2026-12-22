@@ -11,6 +11,7 @@ from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 import torch
 from torch import nn, Tensor
 
+from flow_matching.utils.manifolds.manifold import _is_compiling
 from flow_matching.utils.model_wrapper import ModelWrapper
 
 _VALID_CFG_MODES = ("linear", "log_prob")
@@ -285,7 +286,11 @@ class CFGModelWrapper(ModelWrapper):
     ) -> Optional[Tuple[Tensor, Tensor]]:
         if x.ndim == 0:
             return None
-        if _IS_BATCHED_TENSOR is not None and _IS_BATCHED_TENSOR(x):
+        if (
+            not _is_compiling()
+            and _IS_BATCHED_TENSOR is not None
+            and _IS_BATCHED_TENSOR(x)
+        ):
             return None
         if set(extras.keys()) != set(uncond_extras.keys()):
             return None

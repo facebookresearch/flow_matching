@@ -758,17 +758,27 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             edm_time_grid(
                 6, scheduler=PolynomialConvexScheduler(n=0.25), dtype=torch.float16
             )
-        # Tight float64 log-SNR intervals must ALWAYS return strictly increasing grids or raise ValueError!
-        for n_t, lo_t, hi_t, inc_t in (
-            (4, -2.0, -1.9999999999999991, True),
-            (4, -7.25, -7.249999999999997, True),
-            (3, -7.775, math.nextafter(-7.775, math.inf), True),
-            (2, -7.25, -7.249999999999997, False),
+        # Tight float64 log-SNR intervals must ALWAYS return strictly increasing grids or raise ValueError
+        # under both eager AND torch.compile(fullgraph=True) across CondOT and Poly(0.25)!
+        for sched_t, n_t, lo_t, hi_t, inc_t in (
+            (CondOTScheduler(), 4, -2.0, -1.9999999999999991, True),
+            (CondOTScheduler(), 4, -7.25, -7.249999999999997, True),
+            (CondOTScheduler(), 3, -7.775, math.nextafter(-7.775, math.inf), True),
+            (CondOTScheduler(), 3, -0.1704, math.nextafter(-0.1704, math.inf), True),
+            (CondOTScheduler(), 2, -7.25, -7.249999999999997, False),
+            (
+                PolynomialConvexScheduler(n=0.25),
+                4,
+                -3.0500000000000003,
+                -3.049999999999999,
+                True,
+            ),
         ):
             for dev_t in self._devices():
                 try:
                     g_tight = logsnr_time_grid(
                         n_t,
+                        scheduler=sched_t,
                         logsnr_min=lo_t,
                         logsnr_max=hi_t,
                         include_endpoints=inc_t,
@@ -779,6 +789,59 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     pass
                 else:
                     self.assertTrue(bool((g_tight[1:] > g_tight[:-1]).all().item()))
+            try:
+                f_c = torch.compile(
+                    lambda x, _s=sched_t, _n=n_t, _lo=lo_t, _hi=hi_t, _inc=inc_t: x
+                    + logsnr_time_grid(
+                        _n,
+                        scheduler=_s,
+                        logsnr_min=_lo,
+                        logsnr_max=_hi,
+                        include_endpoints=_inc,
+                        dtype=torch.float64,
+                    ),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                try:
+                    g_c = f_c(torch.zeros((), dtype=torch.float64))
+                except (ValueError, torch._dynamo.exc.Unsupported) as exc:
+                    self.assertIn("strictly increasing", str(exc))
+                else:
+                    self.assertTrue(bool((g_c[1:] > g_c[:-1]).all().item()))
+            finally:
+                torch._dynamo.reset()
+
+        # Compile all 5 built-in schedulers on edm_time_grid and logsnr_time_grid (incl. include_endpoints=False)!
+        try:
+            for s_comp in (
+                CondOTScheduler(),
+                PolynomialConvexScheduler(n=2.0),
+                CosineScheduler(),
+                LinearVPScheduler(),
+                VPScheduler(beta_min=0.1, beta_max=20.0),
+            ):
+                fc_all = torch.compile(
+                    lambda x, _s=s_comp: (
+                        x
+                        + edm_time_grid(6, scheduler=_s).sum()
+                        + logsnr_time_grid(
+                            6, scheduler=_s, logsnr_min=-4.0, logsnr_max=4.0
+                        ).sum()
+                        + logsnr_time_grid(
+                            6,
+                            scheduler=_s,
+                            logsnr_min=-4.0,
+                            logsnr_max=4.0,
+                            include_endpoints=False,
+                        ).sum()
+                    ),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                self.assertTrue(torch.isfinite(fc_all(torch.zeros(()))).all())
+        finally:
+            torch._dynamo.reset()
         # Directed open-unit clamp bounds stay strictly inside [eps, 1 - eps] in fp16/bf16!
         t_fp16_lo = sample_logit_normal(
             (32,),

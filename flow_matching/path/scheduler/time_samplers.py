@@ -173,8 +173,10 @@ def _validate_strictly_increasing_py(
     name: str,
     *,
     require_positive_start: bool = False,
+    ulp_margin: float = 16.0,
 ) -> None:
     prev: Optional[float] = None
+    eps64 = float(torch.finfo(torch.float64).eps)
     for idx, raw in enumerate(values):
         v = _round_py_float_to_dtype(raw, out_dtype)
         if not math.isfinite(v):
@@ -186,17 +188,18 @@ def _validate_strictly_increasing_py(
                 "Use higher precision (e.g. float32/float64) or smaller sigma_max."
             )
         if prev is not None:
-            # In float64, leave at least a 2-ULP margin so cross-platform exp/log1p
-            # libm rounding differences between Python and device kernels never
-            # collapse adjacent grid points into duplicates.
-            min_next = (
-                math.nextafter(prev, math.inf) if out_dtype == torch.float64 else prev
-            )
-            if not (v > min_next):
+            # In compiled float64 traces, leave an explicit ULP safety margin so
+            # device-kernel exp/log1p rounding never collapses adjacent grid points.
+            if out_dtype == torch.float64:
+                min_gap = ulp_margin * eps64 * max(abs(v), abs(prev), 1e-300)
+                ok = (v - prev) > min_gap
+            else:
+                ok = v > prev
+            if not ok:
                 raise ValueError(
                     f"{name} is not strictly increasing in {out_dtype} "
                     f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
-                    "Use higher precision (e.g. float32/float64) or fewer steps."
+                    "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
                 )
         prev = v
 
@@ -267,25 +270,6 @@ def _needs_device_recheck_f64(grid_cpu: Tensor, out_dtype: torch.dtype) -> bool:
 
 def _is_cpu_target(device: Optional[Union[torch.device, str]]) -> bool:
     return torch.empty((), device=device).device.type == "cpu"
-
-
-def _validate_finite_unit_times(
-    t_vals: Tensor, expected_shape: Tuple[int, ...], context: str
-) -> None:
-    if tuple(t_vals.shape) != expected_shape:
-        raise ValueError(
-            f"scheduler.snr_inverse must return shape {expected_shape}, got {tuple(t_vals.shape)}."
-        )
-    if _is_compiling():
-        return
-    if not torch.isfinite(t_vals).all():
-        raise ValueError(
-            f"scheduler.snr_inverse produced non-finite times for {context}."
-        )
-    if (t_vals < 0.0).any() or (t_vals > 1.0).any():
-        raise ValueError(
-            f"scheduler.snr_inverse produced times outside [0, 1] for {context}."
-        )
 
 
 def _py_softplus(x: float) -> float:
@@ -686,10 +670,20 @@ def edm_time_grid(
 
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
         if _is_compiling():
+            ulp_m = (
+                16.0 * max(1.0, 1.0 / float(sched.n))
+                if isinstance(sched, PolynomialConvexScheduler)
+                and sched.__class__ is PolynomialConvexScheduler
+                else 16.0
+            )
             py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
             py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
             _validate_strictly_increasing_py(
-                py_t, out_dtype, "edm_time_grid", require_positive_start=True
+                py_t,
+                out_dtype,
+                "edm_time_grid",
+                require_positive_start=True,
+                ulp_margin=ulp_m,
             )
             logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
             t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
@@ -920,7 +914,15 @@ def logsnr_time_grid(
             else:
                 py_l = [lo + (hi - lo) * i / float(n_steps) for i in range(n_steps + 1)]
                 py_t = _eval_builtin_logsnrs_py(sched, py_l, context)
-            _validate_strictly_increasing_py(py_t, out_dtype, "logsnr_time_grid")
+            ulp_m = (
+                16.0 * max(1.0, 1.0 / float(sched.n))
+                if isinstance(sched, PolynomialConvexScheduler)
+                and sched.__class__ is PolynomialConvexScheduler
+                else 16.0
+            )
+            _validate_strictly_increasing_py(
+                py_t, out_dtype, "logsnr_time_grid", ulp_margin=ulp_m
+            )
             return _logsnr_grid_on_device(
                 n_steps,
                 sched,
