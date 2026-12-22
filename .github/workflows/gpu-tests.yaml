@@ -60,7 +60,9 @@ jobs:
 
       - name: Run full test suite on CUDA with zero skips allowed (unittest)
         run: |
-          cat <<'EOF' > /tmp/run_gpu_zero_skip.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_gpu_zero_skip.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import unittest
 
 
@@ -83,7 +85,7 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_gpu_zero_skip.py
+          python "$AUDIT_SCRIPT"
 
       - name: Run randomized test suite on CUDA with strict warnings (pytest)
         run: |

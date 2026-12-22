@@ -79,7 +79,9 @@ jobs:
 
       - name: Run all CPU-capable example tests with zero missing-dependency skips
         run: |
-          cat <<'EOF' > /tmp/run_examples_full.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_examples_full.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import unittest
           import torch
 
@@ -146,7 +148,7 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_examples_full.py
+          python "$AUDIT_SCRIPT"
 
   test-isolation-and-warnings:
     runs-on: ubuntu-24.04
@@ -181,7 +183,9 @@ jobs:
 
       - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
         run: |
-          cat <<'EOF' > /tmp/run_isolation_audit.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_isolation_audit.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import sys
           import unittest
           import torch
@@ -250,7 +254,7 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_isolation_audit.py
+          python "$AUDIT_SCRIPT"
 
   sdist-and-docs-snippets:
     runs-on: ubuntu-24.04

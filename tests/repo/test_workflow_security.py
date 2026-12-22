@@ -28,7 +28,40 @@ _UNTRUSTED_CTX_RE = re.compile(
     r"""|github\b(?!\s*\.)|env\b)""",
     re.IGNORECASE,
 )
+# Reject predictable shell redirects to fixed paths inside /tmp/ (CWE-377);
+# use mktemp inside $RUNNER_TEMP (or stdin heredocs) instead.
+_FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
+
+
+def _has_fixed_tmp_write(run_text: str) -> bool:
+    """Detect shell redirections to fixed /tmp/ paths while ignoring comments and quoted '>'."""
+    for raw_line in run_text.splitlines():
+        out: List[str] = []
+        in_single = False
+        in_double = False
+        i = 0
+        while i < len(raw_line):
+            ch = raw_line[i]
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                out.append(ch)
+            elif ch == '"' and not in_single:
+                if i == 0 or raw_line[i - 1] != "\\":
+                    in_double = not in_double
+                out.append(ch)
+            elif ch == "#" and not in_single and not in_double:
+                if i == 0 or raw_line[i - 1].isspace():
+                    break
+                out.append(ch)
+            elif ch == ">" and (in_single or in_double):
+                out.append(" ")
+            else:
+                out.append(ch)
+            i += 1
+        if _FIXED_TMP_WRITE_RE.search("".join(out)):
+            return True
+    return False
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -53,7 +86,10 @@ def _strip_yaml_comment(line: str) -> str:
 def _unquote_yaml_scalar(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
+        inner = value[1:-1]
+        if value[0] == "'":
+            return inner.replace("''", "'")
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
     return value
 
 
@@ -158,6 +194,11 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
                             f"{name}: job {job_name!r} step {idx} uses untrusted "
                             f"expression {expr!r} inside run"
                         )
+                    if _has_fixed_tmp_write(run_val):
+                        errors.append(
+                            f"{name}: job {job_name!r} step {idx} writes to a fixed "
+                            "/tmp/ path inside run (use mktemp inside $RUNNER_TEMP)"
+                        )
 
     if uses_count == 0:
         errors.append(f"{name}: expected at least one action 'uses:' step")
@@ -220,7 +261,7 @@ def _parse_step_fields(
         uses_m = re.search(r"""(?:^|[{,\s])['"]?uses['"]?\s*:\s*([^,}]+)""", joined)
         uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
         run_m = re.search(r"""(?:^|[{,\s])['"]?run['"]?\s*:\s*([^,}]+)""", joined)
-        run_texts = [run_m.group(1)] if run_m else []
+        run_texts = [_unquote_yaml_scalar(run_m.group(1))] if run_m else []
         with_m = re.search(r"""(?:^|[{,\s])['"]?with['"]?\s*:\s*\{([^}]*)\}""", joined)
         persist_val: Optional[str] = None
         if with_m:
@@ -311,7 +352,7 @@ def _parse_step_fields(
             raw_run = run_m.group(1).strip()
             collected = []
             if raw_run and not _BLOCK_SCALAR_RE.match(raw_run):
-                collected.append(raw_run)
+                collected.append(_unquote_yaml_scalar(raw_run))
             idx += 1
             while idx < len(norm_lines):
                 n_ind, n_text = norm_lines[idx]
@@ -385,6 +426,11 @@ def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
             for expr in _find_untrusted_expressions(run_body):
                 errors.append(
                     f"{name}:{start_line} uses untrusted expression {expr!r} inside run"
+                )
+            if _has_fixed_tmp_write(run_body):
+                errors.append(
+                    f"{name}:{start_line} writes to a fixed /tmp/ path inside run "
+                    "(use mktemp inside $RUNNER_TEMP)"
                 )
 
     if uses_count == 0:
@@ -707,6 +753,21 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"${{{{ inputs.github-token }}}} ${{{{ github.repository_owner == 'github' }}}} "
                 f'${{{{ vars.DEPLOY_ENV }}}} ${{{{ steps.setup-env.outputs.path }}}}"\n'
             ),
+            "mktemp_runner_temp_script": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          # old: cat <<'EOF' > /tmp/run.py\n"
+                f'          echo "copying artifact -> /tmp/out"\n'
+                f'          python -c \'assert "z" > "/tmp/a"\'\n'
+                f'          SCRIPT=$(mktemp --suffix=.py "${{RUNNER_TEMP:-/tmp}}/audit.XXXXXX")\n'
+                f"          cat <<'EOF' > \"$SCRIPT\"\n"
+                f"          print(1)\n"
+                f"          EOF\n"
+            ),
         }
 
         invalid_cases = {
@@ -863,6 +924,73 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - run: echo "${{{{ GitHub.Event.pull_request.title }}}}"\n'
+            ),
+            "fixed_tmp_script_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          cat <<'EOF' > /tmp/run_audit.py\n"
+                f"          print(1)\n"
+                f"          EOF\n"
+            ),
+            "fixed_tmp_fd_redirect_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo hi 1>/tmp/out.py\n"
+            ),
+            "fixed_tmp_stderr_redirect_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: cmd 2>/tmp/err.log\n"
+            ),
+            "fixed_tmp_unspaced_redirect_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo hi>/tmp/out.py\n"
+            ),
+            "fixed_tmp_noclobber_redirect_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo hi >|/tmp/run.py\n"
+            ),
+            "fixed_tmp_yaml_double_quoted_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: "echo hi > /tmp/out.py"\n'
+            ),
+            "fixed_tmp_yaml_single_quoted_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: 'echo hi > /tmp/out.py'\n"
+            ),
+            "fixed_tmp_flow_mapping_quoted_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ run: "echo hi > /tmp/out.py" }}\n'
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
