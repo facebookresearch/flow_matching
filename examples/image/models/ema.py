@@ -52,6 +52,7 @@ def _ema_state_dict_hook(
 _BUILTIN_PRE_HOOK_NAMES = {
     "_validate_time_factor_pre_hook",
     "_ema_pre_load_state_dict",
+    "_ema_post_migration_validate",
 }
 
 
@@ -66,25 +67,100 @@ def _is_builtin_pre_hook(hook: Any) -> bool:
     return False
 
 
+def _module_has_user_pre_hooks(mod: torch.nn.Module) -> bool:
+    hooks = getattr(mod, "_load_state_dict_pre_hooks", None)
+    return bool(hooks and any(not _is_builtin_pre_hook(h) for h in hooks.values()))
+
+
 def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
     for _, sub_mod in root.named_modules(remove_duplicate=False):
-        hooks = getattr(sub_mod, "_load_state_dict_pre_hooks", None)
-        if hooks and any(not _is_builtin_pre_hook(h) for h in hooks.values()):
+        if _module_has_user_pre_hooks(sub_mod):
             return True
     return False
 
 
+def _snapshot_ema_state(module: "EMA"):
+    with torch.inference_mode(False), torch.no_grad():
+        saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor]]] = []
+        seen_ids: Set[int] = set()
+        for name, param in module.named_parameters(remove_duplicate=False):
+            clone_val = (
+                None
+                if (id(param) in seen_ids or param.is_meta or param.is_inference())
+                else param.detach().clone()
+            )
+            seen_ids.add(id(param))
+            saved_params.append((name, param, clone_val))
+        saved_buffers: List[
+            Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]
+        ] = []
+        for name, buf in module.named_buffers(remove_duplicate=False):
+            clone_val = (
+                None
+                if (
+                    buf is None
+                    or id(buf) in seen_ids
+                    or buf.is_meta
+                    or buf.is_inference()
+                )
+                else buf.detach().clone()
+            )
+            if buf is not None:
+                seen_ids.add(id(buf))
+            saved_buffers.append((name, buf, clone_val))
+        saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
+            (
+                b,
+                None if (b.is_meta or b.is_inference()) else b.detach().clone(),
+            )
+            for b in module.backup_params
+        ]
+    return saved_params, saved_buffers, saved_backups
+
+
+def _restore_ema_state(module: "EMA", snapshot, assign: bool) -> None:
+    saved_params, saved_buffers, saved_backups = snapshot
+    with torch.inference_mode(False), torch.no_grad():
+        for name, orig_param, saved_val in saved_params:
+            _set_submodule_param(module, name, orig_param)
+            if not assign and saved_val is not None:
+                orig_param.copy_(saved_val)
+        for name, orig_buf, saved_val in saved_buffers:
+            if orig_buf is not None:
+                _set_submodule_buffer(module, name, orig_buf)
+                if not assign and saved_val is not None:
+                    orig_buf.copy_(saved_val)
+        for orig_backup, saved_val in saved_backups:
+            if not assign and saved_val is not None:
+                orig_backup.copy_(saved_val)
+        module.backup_params = [b for b, _ in saved_backups]
+
+
+def _cleanup_migration_handles(module: "EMA") -> None:
+    handles = getattr(module, "_pending_migration_handles", None)
+    if handles is not None:
+        delattr(module, "_pending_migration_handles")
+        for handle in handles:
+            handle.remove()
+
+
 def _preflight_time_factor_submodules(
-    root: torch.nn.Module, state_dict, base_prefix: str, strict: bool
+    root: torch.nn.Module,
+    state_dict,
+    base_prefix: str,
+    strict: bool,
+    check_root: Optional[torch.nn.Module] = None,
 ) -> bool:
     """Validate _time_factor on root and every nested submodule (incl. aliases).
 
-    Returns True if any submodule carries user-registered load pre-hooks (e.g.
-    key-migration hooks), in which case explicit mismatched/malformed metadata is
-    still rejected early while pre-migration absence of a key is deferred until
-    after user pre-hooks execute.
+    Returns True if check_root (default: root) or any descendant carries
+    user-registered load pre-hooks (e.g. key-migration hooks), in which case
+    explicit mismatched/malformed metadata is still rejected early while
+    pre-migration absence of a key is deferred until after user pre-hooks run.
     """
-    has_user_hooks = _has_user_load_pre_hooks(root)
+    has_user_hooks = _has_user_load_pre_hooks(
+        check_root if check_root is not None else root
+    )
     effective_strict = strict and not has_user_hooks
     for sub_name, sub_mod in root.named_modules(remove_duplicate=False):
         check_tf = getattr(sub_mod, "_check_time_factor_state_dict", None)
@@ -105,9 +181,15 @@ def _ema_pre_load_state_dict(
     error_msgs,
 ) -> None:
     module._check_tracked_aliases()
-    _preflight_time_factor_submodules(
-        module.model, state_dict, f"{prefix}model.", strict=False
+    has_user_hooks = _preflight_time_factor_submodules(
+        module.model, state_dict, f"{prefix}model.", strict=False, check_root=module
     )
+    assign_flag = (
+        bool(local_metadata.get("assign_to_params_buffers", False))
+        if isinstance(local_metadata, dict)
+        else False
+    )
+    rollback_snapshot = _snapshot_ema_state(module) if has_user_hooks else None
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -165,8 +247,79 @@ def _ema_pre_load_state_dict(
         orig_entries,
     )
 
+    # When user migration pre-hooks exist on EMA or inside module.model, attach
+    # one-shot post-migration validation hooks (appended AFTER user hooks in
+    # registration order) so even parent-mediated loads like nn.Sequential(ema)
+    # validate migrated _time_factor and roll back EMA + model state cleanly.
+    if has_user_hooks and rollback_snapshot is not None:
+        targets: List[torch.nn.Module] = []
+        seen_target_ids: Set[int] = set()
+        if _module_has_user_pre_hooks(module):
+            targets.append(module.model)
+            seen_target_ids.add(id(module.model))
+        for _, sub_mod in module.model.named_modules(remove_duplicate=False):
+            if (
+                _module_has_user_pre_hooks(sub_mod)
+                and id(sub_mod) not in seen_target_ids
+            ):
+                targets.append(sub_mod)
+                seen_target_ids.add(id(sub_mod))
+
+        handles: List[Any] = []
+        rolled_back = [False]
+
+        def _make_validator(target_mod: torch.nn.Module):
+            handle_box: List[Any] = []
+
+            def _ema_post_migration_validate(
+                _mod,
+                local_sd,
+                local_prefix,
+                _local_meta,
+                _local_strict,
+                _missing,
+                _unexpected,
+                _err,
+            ) -> None:
+                if handle_box:
+                    handle_box[0].remove()
+                try:
+                    for sub_name, sub_m in target_mod.named_modules(
+                        remove_duplicate=False
+                    ):
+                        check_tf = getattr(sub_m, "_check_time_factor_state_dict", None)
+                        if callable(check_tf):
+                            sub_p = (
+                                f"{local_prefix}{sub_name}."
+                                if sub_name
+                                else local_prefix
+                            )
+                            check_tf(local_sd, sub_p, strict=False)
+                except BaseException:
+                    _cleanup_migration_handles(module)
+                    if not rolled_back[0]:
+                        rolled_back[0] = True
+                        for key, orig_val in orig_entries.items():
+                            state_dict[key] = orig_val
+                        _restore_ema_state(
+                            module, rollback_snapshot, assign=assign_flag
+                        )
+                    if hasattr(module, "_pending_load_info"):
+                        delattr(module, "_pending_load_info")
+                    raise
+
+            return _ema_post_migration_validate, handle_box
+
+        for target_mod in targets:
+            validator, handle_box = _make_validator(target_mod)
+            h = target_mod.register_load_state_dict_pre_hook(validator)
+            handle_box.append(h)
+            handles.append(h)
+        module._pending_migration_handles = handles
+
 
 def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
+    _cleanup_migration_handles(module)
     load_info = getattr(module, "_pending_load_info", None)
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
@@ -568,68 +721,27 @@ class EMA(Module):
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         has_user_hooks = _preflight_time_factor_submodules(
-            self.model, state_dict, "model.", strict=strict
+            self.model, state_dict, "model.", strict=strict, check_root=self
         )
-        # When user migration pre-hooks exist on self.model or its descendants,
+        # When user migration pre-hooks exist on self or its descendants,
         # snapshot EMA + model bindings and tensor values so a post-migration
         # mismatch/missing key rolls back cleanly under both assign=False and
         # assign=True without leaving partial EMA state updates.
-        rollback_state = None
-        if has_user_hooks:
-            with torch.inference_mode(False), torch.no_grad():
-                saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor]]] = []
-                seen_ids: Set[int] = set()
-                for name, param in self.named_parameters(remove_duplicate=False):
-                    clone_val = (
-                        None
-                        if (id(param) in seen_ids or param.is_meta)
-                        else param.detach().clone()
-                    )
-                    seen_ids.add(id(param))
-                    saved_params.append((name, param, clone_val))
-                saved_buffers: List[
-                    Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]
-                ] = []
-                for name, buf in self.named_buffers(remove_duplicate=False):
-                    clone_val = (
-                        None
-                        if (buf is None or id(buf) in seen_ids or buf.is_meta)
-                        else buf.detach().clone()
-                    )
-                    if buf is not None:
-                        seen_ids.add(id(buf))
-                    saved_buffers.append((name, buf, clone_val))
-                saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
-                    (b, None if b.is_meta else b.detach().clone())
-                    for b in self.backup_params
-                ]
-                rollback_state = (saved_params, saved_buffers, saved_backups)
+        rollback_state = _snapshot_ema_state(self) if has_user_hooks else None
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
         except BaseException:
+            _cleanup_migration_handles(self)
             load_info = getattr(self, "_pending_load_info", None)
             if load_info is not None:
                 orig_sd, orig_entries = load_info[6], load_info[7]
                 for key, orig_val in orig_entries.items():
                     orig_sd[key] = orig_val
             if rollback_state is not None:
-                saved_params, saved_buffers, saved_backups = rollback_state
-                with torch.inference_mode(False), torch.no_grad():
-                    for name, orig_param, saved_val in saved_params:
-                        _set_submodule_param(self, name, orig_param)
-                        if saved_val is not None:
-                            orig_param.copy_(saved_val)
-                    for name, orig_buf, saved_val in saved_buffers:
-                        if orig_buf is not None:
-                            _set_submodule_buffer(self, name, orig_buf)
-                            if saved_val is not None:
-                                orig_buf.copy_(saved_val)
-                    for orig_backup, saved_val in saved_backups:
-                        if saved_val is not None:
-                            orig_backup.copy_(saved_val)
-                    self.backup_params = [b for b, _ in saved_backups]
+                _restore_ema_state(self, rollback_state, assign=assign)
             raise
         finally:
+            _cleanup_migration_handles(self)
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")
 

@@ -342,11 +342,55 @@ class TestExamplesR3Models(unittest.TestCase):
             self.assertEqual(float(ema_mig.backup_params[0].view(-1)[0]), 10.0)
             self.assertFalse(hasattr(ema_mig, "_pending_load_info"))
 
-            # (b) Matching migrated key (1000.0) succeeds cleanly!
+            # (b) Parent-mediated outer = nn.Sequential(ema) migration mismatch must ALSO
+            # roll back Linear live weight, param identity (under assign=True), backup,
+            # num_updates, and clear _pending_load_info (both assign=False and assign=True).
+            with torch.inference_mode():
+                seq_inner.register_buffer("inf_buf", torch.ones(2))
+            for assign_mode in (False, True):
+                with self.subTest(parent_migration_assign=assign_mode):
+                    orig_lin_param = lin_m.weight
+                    outer = nn.Sequential(ema_mig)
+                    sd_outer_bad = {
+                        f"0.{k}": (
+                            torch.full_like(v, 99.0)
+                            if (
+                                k != "num_updates"
+                                and k != "model.inf_buf"
+                                and not k.endswith("_time_factor")
+                            )
+                            else v.clone()
+                        )
+                        for k, v in ema_mig.state_dict().items()
+                    }
+                    sd_outer_bad["0.num_updates"] = torch.tensor(
+                        55, dtype=ema_mig.num_updates.dtype
+                    )
+                    sd_outer_bad.pop("0.model.1._time_factor")
+                    sd_outer_bad["0.model.1.legacy_scale"] = torch.tensor(
+                        7.0, dtype=torch.float64
+                    )
+                    with self.assertRaisesRegex(ValueError, "time_factor"):
+                        outer.load_state_dict(
+                            sd_outer_bad, strict=True, assign=assign_mode
+                        )
+                    self.assertIs(lin_m.weight, orig_lin_param)
+                    self.assertEqual(int(ema_mig.num_updates.item()), 3)
+                    self.assertEqual(float(ema_mig.shadow_params[0].view(-1)[0]), 2.0)
+                    self.assertEqual(float(lin_m.weight.detach().view(-1)[0]), 2.0)
+                    self.assertEqual(float(ema_mig.backup_params[0].view(-1)[0]), 10.0)
+                    self.assertFalse(hasattr(ema_mig, "_pending_load_info"))
+                    self.assertFalse(hasattr(ema_mig, "_pending_migration_handles"))
+
+            # (c) Matching migrated key (1000.0) succeeds cleanly (with inference buffer under assign=True)!
             sd_ema_ok = {
                 k: (
                     torch.full_like(v, 42.0)
-                    if (k != "num_updates" and not k.endswith("_time_factor"))
+                    if (
+                        k != "num_updates"
+                        and k != "model.inf_buf"
+                        and not k.endswith("_time_factor")
+                    )
                     else v.clone()
                 )
                 for k, v in ema_mig.state_dict().items()
@@ -356,10 +400,29 @@ class TestExamplesR3Models(unittest.TestCase):
             sd_ema_ok["model.1.legacy_scale"] = torch.tensor(
                 1000.0, dtype=torch.float64
             )
-            ema_mig.load_state_dict(sd_ema_ok, strict=True)
+            ema_mig.load_state_dict(sd_ema_ok, strict=True, assign=True)
             self.assertEqual(int(ema_mig.num_updates.item()), 7)
             self.assertEqual(float(ema_mig.shadow_params[0].view(-1)[0]), 42.0)
             self.assertEqual(float(lin_m.weight.detach().view(-1)[0]), 42.0)
+
+            # (d) Migration pre-hook registered directly on EMA wrapper itself (matching & mismatching).
+            ema_self_hook = ema_mod.EMA(nn.Sequential(unet_mod.UNetModel(**kw)))
+
+            def _migrate_on_ema(_mod, sd, prefix, *_):
+                src = prefix + "model.0.legacy"
+                if src in sd:
+                    sd[prefix + "model.0._time_factor"] = sd.pop(src)
+
+            ema_self_hook.register_load_state_dict_pre_hook(_migrate_on_ema)
+            sd_self_ok = {k: v.clone() for k, v in ema_self_hook.state_dict().items()}
+            sd_self_ok.pop("model.0._time_factor")
+            sd_self_ok["model.0.legacy"] = torch.tensor(1000.0, dtype=torch.float64)
+            ema_self_hook.load_state_dict(sd_self_ok, strict=True)
+            sd_self_bad = {k: v.clone() for k, v in ema_self_hook.state_dict().items()}
+            sd_self_bad.pop("model.0._time_factor")
+            sd_self_bad["model.0.legacy"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                ema_self_hook.load_state_dict(sd_self_bad, strict=True)
 
         with _scoped_dir(_TEXT_DIR, ("model",)), torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(20)
