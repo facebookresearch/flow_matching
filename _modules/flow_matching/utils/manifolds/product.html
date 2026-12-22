@@ -385,6 +385,8 @@
     <span class="n">Euclidean</span><span class="p">,</span>
     <span class="n">Manifold</span><span class="p">,</span>
 <span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.poincare</span><span class="w"> </span><span class="kn">import</span> <span class="n">PoincareBall</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.so3</span><span class="w"> </span><span class="kn">import</span> <span class="n">_mark_dynamo_constant</span><span class="p">,</span> <span class="n">SO3</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.sphere</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sphere</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.torus</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlatTorus</span>
 
@@ -641,22 +643,36 @@
 
 
     <span class="nd">@staticmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">_uses_custom_dist</span><span class="p">(</span><span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-        <span class="bp">cls</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">manifold</span><span class="p">)</span>
+    <span class="nd">@_mark_dynamo_constant</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_class_uses_custom_dist</span><span class="p">(</span><span class="bp">cls</span><span class="p">:</span> <span class="nb">type</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">if</span> <span class="p">(</span>
-            <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Manifold</span><span class="o">.</span><span class="n">dist</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">dist</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Sphere</span><span class="o">.</span><span class="n">dist</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">ProductManifold</span><span class="o">.</span><span class="n">dist</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Manifold</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">Sphere</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">SO3</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">PoincareBall</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">dist</span> <span class="ow">is</span> <span class="n">ProductManifold</span><span class="o">.</span><span class="n">dist</span>  <span class="c1"># type: ignore[attr-defined]</span>
         <span class="p">):</span>
             <span class="k">return</span> <span class="kc">False</span>
         <span class="k">return</span> <span class="p">(</span>
-            <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Manifold</span><span class="o">.</span><span class="n">_dist_components</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">_dist_components</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">_dist_components</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Sphere</span><span class="o">.</span><span class="n">_dist_components</span>
-            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">ProductManifold</span><span class="o">.</span><span class="n">_dist_components</span>
+            <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Manifold</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Euclidean</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">Sphere</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">SO3</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">PoincareBall</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
+            <span class="ow">or</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_dist_components</span> <span class="ow">is</span> <span class="n">ProductManifold</span><span class="o">.</span><span class="n">_dist_components</span>  <span class="c1"># type: ignore[attr-defined]</span>
         <span class="p">)</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_uses_custom_dist</span><span class="p">(</span><span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="p">(</span><span class="n">SO3</span><span class="p">,</span> <span class="n">PoincareBall</span><span class="p">))</span>
+            <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_dist_override_version</span>
+            <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_custom_dist</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="p">):</span>
+            <span class="k">return</span> <span class="kc">True</span>
+        <span class="k">return</span> <span class="n">ProductManifold</span><span class="o">.</span><span class="n">_class_uses_custom_dist</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">manifold</span><span class="p">))</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_dist_components</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
