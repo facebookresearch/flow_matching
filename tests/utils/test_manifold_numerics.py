@@ -1027,6 +1027,42 @@ class TestManifoldNumerics(unittest.TestCase):
                     (4, 0),
                 )
 
+                # 2f. Mixed-rank broadcast in Sphere.logmap ((2, 3) with (3,) and
+                #     reverse (3,) with (2, 3) containing an inf row): each operand
+                #     must reduce on its own event axis without poisoning valid rows.
+                x_lr1 = torch.tensor(
+                    [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=dev, dtype=torch.float64
+                )
+                y_lr1 = torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64)
+                expected_pi2 = torch.tensor(
+                    [0.0, math.pi / 2.0, 0.0], device=dev, dtype=torch.float64
+                )
+                out_lr1 = sp.logmap(x_lr1, y_lr1)
+                torch.testing.assert_close(
+                    out_lr1,
+                    expected_pi2.unsqueeze(0).expand(2, 3),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                x_lr2 = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_lr2 = torch.tensor(
+                    [[0.0, 1.0, 0.0], [0.0, float("inf"), 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                out_lr2 = sp.logmap(x_lr2, y_lr2)
+                torch.testing.assert_close(
+                    out_lr2[0], expected_pi2, rtol=1e-12, atol=1e-12
+                )
+                self.assertTrue(torch.isnan(out_lr2[1]).all())
+                (gx_lr2,) = torch.autograd.grad(out_lr2[0].sum(), (x_lr2,))
+                self.assertTrue(torch.isfinite(gx_lr2).all())
+
                 # 3. Inference mode inside AND inference tensor passed outside inference_mode().
                 with torch.inference_mode():
                     x_inf = torch.tensor([[1.0, 0.0, 0.0]], device=dev)

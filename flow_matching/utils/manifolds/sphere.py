@@ -169,16 +169,15 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         # Detect non-finite inputs and rows whose intermediates could overflow in
         # one detached inf-norm pass so bad rows return NaN instead of silent
         # zeros without poisoning broadcast sibling gradients.
-        dim = x_acc.shape[-1]
+        dim = max(x_acc.shape[-1], y_acc.shape[-1])
         limit = (torch.finfo(acc_dtype).max / (4.0 * dim**3)) ** (1.0 / 6.0)
-        last_dim = x_acc.ndim - 1
-        scale = self._inf_norm_max(x_acc, y_acc, last_dim)
+        scale = self._inf_norm_max(x_acc, y_acc)
         bad = ~(scale <= limit)
         if x_acc.device.type not in ("cpu", "cuda"):
             bad = (
                 bad
-                | (~torch.isfinite(x_acc)).any(dim=last_dim, keepdim=True)
-                | (~torch.isfinite(y_acc)).any(dim=last_dim, keepdim=True)
+                | (~torch.isfinite(x_acc)).any(dim=x_acc.ndim - 1, keepdim=True)
+                | (~torch.isfinite(y_acc)).any(dim=y_acc.ndim - 1, keepdim=True)
             )
         zero = x_acc.new_zeros(())
         safe_x = torch.where(bad, zero, x_acc)
@@ -227,25 +226,30 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         return u - (x * u).sum(dim=-1, keepdim=True) * x
 
     @staticmethod
-    def _inf_norm_max(x_acc: Tensor, y_acc: Tensor, last_dim: int) -> Tensor:
-        """Return detached ``max(||x||_inf, ||y||_inf)`` along ``last_dim``.
+    def _inf_norm_max(x_acc: Tensor, y_acc: Tensor) -> Tensor:
+        """Return detached ``max(||x||_inf, ||y||_inf)`` along each operand's last axis.
 
-        On CPU, ``abs().amax()`` is ~10-100x faster than eager
+        Uses each tensor's own canonical non-negative final dimension so mixed-rank
+        broadcast operands (e.g. ``(2, 3)`` with ``(3,)``) reduce along their own
+        event axis and Inductor/export decompositions handle empty ``(0, D)``
+        batches. On CPU, ``abs().amax()`` is ~10-100x faster than eager
         ``torch.linalg.vector_norm(..., ord=inf)`` across PyTorch 2.1.2-2.16
         and propagates ``NaN``; on CUDA and other devices, ``vector_norm``
         avoids allocating full-size ``abs()`` buffers.
         """
+        x_dim = x_acc.ndim - 1
+        y_dim = y_acc.ndim - 1
         if x_acc.device.type == "cpu":
             return torch.maximum(
-                x_acc.detach().abs().amax(dim=last_dim, keepdim=True),
-                y_acc.detach().abs().amax(dim=last_dim, keepdim=True),
+                x_acc.detach().abs().amax(dim=x_dim, keepdim=True),
+                y_acc.detach().abs().amax(dim=y_dim, keepdim=True),
             )
         return torch.maximum(
             torch.linalg.vector_norm(
-                x_acc.detach(), ord=float("inf"), dim=last_dim, keepdim=True
+                x_acc.detach(), ord=float("inf"), dim=x_dim, keepdim=True
             ),
             torch.linalg.vector_norm(
-                y_acc.detach(), ord=float("inf"), dim=last_dim, keepdim=True
+                y_acc.detach(), ord=float("inf"), dim=y_dim, keepdim=True
             ),
         )
 
@@ -256,20 +260,19 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         """Return ``(safe_s, non_finite)`` without extra full-size temporaries.
 
         Uses ``abs().amax()`` on CPU (avoiding slow eager CPU ``ord=inf``
-        ``vector_norm``) and fused ``vector_norm(..., ord=inf)`` on CUDA with a
-        non-negative canonical ``dim`` so Inductor/export decompositions handle
-        empty batch shapes ``(0, D)``. Falls back to explicit ``torch.isfinite``
-        reductions off CPU/CUDA (e.g. MPS on PyTorch 2.1-2.12 where ``ord=inf``
-        ignores ``NaN``).
+        ``vector_norm``) and fused ``vector_norm(..., ord=inf)`` on CUDA with
+        canonical non-negative final dimensions so Inductor/export decompositions
+        handle empty batch shapes ``(0, D)``. Falls back to explicit
+        ``torch.isfinite`` reductions off CPU/CUDA (e.g. MPS on PyTorch 2.1-2.12
+        where ``ord=inf`` ignores ``NaN``).
         """
-        last_dim = x_acc.ndim - 1
-        scale = cls._inf_norm_max(x_acc, y_acc, last_dim)
+        scale = cls._inf_norm_max(x_acc, y_acc)
         if x_acc.device.type in ("cpu", "cuda"):
             non_finite = ~torch.isfinite(scale)
         else:
-            non_finite = (~torch.isfinite(x_acc)).any(dim=last_dim, keepdim=True) | (
-                ~torch.isfinite(y_acc)
-            ).any(dim=last_dim, keepdim=True)
+            non_finite = (~torch.isfinite(x_acc)).any(
+                dim=x_acc.ndim - 1, keepdim=True
+            ) | (~torch.isfinite(y_acc)).any(dim=y_acc.ndim - 1, keepdim=True)
         huge = (1e150 if acc_dtype == torch.float64 else 1e18) / (
             x_acc.shape[-1] ** 0.5
         )
