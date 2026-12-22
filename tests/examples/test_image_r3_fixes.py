@@ -575,7 +575,13 @@ class TestImageR3Fixes(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
-            for ws, budget, bs in ((3, 6, 2), (4, 4, 1), (4, 12, 1)):
+            for ws, budget, bs in (
+                (3, 6, 1),
+                (3, 4, 1),
+                (4, 4, 1),
+                (4, 6, 1),
+                (4, 12, 1),
+            ):
                 with self.subTest(world_size=ws, budget=budget, batch_size=bs):
                     init_f = os.path.join(td, f"gloo_{ws}_{budget}")
                     out_f = os.path.join(td, f"out_{ws}_{budget}.json")

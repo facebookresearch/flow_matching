@@ -7,7 +7,7 @@ import gc
 import logging
 from argparse import Namespace
 from pathlib import Path
-from typing import Dict, Iterable, Union
+from typing import Dict, Iterable, List, Union
 
 import PIL.Image
 import torch
@@ -234,6 +234,7 @@ def eval_model(
     snapshots_saved = False
     last_sample_shape = None
     last_labels = None
+    seen_real_labels: List[int] = []
     last_step = -1
     try:
         num_batches = len(data_loader)
@@ -248,6 +249,7 @@ def eval_model(
         labels = labels.to(device, non_blocking=True)
         last_sample_shape = samples.shape
         last_labels = labels
+        seen_real_labels.extend(int(v) for v in labels.detach().cpu().tolist())
         if fid_metric is not None:
             fid_metric.update(samples, real=True)
             num_real += samples.shape[0]
@@ -307,8 +309,8 @@ def eval_model(
             break
 
     # If any rank received an empty real shard under multi-rank unpadded sharding,
-    # share sample shape, global label sequence, and per-rank quotas across ranks
-    # so multiple empty ranks distribute labels evenly with bounded batch sizes.
+    # share sample shape, real labels, and per-rank quotas across ranks so empty
+    # ranks balance the remaining global class counts with bounded batch sizes.
     # Every rank participates in this collective whenever need_full_generation is True.
     global_fallback_labels = None
     fallback_label_offset = 0
@@ -320,39 +322,60 @@ def eval_model(
         local_meta = (
             (
                 tuple(int(d) for d in last_sample_shape),
-                last_labels.detach().cpu().tolist(),
+                seen_real_labels,
                 int(fid_samples),
             )
-            if last_sample_shape is not None and last_labels is not None
+            if last_sample_shape is not None and seen_real_labels
             else (None, None, int(fid_samples))
         )
         gathered_meta = [None] * distributed_mode.get_world_size()
         dist.all_gather_object(gathered_meta, local_meta)
         if last_sample_shape is None:
             my_rank = distributed_mode.get_rank()
-            all_labels = []
+            all_labels: List[int] = []
+            emitted_counts: Dict[int, int] = {}
             max_batch = 0
             spatial_shape = None
-            preceding_empty_quota = 0
+            empty_ranks: List[tuple] = []
             for r_idx, item in enumerate(gathered_meta):
                 if item is None:
                     continue
                 shape_tuple, lbl_list, rank_quota = item
                 if shape_tuple is None:
-                    if r_idx < my_rank:
-                        preceding_empty_quota += int(rank_quota)
+                    empty_ranks.append((r_idx, int(rank_quota)))
                 else:
                     if spatial_shape is None:
                         spatial_shape = shape_tuple[1:]
                     max_batch = max(max_batch, shape_tuple[0])
                     all_labels.extend(lbl_list)
+                    for lbl in lbl_list:
+                        emitted_counts.setdefault(lbl, 0)
+                    for i in range(int(rank_quota)):
+                        lbl = lbl_list[i % len(lbl_list)]
+                        emitted_counts[lbl] = emitted_counts.get(lbl, 0) + 1
             if spatial_shape is not None and all_labels:
+                # Deterministically assign each empty rank's quota by picking the
+                # global label with the lowest current emitted count across ranks.
+                unique_labels = list(dict.fromkeys(all_labels))
+                my_assigned: List[int] = []
+                for r_idx, rank_quota in empty_ranks:
+                    assigned_for_rank: List[int] = []
+                    for _ in range(rank_quota):
+                        best = min(
+                            unique_labels, key=lambda c: emitted_counts.get(c, 0)
+                        )
+                        emitted_counts[best] = emitted_counts.get(best, 0) + 1
+                        assigned_for_rank.append(best)
+                    if r_idx == my_rank:
+                        my_assigned = assigned_for_rank
                 # Keep empty-rank batch size bounded to observed per-rank batch size.
                 last_sample_shape = torch.Size((max_batch, *spatial_shape))
                 global_fallback_labels = torch.tensor(
-                    all_labels, dtype=torch.long, device=device
+                    my_assigned if my_assigned else all_labels,
+                    dtype=torch.long,
+                    device=device,
                 )
-                fallback_label_offset = preceding_empty_quota % len(all_labels)
+                fallback_label_offset = 0
                 last_labels = global_fallback_labels
 
     # If fid_samples exceeds the dataset pass length, re-iterate data_loader for
