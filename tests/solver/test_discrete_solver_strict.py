@@ -579,6 +579,173 @@ class TestDiscreteSolverStrict(unittest.TestCase):
         finally:
             torch.cuda.set_sync_debug_mode(prev_sync_mode)
 
+    def test_r3_scale_free_ratio_x1_and_strict_validation(self) -> None:
+        """Verify scale-free ratio_x1 (no inf/inf NaN), strict init/sample validation, 1-D step_size, and n_steps==1 div_free."""
+        import numpy as np
+
+        class _ConstTarget1(ModelWrapper):
+            def __init__(self, vocab: int = 3) -> None:
+                super().__init__(torch.nn.Identity())
+                self._vocab = vocab
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                p = torch.zeros(
+                    *x.shape, self._vocab, device=x.device, dtype=torch.float32
+                )
+                p[..., 1] = 1.0
+                return p
+
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        for bad_v_type in (True, False, 3.0, "3", None):
+            with self.subTest(case="bad_vocab_type", val=bad_v_type):
+                with self.assertRaises(TypeError):
+                    MixtureDiscreteEulerSolver(_ConstTarget1(), path, vocabulary_size=bad_v_type)  # type: ignore[arg-type]
+        for bad_v_val in (0, -1, -5):
+            with self.subTest(case="bad_vocab_val", val=bad_v_val):
+                with self.assertRaises(ValueError):
+                    MixtureDiscreteEulerSolver(
+                        _ConstTarget1(), path, vocabulary_size=bad_v_val
+                    )
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            solver = MixtureDiscreteEulerSolver(
+                _ConstTarget1(3),
+                path,
+                vocabulary_size=3,
+                source_distribution_p=torch.tensor([0.5, 0.25, 0.25], device=dev),
+            )
+            x0 = torch.zeros((4, 2), device=dev, dtype=torch.long)
+
+            for bad_flag in (1, 0, "true", None):
+                with self.assertRaises(TypeError):
+                    solver.sample(x0, step_size=0.5, return_intermediates=bad_flag)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    solver.sample(x0, step_size=0.5, verbose=bad_flag)  # type: ignore[arg-type]
+
+            for bad_tg_type in (
+                torch.tensor([False, True], device=dev),
+                torch.tensor([0.0 + 0j, 1.0 + 0j], device=dev),
+                [0.0, 1.0],
+            ):
+                with self.assertRaises(TypeError):
+                    solver.sample(x0, step_size=None, time_grid=bad_tg_type)  # type: ignore[arg-type]
+            for bad_tg_val in (
+                torch.tensor(0.5, device=dev),
+                torch.empty(0, device=dev),
+                torch.tensor([[0.0, 1.0]], device=dev),
+                torch.tensor([0.0, float("nan"), 1.0], device=dev),
+                torch.tensor([0.0, float("inf")], device=dev),
+            ):
+                with self.assertRaises(ValueError):
+                    solver.sample(x0, step_size=None, time_grid=bad_tg_val)
+
+            for ss in (
+                torch.tensor([0.5], device=dev),
+                torch.tensor([0.5], device="cpu"),
+                np.array([0.5]),
+            ):
+                with self.subTest(
+                    device=dev, case="1d_step_size", ss=type(ss).__name__
+                ):
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        out_ss = solver.sample(x0, step_size=ss)
+                    self.assertTrue((out_ss == 1).all())
+
+            with self.assertRaises(ValueError):
+                solver.sample(
+                    x0,
+                    step_size=None,
+                    div_free=lambda t: float("nan"),
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                )
+
+            for bad_ss in (
+                torch.tensor([0.25, 0.5], device=dev),
+                torch.tensor([True], device=dev),
+                torch.tensor([0.5 + 0j], device=dev),
+                np.array([0.25, 0.5]),
+                np.array([True]),
+                np.array([0.5 + 0j]),
+                np.array(["0.5"]),
+            ):
+                with self.assertRaises(TypeError):
+                    solver.sample(x0, step_size=bad_ss)  # type: ignore[arg-type]
+
+            for t_exp in (1025, 1040):
+                with self.subTest(
+                    device=dev, case="scale_free_ratio_x1_poly_small_n", t_exp=t_exp
+                ):
+                    s_tiny = MixtureDiscreteEulerSolver(
+                        _ConstTarget1(3),
+                        MixtureDiscreteProbPath(PolynomialConvexScheduler(0.01)),
+                        vocabulary_size=3,
+                        source_distribution_p=torch.tensor(
+                            [0.9, 0.0, 0.1], device=dev, dtype=torch.float64
+                        ),
+                    )
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(42)
+                        else:
+                            torch.cuda.manual_seed(42)
+                        x_big = torch.zeros((2000,), device=dev, dtype=torch.long)
+                        grid_t = torch.tensor(
+                            [2.0**-t_exp, 0.5, 1.0], device=dev, dtype=torch.float64
+                        )
+                        traj = s_tiny.sample(
+                            x_big,
+                            step_size=None,
+                            div_free=1e-4,
+                            time_grid=grid_t,
+                            return_intermediates=True,
+                        )
+                    frac_x1 = (traj[1] == 1).float().mean().item()
+                    self.assertGreater(frac_x1, 0.95)
+
+            with self.subTest(device=dev, case="subnormal_q_matching_div_free_50_50"):
+                q = 2.0**-1025
+                s_sub = MixtureDiscreteEulerSolver(
+                    _ConstTarget1(3),
+                    MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                    source_distribution_p=torch.tensor(
+                        [0.0, 0.0, 1.0], device=dev, dtype=torch.float64
+                    ),
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(17)
+                    else:
+                        torch.cuda.manual_seed(17)
+                    traj_sub = s_sub.sample(
+                        torch.zeros((8192, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        div_free=q,
+                        time_grid=torch.tensor(
+                            [q, 0.25, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                mid = traj_sub[1]
+                n1 = int((mid == 1).sum().item())
+                n2 = int((mid == 2).sum().item())
+                # h1 ~ h0 ~ 0.25 -> ~50/50 split among jumps (~1600 each out of 8192)
+                self.assertGreater(n1, 1200)
+                self.assertGreater(n2, 1200)
+
 
 if __name__ == "__main__":
     unittest.main()
