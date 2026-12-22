@@ -113,15 +113,16 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 retr.masked_fill_(bad, float("nan"))
                 return retr.to(dtype=out_dtype)
 
-        # Mask u_norm_sq before sqrt so second-order gradients stay finite at u=0,
-        # mask overflowing/non-finite rows before trig/retraction so bad rows
-        # return NaN without poisoning shared broadcast gradients on valid rows,
-        # and use a scalar even-power Taylor series in ||u||^2 for r <= 0.02 so
-        # second-order derivatives match -sin(r) without 1/r^3 cancellation on
-        # x86_64/ARM64/CUDA — with zero extra full-size (B, D) tensor copies.
-        u_norm_sq = (u_acc * u_acc).sum(dim=-1, keepdim=True)
-        bad = ~torch.isfinite(u_norm_sq.detach())
-        r_det = torch.sqrt(torch.where(bad, u_norm_sq.new_ones(()), u_norm_sq.detach()))
+        # Detect non-finite or norm-square-overflowing rows on detached u_acc and
+        # mask safe_u BEFORE squaring, trig, or retraction so bad rows return NaN
+        # without leaking 0 * inf = NaN into shared broadcast gradients in 1st/2nd
+        # order AD. Use an even-power Taylor series in ||u||^2 for r <= 0.02 so
+        # second-order derivatives match -sin(r) without 1/r^3 cancellation.
+        u_det = u_acc.detach()
+        bad = ~torch.isfinite((u_det * u_det).sum(dim=-1, keepdim=True))
+        safe_u = torch.where(bad, u_acc.new_zeros(()), u_acc)
+        u_norm_sq = (safe_u * safe_u).sum(dim=-1, keepdim=True)
+        r_det = torch.sqrt(u_norm_sq.detach())
         cond = (~bad) & (r_det > eps)
         use_trig = cond & (r_det > 2e-2)
         norm_u = torch.sqrt(torch.where(use_trig, u_norm_sq, u_norm_sq.new_ones(())))
@@ -136,11 +137,11 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             torch.sin(norm_u) / norm_u,
             1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 / 5040.0)),
         )
-        exp = x_acc * cos_c + u_acc * sinc_c
+        exp = x_acc * cos_c + safe_u * sinc_c
 
         # Guard unselected retraction against x + u == 0 (0 / 0) and non-finite
         # rows (0 * inf) in backward so valid broadcast sibling gradients stay exact.
-        x_plus_u = torch.where(cond | bad, x_acc.new_zeros(()), x_acc + u_acc)
+        x_plus_u = torch.where(cond | bad, x_acc.new_zeros(()), x_acc + safe_u)
         xpu_sq = (x_plus_u * x_plus_u).sum(dim=-1, keepdim=True)
         retr = x_plus_u / torch.sqrt(
             torch.where(cond | bad, xpu_sq.new_ones(()), xpu_sq)
