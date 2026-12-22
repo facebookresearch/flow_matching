@@ -11,7 +11,7 @@ All paths and solvers share the same time convention over :math:`t \in [0, 1]`:
 
 - :math:`t = 0` is the **source** distribution :math:`X_0` (for example, standard Gaussian noise, uniform tokens, or mask tokens).
 - :math:`t = 1` is the **target / data** distribution :math:`X_1`.
-- Forward sampling integrates from :math:`t = 0` to :math:`t = 1`.
+- Forward sampling integrates from :math:`t = 0` to :math:`t = 1` (and optionally computes sample log-likelihoods via :meth:`~flow_matching.solver.ODESolver.sample` with ``log_p0``).
 - Exact and Hutchinson likelihood evaluation (:meth:`~flow_matching.solver.ODESolver.compute_likelihood`) integrates **backward** from :math:`t = 1` to :math:`t = 0`.
 
 With finite noise rates, ``VPScheduler`` only approximates the source endpoint:
@@ -40,7 +40,7 @@ Train on many batches of real data before you use the model to generate samples.
      - ``CondOTScheduler``, ``CosineScheduler``, ``VPScheduler``, ``LinearVPScheduler``, ``PolynomialConvexScheduler``
      - ``AffineProbPath`` / ``CondOTProbPath``
      - MSE on velocity (or target / noise via path conversions)
-     - ``ODESolver``
+     - ``ODESolver`` / ``SDESolver``
    * - Discrete (Tokens)
      - Any ``ConvexScheduler`` (e.g., ``CondOTScheduler``, ``PolynomialConvexScheduler``)
      - ``MixtureDiscreteProbPath``
@@ -48,7 +48,7 @@ Train on many batches of real data before you use the model to generate samples.
      - ``MixtureDiscreteEulerSolver``
    * - Riemannian (Manifolds)
      - Any ``ConvexScheduler``
-     - ``GeodesicProbPath`` + ``Sphere`` / ``FlatTorus`` / ``Euclidean``
+     - ``GeodesicProbPath`` + ``Sphere`` / ``FlatTorus`` / ``SO3`` / ``PoincareBall`` / ``Euclidean`` / ``ProductManifold``
      - Tangent-space MSE on ``dx_t``
      - ``RiemannianODESolver``
 
@@ -164,7 +164,7 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
 Riemannian Flow Matching
 ------------------------
 
-For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class:`~flow_matching.utils.manifolds.FlatTorus`, or :class:`~flow_matching.utils.manifolds.Euclidean`), project source samples onto the manifold, train on tangent velocities ``sample.dx_t``, and integrate with :class:`~flow_matching.solver.RiemannianODESolver`:
+For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class:`~flow_matching.utils.manifolds.FlatTorus`, :class:`~flow_matching.utils.manifolds.SO3`, :class:`~flow_matching.utils.manifolds.PoincareBall`, :class:`~flow_matching.utils.manifolds.Euclidean`, or Cartesian products via :class:`~flow_matching.utils.manifolds.ProductManifold`), project source samples onto the manifold, train on tangent velocities ``sample.dx_t``, and integrate with :class:`~flow_matching.solver.RiemannianODESolver`. Every built-in manifold also provides gradient-safe geodesic distance (:meth:`~flow_matching.utils.manifolds.Manifold.dist`) and a closed-form geodesic fast path (:meth:`~flow_matching.utils.manifolds.Manifold.geodesic_and_velocity`):
 
 .. code-block:: python
 
@@ -228,7 +228,7 @@ Keep these contracts in mind when writing custom models:
    * - ``ODESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape``
-     - ``compute_likelihood`` requires ``time_grid`` from ``1.0`` to ``0.0`` and batched states ``(B, D, ...)``.
+     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``

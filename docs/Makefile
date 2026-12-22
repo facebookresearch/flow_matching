@@ -19,6 +19,7 @@ links:
 	ln -sfn $(ROOT_DIR)/../examples/2d_discrete_flow_matching.ipynb source/notebooks/2d_discrete_flow_matching.ipynb
 	ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_flat_torus.ipynb source/notebooks/2d_riemannian_flow_matching_flat_torus.ipynb
 	ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_sphere.ipynb source/notebooks/2d_riemannian_flow_matching_sphere.ipynb
+	ln -sfn $(ROOT_DIR)/../examples/2d_riemannian_flow_matching_product_manifold.ipynb source/notebooks/2d_riemannian_flow_matching_product_manifold.ipynb
 	ln -sfn $(ROOT_DIR)/../examples/2d_mean_flows.ipynb source/notebooks/2d_mean_flows.ipynb
 	ln -sfn $(ROOT_DIR)/../assets/teaser.png source/_images/teaser.png
 

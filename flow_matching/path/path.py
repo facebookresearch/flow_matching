@@ -24,18 +24,18 @@ class ProbPath(ABC, Generic[PathSampleT]):
 
     .. code-block:: python
 
-        # Instantiate a probability path
-        my_path = ProbPath(...)
+        # Instantiate a probability path (e.g., AffineProbPath(CondOTScheduler()))
+        my_path = AffineProbPath(scheduler=CondOTScheduler())
 
         for x_0, x_1 in dataset:
-            # Sets t to a random value in [0,1]
-            t = torch.rand()
+            # Sets t to random per-sample times in [0, 1]
+            t = torch.rand(x_1.shape[0], device=x_1.device, dtype=x_1.dtype)
 
             # Samples the conditional path X_t ~ p_t(X_t|X_0,X_1)
             path_sample = my_path.sample(x_0=x_0, x_1=x_1, t=t)
 
             # Optimizes the model. The loss function varies, depending on model and path.
-            loss(path_sample, my_model(x_t, t)).backward()
+            loss(path_sample, my_model(path_sample.x_t, path_sample.t)).backward()
 
     """
 

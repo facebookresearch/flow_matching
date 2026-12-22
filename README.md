@@ -2,11 +2,11 @@
 
 # Flow Matching
 
-[![arXiv](assets/arXiv-2412.06264-red.svg)](https://arxiv.org/abs/2412.06264)
+[![arXiv](https://raw.githubusercontent.com/facebookresearch/flow_matching/main/assets/arXiv-2412.06264-red.svg)](https://arxiv.org/abs/2412.06264)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-blue)](https://facebookresearch.github.io/flow_matching/)
 [![CI](https://github.com/facebookresearch/flow_matching/actions/workflows/ci.yaml/badge.svg)](https://github.com/facebookresearch/flow_matching/actions/workflows/ci.yaml)
 [![Coverage](https://github.com/facebookresearch/flow_matching/raw/refs/heads/gh-pages/coverage/coverage-badge.svg)](https://facebookresearch.github.io/flow_matching/coverage/)
-[![License: CC BY-NC 4.0](assets/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
+[![License: CC BY-NC 4.0](https://raw.githubusercontent.com/facebookresearch/flow_matching/main/assets/License-CC_BY--NC_4.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
 [![PyPI](https://img.shields.io/pypi/v/flow-matching)](https://pypi.org/project/flow-matching/)
 
 </div>
@@ -15,7 +15,7 @@
 
 Browse the full [API documentation and rendered notebooks](https://facebookresearch.github.io/flow_matching/).
 
-![](./assets/teaser.png)
+![](https://raw.githubusercontent.com/facebookresearch/flow_matching/main/assets/teaser.png)
 
 ## Installation
 
@@ -83,7 +83,7 @@ The repository is organized as follows:
 │   ├── solver                     # ODE, discrete Euler CTMC, and Riemannian ODE solvers
 │   └── utils                      # ModelWrapper, manifolds, and tensor utilities
 ├── examples                       # 2D notebooks, image trainer, and text trainer
-│   ├── *.ipynb                    # Standalone, 2D continuous/discrete/Riemannian/CNF-MLE notebooks
+│   ├── *.ipynb                    # Standalone, 2D continuous/discrete/Riemannian/CNF-MLE/MeanFlows notebooks
 │   ├── image                      # CIFAR-10 and face-blurred ImageNet training (continuous & discrete)
 │   └── text                       # FineWeb-EDU / WikiText-103 discrete flow matching Transformer
 ├── tests                          # Unit, analytic oracle, CUDA parity, and example smoke tests
@@ -126,19 +126,19 @@ pydoclint --style=google flow_matching
 
 #### I want to train a Flow Matching model, where can I find the training code?
 
-See [examples/](examples/README.md). It includes 2D synthetic notebooks for [continuous](examples/2d_flow_matching.ipynb), [discrete](examples/2d_discrete_flow_matching.ipynb), [maximum-likelihood CNF](examples/2d_cnf_maximum_likelihood.ipynb), and Riemannian ([flat torus](examples/2d_riemannian_flow_matching_flat_torus.ipynb) and [sphere](examples/2d_riemannian_flow_matching_sphere.ipynb)) Flow Matching, plus standalone notebooks ([continuous](examples/standalone_flow_matching.ipynb), [discrete](examples/standalone_discrete_flow_matching.ipynb)). It also includes full training pipelines for [images](examples/image) (continuous and discrete on CIFAR-10 and face-blurred ImageNet) and [text](examples/text) (discrete Flow Matching on FineWeb-EDU / WikiText-103).
+See [examples/](https://github.com/facebookresearch/flow_matching/blob/main/examples/README.md). It includes 2D synthetic notebooks for [continuous](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_flow_matching.ipynb), [discrete](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_discrete_flow_matching.ipynb), [maximum-likelihood CNF](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_cnf_maximum_likelihood.ipynb), [MeanFlows](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_mean_flows.ipynb), and Riemannian ([flat torus](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_riemannian_flow_matching_flat_torus.ipynb), [sphere](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_riemannian_flow_matching_sphere.ipynb), and [product manifold](https://github.com/facebookresearch/flow_matching/blob/main/examples/2d_riemannian_flow_matching_product_manifold.ipynb)) Flow Matching, plus standalone notebooks ([continuous](https://github.com/facebookresearch/flow_matching/blob/main/examples/standalone_flow_matching.ipynb), [discrete](https://github.com/facebookresearch/flow_matching/blob/main/examples/standalone_discrete_flow_matching.ipynb)). It also includes full training pipelines for [images](https://github.com/facebookresearch/flow_matching/tree/main/examples/image) (continuous and discrete on CIFAR-10 and face-blurred ImageNet) and [text](https://github.com/facebookresearch/flow_matching/tree/main/examples/text) (discrete Flow Matching on FineWeb-EDU / WikiText-103).
 
 #### Do you release pre-trained models?
 
-In this version, we do not release pre-trained models. All models under [examples/](examples) can be trained from scratch with a single command.
+In this version, we do not release pre-trained models. All models under [examples/](https://github.com/facebookresearch/flow_matching/tree/main/examples) can be trained from scratch with a single command.
 
 #### How to contribute to this codebase?
 
-Please follow the [contribution guide](CONTRIBUTING.md).
+Please follow the [contribution guide](https://github.com/facebookresearch/flow_matching/blob/main/CONTRIBUTING.md).
 
 ## License
 
-The code in this repository is CC BY-NC 4.0 licensed. See [LICENSE](LICENSE) for details.
+The code in this repository is CC BY-NC 4.0 licensed. See [LICENSE](https://github.com/facebookresearch/flow_matching/blob/main/LICENSE) for details.
 
 ## Citation
 

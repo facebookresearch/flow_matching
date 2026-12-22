@@ -14,9 +14,15 @@ Probability Paths
 
    ProbPath
    AffineProbPath
-   CondOTProbPath
    MixtureDiscreteProbPath
    GeodesicProbPath
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: inheritedclasstemplate.rst
+
+   CondOTProbPath
 
 
 Path Sample

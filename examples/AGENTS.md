@@ -6,7 +6,7 @@ Guide for navigating and editing the notebooks, image training pipeline, and tex
 
 ```
 examples/
-├── *.ipynb                     # 2D continuous, discrete, CNF MLE, Riemannian (sphere/torus), standalone notebooks
+├── *.ipynb                     # 2D continuous, discrete, CNF MLE, MeanFlows, Riemannian (sphere/torus/product manifold), standalone notebooks
 ├── image/                      # CIFAR-10 & face-blurred ImageNet (32/64) continuous & discrete UNet training
 │   ├── train.py                # Main DDP training & evaluation entrypoint
 │   ├── submitit_train.py       # SLURM multi-node launcher
@@ -25,7 +25,7 @@ examples/
     ├── logic/                  # flow.py, training.py, evaluate.py, generate.py, state.py
     ├── model/                  # transformer.py (Transformer, DDiTBlock), timestep_embedder.py (TimestepEmbedder), rotary.py
     ├── scripts/                # run_eval.py, eval.py (generative perplexity & ELBO)
-    └── utils/                  # checkpointing.py, logging.py
+    └── utils/                  # checkpointing.py, config_validation.py, logging.py
 ```
 
 ## Notebooks (`examples/*.ipynb`)
