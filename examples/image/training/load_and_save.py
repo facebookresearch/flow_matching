@@ -9,17 +9,20 @@ import logging
 import os
 import secrets
 import socket
+import time
 import unicodedata
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse
 
 import torch
+from training.checkpoint_download import redact_checkpoint_url as _redact_checkpoint_url
 from training.distributed_mode import is_main_process
 
 logger = logging.getLogger(__name__)
 
+_STALE_TMP_MAX_AGE_SECONDS = 3600.0
 _THIS_NETWORK_V4 = ipaddress.IPv4Network("0.0.0.0/8")
 _METADATA_V4 = frozenset({ipaddress.IPv4Address("100.100.100.200")})
 _METADATA_V6 = frozenset({ipaddress.IPv6Address("fd00:ec2::254")})
@@ -28,28 +31,6 @@ _SIIT_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_USE_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
 _DISALLOWED_HOSTNAMES = ("localhost", "metadata.google.internal")
-
-
-def _redact_checkpoint_url(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    if "://" in value:
-        parsed = urlparse(value)
-        netloc = parsed.hostname or ""
-        if ":" in netloc:
-            netloc = f"[{netloc}]"
-        try:
-            port = parsed.port
-        except ValueError:
-            port = None
-        if port is not None:
-            netloc = f"{netloc}:{port}"
-        return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
-    if "?" in value or "#" in value:
-        parsed = urlparse(value)
-        if parsed.scheme:
-            return urlunparse(parsed._replace(query="", fragment=""))
-    return value
 
 
 def _serialized_args(args: Any) -> Dict[str, Any]:
@@ -228,6 +209,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                 local_exc: Optional[BaseException] = None
                 local_err: Optional[str] = None
                 try:
+                    downloaded_locally = False
                     if status[0] is not None and os.path.isfile(status[0]):
                         cached_path = Path(status[0])
                     else:
@@ -236,8 +218,16 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         )
+                        downloaded_locally = True
+                    # Only re-hash when a peer node downloaded its own copy to a
+                    # separate local cache; ranks sharing rank 0's file avoid a
+                    # redundant multi-GB pass over the same bytes.
                     expected_digest = status[1]
-                    if expected_digest is not None:
+                    if (
+                        downloaded_locally
+                        and not is_main_process()
+                        and expected_digest is not None
+                    ):
                         actual_digest = _sha256_file(cached_path)
                         if actual_digest != expected_digest:
                             raise RuntimeError(
@@ -291,6 +281,16 @@ def save_on_master(*args, **kwargs) -> None:
     if raw_target is not None:
         target_path = Path(os.fspath(raw_target))
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for stale in target_path.parent.glob(f".{target_path.name}.*.tmp"):
+            try:
+                if (
+                    stale.is_file()
+                    and now - stale.stat().st_mtime > _STALE_TMP_MAX_AGE_SECONDS
+                ):
+                    stale.unlink()
+            except OSError:
+                pass
         tmp_path: Optional[Path] = (
             target_path.parent
             / f".{target_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"

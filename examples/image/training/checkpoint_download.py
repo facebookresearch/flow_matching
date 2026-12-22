@@ -22,15 +22,16 @@ import torch
 CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
-# Match explicit `-sha256-<8+ hex>.` prefixes (including all-digit digests) or
-# torch.hub-style `-<8+ hex>.` prefixes containing at least one [a-f] letter so
-# 8-digit dates or step numbers (e.g. `ckpt-20261222.pth`) are not misread as hashes.
-_HASH_REGEX = re.compile(r"-(?:sha256-([a-f0-9]{8,})|(?=[0-9]*[a-f])([a-f0-9]{8,}))\.")
+# Verify every torch.hub-style `-<8+ hex>.` prefix and explicit `-sha256-<8+ hex>.`
+# prefix (failing closed even for all-digit SHA-256 prefixes).
+_HASH_REGEX = re.compile(r"-(?:sha256-)?([a-f0-9]{8,})\.")
 
 
-def _redact_url(url: str) -> str:
-    if "://" in url:
-        parsed = urlparse(url)
+def redact_checkpoint_url(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if "://" in value:
+        parsed = urlparse(value)
         netloc = parsed.hostname or ""
         if ":" in netloc:
             netloc = f"[{netloc}]"
@@ -41,11 +42,11 @@ def _redact_url(url: str) -> str:
         if port is not None:
             netloc = f"{netloc}:{port}"
         return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
-    if "?" in url or "#" in url:
-        parsed = urlparse(url)
+    if "?" in value or "#" in value:
+        parsed = urlparse(value)
         if parsed.scheme:
             return urlunparse(parsed._replace(query="", fragment=""))
-    return url
+    return value
 
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
@@ -212,7 +213,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _extract_safe_filename(url: str) -> str:
-    redacted = _redact_url(url)
+    redacted = redact_checkpoint_url(url)
     raw_path = urlparse(url).path
     decoded_path = unquote(raw_path)
     if "\x00" in decoded_path or "\\" in decoded_path:
@@ -261,7 +262,7 @@ def download_https_checkpoint(
     cached_file = cache_dir / filename
 
     hash_match = _HASH_REGEX.search(filename)
-    hash_prefix = (hash_match.group(1) or hash_match.group(2)) if hash_match else None
+    hash_prefix = hash_match.group(1) if hash_match else None
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
     # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.
@@ -270,7 +271,10 @@ def download_https_checkpoint(
         if not actual.startswith(hash_prefix):
             raise RuntimeError(
                 f"Cached checkpoint {cached_file} failed SHA256 check "
-                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
+                "File names of the form '<name>-<8+ hex digits>.<ext>' or "
+                "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
+                f"rename the file if '-{hash_prefix}' is a date or step number."
             )
         return cached_file
 
@@ -315,8 +319,11 @@ def download_https_checkpoint(
             actual = digest.hexdigest()
             if not actual.startswith(hash_prefix):
                 raise RuntimeError(
-                    f"Downloaded checkpoint from {_redact_url(validated)!r} failed SHA256 check "
-                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                    f"Downloaded checkpoint from {redact_checkpoint_url(validated)!r} failed SHA256 check "
+                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
+                    "File names of the form '<name>-<8+ hex digits>.<ext>' or "
+                    "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
+                    f"rename the file if '-{hash_prefix}' is a date or step number."
                 )
         if tmp_name is None:
             raise RuntimeError("Checkpoint download failed to create temporary file.")

@@ -6,6 +6,7 @@
 
 import argparse
 import email.message
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -14,11 +15,12 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import types
 import unittest
 import urllib.request
 import urllib.response
-from contextlib import contextmanager, redirect_stderr
+from contextlib import redirect_stderr
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -28,34 +30,16 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+try:
+    from tests.examples.test_examples_security import _scoped_sys_path
+except ModuleNotFoundError:
+    from test_examples_security import (  # type: ignore[import-not-found,no-redef]
+        _scoped_sys_path,
+    )
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
 _TEXT_DIR = str(_REPO_ROOT / "examples" / "text")
-
-
-@contextmanager
-def _scoped_sys_path(directory: str, top_names):
-    added = directory not in sys.path
-    if added:
-        sys.path.insert(0, directory)
-    prefixes = tuple(f"{name}." for name in top_names)
-    saved = {
-        k: sys.modules[k]
-        for k in list(sys.modules)
-        if k in top_names or k.startswith(prefixes)
-    }
-    try:
-        for k in list(saved):
-            sys.modules.pop(k, None)
-        yield
-    finally:
-        for k in [
-            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
-        ]:
-            sys.modules.pop(k, None)
-        sys.modules.update(saved)
-        if added and directory in sys.path:
-            sys.path.remove(directory)
 
 
 def _ddp_digest_mismatch_worker(
@@ -141,7 +125,7 @@ def _ddp_digest_mismatch_worker(
         dist.destroy_process_group()
 
 
-class TestR3ExamplesSecurity(unittest.TestCase):
+class TestCheckpointHardening(unittest.TestCase):
     def test_redirect_location_percent_encodes_spaces_and_utf8_while_blocking_controls(
         self,
     ) -> None:
@@ -270,7 +254,20 @@ class TestR3ExamplesSecurity(unittest.TestCase):
             self.assertEqual(preexisting.read_bytes(), b"KEEP_ME")
             preexisting.unlink()
 
-    def test_submitit_positive_bounds_and_requeue_log_and_train_args_json_redaction(
+            # Stale (>1h) partial .tmp files from killed saves are pruned on next save,
+            # while fresh (<1h) .tmp files remain untouched.
+            stale_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.stale0000001.tmp"
+            fresh_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.fresh0000001.tmp"
+            stale_tmp.write_bytes(b"stale")
+            fresh_tmp.write_bytes(b"fresh")
+            old_ts = time.time() - 7200.0
+            os.utime(stale_tmp, (old_ts, old_ts))
+            ls_mod.save_on_master({"epoch": 3}, ckpt_path)
+            self.assertFalse(stale_tmp.exists())
+            self.assertTrue(fresh_tmp.exists())
+            fresh_tmp.unlink()
+
+    def test_submitit_positive_bounds_requeue_redaction_and_empty_output_dir(
         self,
     ) -> None:
         submitit_stub = types.ModuleType("submitit")
@@ -368,13 +365,13 @@ class TestR3ExamplesSecurity(unittest.TestCase):
             else:
                 sys.modules["submitit.helpers"] = prev_helpers
 
-    def test_text_checkpointing_schema_validation_and_run_eval_sampling_steps_guard(
+    def test_text_checkpointing_schema_hydra_quoting_and_root_validation(
         self,
     ) -> None:
         # Stub optional dependencies so this test runs cleanly in core-deps CI too.
         saved_opt = {}
         stubs = {}
-        for mod_name in ("omegaconf", "logic", "logic.flow", "model", "scripts.eval"):
+        for mod_name in ("omegaconf", "logic", "logic.flow", "model"):
             saved_opt[mod_name] = sys.modules.get(mod_name)
 
         oc_stub = types.ModuleType("omegaconf")
@@ -397,17 +394,9 @@ class TestR3ExamplesSecurity(unittest.TestCase):
         model_stub.Transformer = _DummyTransformer  # type: ignore[attr-defined]
         stubs["model"] = model_stub
 
-        eval_stub = types.ModuleType("scripts.eval")
-        eval_stub.run_mp_eval = lambda **kw: (_ for _ in ()).throw(  # type: ignore[attr-defined]
-            AssertionError(
-                "run_mp_eval should not be called with invalid sampling_steps"
-            )
-        )
-        stubs["scripts.eval"] = eval_stub
-
         try:
             with (
-                _scoped_sys_path(_TEXT_DIR, ("utils", "scripts", "logic", "model")),
+                _scoped_sys_path(_TEXT_DIR, ("utils", "logic", "model")),
                 tempfile.TemporaryDirectory() as tmpdir,
             ):
                 for k, v in stubs.items():
@@ -626,7 +615,7 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                     else:
                         sys.modules[mod_name] = prev
 
-    def test_checkpoint_download_date_filename_and_error_redaction_and_ddp_digest_check(
+    def test_checkpoint_download_all_digit_sha256_redaction_and_ddp_digest_check(
         self,
     ) -> None:
         with (
@@ -662,15 +651,53 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                 def open(self, request, timeout=None):
                     return _FakeResp(self._data, self._final_url)
 
-            # 8-digit date / step suffixes (e.g. ckpt-20261222.pth) must NOT be misread as SHA256.
-            date_url = "https://example.org/run/ckpt-20261222.pth"
-            date_path = cd_mod.download_https_checkpoint(
-                date_url,
-                url_validator=ls_mod._validate_download_hop,
-                model_dir=tmpdir,
-                opener=_FakeOpener(payload, date_url),
+            # Fail closed on all-digit SHA-256 prefixes (e.g. a real digest whose first
+            # 8 chars have no a-f letters): matching bytes load, mismatched bytes raise.
+            # Find a small deterministic payload whose SHA-256 starts with 8 decimal digits.
+            all_digit_payload = None
+            all_digit_prefix = ""
+            for nonce in range(10000):
+                candidate = f"all-digit-sha-probe-{nonce}".encode("utf-8")
+                prefix = hashlib.sha256(candidate).hexdigest()[:8]
+                if prefix.isdigit():
+                    all_digit_payload = candidate
+                    all_digit_prefix = prefix
+                    break
+            self.assertIsNotNone(all_digit_payload)
+            assert all_digit_payload is not None
+            for tmpl in (
+                f"https://example.org/run/ckpt-{all_digit_prefix}.pth",
+                f"https://example.org/run/ckpt-sha256-{all_digit_prefix}.pth",
+            ):
+                ok_path = cd_mod.download_https_checkpoint(
+                    tmpl,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_FakeOpener(all_digit_payload, tmpl),
+                )
+                self.assertTrue(ok_path.is_file())
+            mismatch_all_digit_url = (
+                f"https://example.org/run/mismatch-{all_digit_prefix}.pth"
             )
-            self.assertTrue(date_path.is_file())
+            with self.assertRaises(RuntimeError) as digit_ctx:
+                cd_mod.download_https_checkpoint(
+                    mismatch_all_digit_url,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_FakeOpener(payload, mismatch_all_digit_url),
+                )
+            self.assertIn("date or step number", str(digit_ctx.exception))
+
+            # Date-stamped 8-digit suffixes fail loud with clear rename guidance.
+            date_url = "https://example.org/run/ckpt-20261222.pth"
+            with self.assertRaises(RuntimeError) as date_ctx:
+                cd_mod.download_https_checkpoint(
+                    date_url,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_FakeOpener(payload, date_url),
+                )
+            self.assertIn("date or step number", str(date_ctx.exception))
 
             # _extract_safe_filename and SHA256 errors must never leak signed query tokens.
             for bad_url in (
