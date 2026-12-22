@@ -18,3 +18,13 @@ Tensor broadcasting, autograd, and categorical sampling helpers.
    expand_tensor_like
    gradient
    categorical
+
+Classifier-Free Guidance
+------------------------
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: classtemplate.rst
+
+   CFGModelWrapper
