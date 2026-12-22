@@ -471,8 +471,11 @@ def sample_ot_coupling(
             f"generator must be a torch.Generator or None, got {type(generator).__name__}."
         )
     # Compute the discrete assignment indices under no_grad in at least float32 (avoiding
-    # fp16/bf16 plan underflow before multinomial), then index the original tensors outside
-    # no_grad so gradients flow through x_0 / x_1 if they require grad.
+    # fp16/bf16 plan underflow before multinomial), then index and mask the original tensors
+    # outside no_grad so gradients flow through x_0 / x_1 for both B == 1 and B > 1!
+    i_idx: Optional[Tensor] = None
+    j_idx: Optional[Tensor] = None
+    plan_valid: Optional[Tensor] = None
     with torch.no_grad():
         if not isinstance(x_0, Tensor) or not x_0.is_floating_point():
             raise TypeError(
@@ -496,23 +499,6 @@ def sample_ot_coupling(
         batch_size = x_0.shape[0]
         if batch_size == 0:
             return x_0, x_1
-        if batch_size == 1:
-            plan_valid_1 = torch.isfinite(plan_acc).all()
-            if (
-                x_0.device.type == "cpu"
-                and not _is_compiling()
-                and not bool(plan_valid_1.item())
-            ):
-                raise ValueError(
-                    "sample_ot_coupling received non-finite values in x_0 or x_1."
-                )
-            if x_0.device.type != "cpu" or _is_compiling():
-                return (
-                    torch.where(plan_valid_1, x_0, torch.full_like(x_0, float("nan"))),
-                    torch.where(plan_valid_1, x_1, torch.full_like(x_1, float("nan"))),
-                )
-            return x_0, x_1
-
         plan_valid = torch.isfinite(plan_acc).all()
         if (
             x_0.device.type == "cpu"
@@ -522,37 +508,38 @@ def sample_ot_coupling(
             raise ValueError(
                 "sample_ot_coupling received non-finite values in x_0 or x_1."
             )
+        if batch_size > 1:
+            # Sanitize non-finite plans before torch.multinomial so CUDA never triggers a
+            # process-fatal device-side assert on invalid NaN/Inf inputs (zero CUDA syncs!).
+            unif_fallback = torch.full_like(
+                plan_acc, 1.0 / float(batch_size * batch_size)
+            )
+            safe_plan = torch.where(plan_valid, plan_acc.clamp_min(0.0), unif_fallback)
 
-        # Sanitize non-finite plans before torch.multinomial so CUDA never triggers a
-        # process-fatal device-side assert on invalid NaN/Inf inputs (zero CUDA syncs!).
-        unif_fallback = torch.full_like(plan_acc, 1.0 / float(batch_size * batch_size))
-        safe_plan = torch.where(plan_valid, plan_acc.clamp_min(0.0), unif_fallback)
-
-        if replace:
-            row_sums = safe_plan.sum(dim=-1, keepdim=True).clamp_min(
-                float(torch.finfo(plan_dtype).tiny)
-            )
-            row_probs = safe_plan / row_sums
-            j_idx = torch.multinomial(
-                row_probs, num_samples=1, replacement=True, generator=generator
-            ).squeeze(-1)
-            i_idx: Optional[Tensor] = None
-        else:
-            flat_probs = safe_plan.reshape(-1)
-            flat_probs = flat_probs / flat_probs.sum().clamp_min(
-                float(torch.finfo(plan_dtype).tiny)
-            )
-            pair_idx = torch.multinomial(
-                flat_probs,
-                num_samples=batch_size,
-                replacement=False,
-                generator=generator,
-            )
-            i_idx = torch.div(pair_idx, batch_size, rounding_mode="floor")
-            j_idx = pair_idx % batch_size
+            if replace:
+                row_sums = safe_plan.sum(dim=-1, keepdim=True).clamp_min(
+                    float(torch.finfo(plan_dtype).tiny)
+                )
+                row_probs = safe_plan / row_sums
+                j_idx = torch.multinomial(
+                    row_probs, num_samples=1, replacement=True, generator=generator
+                ).squeeze(-1)
+            else:
+                flat_probs = safe_plan.reshape(-1)
+                flat_probs = flat_probs / flat_probs.sum().clamp_min(
+                    float(torch.finfo(plan_dtype).tiny)
+                )
+                pair_idx = torch.multinomial(
+                    flat_probs,
+                    num_samples=batch_size,
+                    replacement=False,
+                    generator=generator,
+                )
+                i_idx = torch.div(pair_idx, batch_size, rounding_mode="floor")
+                j_idx = pair_idx % batch_size
 
     out_0 = x_0 if i_idx is None else x_0.index_select(0, i_idx)
-    out_1 = x_1.index_select(0, j_idx)
+    out_1 = x_1 if j_idx is None else x_1.index_select(0, j_idx)
     if x_0.device.type != "cpu" or _is_compiling():
         out_0 = torch.where(plan_valid, out_0, torch.full_like(out_0, float("nan")))
         out_1 = torch.where(plan_valid, out_1, torch.full_like(out_1, float("nan")))
