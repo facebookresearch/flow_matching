@@ -274,7 +274,12 @@ class TestExampleNotebooksMath(unittest.TestCase):
             torch.manual_seed(0)
             exec(
                 compile(sf_uncond_cell, "standalone_fm#sample", "exec"),
-                {"torch": torch, "flow": _SpyFlow(), "plt": _StubPlt()},
+                {
+                    "torch": torch,
+                    "flow": _SpyFlow(),
+                    "plt": _StubPlt(),
+                    "device": "cpu",
+                },
             )
         self.assertGreater(len(sf_grad_flags), 0)
         self.assertTrue(all(not flag for flag in sf_grad_flags))
@@ -310,6 +315,7 @@ class TestExampleNotebooksMath(unittest.TestCase):
                     "model": _SpyDiscreteModel(),
                     "vocab_size": 8,
                     "plt": _StubPlt(),
+                    "device": "cpu",
                 },
             )
         self.assertGreater(len(sd_grad_flags), 0)
@@ -348,8 +354,11 @@ class TestExampleNotebooksMath(unittest.TestCase):
                     "torch": torch,
                     "solver": _SpySolver(),
                     "p_init": _SpyDist(),
-                    "get_data_batch": lambda n: torch.zeros((n, 2)),
+                    "get_data_batch": lambda n, device="cpu": torch.zeros(
+                        (n, 2), device=device
+                    ),
                     "plt": _StubPlt(),
+                    "device": "cpu",
                 },
             )
         self.assertEqual(len(cnf_grad_flags), 2)
