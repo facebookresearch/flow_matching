@@ -52,6 +52,35 @@ def _validate_div_free_value(val: Any) -> float:
     return scalar_f
 
 
+def _safe_hazard_coef(h_r: Tensor, factor: float, num: Tensor, den: Tensor) -> Tensor:
+    """Compute non-negative dimensionless hazard ``h_r * factor * num / den`` safely.
+
+    Falls back to log-space arithmetic when all operands are positive and finite
+    yet direct multiplication overflows to ``+inf`` or underflows to ``0`` (for
+    example ``h = 0.5, factor = 2^-1025, den = 2^-1025`` or ``h = 2^-1040,
+    den = 2^-1040``).
+    """
+    direct = (h_r * factor) * (num / den)
+    if factor <= 0.0 or not math.isfinite(factor):
+        return direct
+    pos_all = (
+        (h_r > 0)
+        & (num > 0)
+        & (den > 0)
+        & torch.isfinite(h_r)
+        & torch.isfinite(num)
+        & torch.isfinite(den)
+    )
+    need_log = pos_all & ((~torch.isfinite(direct)) | (direct == 0))
+    safe_h = torch.where(need_log, h_r, torch.ones_like(h_r))
+    safe_n = torch.where(need_log, num, torch.ones_like(num))
+    safe_d = torch.where(need_log, den, torch.ones_like(den))
+    log_val = torch.exp(
+        torch.log(safe_h) + math.log(factor) + torch.log(safe_n) - torch.log(safe_d)
+    )
+    return torch.where(need_log, log_val, direct)
+
+
 class MixtureDiscreteEulerSolver(Solver):
     r"""Solver that simulates the CTMC process :math:`(X_t)_{t_{\text{init}}\leq t\leq t_{\text{final}}}` defined by :math:`p_t` the marginal probability path of ``path``.
     Given :math:`X_t \sim p_t`, the algorithm of solver step from :math:`t` to :math:`t+h` for the i-th coordinate is:
@@ -129,17 +158,16 @@ class MixtureDiscreteEulerSolver(Solver):
 
     def _scheduler_rate_components(
         self, t: Tensor
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Return ``(k_t, d_k_t, base_rate, rev_num, rev_den, odds)`` in working precision.
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return ``(k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds)`` in working precision.
 
-        ``base_rate = d_k_t / sigma_t``, ``rev_num / rev_den = d_k_t / k_t``,
+        ``fwd_num / fwd_den = d_k_t / sigma_t``, ``rev_num / rev_den = d_k_t / k_t``,
         and scale-free ``odds = sigma_t / k_t`` (evaluated via ``expm1(-n * log(t))``
         for exact ``PolynomialConvexScheduler`` instances) are returned in
-        ``float64`` (``float32`` on MPS) without dividing
-        ``rev_num / rev_den`` upfront, so downstream code can form the
-        dimensionless jump hazard ``(h / rev_den) * rev_num`` without
-        overflowing subnormal reciprocals (e.g. ``t = 2^-1025``) or narrowing
-        extreme polynomial forward rates to ``float32``.
+        ``float64`` (``float32`` on MPS) without dividing by ``t`` or ``sigma_t``
+        upfront, so downstream code can form overflow-safe dimensionless jump
+        hazards ``h * factor * num / den`` even at subnormal ``t`` (e.g.
+        ``t = 2^-1025`` or ``t = 2^-1040``).
         """
         scheduler = self.path.scheduler
         scheduler_output = scheduler(t=t)
@@ -147,15 +175,15 @@ class MixtureDiscreteEulerSolver(Solver):
         d_k_t = scheduler_output.d_alpha_t
         calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
         rate_dtype = torch.float32 if t.device.type == "mps" else torch.float64
-        # For exact PolynomialConvexScheduler instances, compute:
-        # - base_rate = d_k_t / (1 - k_t) via -expm1(n * log(t)) in float64 so
-        #   both small complements near t=1 and extreme powers n*t^(n-1) near t=0
-        #   stay accurate without float32 overflow/underflow;
+        # For exact PolynomialConvexScheduler instances:
+        # - odds = (1 - t^n) / t^n = expm1(-n * log(t)) in float64;
+        # - fwd_num / fwd_den = (n / odds) / t = n * t^(n - 1) / (1 - t^n)
+        #   without overflowing t^(n - 1) at tiny t (e.g. n=0.01, t=2^-1040);
         # - rev_num / rev_den = n / t directly so high-degree polynomials at
         #   small t (e.g. n=16 at t=2^-10) never underflow k_t to 0.
         if type(scheduler) is PolynomialConvexScheduler:
             t_f64 = t.to(device=calc_device, dtype=torch.float64)
-            n = scheduler.n
+            n = float(scheduler.n)
             in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
             safe_t = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
             one_minus_kt = torch.where(
@@ -163,28 +191,27 @@ class MixtureDiscreteEulerSolver(Solver):
                 -torch.expm1(n * torch.log(safe_t)),
                 1.0 - k_t.to(device=calc_device, dtype=torch.float64),
             )
-            d_k_t_f64 = torch.where(
-                in_unit,
-                n * torch.pow(safe_t, n - 1),
-                d_k_t.to(device=calc_device, dtype=torch.float64),
-            )
-            base_rate = (d_k_t_f64 / one_minus_kt).to(
-                device=k_t.device, dtype=rate_dtype
-            )
-            rev_num = torch.full_like(t_f64, float(n)).to(
-                device=k_t.device, dtype=rate_dtype
-            )
-            rev_den = t_f64.to(device=k_t.device, dtype=rate_dtype)
-            odds = torch.where(
+            odds_f64 = torch.where(
                 in_unit,
                 torch.expm1(-n * torch.log(safe_t)),
                 one_minus_kt / k_t.to(device=calc_device, dtype=torch.float64),
-            ).to(device=k_t.device, dtype=rate_dtype)
-            return k_t, d_k_t, base_rate, rev_num, rev_den, odds
+            )
+            safe_odds = torch.where(in_unit, odds_f64, torch.ones_like(odds_f64))
+            d_k_t_f64 = d_k_t.to(device=calc_device, dtype=torch.float64)
+            fwd_num = torch.where(in_unit, n / safe_odds, d_k_t_f64).to(
+                device=k_t.device, dtype=rate_dtype
+            )
+            fwd_den = torch.where(in_unit, t_f64, one_minus_kt).to(
+                device=k_t.device, dtype=rate_dtype
+            )
+            rev_num = torch.full_like(t_f64, n).to(device=k_t.device, dtype=rate_dtype)
+            rev_den = t_f64.to(device=k_t.device, dtype=rate_dtype)
+            odds = odds_f64.to(device=k_t.device, dtype=rate_dtype)
+            return k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds
         d_k_r = d_k_t.to(dtype=rate_dtype)
         sigma_r = scheduler_output.sigma_t.to(dtype=rate_dtype)
         k_r = k_t.to(dtype=rate_dtype)
-        return k_t, d_k_t, d_k_r / sigma_r, d_k_r, k_r, sigma_r / k_r
+        return k_t, d_k_t, d_k_r, sigma_r, d_k_r, k_r, sigma_r / k_r
 
     @torch.no_grad()
     def sample(
@@ -475,7 +502,8 @@ class MixtureDiscreteEulerSolver(Solver):
         # unknown custom schedulers with multi-element t.
         k_all: Optional[Tensor] = None
         d_k_all: Optional[Tensor] = None
-        base_rate_all: Optional[Tensor] = None
+        fwd_num_all: Optional[Tensor] = None
+        fwd_den_all: Optional[Tensor] = None
         rev_num_all: Optional[Tensor] = None
         rev_den_all: Optional[Tensor] = None
         odds_all: Optional[Tensor] = None
@@ -487,18 +515,25 @@ class MixtureDiscreteEulerSolver(Solver):
             PolynomialConvexScheduler,
         ):
             t_sched = t_discretization[:-1]
-            k_all, d_k_all, base_rate_all, rev_num_all, rev_den_all, odds_all = (
-                self._scheduler_rate_components(t_sched)
-            )
+            (
+                k_all,
+                d_k_all,
+                fwd_num_all,
+                fwd_den_all,
+                rev_num_all,
+                rev_den_all,
+                odds_all,
+            ) = self._scheduler_rate_components(t_sched)
             h_all = t_discretization[1:] - t_sched
-            zero_df_jump_prob_all = -torch.expm1(
-                -(h_all.to(dtype=base_rate_all.dtype) * base_rate_all)
-            ).to(dtype=k_all.dtype)
+            h_fwd_all = _safe_hazard_coef(
+                h_all.to(dtype=fwd_num_all.dtype), 1.0, fwd_num_all, fwd_den_all
+            )
+            zero_df_jump_prob_all = (-torch.expm1(-h_fwd_all)).to(dtype=k_all.dtype)
             if need_singular_guard:
                 k_next_all = self.path.scheduler(t=t_discretization[1:]).alpha_t
                 integrated_all = ((k_next_all - k_all) / (1 - k_all)).clamp(0.0, 1.0)
                 zero_df_jump_prob_all = torch.where(
-                    torch.isinf(base_rate_all) & (k_all < 1),
+                    torch.isinf(h_fwd_all) & (k_all < 1),
                     integrated_all,
                     zero_df_jump_prob_all,
                 )
@@ -547,19 +582,21 @@ class MixtureDiscreteEulerSolver(Solver):
                     if (
                         k_all is not None
                         and d_k_all is not None
-                        and base_rate_all is not None
+                        and fwd_num_all is not None
+                        and fwd_den_all is not None
                         and rev_num_all is not None
                         and rev_den_all is not None
                         and odds_all is not None
                     ):
                         k_t = k_all[i : i + 1]
                         d_k_t = d_k_all[i : i + 1]
-                        base_rate = base_rate_all[i : i + 1]
+                        fwd_num = fwd_num_all[i : i + 1]
+                        fwd_den = fwd_den_all[i : i + 1]
                         rev_num = rev_num_all[i : i + 1]
                         rev_den = rev_den_all[i : i + 1]
                         odds_t = odds_all[i : i + 1]
                     else:
-                        k_t, d_k_t, base_rate, rev_num, rev_den, odds_t = (
+                        k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds_t = (
                             self._scheduler_rate_components(t)
                         )
                     if div_free_vals_cpu is not None:
@@ -581,15 +618,16 @@ class MixtureDiscreteEulerSolver(Solver):
                         if zero_df_jump_prob_all is not None:
                             jump_prob = zero_df_jump_prob_all[i : i + 1]
                         else:
-                            jump_prob = -torch.expm1(
-                                -(h.to(dtype=base_rate.dtype) * base_rate)
-                            ).to(dtype=k_t.dtype)
+                            h_fwd = _safe_hazard_coef(
+                                h.to(dtype=fwd_num.dtype), 1.0, fwd_num, fwd_den
+                            )
+                            jump_prob = (-torch.expm1(-h_fwd)).to(dtype=k_t.dtype)
                             if need_singular_guard:
-                                # At singular initial points where base_rate == +inf
-                                # while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
+                                # At singular initial points where the forward hazard
+                                # diverges while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
                                 # at t=0), use the exact integrated conditional jump
                                 # probability (k_next - k_t) / (1 - k_t).
-                                is_singular = torch.isinf(base_rate) & (k_t < 1)
+                                is_singular = torch.isinf(h_fwd) & (k_t < 1)
                                 k_next = self.path.scheduler(t=t_next).alpha_t
                                 integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
                                     0.0, 1.0
@@ -653,27 +691,27 @@ class MixtureDiscreteEulerSolver(Solver):
                         # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
                         # b = div_free_t * d_k_t / k_t.
                         rate_dtype = torch.promote_types(
-                            base_rate.dtype, p0_left_excl_t.dtype
+                            fwd_num.dtype, p0_left_excl_t.dtype
                         )
                         div_free_scalar: float = div_free_t
-                        # Form dimensionless jump hazards (H_1_norm, H_0_norm)
-                        # directly with h paired against base_rate and rev_den
-                        # (avoiding overflowing reciprocals such as 1 / 2^-1025
-                        # and keeping extreme polynomial forward rates in float64)
-                        # while factoring out scale_c = max(1, div_free) so large
-                        # finite div_free (e.g. 9e307) never overflows ratios.
+                        # Form overflow-safe dimensionless jump hazards
+                        # (H_1_norm, H_0_norm) before drawing mask_jump while
+                        # factoring out scale_c = max(1, div_free) so large
+                        # finite div_free (e.g. 9e307) and subnormal t (e.g.
+                        # 2^-1025 or 2^-1040) never overflow intermediate products.
                         h_r = h.to(dtype=rate_dtype).reshape(())
                         scale_c: float = max(1.0, div_free_scalar)
-                        h1_coef = (
-                            (h_r * base_rate.to(dtype=rate_dtype).reshape(()))
-                            * ((1.0 / scale_c) + (div_free_scalar / scale_c))
+                        h1_coef = _safe_hazard_coef(
+                            h_r,
+                            (1.0 / scale_c) + (div_free_scalar / scale_c),
+                            fwd_num.to(dtype=rate_dtype).reshape(()),
+                            fwd_den.to(dtype=rate_dtype).reshape(()),
                         ).to(dtype=rate_dtype)
-                        h0_coef = (
-                            (h_r / rev_den.to(dtype=rate_dtype).reshape(()))
-                            * (
-                                (div_free_scalar / scale_c)
-                                * rev_num.to(dtype=rate_dtype).reshape(())
-                            )
+                        h0_coef = _safe_hazard_coef(
+                            h_r,
+                            div_free_scalar / scale_c,
+                            rev_num.to(dtype=rate_dtype).reshape(()),
+                            rev_den.to(dtype=rate_dtype).reshape(()),
                         ).to(dtype=rate_dtype)
                         left_mass = p0_left_excl_t[x_t]
                         right_mass = p0_right_excl_t[x_t]

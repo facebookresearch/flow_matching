@@ -746,6 +746,83 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                 self.assertGreater(n1, 1200)
                 self.assertGreater(n2, 1200)
 
+            # 6. Overflow-safe dimensionless jump probability before drawing mask_jump:
+            #    (a) CondOT q = div_free = 2^-1025 on [q, 0.5, 1.0] -> P(stay)=exp(-1), 50/50 split;
+            #    (b) Poly(0.01) q = 2^-1040 on [q, 2*q, 1.0], div_free=1e-4 -> jump_prob ~ 8.41e-6.
+            with self.subTest(device=dev, case="overflow_safe_dimensionless_jump_prob"):
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(2025)
+                    else:
+                        torch.cuda.manual_seed(2025)
+                    n_s = 65536
+                    x0_s = torch.zeros((n_s, 1), device=dev, dtype=torch.long)
+                    p0_s = torch.tensor(
+                        [0.0, 0.0, 1.0], device=dev, dtype=torch.float64
+                    )
+
+                    class _TargetOne(ModelWrapper):
+                        def __init__(self) -> None:
+                            super().__init__(torch.nn.Identity())
+
+                        def forward(
+                            self, x: torch.Tensor, t: torch.Tensor, **extras
+                        ) -> torch.Tensor:
+                            out = torch.zeros(
+                                (*x.shape, 3), device=x.device, dtype=torch.float32
+                            )
+                            out[..., 1] = 1.0
+                            return out
+
+                    q_c = 2.0**-1025
+                    sol_c = MixtureDiscreteEulerSolver(
+                        model=_TargetOne(),
+                        path=MixtureDiscreteProbPath(CondOTScheduler()),
+                        vocabulary_size=3,
+                        source_distribution_p=p0_s,
+                    )
+                    traj_c = sol_c.sample(
+                        x0_s,
+                        step_size=None,
+                        div_free=q_c,
+                        time_grid=torch.tensor(
+                            [q_c, 0.5, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                    mid_c = traj_c[1]
+                    n_stay = int((mid_c == 0).sum().item())
+                    n_t1 = int((mid_c == 1).sum().item())
+                    n_t2 = int((mid_c == 2).sum().item())
+                    self.assertAlmostEqual(n_stay / n_s, math.exp(-1.0), delta=0.015)
+                    self.assertAlmostEqual(
+                        n_t1 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
+                    )
+                    self.assertAlmostEqual(
+                        n_t2 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
+                    )
+
+                    q_p = 2.0**-1040
+                    sol_p = MixtureDiscreteEulerSolver(
+                        model=_TargetOne(),
+                        path=MixtureDiscreteProbPath(PolynomialConvexScheduler(0.01)),
+                        vocabulary_size=3,
+                        source_distribution_p=p0_s,
+                    )
+                    traj_p = sol_p.sample(
+                        x0_s,
+                        step_size=None,
+                        div_free=1e-4,
+                        time_grid=torch.tensor(
+                            [q_p, 2.0 * q_p, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                    n_jumps = int((traj_p[1] != 0).sum().item())
+                    self.assertLess(n_jumps, 20)
+
 
 if __name__ == "__main__":
     unittest.main()
