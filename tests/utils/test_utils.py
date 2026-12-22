@@ -75,7 +75,7 @@ class TestUtils(unittest.TestCase):
             (expand_tensor_like(t_grad, expand_to) * expand_to).sum(), (t_grad,)
         )
         torch.testing.assert_close(g_t, expand_to.sum(dim=(1, 2)), rtol=1e-6, atol=1e-6)
-        # Zero-copy unsqueeze_to_match on transposed and zero-stride expanded tensors.
+        # Zero-copy unsqueeze_to_match on transposed, zero-stride expanded, and sparse COO tensors.
         transposed = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
         self.assertFalse(transposed.is_contiguous())
         unsqueezed = unsqueeze_to_match(transposed, torch.empty(4, 3, 2, 5))
@@ -86,6 +86,32 @@ class TestUtils(unittest.TestCase):
             u_exp = unsqueeze_to_match(expanded, torch.empty(3, 4, 2), how=how)
             self.assertEqual(u_exp.shape, exp_shape)
             self.assertEqual(u_exp.data_ptr(), expanded.data_ptr())
+        sparse_eye = torch.eye(3).to_sparse()
+        self.assertEqual(
+            unsqueeze_to_match(sparse_eye, torch.empty(3, 3, 2), how="prefix").shape,
+            (1, 3, 3),
+        )
+        self.assertEqual(
+            unsqueeze_to_match(sparse_eye, torch.empty(3, 3, 2), how="suffix").shape,
+            (3, 3, 1),
+        )
+        # Inference-mode time tensor reused in differentiable CondOTProbPath.sample
+        # must remain backward-saveable (while inside inference_mode stays zero-copy).
+        from flow_matching.path import CondOTProbPath
+
+        with torch.inference_mode():
+            t_inf = torch.tensor([0.2, 0.5])
+            out_in_inf = expand_tensor_like(t_inf, torch.empty(2, 3))
+            self.assertEqual(out_in_inf.data_ptr(), t_inf.data_ptr())
+        x_req = torch.ones(2, 3, requires_grad=True)
+        y_inf = CondOTProbPath().sample(torch.zeros_like(x_req), x_req, t_inf).x_t
+        (g_x_inf,) = torch.autograd.grad(y_inf.sum(), (x_req,))
+        torch.testing.assert_close(
+            g_x_inf,
+            torch.tensor([[0.2, 0.2, 0.2], [0.5, 0.5, 0.5]]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
         # dim_diff == 0 (1-D target), torch.vmap (incl. empty batch V == 0), and
         # torch.compile(dynamic=True, fullgraph=True).
         out_1d = expand_tensor_like(input_tensor, torch.empty(3))

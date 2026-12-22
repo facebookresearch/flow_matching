@@ -4,10 +4,19 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
 from typing import Optional
 
 import torch
 from torch import Tensor
+
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return bool(_TORCH_IS_COMPILING())
+    return "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
 
 
 def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> Tensor:
@@ -32,11 +41,14 @@ def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> T
         )
 
     dim_diff = target.dim() - source.dim()
-    if dim_diff <= 0:
-        return source
-    if how == "prefix":
-        return source.reshape(*([1] * dim_diff), *source.shape)
-    return source.reshape(*source.shape, *([1] * dim_diff))
+
+    for _ in range(dim_diff):
+        if how == "prefix":
+            source = source.unsqueeze(0)
+        elif how == "suffix":
+            source = source.unsqueeze(-1)
+
+    return source
 
 
 def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
@@ -68,6 +80,17 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
+    # Materialize a normal tensor only when an inference-mode tensor enters
+    # non-inference execution (so downstream differentiable ops such as
+    # CondOTProbPath.sample can save alpha_t for backward); ordinary tensors
+    # stay a zero-copy broadcast view.
+    if (
+        not _is_compiling()
+        and not torch.jit.is_tracing()
+        and input_tensor.is_inference()
+        and not torch.is_inference_mode_enabled()
+    ):
+        input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to
     )
