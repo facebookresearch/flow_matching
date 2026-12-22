@@ -72,12 +72,13 @@ class TestCFGModelWrapper(unittest.TestCase):
                 u_c = model(x=x, t=t_vec, y=y_cond, aux=aux, scale_flag=1.5)
                 u_u = model(x=x, t=t_vec, y=y_null, aux=aux, scale_flag=1.5)
 
-                # 1. Batched guidance_scale=2.5 performs ONE forward pass of size 2*B.
+                # 1. Batched guidance_scale=2.5 performs ONE forward pass of size 2*B when aux is explicitly declared batch-aligned.
                 cfg_batched = CFGModelWrapper(
                     model=model,
                     guidance_scale=2.5,
                     uncond_kwargs={"y": y_null},
                     batched=True,
+                    batched_extras=("aux",),
                 )
                 self.assertIsInstance(cfg_batched, ModelWrapper)
                 model.calls = 0
@@ -522,12 +523,86 @@ class TestCFGModelWrapper(unittest.TestCase):
                     out_zp.sum(dim=-1), torch.ones(2, device=dev), rtol=1e-6, atol=1e-6
                 )
 
-                # Nested dict of batch tensors in shared extras falls back cleanly to sequential!
+                # Nested dict AND bare unreplaced shared tensor whose length happens to equal B
+                # both fall back cleanly to sequential (no silent duplication of shared extras)!
+                class _SharedVecModel(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, y: Tensor, shared: Tensor
+                    ) -> Tensor:
+                        return x + y + shared.sum()
+
+                cfg_sh = CFGModelWrapper(
+                    _SharedVecModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    guidance_interval=(0.4, 0.7),
+                    batched=True,
+                )
+                shared_vec = torch.tensor([3.0, 7.0], device=dev)
+                out_sh = cfg_sh(
+                    torch.zeros((2, 1), device=dev),
+                    torch.tensor([0.1, 0.5], device=dev),
+                    y=torch.ones((2, 1), device=dev),
+                    shared=shared_vec,
+                )
+                torch.testing.assert_close(
+                    out_sh,
+                    torch.tensor([[11.0], [12.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # All-zero padded row in mode="log_prob" stays uniform (not NaN)!
+                class _AllZeroRowModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return torch.zeros(
+                            (x.shape[0], 3), device=x.device, dtype=x.dtype
+                        )
+
+                out_az = CFGModelWrapper(
+                    _AllZeroRowModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )(x_ml, t_ml, y=y_ml)
+                torch.testing.assert_close(
+                    out_az,
+                    torch.full((2, 3), 1.0 / 3.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Singular uncond outside guidance_interval does NOT leak NaN gradients!
+                x_gi = torch.ones((2, 1), device=dev, requires_grad=True)
+
+                class _SingUncondModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        bad = torch.where(
+                            (y == 0.0) & (t.view(-1, 1) < 0.4),
+                            torch.full_like(x, float("nan")),
+                            x + y,
+                        )
+                        return bad
+
+                out_gi = CFGModelWrapper(
+                    _SingUncondModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    guidance_interval=(0.4, 0.7),
+                    batched=False,
+                )(x_gi, torch.tensor([0.1, 0.5], device=dev), y=torch.ones_like(y_ml))
+                (gx_gi,) = torch.autograd.grad(out_gi.sum(), (x_gi,))
+                self.assertTrue(torch.isfinite(gx_gi).all())
+
                 class _DictExtraModel(nn.Module):
                     def forward(
                         self, x: Tensor, t: Tensor, y: Tensor, ctx: dict[str, Tensor]
                     ) -> Tensor:
                         return x + y + ctx["bias"]
+
+                # Reserved keys in uncond_kwargs raise ValueError!
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    CFGModelWrapper(_DictExtraModel(), uncond_kwargs={"x": None})
 
                 cfg_dict = CFGModelWrapper(
                     _DictExtraModel(),

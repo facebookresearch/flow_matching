@@ -107,8 +107,18 @@ def _is_terminal_nonsingular(scheduler: Scheduler) -> bool:
     if cls is LinearVPScheduler:
         return True
     if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
-        return float(scheduler.beta_min) > 0.0
+        return float(scheduler.beta_min) > 0.0 and float(scheduler.beta_max) > 0.0
     return False
+
+
+def _safe_surrogate_t(scheduler: Scheduler) -> float:
+    """Return an interior time in ``(0, 1)`` where ``scheduler`` stays well-conditioned in FP32."""
+    if isinstance(scheduler, VPScheduler) and scheduler.__class__ is VPScheduler:
+        b_scale = max(
+            abs(float(scheduler.beta_min)), abs(float(scheduler.beta_max)), 1.0
+        )
+        return max(0.5, 1.0 - 1.0 / max(1.0, math.sqrt(b_scale)))
+    return 0.5
 
 
 def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
@@ -172,18 +182,29 @@ def _compute_score_from_velocity(
             singular_mask = is_sing_one
         t_safe = torch.where(skip, torch.full_like(t_b, 0.5), t_b)
         if n == 1.0:
-            # Near t = 0 (t <= 0.5), use direct (t*u - x)/(1 - t) so large |u - x|
-            # never overflows when t == 0 (e.g. x = 0.65*finfo.max, u = -x).
-            # Near t = 1 (t > 0.5), rearrange to t*(u - x)/(1 - t) - x to prevent
-            # catastrophic cancellation when u == x near t = nextafter(1, 0).
-            near_one = t_safe > 0.5
-            t_lo = torch.where(near_one, torch.zeros_like(t_safe), t_safe)
-            t_hi = torch.where(near_one, t_safe, torch.full_like(t_safe, 0.5))
-            u_hi = torch.where(near_one, u, torch.zeros_like(u))
-            x_hi = torch.where(near_one, x, torch.zeros_like(x))
-            score_lo = (t_lo * u - x) / (1.0 - t_lo)
-            score_hi = (t_hi * (u_hi - x_hi)) / (1.0 - t_hi) - x_hi
-            score_poly = torch.where(near_one, score_hi, score_lo)
+            # Use cancellation-free t*(u - x)/(1 - t) - x ONLY near t = 1 when u is close
+            # to x AND the intermediate quotient cannot overflow finfo.max; otherwise use
+            # range-safe direct (t*u - x)/(1 - t) (handles both x=0.65*max, u=-x, t=0 AND
+            # x=0.55*max, u=1.7*x, t=0.75 without overflow while keeping u==x near t=1 exact!).
+            fmax = float(torch.finfo(acc_dtype).max)
+            t_d = t_safe.detach()
+            u_d = u.detach()
+            x_d = x.detach()
+            diff_d = (u_d - x_d).abs()
+            use_cancel = (
+                (t_d > 0.5)
+                & (diff_d <= 0.25 * (x_d.abs() + u_d.abs()))
+                & (diff_d * t_d <= 0.25 * fmax * (1.0 - t_d))
+            )
+            t_c = torch.where(use_cancel, t_safe, torch.full_like(t_safe, 0.5))
+            u_c = torch.where(use_cancel, u, torch.zeros_like(u))
+            x_c = torch.where(use_cancel, x, torch.zeros_like(x))
+            t_r = torch.where(use_cancel, torch.zeros_like(t_safe), t_safe)
+            u_r = torch.where(use_cancel, torch.zeros_like(u), u)
+            x_r = torch.where(use_cancel, torch.zeros_like(x), x)
+            score_cancel = (t_c * (u_c - x_c)) / (1.0 - t_c) - x_c
+            score_direct = (t_r * u_r - x_r) / (1.0 - t_r)
+            score_poly = torch.where(use_cancel, score_cancel, score_direct)
         else:
             one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
             score_poly = ((t_safe / n) * u - x) / one_minus_t_pow
@@ -210,11 +231,12 @@ def _compute_score_from_velocity(
     else:
         singular_mask = singular_non_src
 
-    t_safe_non_src = torch.where(skip_non_src, torch.full_like(t_b, 0.5), t_b)
+    t_surr = _safe_surrogate_t(scheduler)
+    t_safe_non_src = torch.where(skip_non_src, torch.full_like(t_b, t_surr), t_b)
     alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
         scheduler, t_safe_non_src, acc_dtype
     )
-    t_safe_src = torch.where(src_active, t_b, torch.full_like(t_b, 0.5))
+    t_safe_src = torch.where(src_active, t_b, torch.full_like(t_b, t_surr))
     sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
     safe_sigma_sq = torch.where(src_active, sigma_sq_src, torch.ones_like(sigma_sq_src))
     score_reg = (alpha_t * u - d_alpha_t * x) / denom
@@ -356,7 +378,8 @@ def score_to_velocity(
     if n_poly is not None:
         n = n_poly
         is_zero = t_b.detach() == 0.0
-        t_safe = torch.where(is_zero, torch.full_like(t_b, 0.5), t_b)
+        t_surr = _safe_surrogate_t(scheduler)
+        t_safe = torch.where(is_zero, torch.full_like(t_b, t_surr), t_b)
         t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
         small_pow = t_pow < 0.5
@@ -648,10 +671,12 @@ class SDESolver(Solver):
             preserve_time_dtype (bool): If ``False`` (default), cast scalar step
                 times ``t`` passed to ``velocity_model`` / ``score_model`` to
                 ``x_init.dtype`` (matching models that concatenate ``x`` and
-                ``t`` into a low-precision layer). If ``True``, pass ``t`` in
-                the solver's accumulation dtype (at least ``float32``) to avoid
-                rounding near-endpoint times in ``float16`` / ``bfloat16``.
-                Defaults to ``False``.
+                ``t`` into a low-precision layer). Note that casting near-endpoint
+                times to ``bfloat16`` / ``float16`` can round values such as
+                ``0.999`` up to ``1.0`` (causing singularities or marginal bias
+                for endpoint-sensitive half-precision models); pass
+                ``preserve_time_dtype=True`` to keep ``t`` in the solver's
+                accumulation dtype (at least ``float32``). Defaults to ``False``.
             **model_extras (Any): Additional keyword arguments forwarded to
                 ``velocity_model`` (and ``score_model`` if provided).
 
@@ -660,10 +685,11 @@ class SDESolver(Solver):
             ValueError: If ``method`` is unknown, ``step_size <= 0``,
                 ``diffusion_coeff < 0``, ``time_grid`` is not 1-D strictly
                 increasing finite with length ``>= 2``, non-zero diffusion
-                lacks both ``scheduler`` and ``score_model``, or score
-                inference hits a singular endpoint with ``g(t) > 0`` (or uses
-                constant ``g > 0`` with a terminal-singular scheduler under
-                ``torch.compile``).
+                lacks both ``scheduler`` and ``score_model``, ``velocity_model``
+                or ``score_model`` returns a shape other than ``x_init.shape``,
+                or score inference hits a singular endpoint with ``g(t) > 0``
+                (or uses constant ``g > 0`` with a terminal-singular scheduler
+                under ``torch.compile``).
             RuntimeError: If ``generator`` lives on a different device than
                 ``x_init``.
 
@@ -784,7 +810,7 @@ class SDESolver(Solver):
                             "time_grid must contain finite, strictly increasing values."
                         )
                 t_steps = raw_grid.to(device=x_init.device, dtype=acc_dtype)
-                snap_set = set(range(t_steps.shape[0]))
+                snap_indices = list(range(t_steps.shape[0]))
             else:
                 grid_cpu = raw_grid.detach().to(device="cpu", dtype=acc_dtype)
                 if not (
@@ -798,7 +824,6 @@ class SDESolver(Solver):
                 t_steps, snap_indices = _subdivide_time_grid(
                     raw_grid_dev, grid_cpu, step_size_f, acc_dtype
                 )
-                snap_set = set(snap_indices)
 
             # Eager pre-evaluation for callable diffusion_coeff: evaluates g(t) EXACTLY ONCE
             # per unique grid point, validates non-negativity/finiteness and singular endpoints
@@ -851,7 +876,7 @@ class SDESolver(Solver):
 
             x = x_init.to(dtype=acc_dtype)
             snapshots: List[Tensor] = []
-            if return_intermediates and 0 in snap_set:
+            if return_intermediates and 0 in snap_indices:
                 snapshots.append(x.to(dtype=state_dtype))
 
             singular_hit: Optional[Tensor] = None
@@ -956,7 +981,7 @@ class SDESolver(Solver):
                         )
                         x = x + 0.5 * dt * (b0 + b1) + g_rms * sqrt_dt * eps
 
-                if return_intermediates and (i + 1) in snap_set:
+                if return_intermediates and (i + 1) in snap_indices:
                     snapshots.append(x.to(dtype=state_dtype))
 
             if singular_hit is not None and bool(singular_hit.item()):

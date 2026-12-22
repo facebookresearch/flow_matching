@@ -671,7 +671,9 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     )
                     self.assertAlmostEqual(float(s_mix.item()), -3.0, delta=1e-6)
 
-                # (h) Default preserve_time_dtype=False matches nn.Linear(dt)(cat(x, t)) for bf16/fp16/fp32,
+                # (h) Default preserve_time_dtype=False preserves x.dtype when concatenating (x, t) for
+                #     bf16/fp16/fp32 (using real nn.Linear where CPU/CUDA kernels exist, and elementwise
+                #     weighted sum + explicit cat dtype assertion on CPU float16 for PyTorch 2.1.2!),
                 #     while preserve_time_dtype=True keeps FP32 t precision for bf16/fp16 near t = 1!
                 all_cuda = (
                     list(range(torch.cuda.device_count()))
@@ -683,21 +685,42 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     (torch.float16, torch.float32),
                     (torch.float32, torch.float64),
                 ):
-                    with torch.random.fork_rng(devices=all_cuda):
-                        torch.manual_seed(0)
-                        lin = nn.Linear(3, 2, device=dev, dtype=st_dt)
-                    s_cat = SDESolver(
-                        velocity_model=lambda x, t, _l=lin, **kw: _l(
-                            torch.cat(
+                    if dev == "cpu" and st_dt == torch.float16:
+                        w_fp16 = torch.ones((3, 2), device=dev, dtype=st_dt) * 0.25
+
+                        def _cat_fn(
+                            x: Tensor,
+                            t: Tensor,
+                            _w: Tensor = w_fp16,
+                            _dt: torch.dtype = st_dt,
+                            **kw: object,
+                        ) -> Tensor:
+                            cat = torch.cat(
                                 (x, t.reshape(-1, 1).expand(x.shape[0], 1)), dim=-1
                             )
-                        ),
-                        score_model=lambda x, t, _l=lin, **kw: _l(
-                            torch.cat(
+                            self.assertEqual(cat.dtype, _dt)
+                            return (cat.unsqueeze(-1) * _w.unsqueeze(0)).sum(dim=-2)
+
+                        s_cat = SDESolver(velocity_model=_cat_fn, score_model=_cat_fn)
+                    else:
+                        with torch.random.fork_rng(devices=all_cuda):
+                            torch.manual_seed(0)
+                            lin = nn.Linear(3, 2, device=dev, dtype=st_dt)
+
+                        def _lin_fn(
+                            x: Tensor,
+                            t: Tensor,
+                            _l: nn.Linear = lin,
+                            _dt: torch.dtype = st_dt,
+                            **kw: object,
+                        ) -> Tensor:
+                            cat = torch.cat(
                                 (x, t.reshape(-1, 1).expand(x.shape[0], 1)), dim=-1
                             )
-                        ),
-                    )
+                            self.assertEqual(cat.dtype, _dt)
+                            return _l(cat)
+
+                        s_cat = SDESolver(velocity_model=_lin_fn, score_model=_lin_fn)
                     out_cat = s_cat.sample(
                         torch.ones((3, 2), dtype=st_dt, device=dev),
                         step_size=None,
@@ -729,11 +752,18 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     self.assertEqual(out_lo_t.dtype, lo_dt)
                     self.assertAlmostEqual(float(out_lo_t.item()), 1.0, delta=1e-2)
 
-                # (h2) Large-magnitude t=0 CondOT/Poly(1) velocity_to_score does not overflow u - x!
+                # (h2) Large-magnitude CondOT/Poly(1) velocity_to_score avoids BOTH t=0 overflow
+                #      (x=0.65*max, u=-x, t=0) AND t=0.75 quotient overflow (x=0.55*max, u=1.7*x)!
                 for dt_ov in (torch.float32, torch.float64):
                     x_big = torch.full(
                         (1, 1), 0.65 * torch.finfo(dt_ov).max, dtype=dt_ov, device=dev
                     )
+                    x_hi = torch.full(
+                        (1, 1), 0.55 * torch.finfo(dt_ov).max, dtype=dt_ov, device=dev
+                    )
+                    u_hi = 1.7 * x_hi
+                    t_hi = torch.tensor([0.75], dtype=dt_ov, device=dev)
+                    ref_hi = 1.1 * x_hi
                     for sched_ov in (
                         CondOTScheduler(),
                         PolynomialConvexScheduler(n=1.0),
@@ -745,6 +775,21 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                             sched_ov,
                         )
                         torch.testing.assert_close(s_ov, -x_big, rtol=1e-6, atol=0.0)
+                        s_hi = velocity_to_score(u_hi, x_hi, t_hi, sched_ov)
+                        self.assertTrue(torch.isfinite(s_hi).all())
+                        torch.testing.assert_close(s_hi, ref_hi, rtol=1e-5, atol=0.0)
+
+                # (h2b) VPScheduler(0.1, 2000) FP32 safe surrogate avoids NaN grads on finite rows!
+                vp_big = VPScheduler(beta_min=0.1, beta_max=2000.0)
+                x_vp = torch.ones(
+                    (2, 1), dtype=torch.float32, device=dev, requires_grad=True
+                )
+                u_vp = torch.zeros_like(x_vp)
+                t_vp = torch.tensor([0.99, 0.995], dtype=torch.float32, device=dev)
+                (g_vp,) = torch.autograd.grad(
+                    velocity_to_score(u_vp, x_vp, t_vp, vp_big).sum(), (x_vp,)
+                )
+                self.assertTrue(torch.isfinite(g_vp).all())
 
                 # (h3) Non-tensor time_grid raises TypeError (not AttributeError)!
                 with self.assertRaises(TypeError):

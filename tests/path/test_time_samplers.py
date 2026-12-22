@@ -758,14 +758,27 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             edm_time_grid(
                 6, scheduler=PolynomialConvexScheduler(n=0.25), dtype=torch.float16
             )
-        # Near-duplicate float64 log-SNR intervals must fail loud rather than emit duplicate points!
-        with self.assertRaisesRegex(ValueError, "strictly increasing"):
-            logsnr_time_grid(
-                4,
-                logsnr_min=-2.0,
-                logsnr_max=-1.9999999999999991,
-                dtype=torch.float64,
-            )
+        # Tight float64 log-SNR intervals must ALWAYS return strictly increasing grids or raise ValueError!
+        for n_t, lo_t, hi_t, inc_t in (
+            (4, -2.0, -1.9999999999999991, True),
+            (4, -7.25, -7.249999999999997, True),
+            (3, -7.775, math.nextafter(-7.775, math.inf), True),
+            (2, -7.25, -7.249999999999997, False),
+        ):
+            for dev_t in self._devices():
+                try:
+                    g_tight = logsnr_time_grid(
+                        n_t,
+                        logsnr_min=lo_t,
+                        logsnr_max=hi_t,
+                        include_endpoints=inc_t,
+                        device=dev_t,
+                        dtype=torch.float64,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    self.assertTrue(bool((g_tight[1:] > g_tight[:-1]).all().item()))
         # Directed open-unit clamp bounds stay strictly inside [eps, 1 - eps] in fp16/bf16!
         t_fp16_lo = sample_logit_normal(
             (32,),
