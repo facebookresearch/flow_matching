@@ -1721,7 +1721,9 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     )
                     try:
                         c_vm = torch.compile(
-                            lambda z, a, b, tm: torch.func.vmap(kl_vm)(z, a, b, tm),
+                            lambda z, a, b, tm: torch.func.vmap(
+                                lambda zz, aa, bb, tt: kl_vm(zz, aa, bb, tt)
+                            )(z, a, b, tm),
                             backend="aot_eager",
                             fullgraph=True,
                         )
