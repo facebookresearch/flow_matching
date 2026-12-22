@@ -6,13 +6,14 @@
 
 import copy
 import importlib.util
+import inspect
 import os
 import sys
 import tempfile
 import types
 import unittest
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Dict, Iterator
 
 import torch
 import torch.distributed as dist
@@ -98,9 +99,15 @@ def _ddp_rotary_worker(rank: int, world_size: int, tmpdir: str) -> None:
                     model.rot.inv_freq.copy_(ref_250_freq)
                     probe.inv_freq.copy_(ref_250_freq)
             dist.broadcast(model.rot.inv_freq, src=0)
-            ddp_nobuf = torch.nn.parallel.DistributedDataParallel(
-                model, broadcast_buffers=False
+            ddp_sig = inspect.signature(
+                torch.nn.parallel.DistributedDataParallel.__init__
+            ).parameters
+            ddp_nobuf_kw: Dict[str, Any] = (
+                {"forward_sync_buffers": False, "init_sync": False}
+                if "forward_sync_buffers" in ddp_sig
+                else {"broadcast_buffers": False}
             )
+            ddp_nobuf = torch.nn.parallel.DistributedDataParallel(model, **ddp_nobuf_kw)
             out_bcast = ddp_nobuf(x).detach()
 
             dist.broadcast(probe.inv_freq, src=0)
