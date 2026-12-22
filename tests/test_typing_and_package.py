@@ -23,6 +23,7 @@ from flow_matching.solver import (
     MixtureDiscreteEulerSolver,
     ODESolver,
     RiemannianODESolver,
+    SDESolver,
     Solver,
 )
 
@@ -44,6 +45,7 @@ class TestTypingAndPackaging(unittest.TestCase):
             ODESolver,
             RiemannianODESolver,
             MixtureDiscreteEulerSolver,
+            SDESolver,
         ):
             self.assertTrue(issubclass(solver_cls, Solver))
             sub_params = list(inspect.signature(solver_cls.sample).parameters)
@@ -225,6 +227,9 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
         }
 
         with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = pathlib.Path(tmpdir) / ".mypy_cache"
+            cache_args = ["--cache-dir", str(cache_dir)]
+
             valid_path = pathlib.Path(tmpdir) / "valid_consumer.py"
             valid_path.write_text(valid_snippet, encoding="utf-8")
             proc = subprocess.run(
@@ -232,7 +237,7 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
                     sys.executable,
                     "-m",
                     "mypy",
-                    "--no-incremental",
+                    *cache_args,
                     str(valid_path),
                 ],
                 cwd=str(_REPO_ROOT),
@@ -285,8 +290,7 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
                     sys.executable,
                     "-m",
                     "mypy",
-                    "--ignore-missing-imports",
-                    "--no-incremental",
+                    *cache_args,
                     *[str(p) for _, p in bad_paths],
                 ],
                 cwd=str(_REPO_ROOT),
