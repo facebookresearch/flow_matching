@@ -357,20 +357,25 @@ class _ZeroSafeNanPropagateFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:
-        (grad_out,) = grad_outputs
-        (an_s,) = ctx.saved_tensors
-        bad_active = (an_s & (grad_out != 0)).unsqueeze(-1)
-        base = (
-            grad_out.unsqueeze(-1)
-            .expand((*grad_out.shape, ctx.vocab_size))
-            .to(dtype=ctx.logits_dtype)
-        )
-        grad_logits = torch.where(
-            bad_active,
-            torch.full_like(base, float("nan")),
-            torch.zeros_like(base),
-        )
-        return grad_out, grad_logits, None
+        return _zero_safe_nan_propagate_backward(ctx, grad_outputs[0])
+
+
+def _zero_safe_nan_propagate_backward(
+    ctx: Any, grad_out: Tensor
+) -> tuple[Tensor, Tensor, None]:
+    (an_s,) = ctx.saved_tensors
+    bad_active = (an_s & (grad_out != 0)).unsqueeze(-1)
+    base = (
+        grad_out.unsqueeze(-1)
+        .expand((*grad_out.shape, ctx.vocab_size))
+        .to(dtype=ctx.logits_dtype)
+    )
+    grad_logits = torch.where(
+        bad_active,
+        torch.full_like(base, float("nan")),
+        torch.zeros_like(base),
+    )
+    return grad_out, grad_logits, None
 
 
 class _ZeroSafeNanPropagateLegacyFn(torch.autograd.Function):
@@ -385,7 +390,7 @@ class _ZeroSafeNanPropagateLegacyFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:
-        return _ZeroSafeNanPropagateFn.backward(ctx, *grad_outputs)
+        return _zero_safe_nan_propagate_backward(ctx, grad_outputs[0])
 
 
 class _ZeroSafeRateMulFn(torch.autograd.Function):
@@ -409,34 +414,39 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        (grad_out,) = grad_outputs
-        d_kappa, denom, bracket = ctx.saved_tensors
-        z_out = grad_out == 0
-        dk_s = torch.where(
-            z_out & (~torch.isfinite(d_kappa)), torch.zeros_like(d_kappa), d_kappa
-        )
-        den_s = torch.where(
-            z_out & ((denom == 0) | (~torch.isfinite(denom))),
-            torch.ones_like(denom),
-            denom,
-        )
-        br_s = torch.where(
-            z_out & (~torch.isfinite(bracket)), torch.zeros_like(bracket), bracket
-        )
-        inv_den = 1.0 / den_s
-        term_dk = -br_s * inv_den
-        term_den = (dk_s * inv_den) * (br_s * inv_den)
-        term_br = -dk_s * inv_den
-        safe_dk = torch.where(
-            z_out & (~torch.isfinite(term_dk)), torch.zeros_like(term_dk), term_dk
-        )
-        safe_den = torch.where(
-            z_out & (~torch.isfinite(term_den)), torch.zeros_like(term_den), term_den
-        )
-        safe_br = torch.where(
-            z_out & (~torch.isfinite(term_br)), torch.zeros_like(term_br), term_br
-        )
-        return grad_out * safe_dk, grad_out * safe_den, grad_out * safe_br
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
+
+
+def _zero_safe_rate_mul_backward(
+    ctx: Any, grad_out: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    d_kappa, denom, bracket = ctx.saved_tensors
+    z_out = grad_out == 0
+    dk_s = torch.where(
+        z_out & (~torch.isfinite(d_kappa)), torch.zeros_like(d_kappa), d_kappa
+    )
+    den_s = torch.where(
+        z_out & ((denom == 0) | (~torch.isfinite(denom))),
+        torch.ones_like(denom),
+        denom,
+    )
+    br_s = torch.where(
+        z_out & (~torch.isfinite(bracket)), torch.zeros_like(bracket), bracket
+    )
+    inv_den = 1.0 / den_s
+    term_dk = -br_s * inv_den
+    term_den = (dk_s * inv_den) * (br_s * inv_den)
+    term_br = -dk_s * inv_den
+    safe_dk = torch.where(
+        z_out & (~torch.isfinite(term_dk)), torch.zeros_like(term_dk), term_dk
+    )
+    safe_den = torch.where(
+        z_out & (~torch.isfinite(term_den)), torch.zeros_like(term_den), term_den
+    )
+    safe_br = torch.where(
+        z_out & (~torch.isfinite(term_br)), torch.zeros_like(term_br), term_br
+    )
+    return grad_out * safe_dk, grad_out * safe_den, grad_out * safe_br
 
 
 class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
@@ -449,7 +459,7 @@ class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        return _ZeroSafeRateMulFn.backward(ctx, *grad_outputs)
+        return _zero_safe_rate_mul_backward(ctx, grad_outputs[0])
 
 
 def _jump_rate_parts(
@@ -652,6 +662,11 @@ class MixturePathGeneralizedKL(_Loss):
         )
         if (
             not torch.is_grad_enabled()
+            or not (
+                safe_d_kappa.requires_grad
+                or safe_denom.requires_grad
+                or safe_bracket.requires_grad
+            )
             or in_ft_or_dual
             or torch.jit.is_tracing()
             or (compiling and _TORCH_MM < (2, 2))

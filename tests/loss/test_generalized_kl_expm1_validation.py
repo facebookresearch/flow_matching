@@ -1771,6 +1771,9 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     t_c2 = torch.tensor(
                         [0.5], device=dev, dtype=torch.float32, requires_grad=True
                     )
+                    # Also check detached logits & t under ambient grad enabled (PyTorch 2.4-2.5)
+                    l_det = c_to(z_tn, x_tn, x_tn, t_c2.detach())
+                    self.assertTrue(torch.isfinite(l_det).all())
                     l_c2 = c_to(z_tn, x_tn, x_tn, t_c2)
                     (gt_c2,) = torch.autograd.grad(l_c2.sum(), (t_c2,))
                     self.assertTrue(torch.isfinite(gt_c2).all())
