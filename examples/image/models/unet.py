@@ -8,9 +8,10 @@ Modified from https://github.com/openai/guided-diffusion/blob/main/guided_diffus
 """
 
 import math
+import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -26,6 +27,223 @@ from models.nn import (
     validate_timestep_embedding_params,
     zero_module,
 )
+
+_TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+)
+_TORCH_MAJOR_MINOR = tuple(
+    int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return bool(_TORCH_IS_COMPILING())
+    return "torch._dynamo" in sys.modules and bool(torch._dynamo.is_compiling())
+
+
+def _math_sdp_context():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel"):
+        return torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=False, enable_math=True, enable_mem_efficient=False
+    )
+
+
+def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
+    # Prefer PyTorch 2.4+ device-qualified helpers (zero deprecation warnings)
+    # and fall back to PyTorch 2.1-2.3 helpers when unavailable.
+    get_dt = getattr(torch, "get_autocast_dtype", None)
+    if get_dt is not None:
+        try:
+            return (
+                device_type,
+                bool(torch.is_autocast_enabled(device_type)),
+                get_dt(device_type),
+            )
+        except TypeError:
+            pass
+    if device_type == "cpu":
+        return (
+            "cpu",
+            bool(torch.is_autocast_cpu_enabled()),
+            torch.get_autocast_cpu_dtype(),
+        )
+    if device_type == "cuda":
+        return (
+            "cuda",
+            bool(torch.is_autocast_enabled()),
+            torch.get_autocast_gpu_dtype(),
+        )
+    return (device_type, False, torch.float32)
+
+
+def _capture_sdpa_backends():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "SDPBackend"):
+        sb = torch.nn.attention.SDPBackend
+        backends = []
+        if torch.backends.cuda.flash_sdp_enabled():
+            backends.append(sb.FLASH_ATTENTION)
+        if torch.backends.cuda.mem_efficient_sdp_enabled():
+            backends.append(sb.EFFICIENT_ATTENTION)
+        if torch.backends.cuda.math_sdp_enabled():
+            backends.append(sb.MATH)
+        if (
+            hasattr(sb, "CUDNN_ATTENTION")
+            and hasattr(torch.backends.cuda, "cudnn_sdp_enabled")
+            and torch.backends.cuda.cudnn_sdp_enabled()
+        ):
+            backends.append(sb.CUDNN_ATTENTION)
+        return ("new", backends)
+    return (
+        "old",
+        (
+            bool(torch.backends.cuda.flash_sdp_enabled()),
+            bool(torch.backends.cuda.math_sdp_enabled()),
+            bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+        ),
+    )
+
+
+def _sdpa_backends_context(captured):
+    kind, spec = captured
+    if kind == "new":
+        return torch.nn.attention.sdpa_kernel(spec)
+    enable_flash, enable_math, enable_mem_efficient = spec
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=enable_flash,
+        enable_math=enable_math,
+        enable_mem_efficient=enable_mem_efficient,
+    )
+
+
+class _DoubleBackwardSafeSDPA(torch.autograd.Function):
+    """Record fused SDPA once for 1st-order backward; route create_graph=True through MATH SDPA."""
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(q, k, v)
+        ctx.autocast_state = _capture_autocast_state(q.device.type)
+        ctx.sdpa_backends = _capture_sdpa_backends()
+        # Record the SDPA graph once under the caller's exact autocast and
+        # sdpa_kernel backend settings so 1st-order backward executes a single
+        # forward pass and matches native SDPA autograd bitwise.
+        with torch.enable_grad():
+            inputs = tuple(
+                t.detach().requires_grad_(need)
+                for t, need in zip((q, k, v), ctx.needs_input_grad)
+            )
+            out = F.scaled_dot_product_attention(*inputs)
+        ctx.forward_graph = (inputs, out)
+        return out.detach()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v = ctx.saved_tensors
+        dev_type, ac_enabled, ac_dtype = ctx.autocast_state
+        if torch.is_grad_enabled():
+            ctx.forward_graph = None
+            # Double backward (e.g. ODESolver.compute_likelihood(enable_grad=True)
+            # or GradScaler create_graph=True): keep q/k/v attached to the outer
+            # autograd graph and scope autocast to the recomputed MATH forward
+            # only so the backward runs outside autocast like native autograd.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _math_sdp_context(),
+                ):
+                    out = F.scaled_dot_product_attention(q, k, v)
+                grads = torch.autograd.grad(
+                    out,
+                    (q, k, v),
+                    grad_out,
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            return grads
+        req = ctx.needs_input_grad
+        forward_graph, ctx.forward_graph = ctx.forward_graph, None
+        if not any(req):
+            return None, None, None
+        if forward_graph is None:
+            # Second backward through a retained graph: recompute the forward
+            # under the saved autocast state and SDPA backend selection, then
+            # run autograd.grad outside autocast.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _sdpa_backends_context(ctx.sdpa_backends),
+                ):
+                    inputs = tuple(
+                        t.detach().requires_grad_(need)
+                        for t, need in zip((q, k, v), req)
+                    )
+                    out = F.scaled_dot_product_attention(*inputs)
+        else:
+            inputs, out = forward_graph
+        req_inputs = [t for t, need in zip(inputs, req) if need]
+        req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
+        return tuple(next(req_grads) if need else None for need in req)
+
+
+def _has_forward_ad_or_functorch(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> bool:
+    for tensor in (q, k, v):
+        if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+            return True
+        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
+def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
+    dev_type, ac_enabled, ac_dtype = _capture_autocast_state(q.device.type)
+    eff_dtype = (
+        ac_dtype
+        if (ac_enabled and q.dtype in (torch.float16, torch.bfloat16, torch.float32))
+        else q.dtype
+    )
+    acc_dtype = torch.float64 if eff_dtype == torch.float64 else torch.float32
+    s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        q_eff = q.to(dtype=eff_dtype)
+        k_eff = k.to(dtype=eff_dtype)
+        v_eff = v.to(dtype=eff_dtype)
+        scores = torch.matmul(
+            q_eff.to(dtype=acc_dtype) * s_half,
+            k_eff.to(dtype=acc_dtype).transpose(-2, -1) * s_half,
+        )
+        weights = torch.softmax(scores, dim=-1).to(dtype=eff_dtype)
+        return torch.matmul(weights, v_eff)
+
+
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    if _is_compiling():
+        if _TORCH_MAJOR_MINOR >= (2, 5):
+            use_math = torch._C._are_functorch_transforms_active()
+        else:
+            # Dynamo can trace _are_functorch_transforms_active() only on
+            # PyTorch 2.5+. PyTorch 2.4 can trace torch.func transforms and
+            # _math_sdpa; 2.1-2.3 can trace neither, so they keep fused SDPA.
+            use_math = _TORCH_MAJOR_MINOR >= (2, 4)
+        if use_math:
+            return _math_sdpa(q, k, v)
+        return F.scaled_dot_product_attention(q, k, v)
+    if torch.jit.is_tracing():
+        return F.scaled_dot_product_attention(q, k, v)
+    if torch._C._are_functorch_transforms_active() or _has_forward_ad_or_functorch(
+        q, k, v
+    ):
+        return _math_sdpa(q, k, v)
+    if not torch.is_grad_enabled():
+        return F.scaled_dot_product_attention(q, k, v)
+    return _DoubleBackwardSafeSDPA.apply(q, k, v)
 
 
 class ConstantEmbedding(nn.Module):
@@ -375,16 +593,19 @@ class QKVAttentionLegacy(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts", q * scale, k * scale
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum("bts,bcs->bct", weight, v)
-        return a.reshape(bs, -1, length)
+        q, k, v = (
+            qkv.reshape(bs, self.n_heads, 3, ch, length)
+            .permute(2, 0, 1, 4, 3)
+            .contiguous()
+            .unbind(0)
+        )
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
@@ -407,20 +628,19 @@ class QKVAttention(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.chunk(3, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts",
-            (q * scale).view(bs * self.n_heads, ch, length),
-            (k * scale).view(bs * self.n_heads, ch, length),
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum(
-            "bts,bcs->bct", weight, v.reshape(bs * self.n_heads, ch, length)
+        q, k, v = (
+            qkv.reshape(bs, 3, self.n_heads, ch, length)
+            .permute(1, 0, 2, 4, 3)
+            .contiguous()
+            .unbind(0)
         )
-        return a.reshape(bs, -1, length)
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
