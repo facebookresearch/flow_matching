@@ -711,176 +711,233 @@ class MixtureDiscreteEulerSolver(Solver):
                             < jump_prob
                         )
                         x_t = torch.where(mask_jump, x_1, x_t)
-                    elif (
-                        k_is_zero_cpu[i]
-                        if k_is_zero_cpu is not None
-                        else bool(torch.all(k_t == 0))
-                    ):
-                        # At k_t == 0 the integrated refresh rate diverges. Draw the
-                        # entrance marginal from the validated float64 source CDF so
-                        # extreme weights never underflow/overflow dtype_categorical.
-                        k_next = (
-                            k_all[i + 1 : i + 2]
-                            if k_all is not None
-                            else self.path.scheduler(t_next).alpha_t
-                        )
-                        k_next_positive = (
-                            k_is_pos_cpu[i + 1]
-                            if k_is_pos_cpu is not None
-                            else bool(torch.any(k_next > 0))
-                        )
-                        if x_t.numel() > 0 and k_next_positive:
-                            p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
-                            total = p0_prefix_inc_t[-1]
-                            u_ent = torch.minimum(
-                                torch.rand(
-                                    size=x_t.shape,
-                                    device=x_t.device,
-                                    dtype=p0_prefix_inc_t.dtype,
-                                )
-                                * total,
-                                torch.nextafter(total, torch.zeros_like(total)),
-                            )
-                            source_token = torch.searchsorted(
-                                p0_prefix_inc_t, u_ent, right=True
-                            )
-                            gate = torch.rand(
-                                size=x_t.shape,
-                                device=x_t.device,
-                                dtype=p0_prefix_inc_t.dtype,
-                            ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
-                            x_t = torch.where(gate, x_1, source_token)
                     else:
                         p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
                         p0_suffix_rev_t = cast(Tensor, p0_suffix_rev)
                         p0_left_excl_t = cast(Tensor, p0_left_excl)
                         p0_right_excl_t = cast(Tensor, p0_right_excl)
-                        # Exact O(B * L + V) transition for div_free > 0:
-                        #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
-                        # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
-                        # b = div_free_t * d_k_t / k_t.
                         div_free_scalar: float = div_free_t
                         scale_c: float = max(1.0, div_free_scalar)
-                        if (
-                            h1_coef_all is not None
-                            and h0_coef_all is not None
-                            and pre_rate_dtype is not None
-                            and need_fallback_cpu is not None
-                        ):
-                            rate_dtype = pre_rate_dtype
-                            h1_coef = h1_coef_all[i]
-                            h0_coef = h0_coef_all[i]
-                            check_fallback = need_fallback_cpu[i]
+                        h1_direct_custom: Optional[Tensor] = None
+                        h0_direct_custom: Optional[Tensor] = None
+                        custom_direct_ok = False
+                        custom_rate_dtype: Optional[torch.dtype] = None
+                        if k_is_zero_cpu is not None:
+                            k_is_zero_step = k_is_zero_cpu[i]
                         else:
-                            rate_dtype = torch.promote_types(
+                            # Combine the k_t == 0 check and the finite positive
+                            # direct-hazard check into one 2-bool host transfer
+                            # so custom schedulers skip log-space & fallback ops
+                            # on regular steps without adding a per-step sync.
+                            custom_rate_dtype = torch.promote_types(
                                 fwd_num.dtype, p0_left_excl_t.dtype
                             )
-                            h_r = h.to(dtype=rate_dtype).reshape(())
-                            h1_coef = _safe_hazard_coef(
-                                h_r,
-                                (1.0 / scale_c) + (div_free_scalar / scale_c),
-                                fwd_num.to(dtype=rate_dtype).reshape(()),
-                                fwd_den.to(dtype=rate_dtype).reshape(()),
-                            ).to(dtype=rate_dtype)
-                            h0_coef = _safe_hazard_coef(
-                                h_r,
-                                div_free_scalar / scale_c,
-                                rev_num.to(dtype=rate_dtype).reshape(()),
-                                rev_den.to(dtype=rate_dtype).reshape(()),
-                            ).to(dtype=rate_dtype)
-                            check_fallback = True
-                        left_mass = p0_left_excl_t[x_t]
-                        right_mass = p0_right_excl_t[x_t]
-                        other_mass = left_mass + right_mass
-                        zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
-                        h1_norm = torch.where(x_1 != x_t, h1_coef, zero_rate)
-                        h0_norm = torch.where(
-                            other_mass > 0,
-                            h0_coef * other_mass.to(dtype=rate_dtype),
-                            zero_rate,
-                        )
-                        total_hazard = (h1_norm + h0_norm) * scale_c
-                        jump_prob = -torch.expm1(-total_hazard)
-                        mask_jump = (
-                            torch.rand(
-                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                            h_r_c = h.to(dtype=custom_rate_dtype).reshape(())
+                            f1_c = (1.0 / scale_c) + (div_free_scalar / scale_c)
+                            f0_c = div_free_scalar / scale_c
+                            h1_direct_custom = (h_r_c * f1_c) * (
+                                fwd_num.to(dtype=custom_rate_dtype).reshape(())
+                                / fwd_den.to(dtype=custom_rate_dtype).reshape(())
                             )
-                            < jump_prob
-                        )
-
-                        # Conditional on jumping: pick x_1 with probability
-                        # h1_norm / (h1_norm + h0_norm) = 1 / (1 + h0_norm / h1_norm).
-                        # On finite steps (check_fallback=False), use std_ratio directly
-                        # with zero extra fallback ops; when a hazard overflows, fall back
-                        # to the cancelled scale-free ratio to avoid inf / inf = NaN.
-                        std_ratio = 1.0 / (1.0 + h0_norm / h1_norm)
-                        if check_fallback:
-                            odds_r = odds_t.to(dtype=rate_dtype).reshape(())
-                            any_inf = torch.isinf(h0_norm) | torch.isinf(h1_norm)
-                            both_inf = torch.isinf(h0_norm) & torch.isinf(h1_norm)
-                            use_fallback = both_inf | (any_inf & torch.isfinite(odds_r))
-                            c_frac = (div_free_scalar / scale_c) / (
-                                (1.0 / scale_c) + (div_free_scalar / scale_c)
+                            h0_direct_custom = (h_r_c * f0_c) * (
+                                rev_num.to(dtype=custom_rate_dtype).reshape(())
+                                / rev_den.to(dtype=custom_rate_dtype).reshape(())
                             )
-                            fallback_ratio = torch.where(
-                                x_1 != x_t,
-                                1.0
-                                / (
-                                    1.0
-                                    + torch.where(
-                                        other_mass > 0,
-                                        (c_frac * odds_r)
-                                        * other_mass.to(dtype=rate_dtype),
-                                        zero_rate,
+                            flags_cpu = (
+                                torch.stack(
+                                    [
+                                        torch.all(k_t == 0),
+                                        torch.isfinite(h1_direct_custom)
+                                        & (h1_direct_custom > 0)
+                                        & torch.isfinite(h0_direct_custom)
+                                        & (h0_direct_custom > 0),
+                                    ]
+                                )
+                                .to(device="cpu")
+                                .tolist()
+                            )
+                            k_is_zero_step = bool(flags_cpu[0])
+                            custom_direct_ok = bool(flags_cpu[1])
+                        if k_is_zero_step:
+                            # At k_t == 0 the integrated refresh rate diverges. Draw the
+                            # entrance marginal from the validated float64 source CDF so
+                            # extreme weights never underflow/overflow dtype_categorical.
+                            k_next = (
+                                k_all[i + 1 : i + 2]
+                                if k_all is not None
+                                else self.path.scheduler(t_next).alpha_t
+                            )
+                            k_next_positive = (
+                                k_is_pos_cpu[i + 1]
+                                if k_is_pos_cpu is not None
+                                else bool(torch.any(k_next > 0))
+                            )
+                            if x_t.numel() > 0 and k_next_positive:
+                                total = p0_prefix_inc_t[-1]
+                                u_ent = torch.minimum(
+                                    torch.rand(
+                                        size=x_t.shape,
+                                        device=x_t.device,
+                                        dtype=p0_prefix_inc_t.dtype,
                                     )
-                                ),
+                                    * total,
+                                    torch.nextafter(total, torch.zeros_like(total)),
+                                )
+                                source_token = torch.searchsorted(
+                                    p0_prefix_inc_t, u_ent, right=True
+                                )
+                                gate = torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_prefix_inc_t.dtype,
+                                ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
+                                x_t = torch.where(gate, x_1, source_token)
+                        else:
+                            # Exact O(B * L + V) transition for div_free > 0:
+                            #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
+                            # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
+                            # b = div_free_t * d_k_t / k_t.
+                            if (
+                                h1_coef_all is not None
+                                and h0_coef_all is not None
+                                and pre_rate_dtype is not None
+                                and need_fallback_cpu is not None
+                            ):
+                                rate_dtype = pre_rate_dtype
+                                h1_coef = h1_coef_all[i]
+                                h0_coef = h0_coef_all[i]
+                                check_fallback = need_fallback_cpu[i]
+                            elif (
+                                custom_direct_ok
+                                and custom_rate_dtype is not None
+                                and h1_direct_custom is not None
+                                and h0_direct_custom is not None
+                            ):
+                                rate_dtype = custom_rate_dtype
+                                h1_coef = h1_direct_custom
+                                h0_coef = h0_direct_custom
+                                check_fallback = False
+                            else:
+                                rate_dtype = (
+                                    custom_rate_dtype
+                                    if custom_rate_dtype is not None
+                                    else torch.promote_types(
+                                        fwd_num.dtype, p0_left_excl_t.dtype
+                                    )
+                                )
+                                h_r = h.to(dtype=rate_dtype).reshape(())
+                                h1_coef = _safe_hazard_coef(
+                                    h_r,
+                                    (1.0 / scale_c) + (div_free_scalar / scale_c),
+                                    fwd_num.to(dtype=rate_dtype).reshape(()),
+                                    fwd_den.to(dtype=rate_dtype).reshape(()),
+                                ).to(dtype=rate_dtype)
+                                h0_coef = _safe_hazard_coef(
+                                    h_r,
+                                    div_free_scalar / scale_c,
+                                    rev_num.to(dtype=rate_dtype).reshape(()),
+                                    rev_den.to(dtype=rate_dtype).reshape(()),
+                                ).to(dtype=rate_dtype)
+                                check_fallback = True
+                            left_mass = p0_left_excl_t[x_t]
+                            right_mass = p0_right_excl_t[x_t]
+                            other_mass = left_mass + right_mass
+                            zero_rate = torch.zeros(
+                                (), device=x_t.device, dtype=rate_dtype
+                            )
+                            h1_norm = torch.where(x_1 != x_t, h1_coef, zero_rate)
+                            h0_norm = torch.where(
+                                other_mass > 0,
+                                h0_coef * other_mass.to(dtype=rate_dtype),
                                 zero_rate,
                             )
-                            ratio_x1 = torch.where(
-                                use_fallback, fallback_ratio, std_ratio
+                            total_hazard = (h1_norm + h0_norm) * scale_c
+                            jump_prob = -torch.expm1(-total_hazard)
+                            mask_jump = (
+                                torch.rand(
+                                    size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                                )
+                                < jump_prob
                             )
-                        else:
-                            ratio_x1 = std_ratio
-                        choose_x1 = (
-                            torch.rand(
-                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
+
+                            # Conditional on jumping: pick x_1 with probability
+                            # h1_norm / (h1_norm + h0_norm) = 1 / (1 + h0_norm / h1_norm).
+                            # On finite steps (check_fallback=False), use std_ratio directly
+                            # with zero extra fallback ops; when a hazard overflows, fall back
+                            # to the cancelled scale-free ratio to avoid inf / inf = NaN.
+                            std_ratio = 1.0 / (1.0 + h0_norm / h1_norm)
+                            if check_fallback:
+                                odds_r = odds_t.to(dtype=rate_dtype).reshape(())
+                                any_inf = torch.isinf(h0_norm) | torch.isinf(h1_norm)
+                                both_inf = torch.isinf(h0_norm) & torch.isinf(h1_norm)
+                                use_fallback = both_inf | (
+                                    any_inf & torch.isfinite(odds_r)
+                                )
+                                c_frac = (div_free_scalar / scale_c) / (
+                                    (1.0 / scale_c) + (div_free_scalar / scale_c)
+                                )
+                                fallback_ratio = torch.where(
+                                    x_1 != x_t,
+                                    1.0
+                                    / (
+                                        1.0
+                                        + torch.where(
+                                            other_mass > 0,
+                                            (c_frac * odds_r)
+                                            * other_mass.to(dtype=rate_dtype),
+                                            zero_rate,
+                                        )
+                                    ),
+                                    zero_rate,
+                                )
+                                ratio_x1 = torch.where(
+                                    use_fallback, fallback_ratio, std_ratio
+                                )
+                            else:
+                                ratio_x1 = std_ratio
+                            choose_x1 = (
+                                torch.rand(
+                                    size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                                )
+                                < ratio_x1
                             )
-                            < ratio_x1
-                        )
-                        safe_other = torch.where(
-                            other_mass > 0, other_mass, torch.ones_like(other_mass)
-                        )
-                        pick_left = (right_mass == 0) | (
-                            torch.rand(
+                            safe_other = torch.where(
+                                other_mass > 0, other_mass, torch.ones_like(other_mass)
+                            )
+                            pick_left = (right_mass == 0) | (
+                                torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_left_excl_t.dtype,
+                                )
+                                < left_mass / safe_other
+                            )
+                            u_side = torch.rand(
                                 size=x_t.shape,
                                 device=x_t.device,
                                 dtype=p0_left_excl_t.dtype,
                             )
-                            < left_mass / safe_other
-                        )
-                        u_side = torch.rand(
-                            size=x_t.shape,
-                            device=x_t.device,
-                            dtype=p0_left_excl_t.dtype,
-                        )
-                        u_left = torch.minimum(
-                            u_side * left_mass,
-                            torch.nextafter(left_mass, torch.zeros_like(left_mass)),
-                        )
-                        left_sample = torch.searchsorted(
-                            p0_prefix_inc_t, u_left, right=True
-                        )
-                        u_right = torch.minimum(
-                            u_side * right_mass,
-                            torch.nextafter(right_mass, torch.zeros_like(right_mass)),
-                        )
-                        right_sample = (self.vocabulary_size - 1) - torch.searchsorted(
-                            p0_suffix_rev_t, u_right, right=True
-                        )
-                        p0_sample = torch.where(pick_left, left_sample, right_sample)
-                        jump_target = torch.where(choose_x1, x_1, p0_sample)
-                        x_t = torch.where(mask_jump, jump_target, x_t)
-
+                            u_left = torch.minimum(
+                                u_side * left_mass,
+                                torch.nextafter(left_mass, torch.zeros_like(left_mass)),
+                            )
+                            left_sample = torch.searchsorted(
+                                p0_prefix_inc_t, u_left, right=True
+                            )
+                            u_right = torch.minimum(
+                                u_side * right_mass,
+                                torch.nextafter(
+                                    right_mass, torch.zeros_like(right_mass)
+                                ),
+                            )
+                            right_sample = (
+                                self.vocabulary_size - 1
+                            ) - torch.searchsorted(p0_suffix_rev_t, u_right, right=True)
+                            p0_sample = torch.where(
+                                pick_left, left_sample, right_sample
+                            )
+                            jump_target = torch.where(choose_x1, x_1, p0_sample)
+                            x_t = torch.where(mask_jump, jump_target, x_t)
                 steps_counter += 1
                 t = t_next
 
