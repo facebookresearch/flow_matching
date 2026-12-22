@@ -78,61 +78,90 @@ def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
     return False
 
 
+def _clone_preserving_inference(tensor: torch.Tensor) -> torch.Tensor:
+    with torch.inference_mode(tensor.is_inference()), torch.no_grad():
+        return tensor.detach().clone()
+
+
+def _restore_tensor_state(
+    orig: torch.Tensor,
+    saved_val: torch.Tensor,
+    orig_requires_grad: Optional[bool] = None,
+) -> None:
+    # Under set_swap_module_params_on_conversion(True) + assign=True, PyTorch
+    # swaps orig's underlying storage/dtype/device/shape in place; swap back
+    # whenever metadata diverged, preserving object identity and exact dtype.
+    if (
+        orig.dtype != saved_val.dtype
+        or orig.device != saved_val.device
+        or orig.shape != saved_val.shape
+        or orig.is_inference() != saved_val.is_inference()
+    ):
+        swap_fn = getattr(torch.utils, "swap_tensors", None)
+        if callable(swap_fn):
+            replacement = (
+                Parameter(
+                    saved_val,
+                    requires_grad=(
+                        orig_requires_grad
+                        if orig_requires_grad is not None
+                        else orig.requires_grad
+                    ),
+                )
+                if isinstance(orig, Parameter)
+                else saved_val
+            )
+            swap_fn(orig, replacement)
+            return
+    with torch.inference_mode(orig.is_inference()), torch.no_grad():
+        orig.copy_(saved_val)
+
+
 def _snapshot_ema_state(module: "EMA"):
-    with torch.inference_mode(False), torch.no_grad():
-        saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor]]] = []
-        seen_ids: Set[int] = set()
-        for name, param in module.named_parameters(remove_duplicate=False):
-            clone_val = (
-                None
-                if (id(param) in seen_ids or param.is_meta)
-                else param.detach().clone()
-            )
-            seen_ids.add(id(param))
-            saved_params.append((name, param, clone_val))
-        saved_buffers: List[
-            Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]
-        ] = []
-        for name, buf in module.named_buffers(remove_duplicate=False):
-            clone_val = (
-                None
-                if (buf is None or id(buf) in seen_ids or buf.is_meta)
-                else buf.detach().clone()
-            )
-            if buf is not None:
-                seen_ids.add(id(buf))
-            saved_buffers.append((name, buf, clone_val))
-        saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
-            (
-                b,
-                None if b.is_meta else b.detach().clone(),
-            )
-            for b in module.backup_params
-        ]
+    saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor], bool]] = []
+    seen_ids: Set[int] = set()
+    for name, param in module.named_parameters(remove_duplicate=False):
+        clone_val = (
+            None
+            if (id(param) in seen_ids or param.is_meta)
+            else _clone_preserving_inference(param)
+        )
+        seen_ids.add(id(param))
+        saved_params.append((name, param, clone_val, param.requires_grad))
+    saved_buffers: List[Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
+    for name, buf in module.named_buffers(remove_duplicate=False):
+        clone_val = (
+            None
+            if (buf is None or id(buf) in seen_ids or buf.is_meta)
+            else _clone_preserving_inference(buf)
+        )
+        if buf is not None:
+            seen_ids.add(id(buf))
+        saved_buffers.append((name, buf, clone_val))
+    saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
+        (
+            b,
+            None if b.is_meta else _clone_preserving_inference(b),
+        )
+        for b in module.backup_params
+    ]
     return saved_params, saved_buffers, saved_backups
 
 
 def _restore_ema_state(module: "EMA", snapshot) -> None:
     saved_params, saved_buffers, saved_backups = snapshot
-    for name, orig_param, saved_val in saved_params:
+    for name, orig_param, saved_val, orig_rg in saved_params:
         _set_submodule_param(module, name, orig_param)
-        # Always restore values when snapshotted (even under assign=True,
-        # because swap_module_params_on_conversion(True) mutates storage in
-        # place), using the destination tensor's inference_mode state with
-        # inner no_grad() so inference_mode(False) never re-enables autograd.
         if saved_val is not None:
-            with torch.inference_mode(orig_param.is_inference()), torch.no_grad():
-                orig_param.copy_(saved_val)
+            _restore_tensor_state(orig_param, saved_val, orig_requires_grad=orig_rg)
     for name, orig_buf, saved_val in saved_buffers:
         if orig_buf is not None:
             _set_submodule_buffer(module, name, orig_buf)
             if saved_val is not None:
-                with torch.inference_mode(orig_buf.is_inference()), torch.no_grad():
-                    orig_buf.copy_(saved_val)
+                _restore_tensor_state(orig_buf, saved_val)
     for orig_backup, saved_val in saved_backups:
         if saved_val is not None:
-            with torch.inference_mode(orig_backup.is_inference()), torch.no_grad():
-                orig_backup.copy_(saved_val)
+            _restore_tensor_state(orig_backup, saved_val)
     module.backup_params = [b for b, _ in saved_backups]
 
 

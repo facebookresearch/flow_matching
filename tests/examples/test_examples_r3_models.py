@@ -420,6 +420,36 @@ class TestExamplesR3Models(unittest.TestCase):
                 self.assertEqual(float(inf_lin.weight.view(-1)[0]), 11.0)
                 self.assertEqual(float(inf_seq.get_buffer("ibuf").view(-1)[0]), 13.0)
 
+            # (b3) Cross-dtype rollback under swap_module_params_on_conversion(True) + assign=True
+            # must restore exact FP64 dtype and value (2.0000001) without FP32 truncation.
+            prev_swap2 = torch.__future__.get_swap_module_params_on_conversion()
+            try:
+                torch.__future__.set_swap_module_params_on_conversion(True)
+                lin_f64 = nn.Linear(4, 4, bias=False, dtype=torch.float64)
+                unet_f64 = unet_mod.UNetModel(**kw)
+                seq_f64 = nn.Sequential(lin_f64, unet_f64)
+                seq_f64.register_load_state_dict_pre_hook(_migrate_container_key)
+                ema_f64 = ema_mod.EMA(seq_f64)
+                with torch.no_grad():
+                    ema_f64.shadow_params[0].fill_(2.0000001)
+                ema_f64.eval()
+                orig_f64_param = lin_f64.weight
+                sd_xdtype = {k: v.clone() for k, v in ema_f64.state_dict().items()}
+                sd_xdtype["model.0.weight"] = torch.full(
+                    (4, 4), 99.0, dtype=torch.float32
+                )
+                sd_xdtype.pop("model.1._time_factor")
+                sd_xdtype["model.1.legacy_scale"] = torch.tensor(
+                    7.0, dtype=torch.float64
+                )
+                with self.assertRaisesRegex(ValueError, "time_factor"):
+                    ema_f64.load_state_dict(sd_xdtype, strict=True, assign=True)
+                self.assertIs(lin_f64.weight, orig_f64_param)
+                self.assertEqual(lin_f64.weight.dtype, torch.float64)
+                self.assertEqual(float(lin_f64.weight.detach().view(-1)[0]), 2.0000001)
+            finally:
+                torch.__future__.set_swap_module_params_on_conversion(prev_swap2)
+
             # (c) Repeated failing user pre-hook in parent container must NEVER accumulate
             # dynamic hooks or break subsequent recovery loads with OrderedDict errors.
             hooks_before = len(unet_m._load_state_dict_pre_hooks)
