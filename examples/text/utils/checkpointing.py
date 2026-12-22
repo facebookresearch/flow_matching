@@ -19,7 +19,12 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
     """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
-    output_dir, requested_subdir = args[0], args[1]
+    output_dir = args[0]
+    requested_subdir = (
+        None
+        if len(args) < 2 or args[1] is None
+        else ",".join(str(part) for part in args[1:])
+    )
     if requested_subdir is None:
         return None
     if (
@@ -68,6 +73,10 @@ def load_model_from_path(
         model = DDP(model, **ddp_kwargs)
 
     loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    if not isinstance(loaded_state, dict) or "model" not in loaded_state:
+        raise ValueError(
+            f"Checkpoint at {ckpt_path} must be a dict containing a 'model' key."
+        )
     target = model.module if isinstance(model, DDP) else model
     target.load_state_dict(loaded_state["model"])
 

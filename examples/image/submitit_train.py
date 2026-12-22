@@ -16,8 +16,19 @@ from pathlib import Path
 
 import submitit
 import train
+from training.load_and_save import _serialized_args
 
 logger = logging.getLogger(__name__)
+
+
+def _positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected an integer, got {raw!r}.") from exc
+    if val <= 0:
+        raise argparse.ArgumentTypeError(f"Expected a positive integer, got {val}.")
+    return val
 
 
 def parse_args() -> argparse.Namespace:
@@ -27,13 +38,19 @@ def parse_args() -> argparse.Namespace:
         parents=[trainer_parser],
     )
     parser.add_argument(
-        "--ngpus", default=8, type=int, help="Number of GPUs to request on each node."
+        "--ngpus",
+        default=8,
+        type=_positive_int,
+        help="Number of GPUs to request on each node.",
     )
     parser.add_argument(
-        "--nodes", default=8, type=int, help="Number of nodes to request."
+        "--nodes", default=8, type=_positive_int, help="Number of nodes to request."
     )
     parser.add_argument(
-        "--timeout", default=4320, type=int, help="Duration of the job in minutes."
+        "--timeout",
+        default=4320,
+        type=_positive_int,
+        help="Duration of the job in minutes.",
     )
     parser.add_argument(
         "--job_dir", default="", type=str, help="Job dir. Leave empty for automatic."
@@ -106,10 +123,14 @@ class Trainer:
 
     def checkpoint(self):
         self.args.dist_url = get_init_file(self.args.shared_dir).as_uri()
-        checkpoint_file = os.path.join(self.args.output_dir, "checkpoint.pth")
-        if os.path.exists(checkpoint_file) and not self.args.eval_only:
-            self.args.resume = checkpoint_file
-        logger.info("Requeuing job with args: %s", self.args)
+        if self.args.output_dir:
+            checkpoint_file = os.path.join(self.args.output_dir, "checkpoint.pth")
+            if os.path.exists(checkpoint_file) and not self.args.eval_only:
+                self.args.resume = checkpoint_file
+        logger.info(
+            "Requeuing job with args: %s",
+            argparse.Namespace(**_serialized_args(self.args)),
+        )
         empty_trainer = type(self)(self.args)
         return submitit.helpers.DelayedSubmission(empty_trainer)
 

@@ -7,6 +7,7 @@ import argparse
 import ipaddress
 import logging
 import os
+import secrets
 import socket
 import unicodedata
 from contextlib import nullcontext
@@ -30,19 +31,25 @@ _DISALLOWED_HOSTNAMES = ("localhost", "metadata.google.internal")
 
 
 def _redact_checkpoint_url(value: Any) -> Any:
-    if not isinstance(value, str) or "://" not in value:
+    if not isinstance(value, str):
         return value
-    parsed = urlparse(value)
-    netloc = parsed.hostname or ""
-    if ":" in netloc:
-        netloc = f"[{netloc}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    if port is not None:
-        netloc = f"{netloc}:{port}"
-    return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
+    if "://" in value:
+        parsed = urlparse(value)
+        netloc = parsed.hostname or ""
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
+    if "?" in value or "#" in value:
+        parsed = urlparse(value)
+        if parsed.scheme:
+            return urlunparse(parsed._replace(query="", fragment=""))
+    return value
 
 
 def _serialized_args(args: Any) -> Dict[str, Any]:
@@ -179,7 +186,10 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
     is_url = "://" in resume_str or resume_str.lower().startswith("file:/")
     with safe_ctx:
         if is_url:
-            from training.checkpoint_download import download_https_checkpoint
+            from training.checkpoint_download import (
+                _sha256_file,
+                download_https_checkpoint,
+            )
 
             _validate_checkpoint_url(resume_str)
             dist_ready = (
@@ -192,26 +202,26 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     ip_checker=_is_disallowed_ip,
                 )
             else:
-                status: List[Optional[str]] = [None, None]
+                status: List[Optional[str]] = [None, None, None]
                 rank0_exc: Optional[BaseException] = None
                 if is_main_process():
                     try:
-                        status[0] = str(
-                            download_https_checkpoint(
-                                resume_str,
-                                url_validator=_validate_download_hop,
-                                ip_checker=_is_disallowed_ip,
-                            )
+                        dl_path = download_https_checkpoint(
+                            resume_str,
+                            url_validator=_validate_download_hop,
+                            ip_checker=_is_disallowed_ip,
                         )
+                        status[0] = str(dl_path)
+                        status[1] = _sha256_file(dl_path)
                     except Exception as exc:
                         rank0_exc = exc
-                        status[1] = f"{type(exc).__name__}: {exc}"
+                        status[2] = f"{type(exc).__name__}: {exc}"
                 torch.distributed.broadcast_object_list(status, src=0)
-                if status[1] is not None:
+                if status[2] is not None:
                     if rank0_exc is not None:
                         raise rank0_exc
                     raise RuntimeError(
-                        f"Rank 0 failed to download checkpoint {_redact_checkpoint_url(resume_str)!r}: {status[1]}"
+                        f"Rank 0 failed to download checkpoint {_redact_checkpoint_url(resume_str)!r}: {status[2]}"
                     )
 
                 loaded: Optional[Dict[str, Any]] = None
@@ -226,6 +236,16 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         )
+                    expected_digest = status[1]
+                    if expected_digest is not None:
+                        actual_digest = _sha256_file(cached_path)
+                        if actual_digest != expected_digest:
+                            raise RuntimeError(
+                                f"Checkpoint digest mismatch across DDP ranks for "
+                                f"{_redact_checkpoint_url(resume_str)!r} "
+                                f"(rank 0: {expected_digest[:12]}, "
+                                f"rank {torch.distributed.get_rank()}: {actual_digest[:12]})."
+                            )
                     loaded = torch.load(
                         cached_path, map_location="cpu", weights_only=True
                     )
@@ -258,8 +278,45 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
 
 
 def save_on_master(*args, **kwargs) -> None:
-    if is_main_process():
-        torch.save(*args, **kwargs)
+    if not is_main_process():
+        return
+    raw_target: Any = None
+    use_kw_f = False
+    if len(args) >= 2 and isinstance(args[1], (str, os.PathLike)):
+        raw_target = args[1]
+    elif "f" in kwargs and isinstance(kwargs["f"], (str, os.PathLike)):
+        raw_target = kwargs["f"]
+        use_kw_f = True
+
+    if raw_target is not None:
+        target_path = Path(os.fspath(raw_target))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = (
+            target_path.parent
+            / f".{target_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        )
+        created = False
+        try:
+            with open(tmp_path, "xb") as tmp_file:
+                created = True
+                if use_kw_f:
+                    save_kwargs = dict(kwargs)
+                    save_kwargs["f"] = tmp_file
+                    torch.save(*args, **save_kwargs)
+                else:
+                    torch.save(args[0], tmp_file, *args[2:], **kwargs)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, target_path)
+            created = False
+        finally:
+            if created and tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return
+    torch.save(*args, **kwargs)
 
 
 def save_model(
