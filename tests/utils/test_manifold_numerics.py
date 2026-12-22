@@ -1,0 +1,725 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import math
+import unittest
+
+import torch
+import torch.nn.functional as F
+from flow_matching.path import GeodesicProbPath
+from flow_matching.path.scheduler import CondOTScheduler
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    geodesic,
+    ProductManifold,
+    Sphere,
+)
+
+
+class TestManifoldNumerics(unittest.TestCase):
+    def test_sphere_logmap_propagates_nonfinite_and_overflow_without_silent_zeros(
+        self,
+    ) -> None:
+        sphere = Sphere()
+        x = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+
+        # inf / -inf / large overflowing inputs must return NaN, never silent zeros.
+        for label, xa, yb in (
+            ("inf_y", x, torch.tensor([[float("inf"), 0.0, 0.0]])),
+            ("neg_inf_x", torch.tensor([[float("-inf"), 0.0, 0.0]]), x),
+            (
+                "overflow_1e25",
+                torch.tensor([[1e25, 0.0, 0.0]]),
+                torch.tensor([[0.0, 1e25, 0.0]]),
+            ),
+            (
+                "parallel_overflow_1e25",
+                x,
+                torch.tensor([[1e25, 0.0, 0.0]]),
+            ),
+        ):
+            with self.subTest(case=label):
+                out = sphere.logmap(xa, yb)
+                self.assertTrue(torch.isnan(out).all(), f"{label} returned {out}")
+
+        # GeodesicProbPath must propagate NaN when an endpoint is inf.
+        path = GeodesicProbPath(scheduler=CondOTScheduler(), manifold=sphere)
+        sample = path.sample(
+            x_0=x,
+            x_1=torch.tensor([[float("inf"), 0.0, 0.0]]),
+            t=torch.tensor([0.5]),
+        )
+        self.assertTrue(torch.isnan(sample.x_t).all())
+        self.assertTrue(torch.isnan(sample.dx_t).all())
+
+        # Exact antipodes still return exact zero tangent.
+        antipode = sphere.logmap(x, -x)
+        torch.testing.assert_close(antipode, torch.zeros_like(x), rtol=0.0, atol=0.0)
+
+        # Broadcast backward on a valid row must not be poisoned by inf or
+        # overflowing finite sibling rows (both _angle and proju overflow cases).
+        for label, xa_data, yb_data in (
+            (
+                "inf_y",
+                torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64),
+                torch.tensor(
+                    [[0.0, 1.0, 0.0], [float("inf"), 0.0, 0.0]], dtype=torch.float64
+                ),
+            ),
+            (
+                "angle_overflow_1e25",
+                torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32),
+                torch.tensor([[0.0, 1.0, 0.0], [1e25, 1e25, 0.0]], dtype=torch.float32),
+            ),
+            (
+                "proju_overflow_1e15",
+                torch.tensor([[1.0, 0.0, 0.0], [1e15, 0.0, 0.0]], dtype=torch.float32),
+                torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32),
+            ),
+        ):
+            with self.subTest(broadcast_grad=label):
+                xa_g = xa_data.clone().requires_grad_(True)
+                yb_g = yb_data.clone().requires_grad_(True)
+                log_mix = sphere.logmap(xa_g, yb_g)
+                self.assertTrue(torch.isfinite(log_mix[0]).all())
+                self.assertTrue(torch.isnan(log_mix[1]).all())
+                gx, gy = torch.autograd.grad(log_mix[0].sum(), (xa_g, yb_g))
+                self.assertTrue(torch.isfinite(gx[0]).all())
+                self.assertTrue(torch.isfinite(gy[0]).all())
+
+        # Empty feature dimension (B, 0) preserves shape and dtype.
+        empty_log = sphere.logmap(
+            torch.empty(2, 0, dtype=torch.float32),
+            torch.empty(2, 0, dtype=torch.float64),
+        )
+        self.assertEqual(empty_log.shape, (2, 0))
+        self.assertEqual(empty_log.dtype, torch.float64)
+
+    def test_sphere_expmap_second_order_grad_eps_and_fp16_stability(self) -> None:
+        sphere = Sphere()
+
+        # 1. Second-order gradient at u = 0 must be finite in all 4 float dtypes.
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                x = torch.tensor([[1.0, 0.0, 0.0]], dtype=dtype, requires_grad=True)
+                u = torch.tensor([[0.0, 0.0, 0.0]], dtype=dtype, requires_grad=True)
+                y = sphere.expmap(x, u)
+                (g1,) = torch.autograd.grad(y.sum(), (u,), create_graph=True)
+                (g2,) = torch.autograd.grad(g1.sum(), (u,))
+                self.assertTrue(torch.isfinite(g1).all(), f"{dtype}: g1={g1}")
+                self.assertTrue(torch.isfinite(g2).all(), f"{dtype}: g2={g2}")
+
+        # 2. Direct projx in fp16 must not overflow backward when g / |x| > 65504.
+        xh = torch.tensor([[0.4, 0.2]], dtype=torch.float16, requires_grad=True)
+        yh = sphere.projx(xh)
+        (gh,) = torch.autograd.grad(yh, (xh,), torch.full_like(yh, 60000.0))
+        x64 = xh.detach().double()
+        g64 = torch.full((1, 2), 60000.0, dtype=torch.float64)
+        n64 = x64.norm()
+        expected_gh = g64 / n64 - x64 * (x64 * g64).sum() / (n64**3)
+        self.assertTrue(torch.isfinite(gh).all(), f"gh={gh}")
+        torch.testing.assert_close(gh.double(), expected_gh, rtol=1e-2, atol=20.0)
+
+        # Multi-coordinate representable large tangent (13, 84) * 2^18 has exact norm
+        # 85 * 2^18 = 22282240 and must preserve exact phase on CPU and CUDA.
+        x_fp32 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+        u_pyth = torch.tensor([[0.0, 13.0, 84.0]], dtype=torch.float32) * (2**18)
+        exp_pyth = sphere.expmap(x_fp32, u_pyth)
+        self.assertAlmostEqual(
+            float(exp_pyth[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
+        )
+        if torch.cuda.is_available():
+            exp_pyth_g = sphere.expmap(x_fp32.cuda(), u_pyth.cuda())
+            self.assertAlmostEqual(
+                float(exp_pyth_g[0, 0].item()), math.cos(85 * (2**18)), delta=1e-5
+            )
+
+        # Overflowing or non-finite sibling tangent rows (u_norm_sq == inf / nan)
+        # must return NaN without poisoning a valid sibling row's broadcast gradient.
+        for bad_val in (1e20, float("inf")):
+            with self.subTest(expmap_broadcast_bad=bad_val):
+                x_bcast = torch.tensor(
+                    [[1.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True
+                )
+                u_bcast = torch.tensor(
+                    [[0.0, 1.0, 0.0], [0.0, bad_val, 0.0]],
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                z_bcast = sphere.expmap(x_bcast, u_bcast)
+                self.assertTrue(torch.isfinite(z_bcast[0]).all())
+                self.assertTrue(torch.isnan(z_bcast[1]).all())
+                gx_bcast, gu_bcast = torch.autograd.grad(
+                    z_bcast[0, 0], (x_bcast, u_bcast)
+                )
+                torch.testing.assert_close(
+                    gx_bcast,
+                    torch.tensor([[math.cos(1.0), 0.0, 0.0]], dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+                self.assertTrue(torch.isfinite(gu_bcast[0]).all())
+
+        # Unselected retraction branch must not divide 0 / 0 in backward when x + u == 0.
+        x_opp = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True)
+        u_opp = torch.tensor(
+            [[-1.0, 0.0, 0.0]], dtype=torch.float64, requires_grad=True
+        )
+        gx_opp, gu_opp = torch.autograd.grad(
+            sphere.expmap(x_opp, u_opp).sum(), (x_opp, u_opp)
+        )
+        self.assertTrue(torch.isfinite(gx_opp).all() and torch.isfinite(gu_opp).all())
+
+        # Large representable fp16 norms and large upstream backward grads must stay finite.
+        x_fp16 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float16)
+        for u_vals in ([0.0, 300.0, 0.0], [0.0, 5408.0, 65280.0]):
+            exp_h = sphere.expmap(x_fp16, torch.tensor([u_vals], dtype=torch.float16))
+            self.assertTrue(torch.isfinite(exp_h).all(), f"u={u_vals}: {exp_h}")
+        u_fp16_g = torch.tensor(
+            [[0.0, 2.0, 0.0]], dtype=torch.float16, requires_grad=True
+        )
+        (g_fp16_big,) = torch.autograd.grad(
+            (40000.0 * sphere.expmap(x_fp16, u_fp16_g)[0, 0]), (u_fp16_g,)
+        )
+        self.assertTrue(torch.isfinite(g_fp16_big).all(), f"g_fp16_big={g_fp16_big}")
+
+        # Integer tangents promote cleanly to the promoted float dtype (no KeyError).
+        exp_int_u = sphere.expmap(x_fp32, torch.tensor([[0, 1, 0]], dtype=torch.int64))
+        torch.testing.assert_close(
+            exp_int_u,
+            torch.tensor([[math.cos(1.0), math.sin(1.0), 0.0]], dtype=torch.float32),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+        # Second-order derivative of expmap(e1, [0, r, 0])[1] == sin(r) matches -sin(r).
+        for h_dtype, r_val in (
+            (torch.bfloat16, 0.01477),
+            (torch.float32, 0.00015),
+            (torch.float32, 0.02),
+            (torch.float64, 0.005),
+            (torch.float64, 0.02),
+        ):
+            with self.subTest(hess_dtype=h_dtype, r_val=r_val):
+                x_h = torch.tensor([[1.0, 0.0, 0.0]], dtype=h_dtype)
+                u_h = torch.tensor(
+                    [[0.0, r_val, 0.0]], dtype=h_dtype, requires_grad=True
+                )
+                (g1_h,) = torch.autograd.grad(
+                    sphere.expmap(x_h, u_h)[0, 1], (u_h,), create_graph=True
+                )
+                (g2_h,) = torch.autograd.grad(g1_h[0, 1], (u_h,))
+                expected_h2 = -math.sin(float(u_h[0, 1].item()))
+                tol_h = 2e-3 if h_dtype == torch.bfloat16 else 1e-4
+                self.assertAlmostEqual(
+                    float(g2_h[0, 1].item()), expected_h2, delta=tol_h
+                )
+
+        # 3. Subclass and instance EPS overrides must work across expmap & logmap,
+        #    and compile with fullgraph=True (instance overrides on ALL PyTorch >= 2.1,
+        #    class overrides on PyTorch >= 2.5 where Dynamo traces class dicts).
+        class _CoarseSphere(Sphere):
+            EPS = {
+                torch.float16: 1.0,
+                torch.bfloat16: 1.0,
+                torch.float32: 1.0,
+                torch.float64: 1.0,
+            }
+
+        cs = _CoarseSphere()
+        u_cs = torch.tensor([[0.0, 0.9, 0.0]], dtype=torch.float32)
+        expected_retr = F.normalize(x_fp32 + u_cs, dim=-1)
+        torch.testing.assert_close(
+            cs.expmap(x_fp32, u_cs), expected_retr, rtol=1e-6, atol=1e-6
+        )
+        y_small = torch.tensor([[math.cos(0.1), math.sin(0.1), 0.0]])
+        # CoarseSphere EPS=1.0 > 0.1 takes the coincident branch (norm == sin(0.1) != 0.1).
+        self.assertAlmostEqual(
+            float(cs.logmap(x_fp32, y_small).norm().item()), math.sin(0.1), delta=1e-5
+        )
+
+        # Instance EPS override must compile with fullgraph=True on ALL PyTorch versions
+        # (including PyTorch 2.1.2), match geodesic() in geodesic_and_velocity, and
+        # leave __dict__ clean when deleted.
+        inst_s = Sphere()
+        inst_s.EPS = {torch.float32: 1.0}
+        try:
+            c_inst = torch.compile(inst_s.expmap, backend="aot_eager", fullgraph=True)
+            torch.testing.assert_close(
+                c_inst(x_fp32, u_cs), expected_retr, rtol=1e-6, atol=1e-6
+            )
+        finally:
+            torch._dynamo.reset()
+        x1_09 = torch.tensor([[math.cos(0.9), math.sin(0.9), 0.0]], dtype=torch.float32)
+        a_one = torch.tensor([[1.0]], dtype=torch.float32)
+        g_ref = geodesic(inst_s, x_fp32, x1_09)(torch.tensor([1.0]))[:, 0, :]
+        cs_xt, cs_dxt = cs.geodesic_and_velocity(x_fp32, x1_09, a_one, a_one)
+        inst_xt, inst_dxt = inst_s.geodesic_and_velocity(x_fp32, x1_09, a_one, a_one)
+        torch.testing.assert_close(cs_xt, g_ref, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(inst_xt, g_ref, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(inst_dxt, cs_dxt, rtol=1e-5, atol=1e-6)
+        del inst_s.EPS
+        self.assertNotIn("_has_instance_eps", inst_s.__dict__)
+        torch.testing.assert_close(
+            inst_s.expmap(x_fp32, u_cs),
+            torch.tensor([[math.cos(0.9), math.sin(0.9), 0.0]]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+        _torch_ver = tuple(
+            int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
+        )
+        if _torch_ver >= (2, 5):
+            try:
+                c_cs = torch.compile(cs.expmap, backend="aot_eager", fullgraph=True)
+                torch.testing.assert_close(
+                    c_cs(x_fp32, u_cs), expected_retr, rtol=1e-6, atol=1e-6
+                )
+            finally:
+                torch._dynamo.reset()
+
+        # Empty feature dimension (B, 0) must not crash and must preserve dtype/grad.
+        empty_x = torch.empty(2, 0, dtype=torch.float32)
+        empty_u = torch.empty(2, 0, dtype=torch.float64, requires_grad=True)
+        self.assertEqual(sphere.projx(empty_x).shape, (2, 0))
+        empty_exp = sphere.expmap(empty_x, empty_u)
+        self.assertEqual(empty_exp.shape, (2, 0))
+        self.assertEqual(empty_exp.dtype, torch.float64)
+        self.assertTrue(empty_exp.requires_grad)
+
+        # Verify torch.func.jvp, vmap, and fullgraph compile of expmap/logmap/geodesic
+        # across all supported PyTorch versions (2.1 through 2.16).
+        x0 = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+        u0 = torch.tensor([[0.0, 0.5, 0.0]], dtype=torch.float64)
+        jvp_out = torch.func.jvp(
+            lambda a: sphere.expmap(x0, a * u0),
+            (torch.tensor(0.5, dtype=torch.float64),),
+            (torch.tensor(1.0, dtype=torch.float64),),
+        )
+        self.assertTrue(
+            torch.isfinite(jvp_out[0]).all() and torch.isfinite(jvp_out[1]).all()
+        )
+        self.assertTrue(torch.isfinite(torch.vmap(sphere.expmap)(x0, u0)).all())
+
+        # Subclass without EPS override must also compile with fullgraph=True on all
+        # PyTorch versions (2.1 through 2.16) via _eps_is_default.
+        class _DefaultSubSphere(Sphere):
+            pass
+
+        sub_s = _DefaultSubSphere()
+        try:
+            c_sub = torch.compile(
+                lambda a, b: sub_s.expmap(a, sub_s.logmap(a, b)),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            y0 = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+            torch.testing.assert_close(c_sub(x0, y0), y0, rtol=0.0, atol=1e-12)
+        finally:
+            torch._dynamo.reset()
+
+        try:
+            compiled = torch.compile(
+                lambda a, b: geodesic(sphere, a, b)(
+                    torch.tensor([0.5, 1.0], dtype=torch.float64)
+                ),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            y0 = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+            out_c = compiled(x0, y0)
+            torch.testing.assert_close(out_c[:, -1, :], y0, rtol=0.0, atol=1e-12)
+        finally:
+            torch._dynamo.reset()
+
+    def test_flat_torus_and_euclidean_int_precision_and_half_open_wrap(self) -> None:
+        torus = FlatTorus()
+        euclidean = Euclidean()
+
+        # 1. Unsigned integer wrap-around must not corrupt FlatTorus or Euclidean ops.
+        for name in ("uint8", "uint16", "uint32", "uint64"):
+            udt = getattr(torch, name, None)
+            if udt is None:
+                continue
+            with self.subTest(uint_dtype=udt):
+                x_u = torch.tensor([[2, 5]], dtype=udt)
+                y_u = torch.tensor([[1, 3]], dtype=udt)
+
+                u_torus = torus.logmap(x_u, y_u)
+                torch.testing.assert_close(
+                    u_torus, torch.tensor([[-1.0, -2.0]]), rtol=1e-5, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    u_torus.norm(dim=-1), torus.dist(x_u, y_u), rtol=1e-5, atol=1e-6
+                )
+
+                u_euc = euclidean.logmap(x_u, y_u)
+                torch.testing.assert_close(
+                    u_euc.to(torch.float64),
+                    torch.tensor([[-1.0, -2.0]], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                xt, dxt = euclidean.geodesic_and_velocity(
+                    x_u, y_u, torch.tensor([[0.5]]), torch.tensor([[1.0]])
+                )
+                torch.testing.assert_close(
+                    xt, torch.tensor([[1.5, 4.0]]), rtol=0.0, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    dxt, torch.tensor([[-1.0, -2.0]]), rtol=0.0, atol=1e-6
+                )
+
+        # Signed integer overflow (int8: 100 -> -100, int32: MAX -> MIN) must not wrap
+        # in Euclidean.logmap, geodesic_and_velocity, or GeodesicProbPath.
+        a_i8 = torch.tensor([[100]], dtype=torch.int8)
+        b_i8 = torch.tensor([[-100]], dtype=torch.int8)
+        self.assertEqual(int(euclidean.logmap(a_i8, b_i8).item()), -200)
+        s_i8 = GeodesicProbPath(CondOTScheduler(), euclidean).sample(
+            x_0=a_i8, x_1=b_i8, t=torch.tensor([0.5])
+        )
+        torch.testing.assert_close(s_i8.x_t, torch.tensor([[0.0]]), rtol=0.0, atol=1e-6)
+        torch.testing.assert_close(
+            s_i8.dx_t, torch.tensor([[-200.0]]), rtol=0.0, atol=1e-6
+        )
+        a_i32 = torch.tensor([[2**31 - 1]], dtype=torch.int32)
+        b_i32 = torch.tensor([[-(2**31)]], dtype=torch.int32)
+        self.assertEqual(int(euclidean.logmap(a_i32, b_i32).item()), -(2**32 - 1))
+
+        # Public geodesic() helper and geodesic_and_velocity must both retain exact
+        # float64 precision for integer and mixed low-precision+int endpoints with fp64 times.
+        t_fp64 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
+        for label, x_ep, y_ep, expected_vals in (
+            (
+                "uint8_int32",
+                torch.tensor([[0]], dtype=torch.uint8),
+                torch.tensor([[2**24 + 1]], dtype=torch.int32),
+                [[[0.0], [8388608.5], [16777217.0]]],
+            ),
+            (
+                "fp16_int32",
+                torch.tensor([[0.0]], dtype=torch.float16),
+                torch.tensor([[100000]], dtype=torch.int32),
+                [[[0.0], [50000.0], [100000.0]]],
+            ),
+            (
+                "bf16_int32",
+                torch.tensor([[0.0]], dtype=torch.bfloat16),
+                torch.tensor([[257]], dtype=torch.int32),
+                [[[0.0], [128.5], [257.0]]],
+            ),
+        ):
+            with self.subTest(public_geodesic_case=label):
+                g_curve = geodesic(euclidean, x_ep, y_ep)(t_fp64)
+                torch.testing.assert_close(
+                    g_curve,
+                    torch.tensor(expected_vals, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+        # Instance logmap override on Euclidean must not be bypassed by geodesic(),
+        # geodesic_and_velocity(), or dist(), and deleting it must clean __dict__.
+        m_euc_ov = Euclidean()
+        base_log = m_euc_ov.logmap
+        setattr(m_euc_ov, "logmap", lambda a, b: 3.0 * base_log(a, b))
+        x_ov = torch.tensor([[1, 2]], dtype=torch.int32)
+        y_ov = torch.tensor([[2.0, 3.0]], dtype=torch.float64, requires_grad=True)
+        z_ov = geodesic(m_euc_ov, x_ov, y_ov)(torch.tensor([0.5], dtype=torch.float64))
+        (gy_ov,) = torch.autograd.grad(z_ov.sum(), (y_ov,))
+        torch.testing.assert_close(
+            z_ov, torch.tensor([[[2.5, 3.5]]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        torch.testing.assert_close(
+            gy_ov, torch.tensor([[1.5, 1.5]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        delattr(m_euc_ov, "logmap")
+        self.assertNotIn("_has_instance_logmap", m_euc_ov.__dict__)
+
+        # Compiled Euclidean geodesic/dist must respect instance logmap overrides
+        # (pre-warmup on all PyTorch versions; post-warmup guard invalidation on 2.5+).
+        m_euc_c = Euclidean()
+        x_ec = torch.tensor([[0, 0]], dtype=torch.int32)
+        y_ec = torch.tensor([[3.0, 4.0]], dtype=torch.float64)
+        t_ec = torch.tensor(0.5, dtype=torch.float64)
+        _torch_ver = tuple(
+            int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
+        )
+        try:
+            f_geo = torch.compile(
+                lambda a, b: geodesic(m_euc_c, a, b)(t_ec),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            f_dist = torch.compile(m_euc_c.dist, backend="aot_eager", fullgraph=True)
+            torch.testing.assert_close(
+                f_geo(x_ec, y_ec),
+                torch.tensor([[1.5, 2.0]], dtype=torch.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                f_dist(x_ec, y_ec),
+                torch.tensor([5.0], dtype=torch.float64),
+                rtol=0.0,
+                atol=0.0,
+            )
+            old_euc_log = m_euc_c.logmap
+            setattr(m_euc_c, "logmap", lambda a, b: 2.0 * old_euc_log(a, b))
+            if _torch_ver >= (2, 5):
+                torch.testing.assert_close(
+                    f_geo(x_ec, y_ec),
+                    torch.tensor([[3.0, 4.0]], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    f_dist(x_ec, y_ec),
+                    torch.tensor([10.0], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+            else:
+                f_geo_pre = torch.compile(
+                    lambda a, b: geodesic(m_euc_c, a, b)(t_ec),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                torch.testing.assert_close(
+                    f_geo_pre(x_ec, y_ec),
+                    torch.tensor([[3.0, 4.0]], dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+        finally:
+            torch._dynamo.reset()
+
+        # Integer endpoints with fp16 t preserve fp16 dtype; complex raises TypeError eagerly.
+        g_fp16 = geodesic(
+            euclidean,
+            torch.tensor([[0]], dtype=torch.int32),
+            torch.tensor([[10]], dtype=torch.int32),
+        )(torch.tensor([0.0, 0.5, 1.0], dtype=torch.float16))
+        self.assertEqual(g_fp16.dtype, torch.float16)
+        with self.assertRaises(TypeError):
+            geodesic(
+                euclidean,
+                torch.tensor([[1.0 + 0.0j]], dtype=torch.complex64),
+                torch.tensor([[2.0 + 0.0j]], dtype=torch.complex64),
+            )
+        if hasattr(torch, "uint32"):
+            x0_big = torch.full((3, 1), 2**24 + 1, dtype=torch.uint32)
+            x1_big = torch.full((3, 1), 2**24 + 2, dtype=torch.uint32)
+            a_fp64 = torch.tensor([[0.0], [0.5], [1.0]], dtype=torch.float64)
+            xt_big, dxt_big = euclidean.geodesic_and_velocity(
+                x0_big, x1_big, a_fp64, torch.ones_like(a_fp64)
+            )
+            torch.testing.assert_close(
+                xt_big,
+                torch.tensor(
+                    [[16777217.0], [16777217.5], [16777218.0]], dtype=torch.float64
+                ),
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                dxt_big, torch.ones((3, 1), dtype=torch.float64), rtol=0.0, atol=0.0
+            )
+
+        # Mixed int64 + fp64 on Euclidean (beyond 2**53) must preserve exact low bit
+        # and float gradient in both logmap and geodesic_and_velocity; complex inputs
+        # must raise TypeError cleanly.
+        xi_e53 = torch.tensor([[2**53 + 1]], dtype=torch.int64)
+        yf_e53 = torch.tensor([[float(2**53)]], dtype=torch.float64, requires_grad=True)
+        u_e53 = euclidean.logmap(xi_e53, yf_e53)
+        torch.testing.assert_close(
+            u_e53, torch.tensor([[-1.0]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        (g_e53,) = torch.autograd.grad(u_e53.sum(), (yf_e53,))
+        torch.testing.assert_close(
+            g_e53, torch.tensor([[1.0]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        a_half = torch.tensor([[0.5]], dtype=torch.float64)
+        xt_e53, dxt_e53 = euclidean.geodesic_and_velocity(
+            xi_e53, yf_e53, a_half, torch.ones_like(a_half)
+        )
+        torch.testing.assert_close(
+            dxt_e53, torch.tensor([[-1.0]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        (g_ge53,) = torch.autograd.grad((xt_e53 + dxt_e53).sum(), (yf_e53,))
+        torch.testing.assert_close(
+            g_ge53, torch.tensor([[1.5]], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        z_c = torch.tensor([[1.0 + 0.0j]], dtype=torch.complex64)
+        with self.assertRaises(TypeError):
+            euclidean.logmap(z_c, z_c)
+        with self.assertRaises(TypeError):
+            euclidean.geodesic_and_velocity(
+                z_c, z_c, torch.tensor([[0.5]]), torch.tensor([[1.0]])
+            )
+
+        # Large 64-bit integer and mixed int64+fp64 displacements on FlatTorus
+        # must preserve exact low bits (beyond 2**53) in both logmap and dist.
+        xi_53 = torch.tensor([[2**53 + 1]], dtype=torch.int64)
+        yf_53 = torch.tensor([[float(2**53)]], dtype=torch.float64)
+        torch.testing.assert_close(
+            torus.logmap(xi_53, yf_53),
+            torch.tensor([[-1.0]], dtype=torch.float64),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        torch.testing.assert_close(
+            torus.dist(xi_53, yf_53),
+            torch.tensor([1.0], dtype=torch.float64),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        a_60 = torch.tensor([[2**60 + 7]], dtype=torch.int64)
+        b_60 = torch.tensor([[2**60 + 1]], dtype=torch.int64)
+        torch.testing.assert_close(
+            torus.dist(a_60, b_60),
+            torch.tensor([2.0 * math.pi - 6.0]),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        if hasattr(torch, "uint64"):
+            for xa_v, yb_v in ((2**53 + 1, 2**53), (2**64 - 1, 2**64 - 2)):
+                x64 = torch.tensor([[xa_v]], dtype=torch.uint64)
+                y64 = torch.tensor([[yb_v]], dtype=torch.uint64)
+                torch.testing.assert_close(
+                    torus.logmap(x64, y64), torch.tensor([[-1.0]]), rtol=1e-5, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    torus.dist(x64, y64), torch.tensor([1.0]), rtol=1e-5, atol=1e-6
+                )
+
+        # Both subclass and instance logmap overrides on FlatTorus must keep working
+        # for mixed integer+float inputs in direct dist() and ProductManifold.
+        class _DoubleLogTorus(FlatTorus):
+            def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return 2.0 * super().logmap(x, y)
+
+        inst_torus = FlatTorus()
+        setattr(inst_torus, "logmap", lambda x, y: 2.0 * (y - x))
+        for m_obj in (
+            _DoubleLogTorus(),
+            ProductManifold((_DoubleLogTorus(), 1)),
+            inst_torus,
+            ProductManifold((inst_torus, 1)),
+        ):
+            x_int = torch.tensor([[1]], dtype=torch.int64)
+            y_flt = torch.tensor([[2.0]], dtype=torch.float32, requires_grad=True)
+            d_sub = m_obj.dist(x_int, y_flt)
+            (g_sub,) = torch.autograd.grad(d_sub.sum(), (y_flt,))
+            torch.testing.assert_close(d_sub, torch.tensor([2.0]), rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(
+                g_sub, torch.tensor([[2.0]]), rtol=1e-5, atol=1e-6
+            )
+
+        # Mixed integer + float with a NaN row in FlatTorus.dist must return NaN
+        # on the bad row and keep valid sibling gradients finite in both operand orders.
+        for swap_nan in (False, True):
+            xi_m = torch.tensor([[1], [1]], dtype=torch.int64)
+            yf_m = torch.tensor(
+                [[2.0], [float("nan")]], dtype=torch.float32, requires_grad=True
+            )
+            a_m, b_m = (yf_m, xi_m) if swap_nan else (xi_m, yf_m)
+            d_m = torus.dist(a_m, b_m)
+            torch.testing.assert_close(d_m[0], torch.tensor(1.0), rtol=1e-5, atol=1e-6)
+            self.assertTrue(torch.isnan(d_m[1]))
+            (g_m,) = torch.autograd.grad(d_m[0], (yf_m,))
+            torch.testing.assert_close(
+                g_m[0], torch.tensor([1.0]), rtol=1e-5, atol=1e-6
+            )
+
+        # Small negative integer vs close fp64 value (-1 vs -1 + 2^-48) must preserve
+        # exact 53-bit precision and unit gradient in both operand orders on FlatTorus.
+        for swap in (False, True):
+            xi_neg = torch.tensor([[-1]], dtype=torch.int64)
+            yf_close = torch.tensor(
+                [[-1.0 + 2.0**-48]], dtype=torch.float64, requires_grad=True
+            )
+            a_arg, b_arg = (yf_close, xi_neg) if swap else (xi_neg, yf_close)
+            u_neg = torus.logmap(a_arg, b_arg)
+            d_neg = torus.dist(a_arg, b_arg)
+            (g_neg,) = torch.autograd.grad(d_neg.sum(), (yf_close,))
+            expected_u = -(2.0**-48) if swap else (2.0**-48)
+            torch.testing.assert_close(
+                u_neg,
+                torch.tensor([[expected_u]], dtype=torch.float64),
+                rtol=1e-6,
+                atol=1e-18,
+            )
+            torch.testing.assert_close(
+                d_neg,
+                torch.tensor([2.0**-48], dtype=torch.float64),
+                rtol=1e-6,
+                atol=1e-18,
+            )
+            torch.testing.assert_close(
+                g_neg, torch.tensor([[1.0]], dtype=torch.float64), rtol=1e-6, atol=1e-12
+            )
+
+        # 2. FlatTorus.projx and expmap stay strictly inside half-open [0, 2*pi)
+        #    while preserving unit derivative at the seam (autograd and jvp).
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(wrap_dtype=dtype):
+                limit = torch.tensor(2.0 * math.pi, dtype=dtype)
+                vals = torch.tensor(
+                    [-1e-20, -1e-7, -1e-4, 0.0, 2.0 * math.pi], dtype=dtype
+                )
+                proj = torus.projx(vals)
+                exp = torus.expmap(torch.zeros_like(vals), vals)
+                self.assertTrue(
+                    ((proj >= 0.0) & (proj < limit)).all(), f"{dtype}: {proj}"
+                )
+                self.assertTrue(((exp >= 0.0) & (exp < limit)).all(), f"{dtype}: {exp}")
+
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(seam_deriv_dtype=dtype):
+                x_seam = torch.tensor(
+                    [-torch.finfo(dtype).eps / 8.0], dtype=dtype, requires_grad=True
+                )
+                out_seam = torus.projx(x_seam)
+                self.assertEqual(out_seam.item(), 0.0)
+                (g_seam,) = torch.autograd.grad(torch.sin(out_seam).sum(), (x_seam,))
+                torch.testing.assert_close(
+                    g_seam, torch.ones_like(g_seam), rtol=1e-6, atol=1e-6
+                )
+                jvp_seam = torch.func.jvp(
+                    lambda z: torch.sin(torus.projx(z)),
+                    (x_seam.detach(),),
+                    (torch.ones_like(x_seam),),
+                )
+                torch.testing.assert_close(
+                    jvp_seam[1], torch.ones_like(x_seam), rtol=1e-6, atol=1e-6
+                )
+
+        if torch.cuda.is_available():
+            for dtype in (torch.float16, torch.bfloat16):
+                with self.subTest(inductor_wrap_dtype=dtype):
+                    try:
+                        c_proj = torch.compile(
+                            torus.projx, backend="inductor", fullgraph=True
+                        )
+                        vals_g = torch.tensor(
+                            [-1e-20, -1e-7, -1e-4, 0.0, 2.0 * math.pi],
+                            dtype=dtype,
+                            device="cuda",
+                        )
+                        out_g = c_proj(vals_g)
+                        lim_g = torch.tensor(2.0 * math.pi, dtype=dtype, device="cuda")
+                        self.assertTrue(
+                            ((out_g >= 0.0) & (out_g < lim_g)).all(),
+                            f"inductor {dtype}: {out_g}",
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+
+if __name__ == "__main__":
+    unittest.main()
