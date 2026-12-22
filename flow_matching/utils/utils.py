@@ -32,14 +32,11 @@ def unsqueeze_to_match(source: Tensor, target: Tensor, how: str = "suffix") -> T
         )
 
     dim_diff = target.dim() - source.dim()
-
-    for _ in range(dim_diff):
-        if how == "prefix":
-            source = source.unsqueeze(0)
-        elif how == "suffix":
-            source = source.unsqueeze(-1)
-
-    return source
+    if dim_diff <= 0:
+        return source
+    if how == "prefix":
+        return source.reshape(*([1] * dim_diff), *source.shape)
+    return source.reshape(*source.shape, *([1] * dim_diff))
 
 
 def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
@@ -71,11 +68,9 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
-
-    t_expanded = input_tensor.clone()
-    t_expanded = t_expanded.reshape(-1, *([1] * dim_diff))
-
-    return t_expanded.expand_as(expand_to)
+    return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
+        expand_to
+    )
 
 
 def gradient(

@@ -53,10 +53,91 @@ class TestUtils(unittest.TestCase):
             expand_to = torch.randn(3, 4, 5)
         result = expand_tensor_like(input_tensor, expand_to)
         self.assertEqual(result.shape, (3, 4, 5))
+        # Must return a zero-copy broadcast view sharing storage with input_tensor.
+        self.assertEqual(result.data_ptr(), input_tensor.data_ptr())
         for b in range(3):
             torch.testing.assert_close(
                 result[b], torch.full((4, 5), input_tensor[b].item())
             )
+        # Non-contiguous 1-D slices must also return a zero-copy broadcast view.
+        strided = torch.arange(6, dtype=torch.float32)[::2]
+        self.assertFalse(strided.is_contiguous())
+        result_strided = expand_tensor_like(strided, expand_to)
+        self.assertEqual(result_strided.shape, (3, 4, 5))
+        self.assertEqual(result_strided.data_ptr(), strided.data_ptr())
+        for b in range(3):
+            torch.testing.assert_close(
+                result_strided[b], torch.full((4, 5), strided[b].item())
+            )
+        # Autograd gradients through the zero-copy view must match independent sum.
+        t_grad = torch.tensor([0.2, 0.5, 0.8], requires_grad=True)
+        (g_t,) = torch.autograd.grad(
+            (expand_tensor_like(t_grad, expand_to) * expand_to).sum(), (t_grad,)
+        )
+        torch.testing.assert_close(g_t, expand_to.sum(dim=(1, 2)), rtol=1e-6, atol=1e-6)
+        # Zero-copy unsqueeze_to_match on transposed and zero-stride expanded tensors.
+        transposed = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+        self.assertFalse(transposed.is_contiguous())
+        unsqueezed = unsqueeze_to_match(transposed, torch.empty(4, 3, 2, 5))
+        self.assertEqual(unsqueezed.shape, (4, 3, 1, 1))
+        self.assertEqual(unsqueezed.data_ptr(), transposed.data_ptr())
+        expanded = torch.zeros(1, 4).expand(3, 4)
+        for how, exp_shape in (("suffix", (3, 4, 1)), ("prefix", (1, 3, 4))):
+            u_exp = unsqueeze_to_match(expanded, torch.empty(3, 4, 2), how=how)
+            self.assertEqual(u_exp.shape, exp_shape)
+            self.assertEqual(u_exp.data_ptr(), expanded.data_ptr())
+        # dim_diff == 0 (1-D target), torch.vmap (incl. empty batch V == 0), and
+        # torch.compile(dynamic=True, fullgraph=True).
+        out_1d = expand_tensor_like(input_tensor, torch.empty(3))
+        self.assertEqual(out_1d.shape, (3,))
+        self.assertEqual(out_1d.data_ptr(), input_tensor.data_ptr())
+        vm_out = torch.vmap(expand_tensor_like)(
+            torch.arange(6, dtype=torch.float32).reshape(2, 3),
+            torch.empty(2, 3, 4, 5),
+        )
+        self.assertEqual(vm_out.shape, (2, 3, 4, 5))
+        vm_empty = torch.vmap(expand_tensor_like)(
+            torch.empty(0, 3), torch.empty(0, 3, 4, 5)
+        )
+        self.assertEqual(vm_empty.shape, (0, 3, 4, 5))
+        try:
+            comp_exp = torch.compile(
+                expand_tensor_like,
+                backend="aot_eager",
+                dynamic=True,
+                fullgraph=True,
+            )
+            self.assertEqual(
+                comp_exp(
+                    torch.arange(5, dtype=torch.float32), torch.empty(5, 4, 3)
+                ).shape,
+                (5, 4, 3),
+            )
+            comp_unsq = torch.compile(
+                unsqueeze_to_match,
+                backend="aot_eager",
+                dynamic=True,
+                fullgraph=True,
+            )
+            self.assertEqual(
+                comp_unsq(
+                    torch.arange(5, dtype=torch.float32), torch.empty(5, 4, 3)
+                ).shape,
+                (5, 1, 1),
+            )
+        finally:
+            torch._dynamo.reset()
+        if torch.cuda.is_available():
+            t_cu = torch.linspace(0.0, 1.0, 65536, device="cuda")
+            tgt_cu = torch.empty(65536, 4, 4, device="cuda")
+            _ = expand_tensor_like(t_cu, tgt_cu)
+            torch.cuda.synchronize()
+            base_mem = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            out_cu = expand_tensor_like(t_cu, tgt_cu)
+            torch.cuda.synchronize()
+            self.assertEqual(torch.cuda.max_memory_allocated() - base_mem, 0)
+            self.assertEqual(out_cu.data_ptr(), t_cu.data_ptr())
 
     def test_expand_tensor_like_validation_errors(self) -> None:
         with self.assertRaises(AssertionError):
