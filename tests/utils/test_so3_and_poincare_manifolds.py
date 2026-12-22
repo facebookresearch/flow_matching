@@ -1041,6 +1041,71 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-6,
                 )
+                # Instance overrides delegating to Manifold.dist or to subclass dist must NOT recurse!
+                mb_inst = PoincareBall(c=1.0)
+                mb_inst.dist = (  # type: ignore[method-assign]
+                    lambda x, y, *, keepdim=False: 3.0
+                    * Manifold.dist(mb_inst, x, y, keepdim=keepdim)
+                )
+                exp_3b = 3.0 * ball.dist(xm.unsqueeze(0), ym.unsqueeze(0))
+                torch.testing.assert_close(
+                    mb_inst.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    exp_3b,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    ProductManifold((mb_inst, 2)).dist(
+                        xm.unsqueeze(0), ym.unsqueeze(0)
+                    ),
+                    exp_3b,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                ms_inst = SO3()
+                ms_inst.dist = (  # type: ignore[method-assign]
+                    lambda x, y, *, keepdim=False: 3.0
+                    * Manifold.dist(ms_inst, x, y, keepdim=keepdim)
+                )
+                exp_3s = 3.0 * so3.dist(rz_a, rz_b)
+                torch.testing.assert_close(
+                    ms_inst.dist(rz_a, rz_b), exp_3s, rtol=1e-5, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    ProductManifold((ms_inst, 9)).dist(rz_a, rz_b),
+                    exp_3s,
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+                # Instance override layered on top of subclass override + deletion!
+                base_sc_b = sc_ball.dist
+                sc_ball.dist = (  # type: ignore[method-assign]
+                    lambda x, y, *, keepdim=False: 3.0
+                    * base_sc_b(x, y, keepdim=keepdim)
+                )
+                torch.testing.assert_close(
+                    sc_ball.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    3.0 * expected_sb,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    ProductManifold((sc_ball, 2)).dist(
+                        xm.unsqueeze(0), ym.unsqueeze(0)
+                    ),
+                    3.0 * expected_sb,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                del sc_ball.dist
+                torch.testing.assert_close(
+                    ProductManifold((sc_ball, 2)).dist(
+                        xm.unsqueeze(0), ym.unsqueeze(0)
+                    ),
+                    expected_sb,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
                 # Instance-level dist overrides are also honored by ProductManifold!
                 inst_ball = PoincareBall(c=1.0)
                 base_b_dist = inst_ball.dist

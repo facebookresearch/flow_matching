@@ -189,6 +189,12 @@ class ProductManifold(Manifold):
 
     @staticmethod
     def _uses_custom_dist(manifold: Manifold) -> bool:
+        if (
+            isinstance(manifold, (SO3, PoincareBall))
+            and manifold._dist_override_version
+            and manifold._custom_dist is not None
+        ):
+            return True
         cls = type(manifold)
         if (
             cls.dist is Manifold.dist

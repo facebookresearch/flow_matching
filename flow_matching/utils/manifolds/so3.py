@@ -421,8 +421,6 @@ class SO3(Manifold):
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
-        if self._dist_override_version and self._custom_dist is not None:
-            return self._custom_dist(x, y, keepdim=True)
         out_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         r0, r1 = _broadcast_pair(
