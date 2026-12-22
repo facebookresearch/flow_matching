@@ -942,6 +942,24 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 (gb_b,) = torch.autograd.grad(xb_p.sum(), (pm.bias,))
                 torch.testing.assert_close(gb_b.item(), -2.0, rtol=0.0, atol=1e-12)
 
+                # Narrow model output (B, 1) broadcasts to x shape (B, 3) regardless of x.requires_grad
+                class _NarrowModel(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x[:, :1])
+
+                stm_nar = ScheduleTransformedModel(
+                    _NarrowModel(), CondOTScheduler(), CondOTScheduler()
+                )
+                for rg in (False, True):
+                    x_n = torch.zeros((2, 3), device=dev, requires_grad=rg)
+                    out_n = stm_nar(x=x_n, t=torch.tensor([0.5, 0.5], device=dev))
+                    self.assertEqual(tuple(out_n.shape), (2, 3))
+
             # 4. LinearVP -> VP(b>0) stays smooth and finite at r = 1.0 (value, grad, and RK4),
             #    and declining-VP disc <= 0 guards isolate unselected out-of-domain rows
             with self.subTest(

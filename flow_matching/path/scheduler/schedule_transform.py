@@ -260,7 +260,7 @@ class ScheduleTransformedModel(ModelWrapper):
             t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
             u_t = self.model(x=x_in, t=t_model, **extras)
             out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
-            u_out = u_t.to(dtype=out_dtype)
+            u_out = torch.broadcast_tensors(u_t.to(dtype=out_dtype), x_in)[0]
             # Keep x and r connected to the autograd graph for constant or
             # time-independent models via boolean-true torch.where, which
             # preserves -0.0 signbits, +-inf outputs, and zero gradients on
