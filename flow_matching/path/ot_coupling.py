@@ -149,9 +149,10 @@ def _pairwise_cost_matrix(
     b_n = b / safe_pre
     total_scale = safe_si * safe_pre
 
-    # Direct differences for small tensors; exact non-MM cdist for non-grad large tensors;
-    # and exact chunked squared differences for grad-enabled large tensors (bounded ~16 MB
-    # memory, ZERO dot-product cancellation, and smooth exact 0 gradient at a_i == b_j!).
+    # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for non-grad
+    # large tensors; and chunked squared differences for grad-enabled large tensors (zero
+    # dot-product cancellation and smooth exact 0 gradient at a_i == b_j; note autograd
+    # retains O(B^2 * D) intermediate activations until backward).
     needs_grad = a_n.requires_grad or b_n.requires_grad
     feat_dim = x0_flat.shape[1]
     if feat_dim <= 32:
@@ -310,6 +311,12 @@ def sinkhorn_plan(
         )
 
     acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    min_reg = float(torch.finfo(acc_dtype).tiny)
+    if reg_f < min_reg:
+        raise ValueError(
+            f"reg={reg} is below the smallest positive normal for {acc_dtype} ({min_reg}); "
+            "use a larger reg or float64 inputs."
+        )
     with _autocast_disabled(x_0.device.type):
         scaled_cost = _pairwise_cost_matrix(
             x_0, x_1, cost, manifold, acc_dtype, normalize_cost

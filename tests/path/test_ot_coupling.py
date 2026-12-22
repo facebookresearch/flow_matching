@@ -434,6 +434,8 @@ class TestMinibatchOTCoupling(unittest.TestCase):
             sinkhorn_plan(x, x, reg=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             sinkhorn_plan(x, x, reg=0.0)
+        with self.assertRaisesRegex(ValueError, "smallest positive normal"):
+            sinkhorn_plan(x, x, reg=1e-40)
         with self.assertRaises(ValueError):
             sinkhorn_plan(x, x, reg=float("inf"))
         with self.assertRaises(ValueError):
