@@ -1144,6 +1144,22 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         [0.0, 0.0, 1.0], device=dev, dtype=torch.float32
                     )
                     for ret_inter in (False, True):
+                        x_ref_m = torch.tensor(
+                            [[6.28125]],
+                            device=dev,
+                            dtype=torch.float16,
+                            requires_grad=True,
+                        )
+                        y_nodup_m = s_per.sample(
+                            x_ref_m,
+                            None,
+                            method=method,
+                            time_grid=torch.tensor(
+                                [0.0, 1.0], device=dev, dtype=torch.float32
+                            ),
+                            return_intermediates=ret_inter,
+                            enable_grad=True,
+                        ).flatten()[-1]
                         x_in = torch.tensor(
                             [[6.28125]],
                             device=dev,
@@ -1161,9 +1177,15 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         dx_d, da_d = torch.autograd.grad(y_dup, (x_in, f_per.a))
                         torch.testing.assert_close(
                             y_dup.to(dtype=torch.float32),
-                            y_nodup.to(dtype=torch.float32),
+                            y_nodup_m.to(dtype=torch.float32),
                             rtol=0.0,
                             atol=1e-5,
+                        )
+                        torch.testing.assert_close(
+                            y_dup.to(dtype=torch.float16),
+                            y_nodup,
+                            rtol=0.0,
+                            atol=0.0,
                         )
                         torch.testing.assert_close(dx_d, dx_ref, rtol=0.0, atol=1e-3)
                         torch.testing.assert_close(da_d, da_ref, rtol=0.0, atol=1e-4)
@@ -1188,7 +1210,9 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         s_cnt.sample(x_cnt, None, time_grid=g_strict)
                     with _CountOps() as cbf:
                         s_cnt.sample(x_cnt.to(torch.bfloat16), None, time_grid=g_strict)
-                    self.assertLess(cbf.n, c32.n + 30)
+                    # Allow ~2 per-step fp32<->bf16 velocity casts over 50 steps
+                    # while still catching per-step zero-width correction overhead.
+                    self.assertLess(cbf.n, c32.n + 150)
 
                     # Mixed-dtype final-only sample traces cleanly under make_fx (fake, symbolic, real)
                     # with cross-grid replay, including when get_proxy_mode is absent (PyTorch 2.1).

@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 
 import numpy as np
@@ -575,3 +576,261 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     torch.testing.assert_close(
                         h_fn(pq0), expected_h, rtol=1e-12, atol=1e-12
                     )
+
+    def test_r3_half_precision_fp32_accum_projx_init_dup_final_and_nonfinite_grid(
+        self,
+    ) -> None:
+        """Verify fp32 state accumulation for bf16/fp16, step-0 projx, [0,1,1] final-only, and inf/NaN grid rejection."""
+        from typing import Callable
+
+        from flow_matching.utils.manifolds import PoincareBall, SO3
+
+        class _FnModel(ModelWrapper):
+            def __init__(
+                self, fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+            ) -> None:
+                super().__init__(torch.nn.Identity())
+                self._fn = fn
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return self._fn(x, t)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Half-precision states accumulate in float32 (1000 steps of 1e-3 -> 2.0)
+            for dt in (torch.bfloat16, torch.float16):
+                with self.subTest(device=dev, dtype=dt, case="half_1000_steps"):
+                    seen_x_dtypes: list[torch.dtype] = []
+
+                    def _one_v(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                        seen_x_dtypes.append(x.dtype)
+                        return torch.ones_like(x)
+
+                    x0 = torch.ones((2, 3), device=dev, dtype=dt, requires_grad=True)
+                    tg = torch.tensor([0.0, 1.0], device=dev, dtype=dt)
+                    y = RiemannianODESolver(Euclidean(), _FnModel(_one_v)).sample(
+                        x0,
+                        step_size=1e-3,
+                        method="euler",
+                        time_grid=tg,
+                        enable_grad=True,
+                    )
+                    self.assertEqual(y.dtype, dt)
+                    self.assertTrue(all(d == dt for d in seen_x_dtypes))
+                    torch.testing.assert_close(
+                        y.float(),
+                        torch.full((2, 3), 2.0, device=dev),
+                        rtol=1e-3,
+                        atol=1e-3,
+                    )
+                    (gx,) = torch.autograd.grad(y.sum(), (x0,))
+                    torch.testing.assert_close(
+                        gx.float(),
+                        torch.ones((2, 3), device=dev),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+
+            # 2. projx=True projects off-manifold x_init BEFORE step 0 and step-0 interp
+            with self.subTest(device=dev, case="projx_init_so3_sphere_poincare"):
+                zero_v = _FnModel(lambda x, t: torch.zeros_like(x))
+                tg3 = torch.tensor([0.0, 0.25, 1.0], device=dev, dtype=torch.float64)
+                traj_so3 = RiemannianODESolver(SO3(), zero_v).sample(
+                    (2.0 * torch.eye(3, device=dev, dtype=torch.float64)).reshape(1, 9),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=tg3,
+                    return_intermediates=True,
+                    projx=True,
+                )
+                for k in range(3):
+                    mat = SO3.to_matrix(traj_so3[k])
+                    torch.testing.assert_close(
+                        torch.linalg.det(mat),
+                        torch.ones(1, device=dev, dtype=torch.float64),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        mat.mT @ mat,
+                        torch.eye(3, device=dev, dtype=torch.float64).unsqueeze(0),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                traj_sph = RiemannianODESolver(Sphere(), zero_v).sample(
+                    torch.tensor([[2.0, 0.0, 0.0]], device=dev, dtype=torch.float64),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=tg3,
+                    return_intermediates=True,
+                    projx=True,
+                )
+                torch.testing.assert_close(
+                    traj_sph.norm(dim=-1),
+                    torch.ones((3, 1), device=dev, dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                pb = PoincareBall(1.0)
+                x_pb = torch.tensor([[2.0, 0.0]], device=dev, dtype=torch.float64)
+                neg3 = _FnModel(
+                    lambda x, t: torch.tensor(
+                        [[-3.0, 0.0]], dtype=x.dtype, device=x.device
+                    ).expand_as(x)
+                )
+                r_pb = RiemannianODESolver(pb, neg3)
+                tg_pb = torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float64)
+                t_obs = r_pb.sample(
+                    x_pb,
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=tg_pb,
+                    return_intermediates=True,
+                    projx=True,
+                )
+                t_exp = r_pb.sample(
+                    pb.projx(x_pb),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=tg_pb,
+                    return_intermediates=True,
+                    projx=True,
+                )
+                torch.testing.assert_close(t_obs, t_exp, rtol=1e-12, atol=1e-12)
+
+            # 3. Duplicate terminal [0, 1, 1] with step_size=None and return_intermediates=False
+            for method in ("euler", "midpoint"):
+                with self.subTest(
+                    device=dev, case="dup_terminal_final_only", method=method
+                ):
+                    p = torch.tensor(
+                        1.0, device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    x = torch.tensor(
+                        [[0.25]], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    rs = RiemannianODESolver(
+                        Euclidean(),
+                        _FnModel(lambda xx, tt, p_ref=p: (p_ref - xx) / (1.0 - tt)),  # type: ignore[misc]
+                    )
+                    out_f = rs.sample(
+                        x,
+                        step_size=None,
+                        method=method,
+                        time_grid=torch.tensor(
+                            [0.0, 1.0, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=False,
+                        enable_grad=True,
+                    )
+                    torch.testing.assert_close(
+                        out_f,
+                        torch.ones((1, 1), device=dev, dtype=torch.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    gx, gp = torch.autograd.grad(out_f.sum(), (x, p))
+                    torch.testing.assert_close(
+                        gx,
+                        torch.zeros((1, 1), device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        gp,
+                        torch.tensor(1.0, device=dev, dtype=torch.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+
+            # 4. Non-finite time_grid (NaN and +/-inf) raises ValueError in ALL modes
+            rs0 = RiemannianODESolver(
+                Euclidean(), _FnModel(lambda x, t: torch.zeros_like(x))
+            )
+            for bad_grid in (
+                torch.tensor([0.0, float("nan"), 1.0], device=dev),
+                torch.tensor([0.0, float("inf")], device=dev),
+                torch.tensor([float("-inf"), 1.0], device=dev),
+            ):
+                for ri in (False, True):
+                    with self.subTest(device=dev, case="nonfinite_grid", ri=ri):
+                        with self.assertRaises(ValueError):
+                            rs0.sample(
+                                torch.zeros((1, 2), device=dev),
+                                step_size=None,
+                                time_grid=bad_grid,
+                                return_intermediates=ri,
+                            )
+
+            # 5. Singleton 1-point grid still wraps int64 FlatTorus and preserves half-precision dtype
+            with self.subTest(device=dev, case="singleton_int64_flattorus_and_half"):
+                from flow_matching.utils.manifolds import FlatTorus
+
+                rs_ft = RiemannianODESolver(
+                    FlatTorus(), _FnModel(lambda x, t: torch.zeros_like(x))
+                )
+                out_ft7 = rs_ft.sample(
+                    torch.tensor([[7]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0], device=dev),
+                )
+                torch.testing.assert_close(
+                    out_ft7.item(), 7.0 % (2.0 * math.pi), rtol=1e-5, atol=1e-5
+                )
+                out_h1 = rs0.sample(
+                    torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0], device=dev, dtype=torch.float32),
+                    return_intermediates=True,
+                )
+                self.assertEqual(out_h1.dtype, torch.bfloat16)
+
+            # 6. All-duplicate [0.0, 0.0] CPU grid wraps FlatTorus int64, promotes Euclidean int64,
+            #    does not alias x_init when projx=False, and bf16 grid return_intermediates keeps bf16
+            with self.subTest(
+                device=dev, case="all_duplicate_cpu_grid_and_bf16_intermediates"
+            ):
+                from flow_matching.utils.manifolds import FlatTorus
+
+                rs_ft2 = RiemannianODESolver(
+                    FlatTorus(), _FnModel(lambda x, t: torch.zeros_like(x))
+                )
+                out_ft_dup = rs_ft2.sample(
+                    torch.tensor([[7]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 0.0]),
+                    return_intermediates=False,
+                )
+                torch.testing.assert_close(
+                    out_ft_dup.item(), 7.0 % (2.0 * math.pi), rtol=1e-5, atol=1e-5
+                )
+                out_eu_int = rs0.sample(
+                    torch.tensor([[7]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 0.0]),
+                    return_intermediates=False,
+                )
+                self.assertEqual(out_eu_int.dtype, torch.float32)
+                x_noalias = torch.ones((1, 2), device=dev, dtype=torch.float32)
+                out_noalias = rs0.sample(
+                    x_noalias,
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 0.0]),
+                    return_intermediates=False,
+                    projx=False,
+                )
+                self.assertIsNot(out_noalias, x_noalias)
+                self.assertNotEqual(out_noalias.data_ptr(), x_noalias.data_ptr())
+                out_bf_inter = RiemannianODESolver(
+                    Euclidean(), _FnModel(lambda x, t: torch.ones_like(x))
+                ).sample(
+                    torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                    step_size=None,
+                    time_grid=torch.tensor(
+                        [0.0, 0.5, 1.0], device=dev, dtype=torch.bfloat16
+                    ),
+                    return_intermediates=True,
+                )
+                self.assertEqual(out_bf_inter.dtype, torch.bfloat16)
