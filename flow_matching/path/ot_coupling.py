@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -235,7 +235,7 @@ def _pairwise_cost_matrix(
     )
 
 
-def _round_to_doubly_stochastic(plan: Tensor, target: float) -> Tensor:
+def _round_to_doubly_stochastic(plan: Tensor, target: Union[float, Tensor]) -> Tensor:
     """Altschuler-Weed-Rigollet (2017) exact projection onto ``U(target, target)``."""
     tiny = float(torch.finfo(plan.dtype).tiny)
     r_p = plan.sum(dim=1)
@@ -370,7 +370,10 @@ def sinkhorn_plan(
         safe_cost = safe_cost - safe_cost.detach().amin(dim=0, keepdim=True)
         min_log_k = -1e30 if acc_dtype == torch.float32 else -1e200
 
-        log_marginal = -math.log(batch_size)
+        # Keep batch_size arithmetic on-device via torch.full so dynamic-shape compile
+        # (SymInt batch_size on PyTorch 2.5+) works without math.log(SymInt) or CUDA syncs.
+        b_scalar = torch.full((), batch_size, device=x_0.device, dtype=acc_dtype)
+        log_marginal = -torch.log(b_scalar)
         u = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
         v = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
 
@@ -402,7 +405,7 @@ def sinkhorn_plan(
                 v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
 
         plan = torch.exp(log_k + u.unsqueeze(1) + v.unsqueeze(0))
-        plan = _round_to_doubly_stochastic(plan, 1.0 / float(batch_size))
+        plan = _round_to_doubly_stochastic(plan, torch.reciprocal(b_scalar))
         plan = torch.where(non_finite, torch.full_like(plan, float("nan")), plan)
     return plan.to(dtype=out_dtype)
 
@@ -511,9 +514,12 @@ def sample_ot_coupling(
         if batch_size > 1:
             # Sanitize non-finite plans before torch.multinomial so CUDA never triggers a
             # process-fatal device-side assert on invalid NaN/Inf inputs (zero CUDA syncs!).
-            unif_fallback = torch.full_like(
-                plan_acc, 1.0 / float(batch_size * batch_size)
+            unif_val = torch.reciprocal(
+                torch.full(
+                    (), batch_size * batch_size, device=x_0.device, dtype=plan_dtype
+                )
             )
+            unif_fallback = unif_val.expand_as(plan_acc)
             safe_plan = torch.where(plan_valid, plan_acc.clamp_min(0.0), unif_fallback)
 
             if replace:

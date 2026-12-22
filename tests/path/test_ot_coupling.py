@@ -473,6 +473,45 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 sx0, sx1 = sample_ot_coupling(gx0, gx1, reg=0.1, generator=gen)
                 dg0, dg1 = torch.autograd.grad((sx0 + sx1).sum(), (gx0, gx1))
                 self.assertTrue(torch.isfinite(dg0).all() and torch.isfinite(dg1).all())
+                # B=1 preserves autograd on both eager and compiled CPU/CUDA for replace=True & False,
+                # and respects ambient torch.no_grad()!
+                for rep_1 in (True, False):
+                    b1_x = torch.ones((1, 3), device=dev, requires_grad=True)
+                    b1_y = torch.full((1, 3), 2.0, device=dev, requires_grad=True)
+                    a1_e, b1_e = sample_ot_coupling(
+                        b1_x, b1_y, num_iters=3, replace=rep_1
+                    )
+                    g1_x, g1_y = torch.autograd.grad(
+                        (a1_e + 3.0 * b1_e).sum(), (b1_x, b1_y)
+                    )
+                    self.assertAlmostEqual(float(g1_x.sum().item()), 3.0, delta=1e-6)
+                    self.assertAlmostEqual(float(g1_y.sum().item()), 9.0, delta=1e-6)
+                    with torch.no_grad():
+                        a1_ng, b1_ng = sample_ot_coupling(
+                            b1_x, b1_y, num_iters=3, replace=rep_1
+                        )
+                        self.assertIsNone(a1_ng.grad_fn)
+                        self.assertIsNone(b1_ng.grad_fn)
+                    try:
+                        f_b1 = torch.compile(
+                            lambda xx, yy, _r=rep_1: sample_ot_coupling(
+                                xx, yy, num_iters=3, replace=_r
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        a1_c, b1_c = f_b1(b1_x, b1_y)
+                        gc_x, gc_y = torch.autograd.grad(
+                            (a1_c + 3.0 * b1_c).sum(), (b1_x, b1_y)
+                        )
+                        self.assertAlmostEqual(
+                            float(gc_x.sum().item()), 3.0, delta=1e-6
+                        )
+                        self.assertAlmostEqual(
+                            float(gc_y.sum().item()), 9.0, delta=1e-6
+                        )
+                    finally:
+                        torch._dynamo.reset()
 
                 # 3. Edge shapes (B=0, B=1, empty feature D=0, identical zero-cost batches)!
                 e0 = torch.empty((0, 3), device=dev)
@@ -501,11 +540,20 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                         backend="aot_eager",
                         fullgraph=True,
                     )
-                    a_c = torch.randn((8, 4), device=dev, generator=gen)
-                    b_c = torch.randn((8, 4), device=dev, generator=gen)
+                    a_c = torch.randn((4, 4), device=dev, generator=gen)
+                    b_c = torch.randn((4, 4), device=dev, generator=gen)
                     torch.testing.assert_close(
                         c_plan(a_c, b_c),
                         sinkhorn_plan(a_c, b_c, reg=0.05, num_iters=20),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    # Dynamic batch replay 4 -> 8 succeeds without SymInt math.log failure!
+                    a_c8 = torch.randn((8, 4), device=dev, generator=gen)
+                    b_c8 = torch.randn((8, 4), device=dev, generator=gen)
+                    torch.testing.assert_close(
+                        c_plan(a_c8, b_c8),
+                        sinkhorn_plan(a_c8, b_c8, reg=0.05, num_iters=20),
                         rtol=1e-5,
                         atol=1e-5,
                     )
