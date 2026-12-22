@@ -28,27 +28,33 @@ class TestRepoHygiene(unittest.TestCase):
         self,
     ) -> None:
         checked = 0
+        py_files = []
         for root_name in ("flow_matching", "tests", "examples", "docs"):
             root = _REPO_ROOT / root_name
             if not root.is_dir():
                 continue
-            for path in sorted(root.rglob("*.py")):
-                checked += 1
-                text = path.read_text(encoding="utf-8")
-                with self.subTest(path=str(path.relative_to(_REPO_ROOT))):
-                    self.assertTrue(
-                        "CC-by-NC" in text[:500] or "Copyright" in text[:500],
-                        f"Missing license/copyright header in {path}",
-                    )
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always", SyntaxWarning)
-                        ast.parse(text, filename=str(path), feature_version=(3, 10))
-                    syntax_warnings = [f"line {w.lineno}: {w.message}" for w in caught]
-                    self.assertEqual(
-                        syntax_warnings,
-                        [],
-                        f"SyntaxWarning(s) in {path}: {syntax_warnings}",
-                    )
+            py_files.extend(sorted(root.rglob("*.py")))
+        setup_py = _REPO_ROOT / "setup.py"
+        if setup_py.is_file():
+            py_files.append(setup_py)
+        for path in py_files:
+            checked += 1
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=str(path.relative_to(_REPO_ROOT))):
+                self.assertTrue(
+                    "CC-by-NC" in text[:500] or "Copyright" in text[:500],
+                    f"Missing license/copyright header in {path}",
+                )
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", SyntaxWarning)
+                    ast.parse(text, filename=str(path), feature_version=(3, 10))
+                    compile(text, str(path), "exec")
+                syntax_warnings = [f"line {w.lineno}: {w.message}" for w in caught]
+                self.assertEqual(
+                    syntax_warnings,
+                    [],
+                    f"SyntaxWarning(s) in {path}: {syntax_warnings}",
+                )
         self.assertGreater(checked, 0)
 
     def test_all_notebooks_static_hygiene_and_readme_index(self) -> None:
@@ -92,6 +98,7 @@ class TestRepoHygiene(unittest.TestCase):
                             filename=f"{rel}#cell{cell_idx}",
                             feature_version=(3, 10),
                         )
+                        compile(cleaned, f"{rel}#cell{cell_idx}", "exec")
                     self.assertEqual(
                         caught,
                         [],
