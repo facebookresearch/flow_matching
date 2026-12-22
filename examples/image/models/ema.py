@@ -123,8 +123,6 @@ def _restore_tensor_state(
         )
         swap_fn(orig, replacement)
         return
-    if orig.is_sparse or saved_cpu.is_sparse:
-        return
     with torch.inference_mode(orig.is_inference()), torch.no_grad():
         orig.copy_(saved_cpu.to(device=orig_device, dtype=orig_dtype))
 
