@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import sys
+from typing import Tuple
 
 import torch
 from torch import Tensor
@@ -35,8 +36,21 @@ def _is_fake_tensor(tensor: Tensor) -> bool:
     return bool(is_fake(tensor)) if is_fake is not None else False
 
 
+def _has_active_proxy_mode() -> bool:
+    fx_mod = getattr(torch, "fx", None)
+    exp_mod = getattr(fx_mod, "experimental", None) if fx_mod is not None else None
+    pt_mod = getattr(exp_mod, "proxy_tensor", None) if exp_mod is not None else None
+    if pt_mod is None:
+        return False
+    for getter_name in ("get_proxy_mode", "get_innermost_proxy_mode"):
+        getter = getattr(pt_mod, getter_name, None)
+        if getter is not None and getter() is not None:
+            return True
+    return False
+
+
 def _is_in_transform(tensor: Tensor) -> bool:
-    if _is_compiling():
+    if _is_compiling() or _has_active_proxy_mode():
         return True
     return (
         tensor.is_meta
@@ -45,6 +59,17 @@ def _is_in_transform(tensor: Tensor) -> bool:
         or torch._C._functorch.is_functorch_wrapped_tensor(tensor)
         or (tensor.is_cuda and torch.cuda.is_current_stream_capturing())
     )
+
+
+def _exact_abs_diff_f64(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
+    """Return exact IEEE-754 TwoSum representation ``(s, err)`` of ``|a - b|``."""
+    hi = torch.maximum(a, b)
+    lo = torch.minimum(a, b)
+    s = hi - lo
+    b_virt = hi - s
+    a_virt = s + b_virt
+    err = (hi - a_virt) - (lo - b_virt)
+    return s, err
 
 
 def _int64_distance_scores(a: Tensor, b: Tensor) -> Tensor:
@@ -63,16 +88,19 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     """Snap each requested time in ``time_grid`` to its nearest point in ``t_discretization``.
 
     Pure real integer pairs (excluding ``uint64``) compare exact 64-bit signed
-    distances without overflow. Pure floating-point pairs compare distances in
-    ``float64``. Mixed floating-point and integer pairs require all integer
-    values to lie within ``[-2**53, 2**53]`` across all execution modes
-    (eager, ``torch.vmap``, and ``torch.compile``) so conversion to ``float64``
-    is exact; distances are then compared in ``float64`` (subject to standard
-    ``float64`` subtraction rounding). Eager mode enforces finiteness for
+    distances without overflow. Pure floating-point pairs compare exact
+    ``float64`` distances between the two sorted bracketing neighbors using
+    compensated TwoSum residuals (selecting the mathematically closer neighbor
+    even across ``float64`` subtraction rounding plateaus, and breaking exact
+    duplicate and midpoint ties by first original index). Mixed floating-point
+    and integer pairs require all integer values to lie within ``[-2**53, 2**53]``
+    across all execution modes (eager, ``torch.vmap``, and ``torch.compile``) so
+    conversion to ``float64`` is exact. Eager mode enforces finiteness for
     floating-point inputs and the ``[-2**53, 2**53]`` bound for mixed
     ``int64`` inputs at runtime, while transformed or compiled execution
     cannot perform data-dependent raises and assumes callers satisfy those
-    preconditions beforehand.
+    preconditions beforehand. When traced via ``make_fx(..., tracing_mode="real")``,
+    the resulting FX graph specializes on ``t_discretization.shape[0]``.
 
     Args:
         time_grid (Tensor): 1-D real tensor of requested evaluation times.
@@ -134,20 +162,58 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
     if time_grid.numel() == 0:
         return t_discretization[:0]
 
+    dev = t_discretization.device
     if not q_float and not d_float:
-        q = time_grid.to(device=t_discretization.device, dtype=torch.int64).unsqueeze(1)
-        d = t_discretization.to(dtype=torch.int64).unsqueeze(0)
-        distances = _int64_distance_scores(q, d)
+        q = time_grid.to(device=dev, dtype=torch.int64)
+        d = t_discretization.to(dtype=torch.int64)
+    elif dev.type == "mps":
+        # MPS does not support float64; move to CPU before casting to float64
+        # and move only the 1-D int64 index vector back to MPS.
+        q = time_grid.detach().to(device="cpu").to(dtype=torch.float64)
+        d = t_discretization.detach().to(device="cpu").to(dtype=torch.float64)
     else:
-        q64 = time_grid.to(
-            device=t_discretization.device, dtype=torch.float64
-        ).unsqueeze(1)
-        d64 = t_discretization.to(dtype=torch.float64).unsqueeze(0)
-        distances = (q64 - d64).abs()
-        row_overflow = torch.isinf(distances).any(dim=1, keepdim=True)
-        distances = torch.where(row_overflow, (0.5 * q64 - 0.5 * d64).abs(), distances)
+        q = time_grid.to(device=dev, dtype=torch.float64)
+        d = t_discretization.to(dtype=torch.float64)
 
-    nearest_indices = distances.argmin(dim=1)
+    # O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.
+    # Adding a 1-element zero tensor from d_sorted ensures q stays contiguous
+    # when vmapped over d_sorted with in_dims=(None, 0) (avoiding PyTorch's
+    # non-contiguous searchsorted UserWarning). Resolve v_lo to the leftmost
+    # index of its equal run so stable=True order[] yields the exact first
+    # original index; pos is already the leftmost index for v_hi (and when pos
+    # clamps to M - 1, v_lo == v_hi so orig_lo wins the tie).
+    d_sorted, order = torch.sort(d, stable=True)
+    m_len = d_sorted.shape[0]
+    pos = torch.searchsorted(d_sorted, q + torch.zeros_like(d_sorted[:1]), right=False)
+    lo_pos = (pos - 1).clamp(min=0)
+    hi_pos = pos.clamp(max=m_len - 1)
+    v_lo = d_sorted[lo_pos]
+    v_hi = d_sorted[hi_pos]
+    orig_lo = order[torch.searchsorted(d_sorted, v_lo, right=False)]
+    orig_hi = order[hi_pos]
+
+    if not q_float and not d_float:
+        pair_scores = _int64_distance_scores(
+            q.unsqueeze(1), torch.stack((v_lo, v_hi), dim=1)
+        )
+        s_lo = pair_scores[:, 0]
+        s_hi = pair_scores[:, 1]
+        pick_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (orig_lo <= orig_hi))
+    else:
+        # When q lies inside [min(d), max(d)], at most one of |q - v_lo| and
+        # |q - v_hi| can overflow float64 (and the overflowing side is strictly
+        # farther). When q lies outside [min(d), max(d)], v_lo == v_hi (which
+        # can overflow both distances and yield NaN residuals); counting
+        # v_lo == v_hi as an exact tie ensures orig_lo (first duplicate) wins.
+        s_lo, e_lo = _exact_abs_diff_f64(q, v_lo)
+        s_hi, e_hi = _exact_abs_diff_f64(q, v_hi)
+        closer_lo = (s_lo < s_hi) | ((s_lo == s_hi) & (e_lo < e_hi))
+        exact_tie = ((s_lo == s_hi) & (e_lo == e_hi)) | (v_lo == v_hi)
+        pick_lo = closer_lo | (exact_tie & (orig_lo <= orig_hi))
+
+    nearest_indices = torch.where(pick_lo, orig_lo, orig_hi)
+    if nearest_indices.device != dev:
+        nearest_indices = nearest_indices.to(device=dev)
 
     if t_discretization.dtype in _UINT16_32_DTYPES:
         return t_discretization.to(dtype=torch.int64)[nearest_indices].to(

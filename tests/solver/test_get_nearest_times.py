@@ -343,6 +343,240 @@ class TestGetNearestTimes(unittest.TestCase):
             self.assertEqual(out_fake.shape, (2,))
             self.assertEqual(out_fake.dtype, torch.float32)
 
+    def test_unsorted_duplicates_exact_tie_breaking_vmap_and_subquadratic_memory(
+        self,
+    ) -> None:
+        # 1. Exact first-index tie-breaking on unsorted + duplicate grids verified
+        # via autograd gradients w.r.t. t_discretization (proving exact index choice).
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(tie_device=dev):
+                # Tie at 0.5 between 0.0 (first at idx 1, dup at idx 2) and 1.0 (idx 0):
+                # argmin must pick idx 0 (1.0), NOT idx 1 (0.0); query -1.0 must pick
+                # idx 1 (first 0.0), NOT idx 2 (second 0.0).
+                d = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                q = torch.tensor([0.5, -1.0, 2.0], device=dev, dtype=torch.float64)
+                out = get_nearest_times(q, d)
+                torch.testing.assert_close(
+                    out,
+                    torch.tensor([1.0, 0.0, 1.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                (g_d,) = torch.autograd.grad(out.sum(), (d,))
+                torch.testing.assert_close(
+                    g_d,
+                    torch.tensor([2.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # Right-clamped duplicate: query 5.0 must pick first occurrence of 1.0 (idx 1).
+                d2 = torch.tensor(
+                    [0.0, 1.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out2 = get_nearest_times(
+                    torch.tensor([5.0], device=dev, dtype=torch.float64), d2
+                )
+                (g_d2,) = torch.autograd.grad(out2.sum(), (d2,))
+                torch.testing.assert_close(
+                    g_d2,
+                    torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # Same-side float64 subtraction rounding plateau: q=1.0 with
+                # d=[0.0, 2**-56] selects the mathematically closer bracketing
+                # neighbor 2**-56 (idx 1) rather than tying at rounded dist 1.0.
+                d_plat = torch.tensor(
+                    [0.0, 2.0**-56],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_plat = get_nearest_times(
+                    torch.tensor([1.0], device=dev, dtype=torch.float64), d_plat
+                )
+                self.assertEqual(out_plat.item(), 2.0**-56)
+                (g_plat,) = torch.autograd.grad(out_plat.sum(), (d_plat,))
+                torch.testing.assert_close(
+                    g_plat,
+                    torch.tensor([0.0, 1.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # Two-sided float64 rounding plateau: q=0.5 with unsorted
+                # d=[0.0, 1.0, 2**-56] has rounded distances all equal to 0.5;
+                # TwoSum residual selects the mathematically closest 2**-56 (idx 2).
+                for dt_two in (torch.float64, torch.float32):
+                    d_two = torch.tensor(
+                        [0.0, 1.0, 2.0**-56],
+                        device=dev,
+                        dtype=dt_two,
+                        requires_grad=True,
+                    )
+                    out_two = get_nearest_times(
+                        torch.tensor([0.5], device=dev, dtype=dt_two), d_two
+                    )
+                    self.assertEqual(out_two.item(), d_two[2].item())
+                    (g_two,) = torch.autograd.grad(out_two.sum(), (d_two,))
+                    torch.testing.assert_close(
+                        g_two,
+                        torch.tensor([0.0, 0.0, 1.0], device=dev, dtype=dt_two),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+                    # Upper-closer two-sided rounding plateau: q=0.5 with
+                    # d=[-(2**-56), 1.0] has |0.5 - 1.0| = 0.5 < 0.5 + 2**-56,
+                    # so e_lo == e_hi is False and upper neighbor 1.0 (idx 1) wins.
+                    d_up = torch.tensor(
+                        [-(2.0**-56), 1.0],
+                        device=dev,
+                        dtype=dt_two,
+                        requires_grad=True,
+                    )
+                    out_up = get_nearest_times(
+                        torch.tensor([0.5], device=dev, dtype=dt_two), d_up
+                    )
+                    self.assertEqual(out_up.item(), 1.0)
+                    (g_up,) = torch.autograd.grad(out_up.sum(), (d_up,))
+                    torch.testing.assert_close(
+                        g_up,
+                        torch.tensor([0.0, 1.0], device=dev, dtype=dt_two),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+                # Overflowing query above a duplicated maximum (v_lo == v_hi,
+                # both distances +inf, TwoSum residuals NaN): must still pick
+                # the first duplicate (idx 0 -> grad [1, 0, 0]).
+                d_ovf = torch.tensor(
+                    [-1e308, -1e308, -1.1e308],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_ovf = get_nearest_times(
+                    torch.tensor([1e308], device=dev, dtype=torch.float64), d_ovf
+                )
+                (g_ovf,) = torch.autograd.grad(out_ovf.sum(), (d_ovf,))
+                torch.testing.assert_close(
+                    g_ovf,
+                    torch.tensor([1.0, 0.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
+                # Lower-neighbor duplicate first-index lookup (interior query
+                # strictly between duplicate lower value and higher value): must
+                # select index 0 for both autograd gradient and signed -0.0.
+                d_lo_dup = torch.tensor(
+                    [0.0, 0.0, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_lo_dup = get_nearest_times(
+                    torch.tensor([0.1], device=dev, dtype=torch.float64), d_lo_dup
+                )
+                (g_lo_dup,) = torch.autograd.grad(out_lo_dup.sum(), (d_lo_dup,))
+                torch.testing.assert_close(
+                    g_lo_dup,
+                    torch.tensor([1.0, 0.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                out_neg0 = get_nearest_times(
+                    torch.tensor([0.25], device=dev, dtype=torch.float32),
+                    torch.tensor([-0.0, 0.0, 1.0], device=dev, dtype=torch.float32),
+                )
+                self.assertTrue(
+                    bool(torch.signbit(out_neg0).item()),
+                    msg="Expected -0.0 (first index of duplicate run)",
+                )
+
+                # vmap over (0, 0) and (None, 0) must produce zero UserWarnings.
+                import warnings
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", UserWarning)
+                    qb = torch.tensor(
+                        [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                    )
+                    db = torch.tensor(
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]],
+                        device=dev,
+                        dtype=torch.float32,
+                    )
+                    out_v = torch.vmap(get_nearest_times, in_dims=(0, 0))(qb, db)
+                    torch.testing.assert_close(
+                        out_v,
+                        torch.tensor(
+                            [[1.0, 0.0], [0.0, 1.0]], device=dev, dtype=torch.float32
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    out_vn = torch.vmap(get_nearest_times, in_dims=(None, 0))(
+                        torch.tensor([0.1, 0.7, 0.4], device=dev, dtype=torch.float32),
+                        torch.tensor(
+                            [[0.0, 0.5, 1.0], [0.2, 0.3, 0.9]],
+                            device=dev,
+                            dtype=torch.float32,
+                        ),
+                    )
+                    torch.testing.assert_close(
+                        out_vn,
+                        torch.tensor(
+                            [[0.0, 0.5, 0.5], [0.2, 0.9, 0.3]],
+                            device=dev,
+                            dtype=torch.float32,
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+        # make_fx(..., tracing_mode="real") must trace cleanly via proxy-mode guard.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm_real = make_fx(get_nearest_times, tracing_mode="real")(
+            torch.tensor([0.25, 0.75]), torch.tensor([0.0, 0.5, 1.0])
+        )
+        torch.testing.assert_close(
+            gm_real(torch.tensor([0.25, 0.75]), torch.tensor([0.0, 0.5, 1.0])),
+            torch.tensor([0.0, 0.5]),
+            rtol=0.0,
+            atol=0.0,
+        )
+
+        # 2. Subquadratic memory: on CUDA (N=2000, M=10000), O(N*M) float64
+        # allocates ~458 MiB while O((N+M) log M) stays well below 10 MiB.
+        if torch.cuda.is_available():
+            cuda_dev = torch.device("cuda")
+            q_big = torch.linspace(0.0, 1.0, 2000, device=cuda_dev, dtype=torch.float32)
+            d_big = torch.linspace(
+                0.0, 1.0, 10000, device=cuda_dev, dtype=torch.float32
+            )
+            torch.cuda.synchronize()
+            b0 = torch.cuda.memory_allocated(cuda_dev)
+            torch.cuda.reset_peak_memory_stats(cuda_dev)
+            out_big = get_nearest_times(q_big, d_big)
+            torch.cuda.synchronize()
+            peak_mb = (torch.cuda.max_memory_allocated(cuda_dev) - b0) / (1024**2)
+            self.assertEqual(out_big.shape, (2000,))
+            self.assertLess(peak_mb, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
