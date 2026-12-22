@@ -190,6 +190,9 @@ class TestRiemannianODESolver(unittest.TestCase):
             )
         )
 
+    @unittest.skipUnless(
+        riemannian_mod.TQDM_AVAILABLE, "Requires optional tqdm dependency"
+    )
     def test_sample_euler_verbose(self) -> None:
         x_init = self.manifold.projx(torch.randn(1, 3))
         step_size = 0.01

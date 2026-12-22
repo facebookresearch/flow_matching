@@ -3,8 +3,14 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
 import unittest
 
+import flow_matching.solver.discrete_solver as discrete_solver_mod
 import torch
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import PolynomialConvexScheduler
@@ -68,7 +74,29 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
         time_grid = torch.tensor([0.0, 1.0])
         div_free = 1.0
         result = solver.sample(
-            x_init, step_size, time_grid=time_grid, div_free=div_free, verbose=True
+            x_init, step_size, time_grid=time_grid, div_free=div_free
+        )
+        self.assertIsInstance(result, torch.Tensor)
+        result = solver.sample(
+            x_init, step_size, time_grid=time_grid, div_free=lambda t: 1.0
+        )
+        self.assertIsInstance(result, torch.Tensor)
+
+    @unittest.skipUnless(
+        discrete_solver_mod.TQDM_AVAILABLE, "Requires optional tqdm dependency"
+    )
+    def test_sample_with_sym_term_verbose(self):
+        solver = MixtureDiscreteEulerSolver(
+            model=self.model,
+            path=self.path,
+            vocabulary_size=self.vocabulary_size,
+            source_distribution_p=self.source_distribution_p,
+        )
+        x_init = torch.tensor([[0]])
+        step_size = 0.1
+        time_grid = torch.tensor([0.0, 1.0])
+        result = solver.sample(
+            x_init, step_size, time_grid=time_grid, div_free=1.0, verbose=True
         )
         self.assertIsInstance(result, torch.Tensor)
         result = solver.sample(
@@ -217,6 +245,54 @@ class TestMixtureDiscreteEulerSolver(unittest.TestCase):
                 )
             self.assertEqual(out_cuda.device.type, "cuda")
             self.assertEqual(out_cuda.shape, (3, 2, 2))
+
+    def test_solver_tests_pass_without_optional_tqdm_installed(self):
+        # Verify in an isolated subprocess with tqdm hidden that non-verbose solver
+        # tests pass and all three verbose tqdm tests skip cleanly rather than failing.
+        repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (pathlib.Path(tmpdir) / "sitecustomize.py").write_text(
+                'import sys\nsys.modules["tqdm"] = None\n',
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            prev_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{tmpdir}{os.pathsep}{repo_root}" + (
+                f"{os.pathsep}{prev_pp}" if prev_pp else ""
+            )
+            targets = [
+                "tests.solver.test_discrete_solver.TestMixtureDiscreteEulerSolver.test_sample_with_sym_term",
+                "tests.solver.test_discrete_solver.TestMixtureDiscreteEulerSolver.test_sample_with_sym_term_verbose",
+                "tests.solver.test_riemannian_ode_solver.TestRiemannianODESolver.test_sample_euler_verbose",
+                "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_nontrainable_repeated_terminal_time_avoids_singular_endpoint_call",
+                "tests.solver.test_riemannian_duplicate_grid.TestRiemannianDuplicateTimeGrid.test_verbose_tqdm_bar_reaches_total_with_return_intermediates",
+            ]
+            probe = "\n".join(
+                [
+                    "import unittest",
+                    f"s = unittest.defaultTestLoader.loadTestsFromNames({targets!r})",
+                    "r = unittest.TextTestRunner(verbosity=2).run(s)",
+                    "if not r.wasSuccessful():",
+                    "    raise SystemExit(f'Failed: {r.failures} {r.errors}')",
+                    "if len(r.skipped) != 3:",
+                    "    raise SystemExit(f'Expected 3 skips, got {r.skipped}')",
+                    "if r.testsRun != 5:",
+                    "    raise SystemExit(f'Expected 5 tests, got {r.testsRun}')",
+                ]
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"No-tqdm subprocess check failed:\n{proc.stdout}\n{proc.stderr}",
+            )
 
 
 if __name__ == "__main__":
