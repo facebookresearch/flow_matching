@@ -105,6 +105,19 @@ class ConvexScheduler(Scheduler):
     :class:`~flow_matching.path.GeodesicProbPath`.
     """
 
+    # Built-in subclasses enable this so snr_inverse evaluates their kappa_inverse
+    # in higher precision for float16/bfloat16 inputs without changing custom
+    # ConvexScheduler subclasses' kappa_inverse dtype contract.
+    _promote_half_kappa_inverse: bool = False
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        if (
+            "kappa_inverse" in cls.__dict__
+            and "_promote_half_kappa_inverse" not in cls.__dict__
+        ):
+            cls._promote_half_kappa_inverse = False
+
     @abstractmethod
     def __call__(self, t: Tensor) -> SchedulerOutput:
         r"""Scheduler for convex paths.
@@ -147,7 +160,11 @@ class ConvexScheduler(Scheduler):
                 is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
             )
             return self.kappa_inverse(kappa=kappa_t)
-        work_dtype = _high_prec_dtype(snr.dtype, snr.device)
+        work_dtype = (
+            _high_prec_dtype(snr.dtype, snr.device)
+            if self._promote_half_kappa_inverse
+            else snr.dtype
+        )
         snr_w = snr.to(dtype=work_dtype)
         is_inf = torch.isinf(snr_w)
         is_neg_one = snr_w == -1.0
@@ -159,11 +176,14 @@ class ConvexScheduler(Scheduler):
             torch.ones_like(kappa_t),
             torch.where(is_neg_one, torch.full_like(kappa_t, float("-inf")), kappa_t),
         )
-        return self.kappa_inverse(kappa=kappa_t).to(dtype=snr.dtype)
+        res = self.kappa_inverse(kappa=kappa_t)
+        return res.to(dtype=snr.dtype) if self._promote_half_kappa_inverse else res
 
 
 class CondOTScheduler(ConvexScheduler):
     """CondOT Scheduler."""
+
+    _promote_half_kappa_inverse: bool = True
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         return SchedulerOutput(
@@ -187,6 +207,8 @@ class PolynomialConvexScheduler(ConvexScheduler):
         so unselected boundary rows never contaminate sibling gradients across
         reverse AD, JVP, ``vmap``, ``torch.compile``, or ``torch.jit.trace``.
     """
+
+    _promote_half_kappa_inverse: bool = True
 
     def __init__(self, n: Union[float, int]) -> None:
         if isinstance(n, bool) or not isinstance(n, (float, int)):

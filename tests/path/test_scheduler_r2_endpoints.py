@@ -12,9 +12,11 @@ import torch
 from flow_matching.path import AffineProbPath
 from flow_matching.path.scheduler import (
     CondOTScheduler,
+    ConvexScheduler,
     CosineScheduler,
     LinearVPScheduler,
     PolynomialConvexScheduler,
+    SchedulerOutput,
     VPScheduler,
 )
 
@@ -484,3 +486,77 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                         )
                         buf = tr.save_to_buffer()
                         self.assertGreater(len(buf), 0)
+
+    def test_custom_convex_scheduler_preserves_kappa_inverse_dtype(self) -> None:
+        """Custom kappa_inverse overrides receive snr.dtype and keep their return dtype."""
+
+        class _CustomConvex(ConvexScheduler):
+            def __init__(self) -> None:
+                self.seen_dtypes: list[torch.dtype] = []
+
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                k = 3.0 * t**2 - 2.0 * t**3
+                dk = 6.0 * t * (1.0 - t)
+                return SchedulerOutput(
+                    alpha_t=k, sigma_t=1.0 - k, d_alpha_t=dk, d_sigma_t=-dk
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                self.seen_dtypes.append(kappa.dtype)
+                return kappa
+
+        class _CustomCondOT(CondOTScheduler):
+            def __init__(self) -> None:
+                self.seen_dtypes: list[torch.dtype] = []
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                self.seen_dtypes.append(kappa.dtype)
+                return kappa
+
+        class _CustomPoly(PolynomialConvexScheduler):
+            def __init__(self) -> None:
+                super().__init__(n=2.0)
+                self.seen_dtypes: list[torch.dtype] = []
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                self.seen_dtypes.append(kappa.dtype)
+                return kappa.to(dtype=torch.float64)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dt in (torch.float32, torch.bfloat16, torch.float16):
+                snr = torch.tensor([0.25, 1.0, 4.0], dtype=dt, device=dev)
+                for cls, exp_out_dt in (
+                    (_CustomConvex, dt),
+                    (_CustomCondOT, dt),
+                    (_CustomPoly, torch.float64),
+                ):
+                    with self.subTest(device=dev, dtype=dt, cls=cls.__name__):
+                        sched = cls()
+                        out = sched.snr_inverse(snr)
+                        self.assertEqual(sched.seen_dtypes, [dt])
+                        self.assertEqual(out.dtype, exp_out_dt)
+
+    def test_vp_half_sigma_is_correctly_rounded(self) -> None:
+        b, big_b, t = 0.1, 20.0, 0.75
+        big_t = b * (1.0 - t) + 0.5 * (big_b - b) * (1.0 - t) ** 2
+        exact = math.sqrt(-math.expm1(-big_t))
+        out = VPScheduler(b, big_b)(torch.tensor([t], dtype=torch.bfloat16))
+        self.assertEqual(
+            out.sigma_t.item(), torch.tensor(exact).to(torch.bfloat16).item()
+        )
+
+    def test_cosine_half_snr_inverse_is_correctly_rounded(self) -> None:
+        snr = torch.tensor([3.0, 30.0], dtype=torch.float16)
+        exact = torch.tensor(
+            [2.0 / math.pi * math.atan(3.0), 2.0 / math.pi * math.atan(30.0)],
+            dtype=torch.float64,
+        )
+        self.assertTrue(
+            torch.equal(CosineScheduler().snr_inverse(snr), exact.to(torch.float16))
+        )
+
+    def test_cosine_snr_inverse_keeps_complex_input(self) -> None:
+        out = CosineScheduler().snr_inverse(torch.tensor([1.0 + 0j]))
+        self.assertEqual(out.dtype, torch.complex64)
+        torch.testing.assert_close(out, torch.tensor([0.5 + 0j]), rtol=0.0, atol=1e-7)
