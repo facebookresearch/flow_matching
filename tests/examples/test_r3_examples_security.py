@@ -511,6 +511,20 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                                 }
                             )
                             self.assertIsNone(existing_cfg.sub)
+
+                        # Child DictConfig subtree validation must inspect _get_root() so
+                        # parent-defined resolvers referenced via ${leaked} cannot bypass checks.
+                        cv_mod = importlib.import_module("utils.config_validation")
+                        parent_cfg = OmegaConf.create(
+                            {
+                                "leaked": "${oc.env:SECRET_TOKEN}",
+                                "logging": {"tag": "${leaked}"},
+                            }
+                        )
+                        with self.assertRaises(ValueError):
+                            cv_mod.validate_no_unsafe_resolvers(
+                                parent_cfg.logging, omegaconf_module=OmegaConf
+                            )
                     finally:
                         BaseContainer._resolvers.pop(resolver_name, None)
             finally:

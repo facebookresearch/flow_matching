@@ -105,11 +105,21 @@ def _walk_unresolved(
             if hasattr(oc, "is_config") and oc.is_config(obj):
                 raw = oc.to_container(obj, resolve=False)
                 _walk_unresolved(raw, path, omegaconf_modules, seen)
+                get_root = getattr(obj, "_get_root", None)
+                if callable(get_root):
+                    root = get_root()
+                    if root is not None and root is not obj:
+                        _walk_unresolved(root, (), omegaconf_modules, seen)
                 return
 
         value_node_cls = _omegaconf_value_node_type()
         if value_node_cls is not None and isinstance(obj, value_node_cls):
             _walk_unresolved(obj._val, path, omegaconf_modules, seen)
+            get_root = getattr(obj, "_get_root", None)
+            if callable(get_root):
+                root = get_root()
+                if root is not None and root is not obj:
+                    _walk_unresolved(root, (), omegaconf_modules, seen)
             return
 
         if isinstance(obj, Mapping):
