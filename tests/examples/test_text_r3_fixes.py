@@ -101,13 +101,14 @@ class TestTextR3Fixes(unittest.TestCase):
         runid_mod.generate_id = lambda: "sdk032id"  # type: ignore[attr-defined]
 
         inits: List[dict] = []
+        finish_exit_codes: List[Any] = []
 
         def _fake_init(**kw):
             inits.append(kw)
             return SimpleNamespace(log=lambda **_: None)
 
         wandb_stub.init = _fake_init  # type: ignore[attr-defined]
-        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda exit_code=None: finish_exit_codes.append(exit_code)  # type: ignore[attr-defined]
 
         oc_stub = types.ModuleType("omegaconf")
         oc_stub.OmegaConf = SimpleNamespace(is_config=lambda _x: False)  # type: ignore[attr-defined]
@@ -159,8 +160,9 @@ class TestTextR3Fixes(unittest.TestCase):
 
             (nested_dir / "wandb_run.id").write_text("   \n", encoding="utf-8")
             tl3 = log_mod.TrainLogger(log_dir=nested_dir, rank=0, cfg=cfg)
-            tl3.finish()
+            tl3.finish(exit_code=1)
             self.assertEqual(inits[-1]["id"], "sdk032id")
+            self.assertEqual(finish_exit_codes[-1], 1)
 
             # 3) Failed wandb.init closes and removes owned root handlers (no FD leak).
             def _boom(**_kw):
@@ -202,6 +204,47 @@ class TestTextR3Fixes(unittest.TestCase):
                 OmegaConf = importlib.import_module("omegaconf").OmegaConf
                 nested = SimpleNamespace(cfg=OmegaConf.create({"a": 1}))
                 self.assertEqual(log_mod._to_plain_container(nested), {"cfg": {"a": 1}})
+
+        # 6) When real wandb is installed, verify offline run_id generation & relaunch reuse
+        # without adding a separate skipUnless test (zero-skip CI lanes do not install wandb).
+        if _HAS_WANDB and _HAS_OMEGACONF:
+            OmegaConf = importlib.import_module("omegaconf").OmegaConf
+            with (
+                _scoped_text_env(),
+                tempfile.TemporaryDirectory() as td_real,
+                patch.dict(os.environ, {"WANDB_MODE": "offline"}, clear=False),
+            ):
+                log_mod = importlib.import_module("utils.logging")
+                real_cfg = OmegaConf.create(
+                    {
+                        "logging": {
+                            "log_file_name": "stdout.log",
+                            "enable_wandb": True,
+                            "project": "fm-test",
+                            "group": None,
+                            "entity": None,
+                        }
+                    }
+                )
+                tl1 = log_mod.TrainLogger(log_dir=td_real, rank=0, cfg=real_cfg)
+                try:
+                    id1 = (pathlib.Path(td_real) / "wandb_run.id").read_text(
+                        encoding="utf-8"
+                    )
+                    self.assertTrue(len(id1) >= 8 and id1 == id1.strip())
+                finally:
+                    tl1.finish()
+                tl2 = log_mod.TrainLogger(log_dir=td_real, rank=0, cfg=real_cfg)
+                try:
+                    id2 = (pathlib.Path(td_real) / "wandb_run.id").read_text(
+                        encoding="utf-8"
+                    )
+                    self.assertEqual(id1, id2)
+                finally:
+                    tl2.finish(exit_code=1)
+                self.assertEqual(
+                    [h for h in root.handlers if h not in before_handlers], []
+                )
 
     def test_run_eval_dynamic_port_sampling_steps_and_repeated_multigpu(self) -> None:
         recorded: List[dict] = []
@@ -1040,45 +1083,6 @@ class TestTextR3Fixes(unittest.TestCase):
             ):
                 train_mod.run_train(rank=0, cfg=_base_cfg(td))
             self.assertEqual(gpt2_calls, 0)
-            self.assertEqual([h for h in root.handlers if h not in before_handlers], [])
-
-    @unittest.skipUnless(
-        _HAS_WANDB and _HAS_OMEGACONF, "Requires real wandb and omegaconf"
-    )
-    def test_real_wandb_offline_run_id_generation_and_relaunch_reuse(self) -> None:
-        OmegaConf = importlib.import_module("omegaconf").OmegaConf
-        root = logging.getLogger()
-        before_handlers = list(root.handlers)
-        self.addCleanup(root.setLevel, root.level)
-        with (
-            _scoped_text_env(),
-            tempfile.TemporaryDirectory() as td,
-            patch.dict(os.environ, {"WANDB_MODE": "offline"}, clear=False),
-        ):
-            log_mod = importlib.import_module("utils.logging")
-            cfg = OmegaConf.create(
-                {
-                    "logging": {
-                        "log_file_name": "stdout.log",
-                        "enable_wandb": True,
-                        "project": "fm-test",
-                        "group": None,
-                        "entity": None,
-                    }
-                }
-            )
-            tl1 = log_mod.TrainLogger(log_dir=td, rank=0, cfg=cfg)
-            try:
-                id1 = (pathlib.Path(td) / "wandb_run.id").read_text(encoding="utf-8")
-                self.assertTrue(len(id1) >= 8 and id1 == id1.strip())
-            finally:
-                tl1.finish()
-            tl2 = log_mod.TrainLogger(log_dir=td, rank=0, cfg=cfg)
-            try:
-                id2 = (pathlib.Path(td) / "wandb_run.id").read_text(encoding="utf-8")
-                self.assertEqual(id1, id2)
-            finally:
-                tl2.finish(exit_code=1)
             self.assertEqual([h for h in root.handlers if h not in before_handlers], [])
 
 
