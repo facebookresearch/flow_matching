@@ -941,8 +941,44 @@ class TestManifoldNumerics(unittest.TestCase):
                 torch.testing.assert_close(out_in, exp_05, rtol=1e-6, atol=1e-6)
                 torch.testing.assert_close(out_out, exp_05, rtol=1e-6, atol=1e-6)
 
-                # 4. torch.jit.trace without grad remains 1st/2nd-order grad-safe when
-                #    invoked later with requires_grad=True at u == 0 and broadcast NaN.
+                # 4. Eager (and torch.jit.trace when available) shared-broadcast
+                #    isolation: an inf/NaN/overflowing row in u must NOT poison
+                #    1st/2nd-order gradients into shared broadcast inputs x or w.
+                x_sh = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                w_sh = torch.zeros(
+                    3, device=dev, dtype=torch.float64, requires_grad=True
+                )
+                u_sh = (
+                    torch.tensor(
+                        [[0.0, 0.0, 0.0], [0.0, float("inf"), 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    + w_sh
+                )
+                y_sh = sp.expmap(x_sh, u_sh)
+                self.assertTrue(torch.isnan(y_sh[1]).all())
+                gx_sh1, gw_sh1 = torch.autograd.grad(
+                    y_sh[0, 1], (x_sh, w_sh), create_graph=True
+                )
+                torch.testing.assert_close(
+                    gw_sh1,
+                    torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                self.assertTrue(torch.isfinite(gx_sh1).all())
+                gx_sh2, gw_sh2 = torch.autograd.grad(
+                    gx_sh1.sum() + gw_sh1.sum(), (x_sh, w_sh)
+                )
+                self.assertTrue(torch.isfinite(gx_sh2).all())
+                self.assertTrue(torch.isfinite(gw_sh2).all())
+
                 jit_trace = getattr(torch.jit, "trace", None)
                 if jit_trace is not None:
                     with torch.no_grad():
