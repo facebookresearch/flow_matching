@@ -161,11 +161,17 @@ def _kl_bracket_pure(
     ) or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
     if (
         torch.is_grad_enabled()
+        and logits.requires_grad
         and not in_ft_or_dual
         and not torch.jit.is_tracing()
         and not (compiling and _TORCH_MM < (2, 2))
     ):
-        return cast(Tensor, _ZeroSafeNanPropagateFn.apply(out, logits_acc, an_s))
+        fn_nan = (
+            _ZeroSafeNanPropagateLegacyFn
+            if (compiling and _TORCH_MM < (2, 4))
+            else _ZeroSafeNanPropagateFn
+        )
+        return cast(Tensor, fn_nan.apply(out, logits_acc, an_s))
     nan_scale = torch.where(
         an_s, torch.full_like(bracket, float("nan")), torch.zeros_like(bracket)
     )
@@ -367,6 +373,21 @@ class _ZeroSafeNanPropagateFn(torch.autograd.Function):
         return grad_out, grad_logits, None
 
 
+class _ZeroSafeNanPropagateLegacyFn(torch.autograd.Function):
+    """Ctx-style variant of _ZeroSafeNanPropagateFn for PyTorch 2.2-2.3 torch.compile."""
+
+    @staticmethod
+    def forward(ctx: Any, out: Tensor, logits_acc: Tensor, an_s: Tensor) -> Tensor:
+        ctx.save_for_backward(an_s)
+        ctx.vocab_size = logits_acc.shape[-1]
+        ctx.logits_dtype = logits_acc.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None]:
+        return _ZeroSafeNanPropagateFn.backward(ctx, *grad_outputs)
+
+
 class _ZeroSafeRateMulFn(torch.autograd.Function):
     """Evaluate (-d_kappa / denom) * bracket without 0 * NaN/inf leaks on unselected rows.
 
@@ -404,7 +425,7 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
         )
         inv_den = 1.0 / den_s
         term_dk = -br_s * inv_den
-        term_den = dk_s * br_s * (inv_den * inv_den)
+        term_den = (dk_s * inv_den) * (br_s * inv_den)
         term_br = -dk_s * inv_den
         safe_dk = torch.where(
             z_out & (~torch.isfinite(term_dk)), torch.zeros_like(term_dk), term_dk
@@ -416,6 +437,19 @@ class _ZeroSafeRateMulFn(torch.autograd.Function):
             z_out & (~torch.isfinite(term_br)), torch.zeros_like(term_br), term_br
         )
         return grad_out * safe_dk, grad_out * safe_den, grad_out * safe_br
+
+
+class _ZeroSafeRateMulLegacyFn(torch.autograd.Function):
+    """Ctx-style variant of _ZeroSafeRateMulFn for PyTorch 2.2-2.3 torch.compile."""
+
+    @staticmethod
+    def forward(ctx: Any, d_kappa: Tensor, denom: Tensor, bracket: Tensor) -> Tensor:
+        ctx.save_for_backward(d_kappa, denom, bracket)
+        return (-d_kappa / denom) * bracket
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        return _ZeroSafeRateMulFn.backward(ctx, *grad_outputs)
 
 
 def _jump_rate_parts(
@@ -627,9 +661,12 @@ class MixturePathGeneralizedKL(_Loss):
             d_k_b, den_b, br_b = torch.broadcast_tensors(
                 safe_d_kappa, safe_denom, safe_bracket
             )
-            loss = cast(Tensor, _ZeroSafeRateMulFn.apply(d_k_b, den_b, br_b)).to(
-                dtype=out_dtype
+            fn_rate = (
+                _ZeroSafeRateMulLegacyFn
+                if (compiling and _TORCH_MM < (2, 4))
+                else _ZeroSafeRateMulFn
             )
+            loss = cast(Tensor, fn_rate.apply(d_k_b, den_b, br_b)).to(dtype=out_dtype)
 
         if self.reduction == "mean":
             return torch.mean(loss)

@@ -1715,7 +1715,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     loss_c.item(), expected_c, rtol=1e-6, atol=1e-4
                 )
 
-                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 2):
+                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 4):
                     kl_vm = MixturePathGeneralizedKL(
                         MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
                     )
@@ -1742,3 +1742,40 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                         self.assertTrue(torch.isfinite(gz_v).all())
                     finally:
                         torch._dynamo.reset()
+
+            # 9. FP32 Poly(1e-22) at t=0.5 does not overflow inv_den^2 in backward (~1.277348),
+            #    and compiled fullgraph with t.requires_grad=True & logits.requires_grad=False works
+            with self.subTest(
+                device=dev, case="poly_tiny_n_fp32_dt_and_t_only_compiled_grad"
+            ):
+                kl_tiny = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(PolynomialConvexScheduler(1e-22)),
+                    reduction="none",
+                )
+                t_tn = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                z_tn = torch.zeros((1, 1, 2), device=dev, dtype=torch.float32)
+                x_tn = torch.zeros((1, 1), device=dev, dtype=torch.long)
+                l_tn = kl_tiny(z_tn, x_tn, x_tn, t_tn)
+                (gt_tn,) = torch.autograd.grad(l_tn.sum(), (t_tn,))
+                self.assertTrue(torch.isfinite(gt_tn).all())
+                torch.testing.assert_close(gt_tn.item(), 1.277348, rtol=1e-3, atol=1e-3)
+
+                try:
+                    c_to = torch.compile(
+                        lambda z, a, b, tm: kl_tiny(z, a, b, tm),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    t_c2 = torch.tensor(
+                        [0.5], device=dev, dtype=torch.float32, requires_grad=True
+                    )
+                    l_c2 = c_to(z_tn, x_tn, x_tn, t_c2)
+                    (gt_c2,) = torch.autograd.grad(l_c2.sum(), (t_c2,))
+                    self.assertTrue(torch.isfinite(gt_c2).all())
+                    torch.testing.assert_close(
+                        gt_c2.item(), 1.277348, rtol=1e-3, atol=1e-3
+                    )
+                finally:
+                    torch._dynamo.reset()
