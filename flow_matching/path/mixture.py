@@ -180,7 +180,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
     def _jump_rate_scale(
         self, t_aligned: Tensor, target_dtype: Optional[torch.dtype] = None
-    ) -> Tensor:
+    ) -> tuple[Tensor, bool]:
         if (
             type(self.scheduler) is PolynomialConvexScheduler
             and t_aligned.dtype.is_floating_point
@@ -238,10 +238,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     use_wide, torch.ones_like(base_denom), base_denom
                 )
                 base_scale = (base_out.d_alpha_t / safe_base_denom).to(dtype=scale_dt)
-                return torch.where(use_wide, wide_scale, base_scale)
+                return torch.where(use_wide, wide_scale, base_scale), (
+                    out_dt == torch.float16
+                )
         scheduler_output = self.scheduler(t_aligned)
         raw_denom = 1 - scheduler_output.alpha_t
-        return scheduler_output.d_alpha_t / raw_denom
+        return scheduler_output.d_alpha_t / raw_denom, False
 
     def _one_hot_velocity(
         self,
@@ -250,6 +252,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         t: Tensor,
         vocabulary_size: int,
         target_ndim: int,
+        narrow_to_fp16: bool = False,
     ) -> Tensor:
         if _HAS_COMPILER_IS_COMPILING or not _is_compiling():
             one_hot = F.one_hot(x_t_long, num_classes=vocabulary_size)
@@ -261,7 +264,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         t_aligned = t
         for _ in range(target_ndim - t.dim()):
             t_aligned = t_aligned.unsqueeze(-1)
-        scale = self._jump_rate_scale(t_aligned, target_dtype=posterior.dtype)
+        scale, widened_fp16 = self._jump_rate_scale(
+            t_aligned, target_dtype=posterior.dtype
+        )
         one_hot_bool = one_hot.bool()
         p_xt = (posterior * one_hot_bool).sum(dim=-1, keepdim=True)
         off_diag = torch.where(one_hot_bool, torch.zeros_like(posterior), posterior)
@@ -273,8 +278,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             tail_diag = -off_diag.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
         delta = torch.where(one_hot_bool, diag, posterior)
-        out_dtype = _promote_float_dtypes(posterior.dtype, t_aligned.dtype)
-        if out_dtype == torch.float16 and scale.dtype != torch.float16:
+        if widened_fp16:
             s_div = torch.where(
                 scale.abs() > 32768.0,
                 torch.full_like(scale, 256.0),
@@ -283,7 +287,8 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
                 dtype=torch.float16
             )
-        return scale * delta
+        res = scale * delta
+        return res.to(dtype=torch.float16) if narrow_to_fp16 else res
 
     def posterior_to_velocity(
         self, posterior_logits: Tensor, x_t: Tensor, t: Tensor
@@ -324,7 +329,17 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
             )
 
-        posterior = torch.softmax(posterior_logits, dim=-1)
+        promote_fp16_poly_grad = (
+            type(self.scheduler) is PolynomialConvexScheduler
+            and float(self.scheduler.n) < 1.0
+            and posterior_logits.dtype == torch.float16
+            and posterior_logits.requires_grad
+            and (t.dtype == torch.float16 or not t.dtype.is_floating_point)
+        )
+        if promote_fp16_poly_grad:
+            posterior = torch.softmax(posterior_logits, dim=-1, dtype=torch.float32)
+        else:
+            posterior = torch.softmax(posterior_logits, dim=-1)
         vocabulary_size = posterior.shape[-1]
         posterior, x_t = _align_logits_and_tokens(posterior, x_t, t)
         batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
@@ -371,7 +386,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         t_aligned = t
         for _ in range(t_target_ndim - t.dim()):
             t_aligned = t_aligned.unsqueeze(-1)
-        scale = self._jump_rate_scale(t_aligned, target_dtype=posterior.dtype)
+        scale, widened_fp16 = self._jump_rate_scale(
+            t_aligned, target_dtype=posterior.dtype
+        )
 
         # Preserve exact CTMC rate conservation (sum_j u_t = 0) and nonzero diagonal
         # gradients near p[x_t] -> 1 (p_xt > 0.75) by computing the diagonal from the
@@ -388,8 +405,6 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         else:
             tail_diag = -out.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
-        out_dtype = _promote_float_dtypes(posterior.dtype, t_aligned.dtype)
-        use_fp16_split = out_dtype == torch.float16 and scale.dtype != torch.float16
         if not (
             posterior.requires_grad
             or scale.requires_grad
@@ -397,7 +412,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             or torch.jit.is_tracing()
         ):
             out.scatter_(-1, idx, diag)
-            if use_fp16_split:
+            if widened_fp16:
                 s_div = torch.where(
                     scale.abs() > 32768.0,
                     torch.full_like(scale, 256.0),
@@ -418,7 +433,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return scale * out
         delta = out.scatter(-1, idx, diag)
         del out
-        if use_fp16_split:
+        if widened_fp16:
             s_div = torch.where(
                 scale.abs() > 32768.0,
                 torch.full_like(scale, 256.0),
@@ -427,4 +442,5 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
                 dtype=torch.float16
             )
-        return scale * delta
+        res = scale * delta
+        return res.to(dtype=torch.float16) if promote_fp16_poly_grad else res
