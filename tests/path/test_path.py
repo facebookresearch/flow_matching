@@ -1032,6 +1032,66 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     g_fp.float().item(), -49152.0, rtol=1e-3, atol=0.0
                 )
 
+            # 5. Built-in subclasses (exact grad), overriding subclass negative control,
+            #    scheduler reassignment, and legacy pickle __setstate__ compatibility
+            with self.subTest(
+                device=dev, case="builtin_scheduler_subclasses_and_pickle"
+            ):
+                import pickle
+
+                class _SubLinearVP(LinearVPScheduler):
+                    pass
+
+                class _SubVP(VPScheduler):
+                    pass
+
+                class _OverridingLinearVP(LinearVPScheduler):
+                    def __call__(self, t: torch.Tensor):
+                        return CondOTScheduler()(t)
+
+                x_s = torch.tensor([[0.7]], device=dev, dtype=torch.float64)
+                u_s = torch.tensor([[-1.3]], device=dev, dtype=torch.float64)
+                for base_s, sub_s in (
+                    (LinearVPScheduler(), _SubLinearVP()),
+                    (VPScheduler(0.1, 20.0), _SubVP(0.1, 20.0)),
+                ):
+                    t_b = torch.tensor(
+                        [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    t_sub = torch.tensor(
+                        [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    y_b = AffineProbPath(base_s).velocity_to_target(u_s, x_s, t_b)
+                    y_sub = AffineProbPath(sub_s).velocity_to_target(u_s, x_s, t_sub)
+                    (gb,) = torch.autograd.grad(y_b.sum(), (t_b,))
+                    (gsub,) = torch.autograd.grad(y_sub.sum(), (t_sub,))
+                    torch.testing.assert_close(y_sub, y_b, rtol=0.0, atol=1e-12)
+                    torch.testing.assert_close(gsub, gb, rtol=0.0, atol=1e-12)
+
+                # Negative control: overriding __call__ uses actual schedule, NOT LinearVP closed form
+                t_ov = torch.tensor([0.5], device=dev, dtype=torch.float64)
+                y_ov = AffineProbPath(_OverridingLinearVP()).velocity_to_target(
+                    u_s, x_s, t_ov
+                )
+                y_ot = AffineProbPath(CondOTScheduler()).velocity_to_target(
+                    u_s, x_s, t_ov
+                )
+                torch.testing.assert_close(y_ov, y_ot, rtol=0.0, atol=1e-12)
+
+                # Scheduler reassignment & legacy pickle without _builtin_scheduler_kind
+                p_re = AffineProbPath(CondOTScheduler())
+                p_re.scheduler = LinearVPScheduler()
+                t_r = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                y_r = p_re.velocity_to_target(u_s, x_s, t_r)
+                (gr,) = torch.autograd.grad(y_r.sum(), (t_r,))
+                torch.testing.assert_close(gr.item(), 3.3, rtol=0.0, atol=1e-12)
+
+                p_pkl = pickle.loads(pickle.dumps(p_re))
+                p_pkl.__setstate__({"scheduler": VPScheduler(0.1, 20.0)})
+                self.assertIs(p_pkl._builtin_scheduler_kind, VPScheduler)
+
 
 if __name__ == "__main__":
     unittest.main()

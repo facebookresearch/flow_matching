@@ -14,11 +14,28 @@ from flow_matching.path.path import ProbPath
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler.scheduler import (
     CondOTScheduler,
+    CosineScheduler,
     LinearVPScheduler,
     PolynomialConvexScheduler,
     Scheduler,
     VPScheduler,
 )
+
+
+def _builtin_kind(scheduler: Scheduler) -> Optional[type[Scheduler]]:
+    """Return the matching built-in scheduler class if ``scheduler`` uses its unmodified ``__call__``."""
+    for cls in (
+        CondOTScheduler,
+        PolynomialConvexScheduler,
+        LinearVPScheduler,
+        VPScheduler,
+        CosineScheduler,
+    ):
+        if isinstance(scheduler, cls) and type(scheduler).__call__ is cls.__call__:
+            return cls
+    return None
+
+
 from flow_matching.utils import expand_tensor_like
 
 
@@ -182,6 +199,22 @@ class AffineProbPath(ProbPath[PathSample]):
     def __init__(self, scheduler: Scheduler):
         self.scheduler = scheduler
 
+    @property
+    def scheduler(self) -> Scheduler:
+        return self._scheduler
+
+    @scheduler.setter
+    def scheduler(self, value: Scheduler) -> None:
+        self._scheduler = value
+        self._builtin_scheduler_kind = _builtin_kind(value)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        if "scheduler" in state and "_scheduler" not in state:
+            state["_scheduler"] = state.pop("scheduler")
+        self.__dict__.update(state)
+        self._builtin_scheduler_kind = _builtin_kind(self._scheduler)
+
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the affine probability path:
 
@@ -206,9 +239,22 @@ class AffineProbPath(ProbPath[PathSample]):
         d_sigma_t = expand_tensor_like(scheduler_output.d_sigma_t, x1)
 
         x_t = sigma_t * x0 + alpha_t * x1
+        sched = self.scheduler
+        kind = self._builtin_scheduler_kind
         if (
-            type(self.scheduler) is PolynomialConvexScheduler
-            and float(self.scheduler.n) < 1.0
+            kind is CondOTScheduler
+            or kind is CosineScheduler
+            or (
+                kind is PolynomialConvexScheduler
+                and isinstance(sched, PolynomialConvexScheduler)
+                and float(sched.n) >= 1.0
+            )
+        ):
+            dx_t = d_sigma_t * x0 + d_alpha_t * x1
+        elif (
+            kind is PolynomialConvexScheduler
+            and isinstance(sched, PolynomialConvexScheduler)
+            and float(sched.n) < 1.0
             and not (
                 x0.dtype.is_complex
                 or x1.dtype.is_complex
@@ -216,7 +262,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 or x1.dtype == torch.bool
             )
         ):
-            n_poly = float(self.scheduler.n)
+            n_poly = float(sched.n)
             t_exp = expand_tensor_like(t, x1)
             if (
                 t.dtype in (torch.float16, torch.bfloat16)
@@ -335,10 +381,16 @@ class AffineProbPath(ProbPath[PathSample]):
             x_t (Tensor): path sample at time t.
             t (Tensor): time in [0,1].
 
+        Note:
+            For custom :class:`~flow_matching.path.scheduler.Scheduler`
+            subclasses overriding ``__call__``, removable endpoint limits where
+            ``sigma_t == 0`` and ``|d_sigma_t| == inf`` return the limit value
+            ``x_t / alpha_t`` with a ``0.0`` velocity-coefficient derivative.
+
         Returns:
             Tensor: target data point.
         """
-        if type(self.scheduler) is LinearVPScheduler:
+        if self._builtin_scheduler_kind is LinearVPScheduler:
             # alpha_t = t, d_alpha_t = 1, sigma_t^2 = 1 - t^2 -> exact smooth
             # a_t = t, b_t = 1 - t^2 (exact slope db/dt = -2 at t = 1).
             # Promote half-precision t to float32 through _combine so small-t
@@ -357,7 +409,7 @@ class AffineProbPath(ProbPath[PathSample]):
             b_t = (1.0 - t_w) * (1.0 + t_w)
             return _combine(a_t, x_t, b_t, velocity, t, half_source=t_f)
 
-        if type(self.scheduler) in (CondOTScheduler, PolynomialConvexScheduler):
+        if self._builtin_scheduler_kind in (CondOTScheduler, PolynomialConvexScheduler):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = -d_sigma_t = n * t^(n - 1),
             # the factor n * t^(n - 1) cancels analytically:
             #   a_t = 1, b_t = (1 - t^n) * t^(1 - n) / n = (t^(1 - n) - t) / n.
@@ -416,7 +468,9 @@ class AffineProbPath(ProbPath[PathSample]):
         sigma_t = scheduler_output.sigma_t
         d_sigma_t = scheduler_output.d_sigma_t
 
-        if type(self.scheduler) is VPScheduler:
+        if self._builtin_scheduler_kind is VPScheduler and isinstance(
+            self.scheduler, VPScheduler
+        ):
             # alpha_t^2 + sigma_t^2 = 1 cancels 1 / sigma_t:
             # a_t = alpha_t, b_t = sigma_t^2 / d_alpha_t.
             a_t = alpha_t
@@ -532,7 +586,7 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: noise in the path sample.
         """
-        if type(self.scheduler) in (CondOTScheduler, PolynomialConvexScheduler):
+        if self._builtin_scheduler_kind in (CondOTScheduler, PolynomialConvexScheduler):
             # For alpha_t = t^n, sigma_t = 1 - t^n, the factor -n * t^(n - 1)
             # cancels analytically: a_t = 1, b_t = -t / n (exact and smooth at t = 0).
             t_f = (
@@ -556,7 +610,7 @@ class AffineProbPath(ProbPath[PathSample]):
         sigma_t = scheduler_output.sigma_t
         d_sigma_t = scheduler_output.d_sigma_t
 
-        if type(self.scheduler) is LinearVPScheduler:
+        if self._builtin_scheduler_kind is LinearVPScheduler:
             # alpha_t = t, d_alpha_t = 1, alpha_t^2 + sigma_t^2 = 1 ->
             # d_sigma_t * alpha_t - d_alpha_t * sigma_t = -1 / sigma_t, so
             # a_t = sigma_t, b_t = -t * sigma_t (avoids d_sigma_t = -inf at t = 1).
@@ -564,7 +618,12 @@ class AffineProbPath(ProbPath[PathSample]):
             b_t = -alpha_t * sigma_t
             return _combine(a_t, x_t, b_t, velocity, t)
 
-        if type(self.scheduler) is VPScheduler and self.scheduler.beta_min > 0.0:
+        sched_v2e = self.scheduler
+        if (
+            self._builtin_scheduler_kind is VPScheduler
+            and isinstance(sched_v2e, VPScheduler)
+            and sched_v2e.beta_min > 0.0
+        ):
             # Unit-norm VP: d_alpha_t = 0.5 * beta(t) * alpha_t, so alpha_t cancels
             # analytically: a_t = sigma_t, b_t = -2 * sigma_t / (b*t + B*(1 - t)).
             # Uses cancellation-free beta(t) in >= float32 for half inputs, avoiding
@@ -579,8 +638,8 @@ class AffineProbPath(ProbPath[PathSample]):
                 torch.float32 if out_dt in (torch.float16, torch.bfloat16) else out_dt
             )
             t_w = t.to(dtype=work_dt)
-            b = self.scheduler.beta_min
-            B = self.scheduler.beta_max
+            b = sched_v2e.beta_min
+            B = sched_v2e.beta_max
             beta_w = b * t_w + B * (1.0 - t_w)
             sigma_w = sigma_t.to(dtype=work_dt)
             a_t = sigma_w
