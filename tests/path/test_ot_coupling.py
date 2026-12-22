@@ -125,7 +125,8 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-5,
                 )
-                # torch.func.jvp works cleanly at D=33 (above the 32-feature cutoff)!
+                # torch.func.jvp works cleanly both eagerly and under torch.compile(fullgraph=True)
+                # above the 4M-element chunk cutoff (B=354, D=32 -> 4,010,112 elements)!
                 x33_j = torch.randn(
                     (3, 33), dtype=torch.float32, device=dev, generator=gen
                 )
@@ -139,6 +140,29 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 self.assertTrue(
                     torch.isfinite(p_jvp).all() and torch.isfinite(dp_jvp).all()
                 )
+                from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+                if dev == "cpu" and _TORCH_MAJOR_MINOR >= (2, 5):
+                    x_jbig = torch.randn((354, 32), dtype=torch.float32, generator=gen)
+                    y_jbig = torch.randn((354, 32), dtype=torch.float32, generator=gen)
+                    v_jbig = torch.randn((354, 32), dtype=torch.float32, generator=gen)
+                    try:
+                        c_jvp = torch.compile(
+                            lambda a, v: torch.func.jvp(
+                                lambda z: sinkhorn_plan(
+                                    z, y_jbig, reg=0.5, num_iters=3
+                                ),
+                                (a,),
+                                (v,),
+                            )[1],
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        dp_big = c_jvp(x_jbig, v_jbig)
+                        self.assertEqual(dp_big.shape, (354, 354))
+                        self.assertTrue(torch.isfinite(dp_big).all())
+                    finally:
+                        torch._dynamo.reset()
                 # High-D requires_grad=True vs False parity (B=64, D=3072 -> >4M elements,
                 # chunked exact differences avoid dot-product cancellation match reversal!).
                 x_hi_d = (

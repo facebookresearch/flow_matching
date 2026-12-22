@@ -185,11 +185,12 @@ def _pairwise_cost_matrix(
         b_n = b / safe_pre
         total_scale = torch.where(raw_ok, safe_pre, safe_si * safe_pre)
 
-    # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for non-grad
-    # large tensors (avoiding the D <= 32 memory cliff at large B); and chunked squared
-    # differences for grad-enabled or forward-AD (jvp) large tensors (zero dot-product
-    # cancellation and smooth exact 0 gradient at a_i == b_j; note autograd retains
-    # O(B^2 * D) intermediate activations until backward).
+    # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for eager
+    # non-grad large tensors (avoiding the D <= 32 memory cliff at large B); and chunked
+    # squared differences for grad-enabled, forward-AD (jvp), or compiled large tensors
+    # (avoiding PyTorch's unsupported _cdist_forward under compiled forward AD, with zero
+    # dot-product cancellation and smooth exact 0 gradient at a_i == b_j; note autograd
+    # retains O(B^2 * D) intermediate activations until backward).
     has_fwd_ad = not _is_compiling() and (
         _UNPACK_DUAL(a_n).tangent is not None or _UNPACK_DUAL(b_n).tangent is not None
     )
@@ -198,7 +199,7 @@ def _pairwise_cost_matrix(
     if batch_size * batch_size * feat_dim <= 4_000_000:
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
         sq_dist_n = (diff_n * diff_n).sum(dim=-1)
-    elif not needs_grad:
+    elif not needs_grad and not _is_compiling():
         sq_dist_n = torch.cdist(
             a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
         ).square()
@@ -493,15 +494,22 @@ def sample_ot_coupling(
             normalize_cost=normalize_cost,
         )
         batch_size = x_0.shape[0]
-        if batch_size <= 1:
+        if batch_size == 0:
+            return x_0, x_1
+        if batch_size == 1:
+            plan_valid_1 = torch.isfinite(plan_acc).all()
             if (
-                batch_size == 1
-                and x_0.device.type == "cpu"
+                x_0.device.type == "cpu"
                 and not _is_compiling()
-                and not bool(torch.isfinite(plan_acc).all().item())
+                and not bool(plan_valid_1.item())
             ):
                 raise ValueError(
                     "sample_ot_coupling received non-finite values in x_0 or x_1."
+                )
+            if x_0.device.type != "cpu" or _is_compiling():
+                return (
+                    torch.where(plan_valid_1, x_0, torch.full_like(x_0, float("nan"))),
+                    torch.where(plan_valid_1, x_1, torch.full_like(x_1, float("nan"))),
                 )
             return x_0, x_1
 
