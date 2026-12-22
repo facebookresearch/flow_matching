@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -14,6 +15,43 @@ from typing import Union
 import torch
 
 from torch import Tensor
+
+_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+
+
+class _InvalidSchedulerArgument(ValueError, AssertionError):
+    """Exception matching both ``ValueError`` and ``AssertionError`` checks."""
+
+
+def _zero_safe_pow(x: Tensor, p: float) -> Tensor:
+    """Compute ``x**p`` (``p > 0``) with a zero-subgradient surrogate at ``x == 0``."""
+    if not x.dtype.is_floating_point:
+        return torch.pow(x, p)
+    is_zero = x == 0
+    safe_x = torch.where(is_zero, torch.ones_like(x), x)
+    return torch.where(is_zero, torch.zeros_like(safe_x), torch.pow(safe_x, p))
+
+
+def _zero_safe_neg_pow(x: Tensor, c: float, p: float) -> Tensor:
+    """Compute ``c * x**p`` (``p < 0``) isolating ``x == 0`` from sibling gradients."""
+    if not x.dtype.is_floating_point:
+        return c * torch.pow(x, p)
+    is_zero = x == 0
+    safe_x = torch.where(is_zero, torch.ones_like(x), x)
+    return torch.where(
+        is_zero,
+        torch.copysign(
+            torch.full_like(safe_x, float("inf")), torch.full_like(safe_x, c)
+        ),
+        c * torch.pow(safe_x, p),
+    )
+
+
+def _high_prec_dtype(dtype: torch.dtype, device: torch.device) -> torch.dtype:
+    """Promote low-precision floats for inverse computations without host copies on MPS."""
+    if dtype in (torch.float16, torch.bfloat16):
+        return torch.float32 if device.type == "mps" else torch.float64
+    return dtype
 
 
 @dataclass
@@ -70,6 +108,19 @@ class ConvexScheduler(Scheduler):
     :class:`~flow_matching.path.GeodesicProbPath`.
     """
 
+    # Built-in subclasses enable this so snr_inverse evaluates their kappa_inverse
+    # in higher precision for float16/bfloat16 inputs without changing custom
+    # ConvexScheduler subclasses' kappa_inverse dtype contract.
+    _promote_half_kappa_inverse: bool = False
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        # Keep promotion opt-in per concrete built-in class so custom subclasses
+        # (including MRO mixins and instance-bound overrides) default to False
+        # without defining __setattr__ (which blocks PyTorch 2.1 Dynamo construction).
+        if "_promote_half_kappa_inverse" not in cls.__dict__:
+            cls._promote_half_kappa_inverse = False
+
     @abstractmethod
     def __call__(self, t: Tensor) -> SchedulerOutput:
         r"""Scheduler for convex paths.
@@ -105,17 +156,41 @@ class ConvexScheduler(Scheduler):
         Returns:
             Tensor: t, shape (...)
         """
-        is_pos_inf = torch.isposinf(snr)
-        safe_snr = torch.where(is_pos_inf, torch.zeros_like(snr), snr)
-        kappa_t = torch.where(
-            is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
+        if not snr.dtype.is_floating_point:
+            is_pos_inf = torch.isposinf(snr)
+            safe_snr = torch.where(is_pos_inf, torch.zeros_like(snr), snr)
+            kappa_t = torch.where(
+                is_pos_inf, torch.ones_like(snr), safe_snr / (1.0 + safe_snr)
+            )
+            return self.kappa_inverse(kappa=kappa_t)
+        compiling = (
+            _TORCH_IS_COMPILING()
+            if _TORCH_IS_COMPILING is not None
+            else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
         )
-
-        return self.kappa_inverse(kappa=kappa_t)
+        promote = self._promote_half_kappa_inverse and (
+            compiling or "kappa_inverse" not in self.__dict__
+        )
+        work_dtype = _high_prec_dtype(snr.dtype, snr.device) if promote else snr.dtype
+        snr_w = snr.to(dtype=work_dtype)
+        is_inf = torch.isinf(snr_w)
+        is_neg_one = snr_w == -1.0
+        singular = is_inf | is_neg_one
+        safe_snr = torch.where(singular, torch.ones_like(snr_w), snr_w)
+        kappa_t = safe_snr / (1.0 + safe_snr)
+        kappa_t = torch.where(
+            is_inf,
+            torch.ones_like(kappa_t),
+            torch.where(is_neg_one, torch.full_like(kappa_t, float("-inf")), kappa_t),
+        )
+        res = self.kappa_inverse(kappa=kappa_t)
+        return res.to(dtype=snr.dtype) if promote else res
 
 
 class CondOTScheduler(ConvexScheduler):
     """CondOT Scheduler."""
+
+    _promote_half_kappa_inverse: bool = True
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         return SchedulerOutput(
@@ -130,26 +205,64 @@ class CondOTScheduler(ConvexScheduler):
 
 
 class PolynomialConvexScheduler(ConvexScheduler):
-    """Polynomial Scheduler."""
+    """Polynomial Scheduler.
+
+    Note:
+        At the non-differentiable cusp ``t = 0`` (when ``n < 1`` for ``alpha_t``/
+        ``sigma_t``, ``n < 2`` for ``d_alpha_t``/``d_sigma_t``, or ``n > 1`` for
+        ``kappa_inverse(0)``), autograd uses a finite ``0.0`` subgradient surrogate
+        so unselected boundary rows never contaminate sibling gradients across
+        reverse AD, JVP, ``vmap``, ``torch.compile``, or ``torch.jit.trace``.
+    """
+
+    _promote_half_kappa_inverse: bool = True
 
     def __init__(self, n: Union[float, int]) -> None:
         if isinstance(n, bool) or not isinstance(n, (float, int)):
-            raise AssertionError(f"`n` must be a float or int. Got {type(n)=}.")
-        if not n > 0:
-            raise AssertionError(f"`n` must be positive. Got {n=}.")
+            raise _InvalidSchedulerArgument(
+                f"`n` must be a finite positive float or int. Got {type(n)=}."
+            )
+        try:
+            n_float = float(n)
+        except OverflowError as exc:
+            raise _InvalidSchedulerArgument(
+                f"`n` must be a finite positive float or int. Got {n=}."
+            ) from exc
+        if not math.isfinite(n_float) or n_float <= 0:
+            raise _InvalidSchedulerArgument(
+                f"`n` must be a finite positive float or int. Got {n=}."
+            )
 
         self.n = n
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
+        n = float(self.n)
+        if n % 1.0 != 0.0:
+            alpha_t = _zero_safe_pow(t, n)
+            sigma_t = 1 - _zero_safe_pow(t, n)
+            if n < 1.0:
+                d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
+                d_sigma_t = _zero_safe_neg_pow(t, -n, n - 1.0)
+            else:
+                d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
+                d_sigma_t = -n * _zero_safe_pow(t, n - 1.0)
+        else:
+            alpha_t = t**n
+            sigma_t = 1 - t**n
+            d_alpha_t = n * (t ** (n - 1.0))
+            d_sigma_t = -n * (t ** (n - 1.0))
         return SchedulerOutput(
-            alpha_t=t**self.n,
-            sigma_t=1 - t**self.n,
-            d_alpha_t=self.n * (t ** (self.n - 1)),
-            d_sigma_t=-self.n * (t ** (self.n - 1)),
+            alpha_t=alpha_t,
+            sigma_t=sigma_t,
+            d_alpha_t=d_alpha_t,
+            d_sigma_t=d_sigma_t,
         )
 
     def kappa_inverse(self, kappa: Tensor) -> Tensor:
-        return torch.pow(kappa, 1.0 / self.n)
+        inv_n = 1.0 / float(self.n)
+        if inv_n % 1.0 != 0.0:
+            return _zero_safe_pow(kappa, inv_n)
+        return torch.pow(kappa, inv_n)
 
 
 class VPScheduler(Scheduler):
@@ -166,6 +279,13 @@ class VPScheduler(Scheduler):
             scalar (``numbers.Real``).
         ValueError: If ``beta_min`` or ``beta_max`` is non-finite, negative,
             or both are zero.
+
+    Note:
+        When ``beta_min > 0``, ``sigma_t`` and ``d_sigma_t`` have a singular
+        derivative at ``t = 1``; autograd uses a finite ``0.0`` subgradient
+        surrogate at ``variance == 0`` so unselected endpoint rows do not
+        contaminate sibling gradients across reverse AD, JVP, ``vmap``,
+        ``torch.compile``, or ``torch.jit.trace``.
     """
 
     def __init__(self, beta_min: float = 0.1, beta_max: float = 20.0) -> None:
@@ -285,23 +405,60 @@ class VPScheduler(Scheduler):
             dT = -one_minus_t * (B - b) - b
             variance = -torch.expm1(-T)
             alpha_t = torch.exp(-0.5 * T)
-            sigma_t = torch.sqrt(variance)
+            is_zero = variance == 0
+            safe_var = torch.where(is_zero, torch.ones_like(variance), variance)
+            sqrt_var = torch.sqrt(safe_var)
+            sigma_t = torch.where(is_zero, torch.zeros_like(sqrt_var), sqrt_var)
+            d_sigma_t = torch.where(
+                is_zero,
+                torch.copysign(torch.full_like(sqrt_var, float("inf")), dT),
+                0.5 * dT * torch.exp(-T) / sqrt_var,
+            )
             return SchedulerOutput(
                 alpha_t=alpha_t.to(dtype=out_dtype),
                 sigma_t=sigma_t.to(dtype=out_dtype),
                 d_alpha_t=(-0.5 * dT * alpha_t).to(dtype=out_dtype),
-                d_sigma_t=(0.5 * dT * torch.exp(-T) / sigma_t).to(dtype=out_dtype),
+                d_sigma_t=d_sigma_t.to(dtype=out_dtype),
             )
 
         T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
         dT = -(1 - t) * (B - b) - b
-        variance = -torch.expm1(-T)
-
+        alpha_t = torch.exp(-0.5 * T)
+        d_alpha_t = -0.5 * dT * torch.exp(-0.5 * T)
+        if not t.dtype.is_floating_point:
+            variance = -torch.expm1(-T)
+            sigma_t = torch.sqrt(variance)
+            return SchedulerOutput(
+                alpha_t=alpha_t,
+                sigma_t=sigma_t,
+                d_alpha_t=d_alpha_t,
+                d_sigma_t=0.5 * dT * torch.exp(-T) / sigma_t,
+            )
+        # Promote fp16/bf16 sigma_t/d_sigma_t to float32 so high-beta backward
+        # (dT^2) does not overflow fp16, and isolate variance == 0 at t = 1.
+        out_dtype = t.dtype
+        if out_dtype in (torch.float16, torch.bfloat16):
+            t_w = t.to(dtype=torch.float32)
+            T_w = 0.5 * (1.0 - t_w) ** 2 * (B - b) + (1.0 - t_w) * b
+            dT_w = -(1.0 - t_w) * (B - b) - b
+        else:
+            T_w = T
+            dT_w = dT
+        variance = -torch.expm1(-T_w)
+        is_zero = variance == 0
+        safe_var = torch.where(is_zero, torch.ones_like(variance), variance)
+        sqrt_var = torch.sqrt(safe_var)
+        sigma_w = torch.where(is_zero, torch.zeros_like(sqrt_var), sqrt_var)
+        d_sigma_w = torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(sqrt_var, float("inf")), dT_w),
+            0.5 * dT_w * torch.exp(-T_w) / sqrt_var,
+        )
         return SchedulerOutput(
-            alpha_t=torch.exp(-0.5 * T),
-            sigma_t=torch.sqrt(variance),
-            d_alpha_t=-0.5 * dT * torch.exp(-0.5 * T),
-            d_sigma_t=0.5 * dT * torch.exp(-T) / torch.sqrt(variance),
+            alpha_t=alpha_t,
+            sigma_t=sigma_w.to(dtype=out_dtype),
+            d_alpha_t=d_alpha_t,
+            d_sigma_t=d_sigma_w.to(dtype=out_dtype),
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
@@ -357,14 +514,51 @@ class VPScheduler(Scheduler):
 
 
 class LinearVPScheduler(Scheduler):
-    """Linear Variance Preserving Scheduler."""
+    """Linear Variance Preserving Scheduler.
+
+    Note:
+        At the singular endpoints ``t = +-1`` (``1 - t**2 == 0``), autograd
+        uses a finite ``0.0`` subgradient surrogate for ``sigma_t`` and
+        ``d_sigma_t`` so unselected endpoint rows do not contaminate sibling
+        gradients across reverse AD, JVP, ``vmap``, ``torch.compile``, or
+        ``torch.jit.trace``.
+    """
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
+        if t.dtype.is_complex or not t.dtype.is_floating_point:
+            sigma_t = (1 - t**2) ** 0.5
+            return SchedulerOutput(
+                alpha_t=t,
+                sigma_t=sigma_t,
+                d_alpha_t=torch.ones_like(t),
+                d_sigma_t=-t / sigma_t,
+            )
+        out_dtype = t.dtype
+        work_dtype = (
+            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+        )
+        t_w = t.to(dtype=work_dtype)
+        # Use 1 - t^2 near 0 (exact small-t derivative) and (1 - t)*(1 + t) near
+        # +-1 (<= 0.5 ULP accuracy near t = +-1).
+        one_minus_t2 = torch.where(
+            t_w.abs() < 0.5,
+            1.0 - t_w * t_w,
+            (1.0 - t_w) * (1.0 + t_w),
+        )
+        is_zero = one_minus_t2 == 0
+        safe_u = torch.where(is_zero, torch.ones_like(one_minus_t2), one_minus_t2)
+        sqrt_u = torch.sqrt(safe_u)
+        sigma_w = torch.where(is_zero, torch.zeros_like(sqrt_u), sqrt_u)
+        d_sigma_w = torch.where(
+            is_zero,
+            torch.copysign(torch.full_like(sqrt_u, float("inf")), -t_w),
+            -t_w / sqrt_u,
+        )
         return SchedulerOutput(
             alpha_t=t,
-            sigma_t=(1 - t**2) ** 0.5,
+            sigma_t=sigma_w.to(dtype=out_dtype),
             d_alpha_t=torch.ones_like(t),
-            d_sigma_t=-t / (1 - t**2) ** 0.5,
+            d_sigma_t=d_sigma_w.to(dtype=out_dtype),
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
@@ -393,4 +587,15 @@ class CosineScheduler(Scheduler):
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
-        return 2.0 * torch.atan(snr) / torch.pi
+        if not snr.dtype.is_floating_point:
+            return 2.0 * torch.atan(snr) / torch.pi
+        work_dtype = _high_prec_dtype(snr.dtype, snr.device)
+        snr_w = snr.to(dtype=work_dtype)
+        is_inf = torch.isinf(snr_w)
+        safe_snr = torch.where(is_inf, torch.zeros_like(snr_w), snr_w)
+        out_w = torch.where(
+            is_inf,
+            torch.copysign(torch.ones_like(snr_w), snr_w),
+            2.0 * torch.atan(safe_snr) / torch.pi,
+        )
+        return out_w.to(dtype=snr.dtype)
