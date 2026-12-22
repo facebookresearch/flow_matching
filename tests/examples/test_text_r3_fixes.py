@@ -122,6 +122,7 @@ class TestTextR3Fixes(unittest.TestCase):
         }
         root = logging.getLogger()
         before_handlers = list(root.handlers)
+        self.addCleanup(root.setLevel, root.level)
 
         with _scoped_text_env(stubs), tempfile.TemporaryDirectory() as td:
             log_mod = importlib.import_module("utils.logging")
