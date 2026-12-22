@@ -527,13 +527,32 @@ class TestExamplesR3Models(unittest.TestCase):
             finally:
                 torch.__future__.set_swap_module_params_on_conversion(prev_swap2)
 
-            # (b4) Non-strided sparse COO buffer + no-op pre-hook must load cleanly (no data_ptr crash).
+            # (b4) Non-strided sparse COO buffer + no-op pre-hook loads cleanly AND
+            # rolls back sparse buffer values (9 -> 1) on rejected default assign=False load.
             m_sp = nn.Linear(4, 4)
             m_sp.register_buffer("adj", torch.eye(4).to_sparse())
             m_sp.register_load_state_dict_pre_hook(lambda *_a: None)
             ema_sp = ema_mod.EMA(m_sp)
             ema_sp.load_state_dict(
                 {k: v.clone() for k, v in ema_sp.state_dict().items()}
+            )
+
+            m_sp2 = nn.Linear(4, 4)
+            m_sp2.register_buffer("adj", torch.eye(4).to_sparse())
+            seq_sp = nn.Sequential(m_sp2, unet_mod.UNetModel(**kw))
+            seq_sp.register_load_state_dict_pre_hook(_migrate_container_key)
+            ema_sp2 = ema_mod.EMA(seq_sp)
+            sd_sp_bad = {k: v.clone() for k, v in ema_sp2.state_dict().items()}
+            sd_sp_bad["model.0.adj"] = (9.0 * torch.eye(4)).to_sparse()
+            sd_sp_bad.pop("model.1._time_factor")
+            sd_sp_bad["model.1.legacy_scale"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                ema_sp2.load_state_dict(sd_sp_bad, strict=True, assign=False)
+            self.assertTrue(
+                torch.equal(m_sp2.get_buffer("adj").to_dense(), torch.eye(4))
+            )
+            self.assertTrue(
+                torch.equal(sd_sp_bad["model.0.adj"].to_dense(), 9.0 * torch.eye(4))
             )
 
             # (c) Repeated failing user pre-hook in parent container must NEVER accumulate
