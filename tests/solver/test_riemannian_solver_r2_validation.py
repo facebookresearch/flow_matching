@@ -915,3 +915,25 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     self.assertEqual(y_2.dtype, dt_pb)
                     self.assertLess(y_2.float().norm(dim=-1).max().item(), 1.0)
                     self.assertTrue(all(n < 1.0 for n in seen_norms))
+
+            # 9. Model returning fp32 on half-precision x_init receives fp32 accumulator
+            #    after step 0 (matching main accuracy on 2*(x.float()-0.5)+0.0016 & 1000-step decay)
+            with self.subTest(
+                device=dev, case="wider_fp32_velocity_receives_fp32_accumulator"
+            ):
+                y_w = RiemannianODESolver(
+                    Euclidean(),
+                    _FnModel(lambda x, t: 2.0 * (x.float() - 0.5) + 0.0016),
+                ).sample(
+                    torch.full((1, 1), 0.5, device=dev, dtype=torch.bfloat16),
+                    step_size=0.5,
+                    method="euler",
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                )
+                self.assertEqual(y_w.dtype, torch.float32)
+                torch.testing.assert_close(
+                    y_w,
+                    torch.tensor([[0.5024]], device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )

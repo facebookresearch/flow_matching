@@ -157,20 +157,26 @@ class RiemannianODESolver(Solver):
         state_dtype = x_init.dtype
         promote_half = state_dtype in (torch.float16, torch.bfloat16)
         saw_wider_velocity = False
+        saw_fp32_or_wider = False
 
         if promote_half:
 
             def velocity_func(x, t):
-                nonlocal saw_wider_velocity
-                x_m = x.to(dtype=state_dtype)
-                if projx:
-                    x_m = _reproj_half_open_domain(self.manifold, x_m)
+                nonlocal saw_wider_velocity, saw_fp32_or_wider
+                if saw_fp32_or_wider:
+                    x_m = x
+                else:
+                    x_m = x.to(dtype=state_dtype)
+                    if projx:
+                        x_m = _reproj_half_open_domain(self.manifold, x_m)
                 vt = self.velocity_model(x=x_m, t=t, **model_extras)
                 if isinstance(vt, Tensor):
                     if vt.dtype != state_dtype:
                         saw_wider_velocity = True
                     if vt.dtype in (torch.float16, torch.bfloat16):
                         return vt.to(dtype=torch.float32)
+                    if vt.dtype.is_floating_point or vt.dtype.is_complex:
+                        saw_fp32_or_wider = True
                 return vt
 
         else:
@@ -216,11 +222,11 @@ class RiemannianODESolver(Solver):
             or _is_abstract_or_proxy(raw_time_grid)
             or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
         )
+        if is_eager_concrete and time_grid_cpu_orig is None:
+            time_grid_cpu_orig = raw_time_grid.detach().reshape(-1).to(device="cpu")
         if is_eager_concrete and time_grid.dtype.is_floating_point:
-            fin_check = (
-                time_grid_cpu_orig if time_grid_cpu_orig is not None else time_grid
-            )
-            if not bool(torch.isfinite(fin_check).all()):
+            assert time_grid_cpu_orig is not None
+            if not bool(torch.isfinite(time_grid_cpu_orig).all()):
                 raise ValueError("time_grid must contain only finite values.")
 
         if step_size is None:
@@ -367,13 +373,19 @@ class RiemannianODESolver(Solver):
                 if return_intermediates:
                     use_eager_while = not in_transform
                     mask_zero_width = in_transform
-                elif is_eager_concrete and time_grid_cpu_orig is not None:
+                elif (
+                    is_eager_concrete
+                    and not in_transform
+                    and time_grid_cpu_orig is not None
+                ):
                     td_s_cpu = torch.sort(
                         time_grid_cpu_orig, stable=True
                     ).values.tolist()
-                    skip_zero_steps_cpu = [
+                    skip_flags = [
                         td_s_cpu[k] == td_s_cpu[k + 1] for k in range(len(td_s_cpu) - 1)
                     ]
+                    if any(skip_flags):
+                        skip_zero_steps_cpu = skip_flags
                 else:
                     mask_zero_width = True
 
@@ -394,22 +406,11 @@ class RiemannianODESolver(Solver):
         if (
             correct_zero_width
             and not return_intermediates
-            and raw_time_grid.device.type == "cpu"
+            and is_eager_concrete
+            and time_grid_cpu_orig is not None
         ):
-            if _TORCH_IS_COMPILING is not None:
-                compiling = _TORCH_IS_COMPILING()
-            else:
-                compiling = (
-                    "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
-                )
-            if not (
-                compiling
-                or torch.jit.is_tracing()
-                or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
-                or _is_abstract_or_proxy(raw_time_grid)
-            ):
-                sorted_grid = torch.sort(raw_time_grid.detach().reshape(-1)).values
-                correct_zero_width = bool((sorted_grid[1:] == sorted_grid[:-1]).any())
+            sorted_grid = torch.sort(time_grid_cpu_orig).values
+            correct_zero_width = bool((sorted_grid[1:] == sorted_grid[:-1]).any())
 
         # Precompute a 1-element true-division zero tensor once so direct
         # boundary snapshots match interp's dtype promotion without per-step
