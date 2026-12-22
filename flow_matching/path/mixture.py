@@ -305,7 +305,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
 
         Raises:
             TypeError: If ``x_t`` is not an integer tensor.
-            ValueError: If operand shapes are ambiguous or ``t.ndim`` exceeds the batch rank.
+            ValueError: If operand shapes are ambiguous or ``t.ndim`` exceeds the batch rank with a non-singleton last axis.
 
         Note:
             For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
@@ -346,11 +346,11 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         vocabulary_size = posterior.shape[-1]
         posterior, x_t = _align_logits_and_tokens(posterior, x_t, t)
         batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
-        if t.ndim > len(batch_shape):
+        if t.ndim > len(batch_shape) and t.shape[-1] != 1:
             raise ValueError(
-                f"t has {t.ndim} dimension(s), exceeding the batch rank "
-                f"{len(batch_shape)} of posterior_logits {tuple(posterior_logits.shape)} "
-                f"and x_t {tuple(x_t.shape)}."
+                f"t has shape {tuple(t.shape)} with {t.ndim} dimension(s) and non-singleton "
+                f"last axis, exceeding the batch rank {len(batch_shape)} of "
+                f"posterior_logits {tuple(posterior_logits.shape)} and x_t {tuple(x_t.shape)}."
             )
         t_target_ndim = len(batch_shape) + 1
 

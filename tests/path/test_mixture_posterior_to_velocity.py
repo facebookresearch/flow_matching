@@ -822,6 +822,21 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                         u_w[0, 1].item(), exp_w, rtol=1e-6, atol=1e-3
                     )
 
+            # Trailing singleton axes on t (e.g. t[:, None] or single-example t[:1]) remain valid
+            with self.subTest(device=dev, case="trailing_singleton_t_axes_allowed"):
+                lg_b = (
+                    torch.arange(15, device=dev, dtype=torch.float32).reshape(3, 5)
+                    * 0.1
+                )
+                xt_b = torch.tensor([0, 1, 2], device=dev, dtype=torch.long)
+                t_b = torch.tensor([0.2, 0.5, 0.8], device=dev)
+                path_sing = MixtureDiscreteProbPath(CondOTScheduler())
+                u_ref = path_sing.posterior_to_velocity(lg_b, xt_b, t_b)
+                u_col = path_sing.posterior_to_velocity(lg_b, xt_b, t_b[:, None])
+                self.assertTrue(torch.equal(u_col, u_ref))
+                u_single = path_sing.posterior_to_velocity(lg_b[0], xt_b[0], t_b[:1])
+                self.assertTrue(torch.equal(u_single, u_ref[0]))
+
             if hasattr(torch.jit, "trace"):
                 with self.subTest(
                     device=dev, case="jit_trace_singleton_broadcast_replay"
