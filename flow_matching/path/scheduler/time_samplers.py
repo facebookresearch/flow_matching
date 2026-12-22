@@ -175,33 +175,28 @@ def _validate_strictly_increasing_py(
     require_positive_start: bool = False,
     ulp_margin: float = 16.0,
 ) -> None:
-    prev: Optional[float] = None
+    prev_hi: Optional[float] = None
     eps64 = float(torch.finfo(torch.float64).eps)
     for idx, raw in enumerate(values):
         v = _round_py_float_to_dtype(raw, out_dtype)
         if not math.isfinite(v):
             raise ValueError(f"{name} produced non-finite grid point in {out_dtype}.")
-        if require_positive_start and idx == 0 and not (v > 0.0):
+        tol = ulp_margin * eps64 * max(abs(raw), 2.0**-1074)
+        v_lo = _round_py_float_to_dtype(raw - tol, out_dtype)
+        v_hi = _round_py_float_to_dtype(raw + tol, out_dtype)
+        if require_positive_start and idx == 0 and not (v_lo > 0.0):
             raise ValueError(
                 f"{name} first grid point underflowed to 0.0 in {out_dtype} "
                 "(must stay strictly positive on (0, 1]). "
                 "Use higher precision (e.g. float32/float64) or smaller sigma_max."
             )
-        if prev is not None:
-            # In compiled float64 traces, leave an explicit ULP safety margin so
-            # device-kernel exp/log1p rounding never collapses adjacent grid points.
-            if out_dtype == torch.float64:
-                min_gap = ulp_margin * eps64 * max(abs(v), abs(prev), 2.0**-1074)
-                ok = (v - prev) > min_gap
-            else:
-                ok = v > prev
-            if not ok:
-                raise ValueError(
-                    f"{name} is not strictly increasing in {out_dtype} "
-                    f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
-                    "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
-                )
-        prev = v
+        if prev_hi is not None and not (v_lo > prev_hi):
+            raise ValueError(
+                f"{name} is not strictly increasing in {out_dtype} "
+                f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
+                "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
+            )
+        prev_hi = v_hi
 
 
 def _validate_grid_single_sync(
@@ -282,11 +277,7 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
     ):
         return math.exp(-_py_softplus(-0.5 * logsnr) / sched.n)
     if cls is CosineScheduler:
-        half = 0.5 * logsnr
-        if half > 700.0:
-            return 1.0
-        if half < -700.0:
-            return 0.0
+        half = max(-700.0, min(700.0, 0.5 * logsnr))
         return (2.0 / math.pi) * math.atan(math.exp(half))
     if cls is LinearVPScheduler:
         return math.exp(-0.5 * _py_softplus(-logsnr))

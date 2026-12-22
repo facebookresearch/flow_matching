@@ -805,12 +805,34 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 )
                 try:
                     g_c = f_c(torch.zeros((), dtype=torch.float64))
-                except (ValueError, torch._dynamo.exc.Unsupported) as exc:
+                except ValueError as exc:
                     self.assertIn("strictly increasing", str(exc))
+                except torch._dynamo.exc.Unsupported:
+                    # PyTorch 2.1-2.4 Dynamo wraps trace-time ValueError without the message text.
+                    pass
                 else:
                     self.assertTrue(bool((g_c[1:] > g_c[:-1]).all().item()))
             finally:
                 torch._dynamo.reset()
+
+        # Cosine clamp alignment (-1402 .. -1400) & non-FP64 rounding-boundary intervals must
+        # reject cleanly rather than emit duplicate grid points!
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            logsnr_time_grid(
+                1,
+                scheduler=CosineScheduler(),
+                logsnr_min=-1402.0,
+                logsnr_max=-1400.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+            )
+        for dt_b, lo_b, hi_b in (
+            (torch.float32, -7.254541868331977, -7.254541868321977),
+            (torch.float16, -6.559632336166942, -6.559632336156942),
+            (torch.bfloat16, -6.690100947575655, -6.690100947565655),
+        ):
+            with self.assertRaisesRegex(ValueError, "strictly increasing"):
+                logsnr_time_grid(3, logsnr_min=lo_b, logsnr_max=hi_b, dtype=dt_b)
 
         # Compile all 5 built-in schedulers on edm_time_grid and logsnr_time_grid (incl. include_endpoints=False)!
         try:
