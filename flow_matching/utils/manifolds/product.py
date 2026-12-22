@@ -16,6 +16,8 @@ from flow_matching.utils.manifolds.manifold import (
     Euclidean,
     Manifold,
 )
+from flow_matching.utils.manifolds.poincare import PoincareBall
+from flow_matching.utils.manifolds.so3 import SO3
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
 
@@ -192,6 +194,8 @@ class ProductManifold(Manifold):
             cls.dist is Manifold.dist
             or cls.dist is Euclidean.dist
             or cls.dist is Sphere.dist
+            or cls.dist is SO3.dist
+            or cls.dist is PoincareBall.dist
             or cls.dist is ProductManifold.dist
         ):
             return False
@@ -200,6 +204,8 @@ class ProductManifold(Manifold):
             or cls._dist_components is Euclidean._dist_components
             or cls._dist_components is FlatTorus._dist_components
             or cls._dist_components is Sphere._dist_components
+            or cls._dist_components is SO3._dist_components
+            or cls._dist_components is PoincareBall._dist_components
             or cls._dist_components is ProductManifold._dist_components
         )
 

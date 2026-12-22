@@ -15,6 +15,7 @@ from flow_matching.utils import ModelWrapper
 from flow_matching.utils.manifolds import (
     Euclidean,
     geodesic,
+    Manifold,
     PoincareBall,
     ProductManifold,
     SO3,
@@ -984,6 +985,20 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     ) -> Tensor:
                         return 2.0 * super().dist(x, y, keepdim=keepdim)
 
+                class _ScaledManifoldBall(PoincareBall):
+                    def dist(
+                        self, x: Tensor, y: Tensor, *, keepdim: bool = False
+                    ) -> Tensor:
+                        return 2.0 * Manifold.dist(self, x, y, keepdim=keepdim)
+
+                class _ScaledCompSO3(SO3):
+                    def dist(
+                        self, x: Tensor, y: Tensor, *, keepdim: bool = False
+                    ) -> Tensor:
+                        return 2.0 * self._dist_components(x, y).norm(
+                            dim=-1, keepdim=keepdim
+                        )
+
                 f_so3 = _FrobeniusSO3()
                 torch.testing.assert_close(
                     ProductManifold((f_so3, 9)).dist(rz_a, rz_b),
@@ -997,6 +1012,34 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     d_ball.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
                     rtol=1e-12,
                     atol=1e-12,
+                )
+                # Subclasses delegating to Manifold.dist or _dist_components must NOT recurse!
+                sc_ball = _ScaledManifoldBall(c=1.0)
+                expected_sb = 2.0 * ball.dist(xm.unsqueeze(0), ym.unsqueeze(0))
+                torch.testing.assert_close(
+                    sc_ball.dist(xm.unsqueeze(0), ym.unsqueeze(0)),
+                    expected_sb,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    ProductManifold((sc_ball, 2)).dist(
+                        xm.unsqueeze(0), ym.unsqueeze(0)
+                    ),
+                    expected_sb,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                sc_so3 = _ScaledCompSO3()
+                expected_ss = 2.0 * so3.dist(rz_a, rz_b)
+                torch.testing.assert_close(
+                    sc_so3.dist(rz_a, rz_b), expected_ss, rtol=1e-5, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    ProductManifold((sc_so3, 9)).dist(rz_a, rz_b),
+                    expected_ss,
+                    rtol=1e-5,
+                    atol=1e-6,
                 )
                 # Instance-level dist overrides are also honored by ProductManifold!
                 inst_ball = PoincareBall(c=1.0)

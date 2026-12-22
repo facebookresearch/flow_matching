@@ -423,8 +423,6 @@ class SO3(Manifold):
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         if self._dist_override_version and self._custom_dist is not None:
             return self._custom_dist(x, y, keepdim=True)
-        if type(self).dist is not SO3.dist:
-            return self.dist(x, y, keepdim=True)
         out_dtype = _promoted_float_dtype(x, y)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
         r0, r1 = _broadcast_pair(
@@ -438,6 +436,14 @@ class SO3(Manifold):
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
         r"""Compute exact geodesic angle distance :math:`d(x, y) \in [0, \pi]` on :math:`SO(3)`.
+
+        Note:
+            When composed in :class:`ProductManifold`, subclass and instance
+            overrides of ``dist`` are honored automatically in eager mode and
+            under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3
+            (where ``guard_nn_modules`` defaults to ``False``), call
+            ``torch._dynamo.reset()`` before recompiling after mutating an
+            instance's ``dist`` attribute.
 
         Args:
             x (Tensor): Flattened rotation with trailing shape ``(9,)``.

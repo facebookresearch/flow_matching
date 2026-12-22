@@ -120,7 +120,11 @@ class PoincareBall(Manifold):
 
     @property
     def c(self) -> float:
-        """Positive curvature magnitude ``c`` (sectional curvature ``-c``)."""
+        """Positive finite curvature magnitude ``c`` (sectional curvature ``-c``).
+
+        Assigning a non-real / boolean value raises ``TypeError``; assigning a
+        non-positive or non-finite value raises ``ValueError``.
+        """
         return self._c
 
     @c.setter
@@ -361,8 +365,6 @@ class PoincareBall(Manifold):
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         if self._dist_override_version and self._custom_dist is not None:
             return self._custom_dist(x, y, keepdim=True)
-        if type(self).dist is not PoincareBall.dist:
-            return self.dist(x, y, keepdim=True)
         return self._base_dist_components(x, y)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
