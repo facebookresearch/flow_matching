@@ -26,6 +26,14 @@ def _quote_omegaconf_resolver_arg(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _quote_hydra_single_override(value: str) -> str:
+    """Quote a string as a single-quoted Hydra override value without corrupting backslashes."""
+    escaped = re.sub(r"(\\+)(?='|$)", lambda m: m.group(1) * 2, value).replace(
+        "'", r"\'"
+    )
+    return f"'{escaped}'"
+
+
 def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
     """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
     output_dir, requested_subdir = args[0], args[1]

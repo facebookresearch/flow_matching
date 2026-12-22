@@ -525,6 +525,77 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                             cv_mod.validate_no_unsafe_resolvers(
                                 parent_cfg.logging, omegaconf_module=OmegaConf
                             )
+
+                        # Real Hydra RUN + MULTIRUN (load_sweep_config) round-trip
+                        # when hydra-core is installed: verify commas, spaces, quotes,
+                        # and single/trailing backslashes survive BOTH composition modes.
+                        if importlib.util.find_spec("hydra") is not None:
+                            from hydra._internal.hydra import (  # type: ignore[import-not-found]
+                                Hydra,
+                            )
+                            from hydra._internal.utils import (  # type: ignore[import-not-found]
+                                create_config_search_path,
+                            )
+                            from hydra.types import (  # type: ignore[import-not-found]
+                                RunMode,
+                            )
+
+                            cfg_dir = pathlib.Path(tmpdir) / "hydra_cfg"
+                            cfg_dir.mkdir()
+                            (cfg_dir / "config.yaml").write_text(
+                                "x: 1\n", encoding="utf-8"
+                            )
+                            sp = create_config_search_path(str(cfg_dir))
+                            h = Hydra.create_main_hydra2(
+                                task_name="test_task", config_search_path=sp
+                            )
+                            for raw_sub, expected in (
+                                ("foo, 2026", "foo, 2026"),
+                                ("foo,true", "foo,true"),
+                                ("null,bar", "null,bar"),
+                                ("a, ${hydra.job.name}", "a, test_task"),
+                                (r"foo\bar", r"foo\bar"),
+                                (r"foo\\bar", r"foo\\bar"),
+                                ('foo"bar', 'foo"bar'),
+                                ("foo'bar", "foo'bar"),
+                                (r"foo\'bar", r"foo\'bar"),
+                                (r"foo\"bar", r"foo\"bar"),
+                            ):
+                                ov_raw = ckpt_mod._quote_hydra_single_override(raw_sub)
+                                run_cfg = h.compose_config(
+                                    config_name="config",
+                                    overrides=[
+                                        f"hydra.run.dir={fresh_dir}",
+                                        f"hydra.sweep.dir={fresh_dir}",
+                                        "hydra.sweep.subdir=0",
+                                        f"hydra.output_subdir={ov_raw}",
+                                    ],
+                                    run_mode=RunMode.RUN,
+                                    with_log_configuration=False,
+                                )
+                                raw_node = run_cfg.hydra._get_node("output_subdir")
+                                raw_val = raw_node._value()
+                                q_sub = ckpt_mod._quote_omegaconf_resolver_arg(
+                                    str(raw_val)
+                                )
+                                wrapped_h = (
+                                    f"${{{resolver_name}:"
+                                    f"${{hydra.runtime.output_dir}},{q_sub}}}"
+                                )
+                                q_ov = ckpt_mod._quote_hydra_single_override(wrapped_h)
+                                run_cfg.hydra.output_subdir = wrapped_h
+                                run_cfg.hydra.runtime.output_dir = str(fresh_dir)
+                                self.assertEqual(run_cfg.hydra.output_subdir, expected)
+                                sweep_cfg = h.config_loader.load_sweep_config(
+                                    master_config=run_cfg,
+                                    sweep_overrides=[f"hydra.output_subdir={q_ov}"],
+                                )
+                                sweep_cfg.hydra.runtime.output_dir = str(fresh_dir)
+                                self.assertEqual(
+                                    sweep_cfg.hydra.output_subdir, expected
+                                )
+                                sweep_cfg.hydra.runtime.output_dir = str(existing_dir)
+                                self.assertIsNone(sweep_cfg.hydra.output_subdir)
                     finally:
                         BaseContainer._resolvers.pop(resolver_name, None)
             finally:
