@@ -258,6 +258,7 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
                 "    return CondOTProbPath()\n",
                 encoding="utf-8",
             )
+            strict_cache_dir = pathlib.Path(tmpdir) / ".mypy_cache_strict"
             strict_proc = subprocess.run(
                 [
                     sys.executable,
@@ -266,6 +267,8 @@ def bad(ode: ODESolver, x: Tensor) -> tuple[Tensor, Tensor]:
                     "--strict",
                     "--follow-imports=silent",
                     "--no-incremental",
+                    "--cache-dir",
+                    str(strict_cache_dir),
                     str(strict_path),
                 ],
                 cwd=str(_REPO_ROOT),
