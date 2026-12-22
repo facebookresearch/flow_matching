@@ -100,10 +100,49 @@ def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     return math.copysign(rounded, value)
 
 
+def _round_up_to_dtype(value: float, dtype: torch.dtype) -> float:
+    """Return the smallest representable ``dtype`` value ``>= value``."""
+    v = _round_py_float_to_dtype(value, dtype)
+    if v >= value or dtype == torch.float64 or not math.isfinite(v):
+        return v
+    if dtype == torch.float16:
+        prec, emin = 11, -14
+    elif dtype == torch.bfloat16:
+        prec, emin = 8, -126
+    elif dtype == torch.float32:
+        prec, emin = 24, -126
+    else:
+        return v
+    _, exp = math.frexp(abs(v)) if v != 0.0 else (0.0, emin)
+    ulp = math.ldexp(1.0, max(exp - prec, emin - prec + 1))
+    return _round_py_float_to_dtype(v + ulp, dtype)
+
+
+def _round_down_to_dtype(value: float, dtype: torch.dtype) -> float:
+    """Return the largest representable ``dtype`` value ``<= value``."""
+    v = _round_py_float_to_dtype(value, dtype)
+    if v <= value or dtype == torch.float64 or not math.isfinite(v):
+        return v
+    if dtype == torch.float16:
+        prec, emin = 11, -14
+    elif dtype == torch.bfloat16:
+        prec, emin = 8, -126
+    elif dtype == torch.float32:
+        prec, emin = 24, -126
+    else:
+        return v
+    _, exp = math.frexp(abs(v)) if v != 0.0 else (0.0, emin)
+    ulp = math.ldexp(1.0, max(exp - prec - 1, emin - prec + 1))
+    cand = _round_py_float_to_dtype(v - ulp, dtype)
+    if cand == v:
+        cand = _round_py_float_to_dtype(v - 2.0 * ulp, dtype)
+    return cand
+
+
 def _representable_open_unit_bounds(
     eps: float, out_dtype: torch.dtype
 ) -> Tuple[float, float]:
-    """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)``."""
+    """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)`` and within ``[eps, 1 - eps]``."""
     if out_dtype == torch.float16:
         min_pos, max_lt_one = 2.0**-24, 1.0 - 2.0**-11
     elif out_dtype == torch.bfloat16:
@@ -115,7 +154,9 @@ def _representable_open_unit_bounds(
     else:
         min_pos = float(torch.finfo(out_dtype).tiny)
         max_lt_one = 1.0 - float(torch.finfo(out_dtype).eps)
-    return max(eps, min_pos), min(1.0 - eps, max_lt_one)
+    lo = max(_round_up_to_dtype(eps, out_dtype), min_pos)
+    hi = min(_round_down_to_dtype(1.0 - eps, out_dtype), max_lt_one)
+    return lo, hi
 
 
 def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> Tensor:
@@ -127,19 +168,36 @@ def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> 
 
 
 def _validate_strictly_increasing_py(
-    values: Sequence[float], out_dtype: torch.dtype, name: str
+    values: Sequence[float],
+    out_dtype: torch.dtype,
+    name: str,
+    *,
+    require_positive_start: bool = False,
 ) -> None:
     prev: Optional[float] = None
-    for raw in values:
+    for idx, raw in enumerate(values):
         v = _round_py_float_to_dtype(raw, out_dtype)
         if not math.isfinite(v):
             raise ValueError(f"{name} produced non-finite grid point in {out_dtype}.")
-        if prev is not None and not (v > prev):
+        if require_positive_start and idx == 0 and not (v > 0.0):
             raise ValueError(
-                f"{name} is not strictly increasing in {out_dtype} "
-                f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
-                "Use higher precision (e.g. float32/float64) or fewer steps."
+                f"{name} first grid point underflowed to 0.0 in {out_dtype} "
+                "(must stay strictly positive on (0, 1]). "
+                "Use higher precision (e.g. float32/float64) or smaller sigma_max."
             )
+        if prev is not None:
+            # In float64, leave at least a 2-ULP margin so cross-platform exp/log1p
+            # libm rounding differences between Python and device kernels never
+            # collapse adjacent grid points into duplicates.
+            min_next = (
+                math.nextafter(prev, math.inf) if out_dtype == torch.float64 else prev
+            )
+            if not (v > min_next):
+                raise ValueError(
+                    f"{name} is not strictly increasing in {out_dtype} "
+                    f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
+                    "Use higher precision (e.g. float32/float64) or fewer steps."
+                )
         prev = v
 
 
@@ -559,7 +617,9 @@ def edm_time_grid(
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
         py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
         py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
-        _validate_strictly_increasing_py(py_t, out_dtype, "edm_time_grid")
+        _validate_strictly_increasing_py(
+            py_t, out_dtype, "edm_time_grid", require_positive_start=True
+        )
         logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
         t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
         return torch.cat(
@@ -580,6 +640,12 @@ def edm_time_grid(
             torch.ones((1,), device=t_prefix.device, dtype=torch.float64),
         )
     ).to(dtype=out_dtype)
+    if not bool((grid[0] > 0.0).item()):
+        raise ValueError(
+            f"edm_time_grid first grid point underflowed to 0.0 in {out_dtype} "
+            "(must stay strictly positive on (0, 1]). "
+            "Use higher precision (e.g. float32/float64) or smaller sigma_max."
+        )
     _validate_strictly_increasing_tensor(grid, out_dtype, "edm_time_grid")
     return grid
 

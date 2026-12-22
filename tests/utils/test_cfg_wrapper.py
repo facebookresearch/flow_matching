@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 from typing import Any, Optional
 
@@ -431,6 +432,116 @@ class TestCFGModelWrapper(unittest.TestCase):
                     d_samples = d_solver.sample(x_init=x_disc, step_size=0.25, y=y_disc)
                 self.assertEqual(d_samples.shape, (4, 3))
                 self.assertTrue(((d_samples >= 0) & (d_samples < 4)).all())
+
+                # Common -inf masked logits in mode="linear" stay -inf (never (-inf)-(-inf) -> NaN),
+                # while genuine NaNs still propagate; mutually-zero probs in mode="log_prob" stay exact 0.0!
+                class _MaskedLogitsModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return torch.cat(
+                            (x + y, x - y, torch.full_like(x, float("-inf"))), dim=-1
+                        )
+
+                x_ml = torch.ones((2, 1), device=dev)
+                t_ml = torch.tensor([0.25, 0.75], device=dev)
+                y_ml = torch.full_like(x_ml, 0.25)
+                for batched_flag in (True, False):
+                    cfg_ml = CFGModelWrapper(
+                        _MaskedLogitsModel(),
+                        uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                        guidance_scale=2.0,
+                        guidance_interval=(0.5, 1.0),
+                        batched=batched_flag,
+                    )
+                    out_ml = cfg_ml(x_ml, t_ml, y=y_ml)
+                    probs_ml = torch.softmax(out_ml, dim=-1)
+                    self.assertTrue(torch.isneginf(out_ml[:, 2]).all())
+                    torch.testing.assert_close(
+                        out_ml[:, :2],
+                        torch.tensor([[1.25, 0.75], [1.5, 0.5]], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        probs_ml[1],
+                        torch.tensor(
+                            [
+                                1.0 / (1.0 + math.exp(-1.0)),
+                                1.0 / (1.0 + math.exp(1.0)),
+                                0.0,
+                            ],
+                            device=dev,
+                        ),
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+                    # Compiled fullgraph preserves shared -inf mask identically!
+                    try:
+                        comp_ml = torch.compile(
+                            cfg_ml, backend="aot_eager", fullgraph=True
+                        )
+                        out_ml_c = comp_ml(x_ml, t_ml, y=y_ml)
+                        self.assertTrue(torch.isneginf(out_ml_c[:, 2]).all())
+                        torch.testing.assert_close(
+                            out_ml_c[:, :2], out_ml[:, :2], rtol=1e-6, atol=1e-6
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+                # Genuine NaN in conditional branch is NOT masked by -inf preservation!
+                class _NanLogitModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        third = torch.where(
+                            y > 0.0,
+                            torch.full_like(x, float("nan")),
+                            torch.full_like(x, float("-inf")),
+                        )
+                        return torch.cat((x, x, third), dim=-1)
+
+                cfg_nan = CFGModelWrapper(
+                    _NanLogitModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                )
+                self.assertTrue(torch.isnan(cfg_nan(x_ml, t_ml, y=y_ml)[:, 2]).all())
+
+                # mode="log_prob" keeps mutually-zero probability tokens at exact 0.0!
+                class _ZeroMaskPosterior(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        p = torch.softmax(torch.cat((x + y, x - y), dim=-1), dim=-1)
+                        return torch.cat((p, torch.zeros_like(x)), dim=-1)
+
+                cfg_zp = CFGModelWrapper(
+                    _ZeroMaskPosterior(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )
+                out_zp = cfg_zp(x_ml, t_ml, y=y_ml)
+                self.assertEqual(out_zp[:, 2].abs().max().item(), 0.0)
+                torch.testing.assert_close(
+                    out_zp.sum(dim=-1), torch.ones(2, device=dev), rtol=1e-6, atol=1e-6
+                )
+
+                # Nested dict of batch tensors in shared extras falls back cleanly to sequential!
+                class _DictExtraModel(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, y: Tensor, ctx: dict[str, Tensor]
+                    ) -> Tensor:
+                        return x + y + ctx["bias"]
+
+                cfg_dict = CFGModelWrapper(
+                    _DictExtraModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    batched=True,
+                )
+                ctx_b = {"bias": torch.tensor([[10.0], [20.0]], device=dev)}
+                torch.testing.assert_close(
+                    cfg_dict(x_ml, t_ml, y=y_ml, ctx=ctx_b),
+                    x_ml + 2.0 * y_ml + ctx_b["bias"],
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
     def test_compile_fullgraph_and_zero_cuda_syncs(self) -> None:
         all_cuda = (

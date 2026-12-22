@@ -635,6 +635,257 @@ class TestSDESolverAndScoreConversions(unittest.TestCase):
                     grads_t0.append(float(gt_c[0].item()))
                 self.assertAlmostEqual(grads_t0[0], grads_t0[1], delta=1e-6)
 
+                # (g) CondOT & Poly(1) exact cancellation-free parity at small t (2^-26 FP32, 2^-55 FP64),
+                #     near t=1 (u == x == 3 at nextafter(1,0)), and mixed FP32 state + FP64 t=1-2^-27!
+                for sched_c1 in (CondOTScheduler(), PolynomialConvexScheduler(n=1.0)):
+                    x3_32 = torch.full((1, 1), 3.0, dtype=torch.float32, device=dev)
+                    u_small_c = score_to_velocity(
+                        -x3_32,
+                        x3_32,
+                        torch.tensor([2.0**-26], dtype=torch.float32, device=dev),
+                        sched_c1,
+                    )
+                    self.assertAlmostEqual(float(u_small_c.item()), 3.0, delta=1e-6)
+                    x1_64 = torch.ones((1, 1), dtype=torch.float64, device=dev)
+                    u_small_64 = score_to_velocity(
+                        -x1_64,
+                        x1_64,
+                        torch.tensor([2.0**-55], dtype=torch.float64, device=dev),
+                        sched_c1,
+                    )
+                    self.assertAlmostEqual(float(u_small_64.item()), 1.0, delta=1e-12)
+                    t_na = torch.nextafter(
+                        torch.ones((1,), dtype=torch.float32, device=dev),
+                        torch.zeros((1,), dtype=torch.float32, device=dev),
+                    ).requires_grad_(True)
+                    s_na = velocity_to_score(x3_32, x3_32, t_na, sched_c1)
+                    (gt_na,) = torch.autograd.grad(s_na.sum(), (t_na,))
+                    self.assertAlmostEqual(float(s_na.item()), -3.0, delta=1e-6)
+                    self.assertAlmostEqual(float(gt_na.item()), 0.0, delta=1e-6)
+                    # Mixed FP32 x + FP64 t = 1 - 2^-27 preserves FP64 time precision (no NaN)!
+                    s_mix = velocity_to_score(
+                        x3_32,
+                        x3_32,
+                        torch.tensor([1.0 - 2.0**-27], dtype=torch.float64, device=dev),
+                        sched_c1,
+                    )
+                    self.assertAlmostEqual(float(s_mix.item()), -3.0, delta=1e-6)
+
+                # (h) Default preserve_time_dtype=False matches nn.Linear(dt)(cat(x, t)) for bf16/fp16/fp32,
+                #     while preserve_time_dtype=True keeps FP32 t precision for bf16/fp16 near t = 1!
+                all_cuda = (
+                    list(range(torch.cuda.device_count()))
+                    if torch.cuda.is_available()
+                    else []
+                )
+                for st_dt, tg_dt in (
+                    (torch.bfloat16, torch.float32),
+                    (torch.float16, torch.float32),
+                    (torch.float32, torch.float64),
+                ):
+                    with torch.random.fork_rng(devices=all_cuda):
+                        torch.manual_seed(0)
+                        lin = nn.Linear(3, 2, device=dev, dtype=st_dt)
+                    s_cat = SDESolver(
+                        velocity_model=lambda x, t, _l=lin, **kw: _l(
+                            torch.cat(
+                                (x, t.reshape(-1, 1).expand(x.shape[0], 1)), dim=-1
+                            )
+                        ),
+                        score_model=lambda x, t, _l=lin, **kw: _l(
+                            torch.cat(
+                                (x, t.reshape(-1, 1).expand(x.shape[0], 1)), dim=-1
+                            )
+                        ),
+                    )
+                    out_cat = s_cat.sample(
+                        torch.ones((3, 2), dtype=st_dt, device=dev),
+                        step_size=None,
+                        method="heun",
+                        diffusion_coeff=0.1,
+                        time_grid=torch.tensor([0.125, 0.5], dtype=tg_dt, device=dev),
+                        generator=torch.Generator(device=dev).manual_seed(0),
+                    )
+                    self.assertEqual(out_cat.dtype, st_dt)
+                    self.assertTrue(torch.isfinite(out_cat).all())
+
+                for lo_dt, delta_t in (
+                    (torch.bfloat16, 2.0**-10),
+                    (torch.float16, 2.0**-13),
+                ):
+                    lo_solver = SDESolver(
+                        velocity_model=lambda x, t, **kw: (1.0 - x) / (1.0 - t)
+                    )
+                    out_lo_t = lo_solver.sample(
+                        torch.zeros((1, 1), dtype=lo_dt, device=dev),
+                        step_size=None,
+                        method="euler_maruyama",
+                        diffusion_coeff=0.0,
+                        time_grid=torch.tensor(
+                            [1.0 - delta_t, 1.0], dtype=torch.float32, device=dev
+                        ),
+                        preserve_time_dtype=True,
+                    )
+                    self.assertEqual(out_lo_t.dtype, lo_dt)
+                    self.assertAlmostEqual(float(out_lo_t.item()), 1.0, delta=1e-2)
+
+                # (h2) Large-magnitude t=0 CondOT/Poly(1) velocity_to_score does not overflow u - x!
+                for dt_ov in (torch.float32, torch.float64):
+                    x_big = torch.full(
+                        (1, 1), 0.65 * torch.finfo(dt_ov).max, dtype=dt_ov, device=dev
+                    )
+                    for sched_ov in (
+                        CondOTScheduler(),
+                        PolynomialConvexScheduler(n=1.0),
+                    ):
+                        s_ov = velocity_to_score(
+                            -x_big,
+                            x_big,
+                            torch.zeros((1,), dtype=dt_ov, device=dev),
+                            sched_ov,
+                        )
+                        torch.testing.assert_close(s_ov, -x_big, rtol=1e-6, atol=0.0)
+
+                # (h3) Non-tensor time_grid raises TypeError (not AttributeError)!
+                with self.assertRaises(TypeError):
+                    condot_solver.sample(
+                        torch.zeros((2, 1), device=dev),
+                        step_size=None,
+                        time_grid=[0.0, 1.0],  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(TypeError):
+                    condot_solver.sample(
+                        torch.zeros((2, 1), device=dev),
+                        step_size=None,
+                        preserve_time_dtype=1,  # type: ignore[arg-type]
+                    )
+
+                # (i) Velocity / score shape mismatch raises ValueError (no silent (B,1)+(B,)->(B,B))!
+                bad_v_solver = SDESolver(
+                    velocity_model=lambda x, t, **kw: x[:, 0] + 1.0
+                )
+                with self.assertRaisesRegex(ValueError, "velocity_model"):
+                    bad_v_solver.sample(
+                        torch.zeros((2, 1), device=dev),
+                        step_size=None,
+                        diffusion_coeff=0.0,
+                    )
+                bad_s_solver = SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    score_model=lambda x, t, **kw: x[:, 0],
+                )
+                with self.assertRaisesRegex(ValueError, "score_model"):
+                    bad_s_solver.sample(
+                        torch.zeros((2, 1), device=dev),
+                        step_size=None,
+                        diffusion_coeff=0.2,
+                        generator=torch.Generator(device=dev).manual_seed(1),
+                    )
+
+                # (j) Explicit singular score_model=-x/(1-t) with g(t)=1-t under enable_grad=True skips
+                #     score_model at g(1)==0 -> exact grad_x=0.75 (NOT NaN)!
+                x_sg = torch.ones(
+                    (2, 1), dtype=torch.float64, device=dev, requires_grad=True
+                )
+                sg_solver = SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    score_model=lambda x, t, **kw: -x / (1.0 - t),
+                )
+                out_sg = sg_solver.sample(
+                    x_sg,
+                    step_size=None,
+                    method="heun",
+                    diffusion_coeff=lambda t: 1.0 - t,
+                    time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64, device=dev),
+                    enable_grad=True,
+                    generator=torch.Generator(device=dev).manual_seed(0),
+                )
+                (gx_sg,) = torch.autograd.grad(out_sg.sum(), (x_sg,))
+                torch.testing.assert_close(
+                    gx_sg, torch.full_like(x_sg, 0.75), rtol=1e-12, atol=1e-12
+                )
+
+                # (k) Multi-interval callable diffusion_coeff(t) is evaluated EXACTLY ONCE per grid point!
+                g_seen: list[float] = []
+
+                def _track_g(t: Tensor) -> Tensor:
+                    g_seen.append(float(t.item()))
+                    return 1.0 - t
+
+                SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    scheduler=CondOTScheduler(),
+                ).sample(
+                    torch.zeros((2, 1), dtype=torch.float64, device=dev),
+                    step_size=None,
+                    method="heun",
+                    diffusion_coeff=_track_g,
+                    time_grid=torch.tensor(
+                        [0.0, 0.25, 0.5, 0.75, 1.0], dtype=torch.float64, device=dev
+                    ),
+                    generator=torch.Generator(device=dev).manual_seed(0),
+                )
+                self.assertEqual(g_seen, [0.0, 0.25, 0.5, 0.75, 1.0])
+
+                # (k2) Zero CUDA syncs for constant g > 0 + explicit score_model + enable_grad=True!
+                if dev == "cuda":
+                    sync_score_solver = SDESolver(
+                        velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                        score_model=lambda x, t, **kw: -x,
+                    )
+                    x_sync = torch.ones((4, 2), device="cuda", requires_grad=True)
+                    gen_sync = torch.Generator(device="cuda").manual_seed(4)
+                    for m_sync in ("euler_maruyama", "heun"):
+                        _ = sync_score_solver.sample(
+                            x_sync,
+                            step_size=None,
+                            method=m_sync,
+                            diffusion_coeff=0.1,
+                            enable_grad=True,
+                            generator=gen_sync,
+                        )
+                    torch.cuda.synchronize()
+                    torch.cuda.set_sync_debug_mode("error")
+                    try:
+                        for m_sync in ("euler_maruyama", "heun"):
+                            _ = sync_score_solver.sample(
+                                x_sync,
+                                step_size=None,
+                                method=m_sync,
+                                diffusion_coeff=0.1,
+                                enable_grad=True,
+                                generator=gen_sync,
+                            )
+                    finally:
+                        torch.cuda.set_sync_debug_mode(0)
+
+                # (l) Extreme tiny (1e-24), huge (2e19), and near-finfo.max (0.8*finfo.max) diffusion!
+                z_s = SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    score_model=lambda x, t, **kw: torch.zeros_like(x),
+                )
+                out_tiny_g = z_s.sample(
+                    torch.zeros((2, 1), dtype=torch.float32, device=dev),
+                    step_size=None,
+                    method="heun",
+                    diffusion_coeff=1e-24,
+                    time_grid=torch.tensor([0.0, 0.5], dtype=torch.float32, device=dev),
+                    generator=torch.Generator(device=dev).manual_seed(2),
+                )
+                self.assertGreater(out_tiny_g.abs().max().item(), 0.0)
+                for big_g in (2e19, 0.8 * torch.finfo(torch.float32).max):
+                    out_huge_g = z_s.sample(
+                        torch.zeros((2, 1), dtype=torch.float32, device=dev),
+                        step_size=None,
+                        method="heun",
+                        diffusion_coeff=big_g,
+                        time_grid=torch.tensor(
+                            [0.0, 0.01], dtype=torch.float32, device=dev
+                        ),
+                        generator=torch.Generator(device=dev).manual_seed(2),
+                    )
+                    self.assertTrue(torch.isfinite(out_huge_g).all())
+
     def test_enable_grad_inside_no_grad_compile_fp16_and_zero_cuda_syncs(self) -> None:
         all_cuda = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []

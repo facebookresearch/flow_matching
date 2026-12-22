@@ -58,12 +58,36 @@ def _blend_cfg(
     uc = u_cond.to(dtype=acc_dtype)
     uu = u_uncond.to(dtype=acc_dtype)
     if mode == "log_prob":
+        both_zero = (uc == 0.0) & (uu == 0.0)
         tiny = float(torch.finfo(acc_dtype).tiny)
         log_c = torch.log(uc.clamp_min(tiny))
         log_u = torch.log(uu.clamp_min(tiny))
         guided_logits = log_u + scale * (log_c - log_u)
+        guided_logits = torch.where(
+            both_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
+        )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
-    return (uu + scale * (uc - uu)).to(dtype=out_dtype)
+    # Preserve common masked -inf / +inf entries (e.g. masked discrete logits)
+    # without creating (-inf) - (-inf) = NaN, while letting genuine NaNs propagate.
+    both_neginf = torch.isneginf(uc) & torch.isneginf(uu)
+    both_posinf = torch.isposinf(uc) & torch.isposinf(uu)
+    same_inf = both_neginf | both_posinf
+    safe_uc = torch.where(same_inf, torch.zeros_like(uc), uc)
+    safe_uu = torch.where(same_inf, torch.zeros_like(uu), uu)
+    blended = safe_uu + scale * (safe_uc - safe_uu)
+    blended = torch.where(both_neginf, torch.full_like(blended, float("-inf")), blended)
+    blended = torch.where(both_posinf, torch.full_like(blended, float("inf")), blended)
+    return blended.to(dtype=out_dtype)
+
+
+def _contains_tensor(obj: Any) -> bool:
+    if isinstance(obj, Tensor):
+        return True
+    if isinstance(obj, dict):
+        return any(_contains_tensor(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_tensor(v) for v in obj)
+    return False
 
 
 class CFGModelWrapper(ModelWrapper):
@@ -254,6 +278,8 @@ class CFGModelWrapper(ModelWrapper):
                         cat_extras[key] = cond_val
                     else:
                         return None
+                elif _contains_tensor(cond_val):
+                    return None
                 else:
                     cat_extras[key] = cond_val
             elif (
@@ -290,8 +316,10 @@ class CFGModelWrapper(ModelWrapper):
                 forwarded to ``self.model``).
 
         Raises:
-            ValueError: If ``t`` has a shape that cannot broadcast cleanly to
-                the model output without expanding output dimensions.
+            ValueError: If any conditional keyword argument corresponding to
+                ``uncond_kwargs`` is missing from ``extras``, or if ``t`` has a
+                shape that cannot broadcast cleanly to the model output without
+                expanding output dimensions.
 
         Returns:
             Tensor: Guided output tensor with the same shape as ``self.model``'s
