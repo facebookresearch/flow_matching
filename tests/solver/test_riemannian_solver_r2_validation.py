@@ -880,3 +880,38 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+
+            # 8. PoincareBall FP16/BF16 states stay strictly inside open ball (norm < 1)
+            #    on singleton grids, multi-step outputs, and velocity_model inputs
+            for dt_pb in (torch.float16, torch.bfloat16):
+                with self.subTest(
+                    device=dev,
+                    dtype=dt_pb,
+                    case="poincare_half_precision_stays_strictly_inside_open_ball",
+                ):
+                    pb_h = PoincareBall(1.0)
+                    seen_norms: list[float] = []
+
+                    def _check_pb(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                        seen_norms.append(float(x.float().norm(dim=-1).max().item()))
+                        return torch.zeros_like(x)
+
+                    rs_pb_h = RiemannianODESolver(pb_h, _FnModel(_check_pb))
+                    x_out_ball = torch.tensor([[2.0, 0.0]], device=dev, dtype=dt_pb)
+                    y_1 = rs_pb_h.sample(
+                        x_out_ball,
+                        step_size=None,
+                        time_grid=torch.tensor([0.0], device=dev, dtype=dt_pb),
+                    )
+                    self.assertEqual(y_1.dtype, dt_pb)
+                    self.assertLess(y_1.float().norm(dim=-1).max().item(), 1.0)
+                    y_2 = rs_pb_h.sample(
+                        x_out_ball,
+                        step_size=None,
+                        time_grid=torch.tensor(
+                            [0.0, 0.5, 1.0], device=dev, dtype=dt_pb
+                        ),
+                    )
+                    self.assertEqual(y_2.dtype, dt_pb)
+                    self.assertLess(y_2.float().norm(dim=-1).max().item(), 1.0)
+                    self.assertTrue(all(n < 1.0 for n in seen_norms))

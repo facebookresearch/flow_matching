@@ -15,7 +15,32 @@ from torch import Tensor
 
 from flow_matching.solver.solver import Solver
 from flow_matching.utils import ModelWrapper
-from flow_matching.utils.manifolds import geodesic, Manifold
+from flow_matching.utils.manifolds import (
+    geodesic,
+    Manifold,
+    PoincareBall,
+    ProductManifold,
+)
+
+
+def _reproj_half_open_domain(manifold: Manifold, x: Tensor) -> Tensor:
+    """Re-project narrowed fp16/bf16 points on open-domain manifolds (PoincareBall)."""
+    if isinstance(manifold, PoincareBall):
+        return manifold.projx(x)
+    if isinstance(manifold, ProductManifold):
+        parts = []
+        offset = 0
+        changed = False
+        for m, dim in zip(manifold.manifolds, manifold.dims):
+            chunk = x[..., offset : offset + dim]
+            new_chunk = _reproj_half_open_domain(cast(Manifold, m), chunk)
+            if new_chunk is not chunk:
+                changed = True
+            parts.append(new_chunk)
+            offset += dim
+        return torch.cat(parts, dim=-1) if changed else x
+    return x
+
 
 try:
     from tqdm import tqdm  # type: ignore[import-untyped]
@@ -137,7 +162,10 @@ class RiemannianODESolver(Solver):
 
             def velocity_func(x, t):
                 nonlocal saw_wider_velocity
-                vt = self.velocity_model(x=x.to(dtype=state_dtype), t=t, **model_extras)
+                x_m = x.to(dtype=state_dtype)
+                if projx:
+                    x_m = _reproj_half_open_domain(self.manifold, x_m)
+                vt = self.velocity_model(x=x_m, t=t, **model_extras)
                 if isinstance(vt, Tensor):
                     if vt.dtype != state_dtype:
                         saw_wider_velocity = True
@@ -472,7 +500,12 @@ class RiemannianODESolver(Solver):
             if len(t_discretization) == 1 or all_skipped_cpu:
                 xt = xt.clone()
                 if return_intermediates and len(t_discretization) == 1:
-                    snap_1pt = xt.to(dtype=state_dtype) if promote_half else xt
+                    if promote_half:
+                        snap_1pt = xt.to(dtype=state_dtype)
+                        if projx:
+                            snap_1pt = _reproj_half_open_domain(self.manifold, snap_1pt)
+                    else:
+                        snap_1pt = xt
                     xts = [snap_1pt.clone() for _ in range(len(time_grid))]
             for step_idx, (t0, t1) in enumerate(zip(t0s, t_discretization[1:])):
                 if (
@@ -706,10 +739,16 @@ class RiemannianODESolver(Solver):
                     and not saw_wider_velocity
                     and t_discretization.dtype == state_dtype
                 ):
-                    return out.to(dtype=state_dtype)
+                    out_h = out.to(dtype=state_dtype)
+                    return (
+                        _reproj_half_open_domain(self.manifold, out_h)
+                        if projx
+                        else out_h
+                    )
                 return out
             if promote_half and not saw_wider_velocity:
-                return xt.to(dtype=state_dtype)
+                xt_h = xt.to(dtype=state_dtype)
+                return _reproj_half_open_domain(self.manifold, xt_h) if projx else xt_h
             return xt
 
 
