@@ -77,13 +77,17 @@ def _close_owned_handlers(logger: Logger) -> None:
             handler.close()
 
 
+def _make_null_logger() -> Logger:
+    """Return an isolated unregistered silent logger for non-zero ranks."""
+    null_logger = logging.Logger("flow_matching.null")
+    null_logger.propagate = False
+    null_logger.addHandler(logging.NullHandler())
+    return null_logger
+
+
 def get_logger(log_path: Union[str, os.PathLike], rank: int):
     if rank != 0:
-        dummy = logging.getLogger("dummy")
-        dummy.propagate = False
-        if not dummy.handlers:
-            dummy.addHandler(logging.NullHandler())
-        return dummy
+        return _make_null_logger()
 
     Path(log_path).parent.mkdir(parents=True, exist_ok=True)
 

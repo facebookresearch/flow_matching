@@ -170,14 +170,26 @@ class TestTextR3Fixes(unittest.TestCase):
             leaked = [h for h in root.handlers if h not in before_handlers]
             self.assertEqual(leaked, [])
 
-            # 4) rank != 0 logger is silent (no stderr warning, no leak into rank 0 log).
-            buf = io.StringIO()
-            with redirect_stderr(buf):
-                r1 = log_mod.TrainLogger(log_dir=nested_dir, rank=1, cfg=cfg)
-                r1.warning("rank1-warning")
-                r1.info("rank1-info", step=0)
-                r1.finish()
-            self.assertEqual(buf.getvalue(), "")
+            # 4) rank != 0 uses a private unregistered logger: silent on stderr AND
+            # never mutates or emits to a caller-owned logging.getLogger("dummy").
+            caller_dummy = logging.getLogger("dummy")
+            dummy_buf = io.StringIO()
+            caller_handler = logging.StreamHandler(dummy_buf)
+            caller_dummy.addHandler(caller_handler)
+            prev_dummy_prop = caller_dummy.propagate
+            try:
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    r1 = log_mod.TrainLogger(log_dir=nested_dir, rank=1, cfg=cfg)
+                    r1.warning("rank1-warning")
+                    r1.info("rank1-info", step=0)
+                    r1.finish()
+                self.assertEqual(buf.getvalue(), "")
+                self.assertEqual(dummy_buf.getvalue(), "")
+                self.assertEqual(caller_dummy.propagate, prev_dummy_prop)
+            finally:
+                caller_dummy.removeHandler(caller_handler)
+                caller_handler.close()
 
             # 5) _to_plain_container handles cyclic objects without RecursionError.
             cyc: dict[str, Any] = {}
@@ -888,6 +900,7 @@ class TestTextR3Fixes(unittest.TestCase):
         }
         root = logging.getLogger()
         before_handlers = list(root.handlers)
+        self.addCleanup(root.setLevel, root.level)
 
         cuda_devs = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
