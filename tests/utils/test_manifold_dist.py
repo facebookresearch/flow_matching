@@ -1010,6 +1010,22 @@ class TestManifoldDist(unittest.TestCase):
                     )
                 self.assertEqual(angle_calls, 2)
 
+                # Instance-level _angle override also respected in eager no_grad.
+                inst_sp = Sphere()
+                inst_sp._angle = (  # type: ignore[method-assign]
+                    lambda x, y, keepdim: torch.full_like(
+                        x.sum(dim=-1, keepdim=keepdim), 0.125
+                    )
+                )
+                with torch.no_grad():
+                    out_inst = inst_sp.dist(x, y)
+                torch.testing.assert_close(
+                    out_inst,
+                    torch.full((2,), 0.125, device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+
                 # 8. torch.jit.trace without grad remains 1st/2nd-order grad-safe when
                 #    invoked later with requires_grad=True on coincident & broadcast NaN rows.
                 jit_trace = getattr(torch.jit, "trace", None)

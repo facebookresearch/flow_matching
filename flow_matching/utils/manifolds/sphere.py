@@ -95,7 +95,12 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             x_b, u_b = torch.broadcast_tensors(x_acc, u_acc)
             if x_b.ndim > 0 and x_b.shape[-1] > 1:
                 last_dim = x_b.ndim - 1
-                norm_u = torch.linalg.vector_norm(u_b, dim=last_dim, keepdim=True)
+                # Use the same sum-of-squares reduction as the differentiable path
+                # so no_grad and grad compute bitwise-identical norm_u (avoiding
+                # 1-ULP phase divergence on large tangents such as ||u|| ~ 1e7).
+                u_norm_sq = (u_b * u_b).sum(dim=last_dim, keepdim=True)
+                norm_u = torch.sqrt(u_norm_sq)
+                del u_norm_sq
                 bad = ~torch.isfinite(norm_u)
                 cond = (~bad) & (norm_u > eps)
                 safe_norm_u = torch.where(cond, norm_u, norm_u.new_ones(()))
@@ -322,7 +327,10 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         x_acc, y_acc = torch.broadcast_tensors(
             x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
         )
-        default_angle = type(self)._angle is Sphere._angle
+        compiling = _is_compiling()
+        default_angle = type(self)._angle is Sphere._angle and (
+            compiling or "_angle" not in self.__dict__
+        )
         if x_acc.shape[-1] == 0:
             if default_angle:
                 return ((x_acc + y_acc).sum(dim=-1, keepdim=keepdim) * 0.0).to(
@@ -336,7 +344,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         # D > 1 (avoids D == 1 abs-vs-square divergence on sub-square inputs and
         # keeps tracing/compiling/functorch/forward-AD/subclass hooks on _angle).
         use_vector_norm = (
-            not _is_compiling()
+            not compiling
             and not torch.jit.is_tracing()
             and default_angle
             and x_acc.shape[-1] > 1

@@ -862,6 +862,20 @@ class TestManifoldNumerics(unittest.TestCase):
                         y_lg_ng, y_lg_g, rtol=norm_tol, atol=norm_tol
                     )
 
+                # Multi-component large FP32 tangent (||u|| ~ 2e7): no_grad and grad
+                # must compute identical norm_u (zero phase divergence).
+                x_mc = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=torch.float32)
+                u_mc = torch.tensor(
+                    [[0.0, -1975236.5, -19378622.0]], device=dev, dtype=torch.float32
+                )
+                with torch.no_grad():
+                    y_mc_ng = sp.expmap(x_mc, u_mc)
+                y_mc_g = sp.expmap(
+                    x_mc.clone().requires_grad_(True),
+                    u_mc.clone().requires_grad_(True),
+                ).detach()
+                torch.testing.assert_close(y_mc_ng, y_mc_g, rtol=1e-6, atol=1e-6)
+
                 # 2c. Degenerate & extreme retraction (u == 0) matches grad path bitwise.
                 for dt_deg, x_vals in (
                     (torch.float32, [0.0, 0.0, 0.0]),
