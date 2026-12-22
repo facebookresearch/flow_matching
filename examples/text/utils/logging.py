@@ -6,9 +6,10 @@
 
 import logging
 import os
+import secrets
 from logging import Logger
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Set, Union
 
 import torch
 import wandb
@@ -17,14 +18,53 @@ from omegaconf import OmegaConf
 from .config_validation import validate_no_unsafe_resolvers
 
 
-def _to_plain_container(obj: Any) -> Any:
+def _to_plain_container(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
+    if hasattr(OmegaConf, "is_config") and OmegaConf.is_config(obj):
+        return OmegaConf.to_container(obj, resolve=True, enum_to_str=True)
+    if _seen is None:
+        _seen = set()
     if isinstance(obj, dict):
-        return {k: _to_plain_container(v) for k, v in obj.items()}
+        obj_id = id(obj)
+        if obj_id in _seen:
+            return "<cycle>"
+        _seen.add(obj_id)
+        try:
+            return {k: _to_plain_container(v, _seen) for k, v in obj.items()}
+        finally:
+            _seen.discard(obj_id)
     if isinstance(obj, (list, tuple)):
-        return [_to_plain_container(v) for v in obj]
+        obj_id = id(obj)
+        if obj_id in _seen:
+            return "<cycle>"
+        _seen.add(obj_id)
+        try:
+            return [_to_plain_container(v, _seen) for v in obj]
+        finally:
+            _seen.discard(obj_id)
     if hasattr(obj, "__dict__"):
-        return {k: _to_plain_container(v) for k, v in vars(obj).items()}
+        obj_id = id(obj)
+        if obj_id in _seen:
+            return "<cycle>"
+        _seen.add(obj_id)
+        try:
+            return {k: _to_plain_container(v, _seen) for k, v in vars(obj).items()}
+        finally:
+            _seen.discard(obj_id)
     return obj
+
+
+def _generate_wandb_run_id() -> str:
+    # Support wandb < 0.32 (wandb.util.generate_id), wandb >= 0.32
+    # (wandb.sdk.lib.runid.generate_id), and a stdlib fallback.
+    gen = getattr(getattr(wandb, "util", None), "generate_id", None)
+    if callable(gen):
+        return str(gen())
+    try:
+        from wandb.sdk.lib.runid import generate_id
+
+        return str(generate_id())
+    except (ImportError, AttributeError):
+        return secrets.token_hex(8)
 
 
 _OWNED_HANDLER_ATTR = "_flow_matching_owned_handler"
@@ -39,7 +79,13 @@ def _close_owned_handlers(logger: Logger) -> None:
 
 def get_logger(log_path: Union[str, os.PathLike], rank: int):
     if rank != 0:
-        return logging.getLogger("dummy")
+        dummy = logging.getLogger("dummy")
+        dummy.propagate = False
+        if not dummy.handlers:
+            dummy.addHandler(logging.NullHandler())
+        return dummy
+
+    Path(log_path).parent.mkdir(parents=True, exist_ok=True)
 
     logger = logging.getLogger()
     default_level = logging.INFO
@@ -76,10 +122,15 @@ class TrainLogger:
 
         self._init_text_logger(rank=rank)
 
-        self.enable_wandb = self.cfg.logging.enable_wandb and (rank == 0)
+        self.enable_wandb = bool(self.cfg.logging.enable_wandb) and (rank == 0)
 
         if self.enable_wandb:
-            self._init_wandb()
+            try:
+                self._init_wandb()
+            except Exception:
+                self.enable_wandb = False
+                self.finish()
+                raise
 
     def _init_text_logger(self, rank: int):
         log_file_name = self.cfg.logging.log_file_name
@@ -111,11 +162,15 @@ class TrainLogger:
         validate_no_unsafe_resolvers(self.cfg, omegaconf_module=OmegaConf)
         wandb_run_id_path = self.log_dir / "wandb_run.id"
 
+        wandb_run_id = ""
         try:
-            wandb_run_id = wandb_run_id_path.read_text()
+            wandb_run_id = wandb_run_id_path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
-            wandb_run_id = wandb.util.generate_id()
-            wandb_run_id_path.write_text(wandb_run_id)
+            pass
+        if not wandb_run_id:
+            wandb_run_id = _generate_wandb_run_id()
+            wandb_run_id_path.parent.mkdir(parents=True, exist_ok=True)
+            wandb_run_id_path.write_text(wandb_run_id, encoding="utf-8")
 
         if hasattr(OmegaConf, "is_config") and OmegaConf.is_config(self.cfg):
             wandb_config = OmegaConf.to_container(
@@ -145,7 +200,7 @@ class TrainLogger:
             self.wandb_logger.log(data={"Optimization/LR": value}, step=step)
 
     def info(self, msg: str, step: Optional[int] = None) -> None:
-        step_str = f"[{step}] " if step else ""
+        step_str = f"[{step}] " if step is not None else ""
         self._logger.info(f"{step_str}{msg}")
 
     def warning(self, msg: str) -> None:

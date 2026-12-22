@@ -37,20 +37,36 @@ def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
         tracked_sampler._tracking_consumed = True
 
     def _iter_batches():
+        consecutive_empty_epochs = 0
         while True:
+            started_mid_epoch = (
+                isinstance(tracked_sampler, StatefulDistributedSampler)
+                and tracked_sampler.consumed > 0
+            )
+            yielded_any = False
             for data in dataloader:
+                yielded_any = True
+                consecutive_empty_epochs = 0
                 if isinstance(tracked_sampler, StatefulDistributedSampler):
                     tracked_sampler.mark_consumed(_batch_sample_count(data))
                 yield data
+            if not yielded_any:
+                consecutive_empty_epochs += 1
+                # Allow one wrap only when a resumed StatefulDistributedSampler
+                # started past the end of its previous epoch (consumed > 0).
+                if not started_mid_epoch or consecutive_empty_epochs > 1:
+                    raise ValueError(
+                        "DataLoader yielded zero batches; check dataset length and batch_size/drop_last."
+                    )
             if isinstance(tracked_sampler, StatefulDistributedSampler):
                 if tracked_sampler._epoch_advanced_on_consume:
                     tracked_sampler._epoch_advanced_on_consume = False
                 else:
                     tracked_sampler.consumed = 0
                     tracked_sampler.set_epoch(tracked_sampler.epoch + 1)
-            elif sampler is not None and hasattr(sampler, "set_epoch"):
-                next_epoch = getattr(sampler, "epoch", 0) + 1
-                sampler.set_epoch(next_epoch)
+            elif tracked_sampler is not None and hasattr(tracked_sampler, "set_epoch"):
+                next_epoch = getattr(tracked_sampler, "epoch", 0) + 1
+                tracked_sampler.set_epoch(next_epoch)
 
     return _iter_batches()
 

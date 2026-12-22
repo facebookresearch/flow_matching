@@ -185,206 +185,239 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
     _validate_and_normalize_optim_betas(cfg)
 
+    eval_perplexity = bool(cfg.eval.get("perplexity", True))
+    for freq_name, freq_val in (
+        ("logging.log_freq", cfg.logging.log_freq),
+        ("training.eval_freq", cfg.training.eval_freq),
+        ("training.snapshot", cfg.training.snapshot),
+        ("optim.log_lr_every", cfg.optim.log_lr_every),
+    ):
+        if type(freq_val) is not int or freq_val <= 0:
+            raise ValueError(
+                f"{freq_name} must be a positive integer, got {freq_val!r}."
+            )
+    if eval_perplexity and (
+        type(cfg.training.perplexity_freq) is not int
+        or cfg.training.perplexity_freq <= 0
+    ):
+        raise ValueError(
+            "training.perplexity_freq must be a positive integer when "
+            f"eval.perplexity is enabled, got {cfg.training.perplexity_freq!r}."
+        )
+
     logger = logging.TrainLogger(log_dir=work_dirs.root, rank=rank, cfg=cfg)
-    logger.info(work_dirs)
-    logger.info(cfg)
+    try:
+        logger.info(work_dirs)
+        logger.info(cfg)
 
-    device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
-    logger.log_devices(device=device, logger=logger)
+        device = torch.device(f"cuda:{rank}" if torch.cuda.is_available() else "cpu")
+        logger.log_devices(device=device, logger=logger)
 
-    # Data
-    tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
-    vocab_size = tokenizer.vocab_size
+        # Data
+        tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
+        vocab_size = tokenizer.vocab_size
 
-    source_distribution = flow.get_source_distribution(
-        source_distribution=cfg.flow.source_distribution, vocab_size=vocab_size
-    )
-
-    # Model initialization
-    model = Transformer(
-        config=cfg.model, vocab_size=vocab_size, masked=source_distribution.masked
-    ).to(device)
-
-    num_parameters = sum(p.numel() for p in model.parameters())
-    logger.info(f"Number of parameters in the model: {num_parameters}")
-
-    ddp_kwargs = {"device_ids": [rank]} if device.type == "cuda" else {}
-    model = DDP(model, static_graph=True, **ddp_kwargs)
-    logger.info(model)
-
-    # Optimizer initialization
-    optimizer = optim.AdamW(
-        model.parameters(),
-        lr=cfg.optim.lr,
-        betas=(cfg.optim.beta1, cfg.optim.beta2),
-        eps=cfg.optim.eps,
-        weight_decay=cfg.optim.weight_decay,
-        fused=cfg.optim.fused,
-    )
-    logger.info(f"Optimizer: {optimizer}")
-    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
-    logger.info(f"Scaler: {scaler}")
-
-    data_state = data.get_data_state(config=cfg)
-
-    # Train state
-    orig_opt_hparams = [
-        {k: g[k] for k in ("lr", "betas", "eps", "weight_decay", "fused") if k in g}
-        for g in optimizer.param_groups
-    ]
-    state = TrainState(
-        model=model,
-        optimizer=optimizer,
-        step=1,
-        data_state=data_state,
-        scaler=scaler,
-        optim_schedule=_build_optim_schedule_snapshot(cfg),
-    )
-    state.restore_checkpoint(
-        ckpt_dir=work_dirs.checkpoint,
-        device=device,
-        rank=rank,
-        require_exists=bool(
-            cfg.get("require_resume_checkpoint", False) or cfg.get("load_dir", False)
-        ),
-    )
-    _apply_resume_optim_state(cfg, state, optimizer, orig_opt_hparams)
-    if optimizer.param_groups:
-        g0 = optimizer.param_groups[0]
-        logger.info(
-            "Effective optimizer param_group[0]: "
-            f"lr={g0.get('lr')}, weight_decay={g0.get('weight_decay')}, "
-            f"betas={g0.get('betas')}, eps={g0.get('eps')}, fused={g0.get('fused')}"
+        source_distribution = flow.get_source_distribution(
+            source_distribution=cfg.flow.source_distribution, vocab_size=vocab_size
         )
 
-    train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
+        # Model initialization
+        model = Transformer(
+            config=cfg.model, vocab_size=vocab_size, masked=source_distribution.masked
+        ).to(device)
 
-    if cfg.model.compile:
-        state.compile_model()
-        torch.set_float32_matmul_precision("high")
+        num_parameters = sum(p.numel() for p in model.parameters())
+        logger.info(f"Number of parameters in the model: {num_parameters}")
 
-    # Flow matching
-    path = flow.get_path(
-        scheduler_type=cfg.flow.scheduler_type, exponent=cfg.flow.exponent
-    )
-    loss_fn = flow.get_loss_function(loss_function=cfg.flow.loss_function, path=path)
-    # Elbo may have singularity at 1
-    time_epsilon = 1e-3 if isinstance(loss_fn, MixturePathGeneralizedKL) else 0.0
+        ddp_kwargs = {"device_ids": [rank]} if device.type == "cuda" else {}
+        model = DDP(model, static_graph=True, **ddp_kwargs)
+        logger.info(model)
 
-    num_train_steps = cfg.optim.n_iters
-    logger.info(f"Starting training loop at step {state.step}.")
+        # Optimizer initialization
+        optimizer = optim.AdamW(
+            model.parameters(),
+            lr=cfg.optim.lr,
+            betas=(cfg.optim.beta1, cfg.optim.beta2),
+            eps=cfg.optim.eps,
+            weight_decay=cfg.optim.weight_decay,
+            fused=cfg.optim.fused,
+        )
+        logger.info(f"Optimizer: {optimizer}")
+        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+        logger.info(f"Scaler: {scaler}")
 
-    train_loss_values = []
+        data_state = data.get_data_state(config=cfg)
 
-    last_saved_step = state.step - 1
-
-    while state.step <= num_train_steps:
-        loss = training.step(
-            loss_fn=loss_fn,
-            path=path,
-            state=state,
+        # Train state
+        orig_opt_hparams = [
+            {k: g[k] for k in ("lr", "betas", "eps", "weight_decay", "fused") if k in g}
+            for g in optimizer.param_groups
+        ]
+        state = TrainState(
+            model=model,
+            optimizer=optimizer,
+            step=1,
+            data_state=data_state,
             scaler=scaler,
-            iterator=train_iter,
-            optim_params=cfg.optim,
-            device=device,
-            source_distribution=source_distribution,
-            logger=logger,
-            training=True,
-            time_epsilon=time_epsilon,
+            optim_schedule=_build_optim_schedule_snapshot(cfg),
         )
-
-        train_loss_values.append(loss)
-
-        # Train logging
-        if state.step % cfg.logging.log_freq == 0:
-            agg_train_loss_values = _all_reduce_mean(
-                torch.tensor(train_loss_values, device=device).mean()
+        state.restore_checkpoint(
+            ckpt_dir=work_dirs.checkpoint,
+            device=device,
+            rank=rank,
+            require_exists=bool(
+                cfg.get("require_resume_checkpoint", False)
+                or cfg.get("load_dir", False)
+            ),
+        )
+        _apply_resume_optim_state(cfg, state, optimizer, orig_opt_hparams)
+        if optimizer.param_groups:
+            g0 = optimizer.param_groups[0]
+            logger.info(
+                "Effective optimizer param_group[0]: "
+                f"lr={g0.get('lr')}, weight_decay={g0.get('weight_decay')}, "
+                f"betas={g0.get('betas')}, eps={g0.get('eps')}, fused={g0.get('fused')}"
             )
-            logger.log_metric(
-                value=agg_train_loss_values, name="Loss", stage="Train", step=state.step
-            )
 
-            train_loss_values = []
+        train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 
-        # Evaluation loss
-        if state.step % cfg.training.eval_freq == 0:
-            logger.info("Evaluating loss...", step=state.step)
+        if cfg.model.compile:
+            state.compile_model()
+            torch.set_float32_matmul_precision("high")
 
-            eval_loss = training.step(
-                state=state,
+        # Flow matching
+        path = flow.get_path(
+            scheduler_type=cfg.flow.scheduler_type, exponent=cfg.flow.exponent
+        )
+        loss_fn = flow.get_loss_function(
+            loss_function=cfg.flow.loss_function, path=path
+        )
+        # Elbo may have singularity at 1
+        time_epsilon = 1e-3 if isinstance(loss_fn, MixturePathGeneralizedKL) else 0.0
+
+        num_train_steps = cfg.optim.n_iters
+        logger.info(f"Starting training loop at step {state.step}.")
+
+        train_loss_values = []
+
+        last_saved_step = state.step - 1
+
+        while state.step <= num_train_steps:
+            loss = training.step(
                 loss_fn=loss_fn,
                 path=path,
+                state=state,
                 scaler=scaler,
-                iterator=eval_iter,
+                iterator=train_iter,
+                optim_params=cfg.optim,
                 device=device,
                 source_distribution=source_distribution,
                 logger=logger,
-                training=False,
+                training=True,
                 time_epsilon=time_epsilon,
             )
 
-            eval_loss = _all_reduce_mean(eval_loss)
-            logger.log_metric(
-                value=eval_loss.item(), name="Loss", stage="Evaluation", step=state.step
-            )
+            train_loss_values.append(loss)
 
-        # Generation
-        if state.step % cfg.training.perplexity_freq == 0:
-            state.eval()
-
-            logger.info("Generating text...", step=state.step)
-
-            samples = generate.generate_samples(
-                model=state.model,
-                step=state.step,
-                sample_dir=work_dirs.samples,
-                vocab_size=vocab_size,
-                tokenizer=tokenizer,
-                rank=rank,
-                device=device,
-                path=path,
-                source_distribution=source_distribution,
-                sample_batch_size=cfg.eval.sample_batch_size,
-                sequence_length=cfg.model.length,
-                sampling_steps=cfg.flow.sampling_steps,
-                time_epsilon=time_epsilon,
-            )
-
-            perplexity = _all_reduce_mean(
-                evaluate.compute_perplexity(
-                    samples=samples,
-                    perplexity_batch_size=cfg.eval.perplexity_batch_size,
+            # Train logging
+            if state.step % cfg.logging.log_freq == 0:
+                agg_train_loss_values = _all_reduce_mean(
+                    torch.tensor(train_loss_values, device=device).mean()
                 )
-            )
-            logger.log_metric(
-                value=perplexity, name="Perplexity", stage="Evaluation", step=state.step
-            )
+                logger.log_metric(
+                    value=agg_train_loss_values,
+                    name="Loss",
+                    stage="Train",
+                    step=state.step,
+                )
 
-            entropy = _all_reduce_mean(evaluate.compute_entropy(samples=samples))
+                train_loss_values = []
 
-            logger.log_metric(
-                value=entropy, name="Entropy", stage="Evaluation", step=state.step
-            )
+            # Evaluation loss
+            if state.step % cfg.training.eval_freq == 0:
+                logger.info("Evaluating loss...", step=state.step)
 
-            dist.barrier()
+                eval_loss = training.step(
+                    state=state,
+                    loss_fn=loss_fn,
+                    path=path,
+                    scaler=scaler,
+                    iterator=eval_iter,
+                    device=device,
+                    source_distribution=source_distribution,
+                    logger=logger,
+                    training=False,
+                    time_epsilon=time_epsilon,
+                )
 
-        completed_step = state.step
-        state.step = completed_step + 1
+                eval_loss = _all_reduce_mean(eval_loss)
+                logger.log_metric(
+                    value=eval_loss.item(),
+                    name="Loss",
+                    stage="Evaluation",
+                    step=state.step,
+                )
 
-        # Save after evaluation with state.step pointing to the next step to execute.
-        if completed_step % cfg.training.snapshot == 0:
-            logger.info("Saving checkpoint...", step=completed_step)
+            # Generation & perplexity
+            if eval_perplexity and state.step % cfg.training.perplexity_freq == 0:
+                state.eval()
+
+                logger.info("Generating text...", step=state.step)
+
+                samples = generate.generate_samples(
+                    model=state.model,
+                    step=state.step,
+                    sample_dir=work_dirs.samples,
+                    vocab_size=vocab_size,
+                    tokenizer=tokenizer,
+                    rank=rank,
+                    device=device,
+                    path=path,
+                    source_distribution=source_distribution,
+                    sample_batch_size=cfg.eval.sample_batch_size,
+                    sequence_length=cfg.model.length,
+                    sampling_steps=cfg.flow.sampling_steps,
+                    time_epsilon=time_epsilon,
+                )
+
+                perplexity = _all_reduce_mean(
+                    evaluate.compute_perplexity(
+                        samples=samples,
+                        perplexity_batch_size=cfg.eval.perplexity_batch_size,
+                    )
+                )
+                logger.log_metric(
+                    value=perplexity,
+                    name="Perplexity",
+                    stage="Evaluation",
+                    step=state.step,
+                )
+
+                entropy = _all_reduce_mean(evaluate.compute_entropy(samples=samples))
+
+                logger.log_metric(
+                    value=entropy, name="Entropy", stage="Evaluation", step=state.step
+                )
+
+                dist.barrier()
+
+            completed_step = state.step
+            state.step = completed_step + 1
+
+            # Save after evaluation with state.step pointing to the next step to execute.
+            if completed_step % cfg.training.snapshot == 0:
+                logger.info("Saving checkpoint...", step=completed_step)
+
+                state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+                last_saved_step = completed_step
+
+        if (last_saved_step < num_train_steps) and (rank == 0):
+            state.step = num_train_steps + 1
+            logger.info("Saving final checkpoint...", step=num_train_steps)
 
             state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
-            last_saved_step = completed_step
-
-    if (last_saved_step < num_train_steps) and (rank == 0):
-        state.step = num_train_steps + 1
-        logger.info("Saving final checkpoint...", step=num_train_steps)
-
-        state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
-
-    logger.finish()
+    finally:
+        logger.finish()
 
 
 def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:

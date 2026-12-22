@@ -56,7 +56,12 @@ def optimization_step(
     for g in state.optimizer.param_groups:
         g["lr"] = lr
 
-    if state.step % optim_params.log_lr_every == 0:
+    log_lr_every = optim_params.log_lr_every
+    if type(log_lr_every) is not int or log_lr_every <= 0:
+        raise ValueError(
+            f"optim.log_lr_every must be a positive integer, got {log_lr_every!r}."
+        )
+    if state.step % log_lr_every == 0:
         logger.log_lr(value=lr, step=state.step)
 
     if optim_params.grad_clip >= 0:
@@ -83,7 +88,17 @@ def step(
     optim_params: Optional[DictConfig] = None,
     time_epsilon: float = 0.0,
 ) -> Tensor:
-    assert (training and (optim_params is not None)) or (not training)
+    if training and optim_params is None:
+        raise ValueError("optim_params must be provided when training=True.")
+    if (
+        isinstance(time_epsilon, bool)
+        or not isinstance(time_epsilon, (int, float))
+        or not math.isfinite(time_epsilon)
+        or not (0.0 <= float(time_epsilon) < 1.0)
+    ):
+        raise ValueError(
+            f"time_epsilon must be a finite number in [0.0, 1.0), got {time_epsilon!r}."
+        )
 
     if training:
         state.train()
@@ -95,7 +110,16 @@ def step(
     # Sample from path
     with torch.no_grad():
         x_0 = source_distribution.sample_like(x_1)
-        t = torch.rand(x_1.shape[0], device=x_1.device) * (1.0 - time_epsilon)
+        t_max = 1.0 - float(time_epsilon)
+        if isinstance(loss_fn, MixturePathGeneralizedKL):
+            # Avoid exact t=0 as well as t=1 so schedulers with exponent < 1
+            # (d_alpha_t(0) = inf) never produce non-finite loss or gradients.
+            t_min = (
+                min(float(time_epsilon), 0.5 * t_max) if time_epsilon > 0.0 else 1e-6
+            )
+            t = t_min + (t_max - t_min) * torch.rand(x_1.shape[0], device=x_1.device)
+        else:
+            t = torch.rand(x_1.shape[0], device=x_1.device) * t_max
         path_sample = path.sample(t=t, x_0=x_0, x_1=x_1)
 
     # Forward and compute loss

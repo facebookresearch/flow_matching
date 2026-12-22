@@ -8,7 +8,7 @@
 
 import math
 from collections import Counter
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -24,15 +24,31 @@ from logic.flow import SourceDistribution
 
 
 class WrappedModel(ModelWrapper):
+    def __init__(self, model: nn.Module, mask_token: Optional[int] = None):
+        super().__init__(model=model)
+        self.mask_token = mask_token
+
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
-        return self.model(x_t=x, time=t).float()
+        logits = self.model(x_t=x, time=t).float()
+        if self.mask_token is not None:
+            logits = logits.clone()
+            logits[..., self.mask_token] = float("-inf")
+        return logits
 
 
 @torch.no_grad()
 def compute_perplexity(samples: Tensor, perplexity_batch_size: int) -> Tensor:
-    if samples.shape[0] == 0:
-        raise ValueError("samples must contain at least one sequence.")
-    if perplexity_batch_size <= 0:
+    if samples.ndim != 2 or samples.shape[0] == 0:
+        raise ValueError("samples must be a non-empty 2-D tensor of token IDs.")
+    if samples.shape[1] < 2:
+        raise ValueError(
+            f"samples must have sequence length >= 2 to compute next-token perplexity, got {samples.shape[1]}."
+        )
+    if (
+        isinstance(perplexity_batch_size, bool)
+        or not isinstance(perplexity_batch_size, int)
+        or perplexity_batch_size <= 0
+    ):
         raise ValueError(
             f"perplexity_batch_size must be positive, got {perplexity_batch_size}."
         )
@@ -88,7 +104,26 @@ def estimate_likelihood(
     batch_size: int = 32,
     epsilon: float = 1e-3,
 ) -> Tuple[Tensor, Tensor]:
-    model = WrappedModel(model)
+    if (
+        isinstance(n_discretization, bool)
+        or not isinstance(n_discretization, int)
+        or n_discretization < 1
+    ):
+        raise ValueError(
+            f"n_discretization must be a positive integer, got {n_discretization!r}."
+        )
+    if (
+        isinstance(epsilon, bool)
+        or not isinstance(epsilon, (int, float))
+        or not math.isfinite(epsilon)
+        or not (0.0 <= float(epsilon) < 1.0)
+    ):
+        raise ValueError(
+            f"epsilon must be a finite number in [0.0, 1.0), got {epsilon!r}."
+        )
+
+    mask_token = source_distribution.mask_token if source_distribution.masked else None
+    model = WrappedModel(model, mask_token=mask_token)
 
     # Generalized KL function (will use it to compute the elbo)
     linear_scheduler = PolynomialConvexScheduler(n=1.0)
