@@ -334,6 +334,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             and float(self.scheduler.n) < 1.0
             and posterior_logits.dtype == torch.float16
             and posterior_logits.requires_grad
+            and torch.is_grad_enabled()
         )
         narrow_fp16_poly_grad = promote_fp16_poly_grad and (
             t.dtype == torch.float16 or not t.dtype.is_floating_point

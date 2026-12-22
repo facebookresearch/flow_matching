@@ -771,6 +771,12 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                                 self.assertTrue(torch.isfinite(gl_ch).all())
                             finally:
                                 torch._dynamo.reset()
+                            # Under torch.no_grad(), leaf requires_grad=True still returns FP16 eager & compiled
+                            with torch.no_grad():
+                                u_ng = path.posterior_to_velocity(
+                                    logits_h, x_t, t.detach()
+                                )
+                                self.assertEqual(u_ng.dtype, torch.float16)
                             # FP32 t + FP16 logits also avoids overflow in softmax backward
                             lg_f = torch.zeros(
                                 (2, 2),
