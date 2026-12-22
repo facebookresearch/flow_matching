@@ -19,12 +19,6 @@ from flow_matching.utils.manifolds.manifold import (
 _FnT = TypeVar("_FnT", bound=Callable[..., Any])
 
 
-def _mark_dynamo_constant(fn: _FnT) -> _FnT:
-    """Set the same marker as ``torch.compiler.assume_constant_result`` without importing ``torch._dynamo``."""
-    setattr(fn, "_dynamo_marked_constant", True)
-    return fn
-
-
 def _parse_torch_major_minor() -> Tuple[int, int]:
     parts = torch.__version__.split(".", 2)
     try:
@@ -40,6 +34,20 @@ def _parse_torch_major_minor() -> Tuple[int, int]:
 
 
 _TORCH_MAJOR_MINOR: Tuple[int, int] = _parse_torch_major_minor()
+
+
+def _mark_dynamo_constant(fn: _FnT) -> _FnT:
+    """Mark a pure class-dispatch helper constant only on PyTorch < 2.5.
+
+    TorchDynamo before 2.5 mis-evaluates inherited-method identity checks on
+    ``type(manifold)`` unless marked constant, whereas PyTorch >= 2.5 traces
+    them natively while preserving dynamic class-attribute guards after warmup.
+    Sets ``_dynamo_marked_constant`` directly to avoid eagerly importing
+    ``torch._dynamo``.
+    """
+    if _TORCH_MAJOR_MINOR < (2, 5):
+        setattr(fn, "_dynamo_marked_constant", True)
+    return fn
 
 
 def _autocast_disabled(device_type: str) -> ContextManager[object]:

@@ -1091,6 +1091,41 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                         rtol=1e-12,
                         atol=1e-12,
                     )
+                    # On PyTorch >= 2.5, dynamic post-warmup CLASS attribute mutation F.dist = ...
+                    # is also guarded (not frozen by _dynamo_marked_constant)!
+                    from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+                    if _TORCH_MAJOR_MINOR >= (2, 5):
+
+                        class _DynBall(PoincareBall):
+                            pass
+
+                        m_db = _DynBall(c=1.0)
+                        pm_db = ProductManifold((Euclidean(), 1), (m_db, 2))
+                        f_db = torch.compile(
+                            pm_db.dist, backend="aot_eager", fullgraph=True
+                        )
+                        d_before = f_db(xb_p, yb_p)
+                        saved_db = PoincareBall.dist
+                        _DynBall.dist = (  # type: ignore[method-assign]
+                            lambda self, x, y, *, keepdim=False: 2.0
+                            * saved_db(self, x, y, keepdim=keepdim)
+                        )
+                        try:
+                            torch.testing.assert_close(
+                                f_db(xb_p, yb_p),
+                                pm_db.dist(xb_p, yb_p),
+                                rtol=1e-12,
+                                atol=1e-12,
+                            )
+                            self.assertGreater(
+                                float((f_db(xb_p, yb_p) - d_before).abs().item()), 0.1
+                            )
+                        finally:
+                            del _DynBall.dist
+                        torch.testing.assert_close(
+                            f_db(xb_p, yb_p), d_before, rtol=1e-12, atol=1e-12
+                        )
                 finally:
                     torch._dynamo.reset()
                 # Instance overrides delegating to Manifold.dist or to subclass dist must NOT recurse!
