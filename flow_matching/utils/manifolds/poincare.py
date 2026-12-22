@@ -174,6 +174,40 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         safe_norm = torch.where(exceeds, norm, torch.ones_like(norm))
         return torch.where(exceeds, xt * (max_unit / safe_norm), xt)
 
+    def _clamp_ball_scale_safe(self, x: Tensor, out_dtype: torch.dtype) -> Tensor:
+        """Clamp finite ``x`` strictly inside ``||x|| < 1 / sqrt(c)`` without overflow or underflow.
+
+        Normalizes via L-inf scaling before comparing against ``max_unit / sqrt(c)``
+        in ``float64`` (or ``float32`` on MPS) so neither ``sqrt(c) * x`` overflow
+        (e.g. ``c = 4, x = 2e38``) nor underflow (e.g. ``c = 1e-40, x = 1e-27``)
+        can corrupt projection.
+        """
+        eps = _eps_for_dtype(out_dtype)
+        max_unit = 1.0 - (
+            2.0 * eps if out_dtype in (torch.float16, torch.bfloat16) else eps
+        )
+        max_norm_f = max_unit / self._sqrt_c
+        scale = x.abs().amax(dim=-1, keepdim=True)
+        has_scale = scale > 0.0
+        safe_scale = torch.where(has_scale, scale, torch.ones_like(scale))
+        x_u = x / safe_scale
+        n_u = torch.where(
+            has_scale,
+            torch.sqrt((x_u * x_u).sum(dim=-1, keepdim=True).clamp_min(1.0)),
+            torch.ones_like(scale),
+        )
+        if x.device.type != "mps":
+            exceeds = (
+                scale.to(dtype=torch.float64) * n_u.to(dtype=torch.float64)
+            ) > max_norm_f
+            proj = (
+                (x_u.to(dtype=torch.float64) / n_u.to(dtype=torch.float64)) * max_norm_f
+            ).to(dtype=x.dtype)
+        else:
+            exceeds = (scale * n_u) > max_norm_f
+            proj = (x_u / n_u) * max_norm_f
+        return torch.where(exceeds, proj, x)
+
     def projx(self, x: Tensor) -> Tensor:
         """Project points strictly inside the open Poincaré ball :math:`\\mathbb{B}_c^d`.
 
@@ -196,9 +230,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         x_acc = x.to(dtype=acc_dtype)
         non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True)
         safe_x = torch.where(non_finite, torch.zeros_like(x_acc), x_acc)
-        xt = self._to_unit_ball(safe_x)
-        xt_clamped = self._clamp_unit_ball(xt, out_dtype)
-        out = self._from_unit_ball(xt_clamped)
+        out = self._clamp_ball_scale_safe(safe_x, out_dtype)
         out = torch.where(non_finite, torch.full_like(out, float("nan")), out)
         return out.to(dtype=out_dtype)
 
@@ -259,17 +291,36 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
         x_tilde = self._to_unit_ball(safe_x)
-        u_tilde = self._to_unit_ball(safe_u)
         s_x = _conformal_denom_unit(x_tilde, eps_work)
-        u_tilde_norm = _safe_l2_norm(u_tilde, keepdim=True)
-        # Geodesic step angle psi = 2 * ||u_tilde|| / s_x.
-        psi = (2.0 / s_x) * u_tilde_norm
+        # Scale-safe L-inf tangent normalization prevents overflow on both sqrt(c) * u
+        # (e.g. c = 4, u = [2e38, 0]) and ||u|| (e.g. u = [0.8 * finfo.max, 0.8 * finfo.max])!
+        u_scale = safe_u.abs().amax(dim=-1, keepdim=True)
+        has_u = u_scale > 0.0
+        safe_us = torch.where(has_u, u_scale, torch.ones_like(u_scale))
+        u_u = safe_u / safe_us
+        u_u_norm = torch.where(
+            has_u,
+            torch.sqrt((u_u * u_u).sum(dim=-1, keepdim=True).clamp_min(1.0)),
+            torch.ones_like(u_scale),
+        )
+        u_hat = torch.where(has_u, u_u / u_u_norm, torch.zeros_like(safe_u))
+        # Geodesic step angle psi = 2 * sqrt(c) * ||u|| / s_x, evaluated without overflow.
+        if safe_u.device.type != "mps":
+            psi_raw = (
+                (2.0 * self._sqrt_c)
+                * (u_scale.to(dtype=torch.float64) * u_u_norm.to(dtype=torch.float64))
+                / s_x.to(dtype=torch.float64)
+            )
+            psi = psi_raw.clamp(max=1e6).to(dtype=acc_dtype)
+        else:
+            psi = ((2.0 * self._sqrt_c / s_x) * (u_scale * u_u_norm)).clamp(max=1e6)
         small = psi < 1e-2
 
         # Small-step branch: compute half_psi_sq = ||u_tilde||^2 / s_x^2 directly from
-        # smooth sum-of-squares (no sqrt(0) and masked before squaring -> exact 1st/2nd/3rd
-        # derivatives at u = 0 AND zero overflow for huge inactive ||u|| = 1e35!).
-        ut_s = torch.where(small, u_tilde, torch.zeros_like(u_tilde))
+        # smooth sum-of-squares (no sqrt(0) and masked before multiplying by sqrt(c) -> exact
+        # 1st/2nd/3rd derivatives at u = 0 AND zero overflow for huge inactive ||u|| = 2e38!).
+        u_s = torch.where(small, safe_u, torch.zeros_like(safe_u))
+        ut_s = self._to_unit_ball(u_s)
         safe_hsq = (ut_s * ut_s).sum(dim=-1, keepdim=True) / (s_x * s_x)
         tanh_over_h = (
             1.0
@@ -287,10 +338,9 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         yt_small = ((1.0 + 2.0 * xtw + wt_sq) * x_tilde + s_x * w_t) / den_s
 
         # General & large-step branch: exact cancellation-free normalized hyperboloid exponential!
-        safe_unorm = torch.where(small, torch.ones_like(u_tilde_norm), u_tilde_norm)
-        u_hat = torch.where(small, torch.zeros_like(u_tilde), u_tilde / safe_unorm)
-        a = x_tilde + u_hat
-        b = x_tilde - u_hat
+        u_hat_l = torch.where(small, torch.zeros_like(u_hat), u_hat)
+        a = x_tilde + u_hat_l
+        b = x_tilde - u_hat_l
         a_sq = (a * a).sum(dim=-1, keepdim=True)
         b_sq = (b * b).sum(dim=-1, keepdim=True)
         safe_psi = torch.where(small, torch.zeros_like(psi), psi)
