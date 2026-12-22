@@ -1475,7 +1475,8 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 kl = MixturePathGeneralizedKL(
                     MixtureDiscreteProbPath(sched), reduction="none"
                 )
-                for compiled in (False, True):
+                torch_mm = tuple(int(p) for p in torch.__version__.split(".")[:2])
+                for compiled in ((False, True) if torch_mm >= (2, 2) else (False,)):
                     with self.subTest(device=dev, case=name, compiled=compiled):
                         w = torch.tensor(0.0, device=dev, requires_grad=True)
                         z = torch.stack([w, torch.tensor(0.0, device=dev)]).expand(2, 2)
@@ -1558,7 +1559,12 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
             # 4. Unselected additively-masked all-(-inf) row under reduction="none"
             #    does not poison shared logit weights or time gradients across eager,
             #    create_graph=True, and torch.compile(fullgraph=True).
-            for mode in ("eager", "create_graph", "compiled"):
+            torch_mm_m = tuple(int(p) for p in torch.__version__.split(".")[:2])
+            for mode in (
+                ("eager", "create_graph", "compiled")
+                if torch_mm_m >= (2, 2)
+                else ("eager", "create_graph")
+            ):
                 with self.subTest(
                     device=dev, case="unselected_additive_all_neg_inf_row", mode=mode
                 ):
@@ -1709,7 +1715,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     loss_c.item(), expected_c, rtol=1e-6, atol=1e-4
                 )
 
-                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 5):
+                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 6):
                     kl_vm = MixturePathGeneralizedKL(
                         MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
                     )

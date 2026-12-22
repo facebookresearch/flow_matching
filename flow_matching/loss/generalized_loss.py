@@ -159,7 +159,7 @@ def _kl_bracket_pure(
     in_ft_or_dual = (
         (not compiling and torch._C._are_functorch_transforms_active())
         or (
-            (not compiling or _TORCH_MM >= (2, 5))
+            (not compiling or _TORCH_MM >= (2, 6))
             and torch._C._functorch.is_batchedtensor(logits)
         )
         or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
@@ -604,7 +604,7 @@ class MixturePathGeneralizedKL(_Loss):
         in_ft_or_dual = (
             (not compiling and torch._C._are_functorch_transforms_active())
             or (
-                (not compiling or _TORCH_MM >= (2, 5))
+                (not compiling or _TORCH_MM >= (2, 6))
                 and (
                     torch._C._functorch.is_batchedtensor(logits)
                     or torch._C._functorch.is_batchedtensor(t)
