@@ -55,7 +55,7 @@ Do not introduce circular imports across layers (`utils` <- `path` <- `loss`/`so
 - `MixturePathGeneralizedKL` evaluates:
   $$\ell_i(x_1, x_t, t) = -\frac{\dot{\kappa}_t}{1 - \kappa_t}\left[p_{1|t}(x_t^i \mid x_t) - \delta_{x_1^i}(x_t^i) + \bigl(1 - \delta_{x_1^i}(x_t^i)\bigr)\log p_{1|t}(x_1^i \mid x_t)\right].$$
 - **Performance & numerics traps:**
-  - Eager mode (`_OnePassSoftmaxKLBracketFn`) runs one `F.softmax` per forward pass (`float16` promoted to `float32`; `bfloat16`/`float32`/`float64` native), reuses the buffer in place via `scatter_` to accumulate tail sums `s_other`/`s_rest` in `acc_dtype`, frees `p` before backward (saving zero full-vocab buffers), and recomputes one `F.softmax` in backward; compiled/JIT/functorch/forward-AD calls use `_kl_bracket_pure` with shifted `exp` and masked tail sums.
+  - Eager mode (`_OnePassSoftmaxKLBracketFn`) runs one `F.softmax` per forward pass (`float16` promoted to `float32`; `bfloat16`/`float32`/`float64` native), reuses the buffer in place via `scatter_` to accumulate tail sums `s_other`/`s_rest` in `acc_dtype`, frees `p` before backward (saving no additional full-vocab probability buffer beyond the input logits), and recomputes one `F.softmax` in backward; compiled/JIT/functorch/forward-AD calls use `_kl_bracket_pure` with shifted `exp` and masked tail sums.
   - Aligned vs unaligned branches are selected via `torch.where(aligned, al_val, un_val)`, and jump-rate `0 / 0` and `0 * (-inf)` hazards are masked in `forward()` via `zero_over_zero` and `zero_rate_inf`.
   - For aligned tokens with `x_t == argmax`, the loss sums `-s_other` in `acc_dtype` (`float32` for `float16`/`bfloat16`) to avoid `p_xt - 1.0` cancellation near `1.0`.
 
