@@ -85,11 +85,31 @@ def _kl_bracket_pure(
     # Keep at most one full-vocabulary temporary alive besides logits_acc and exp_s
     # so unfused execution (functorch, forward AD, aot_eager) stays memory-bounded.
     exp_s = torch.exp(torch.where(an, 0.0, logits_acc - c_shift))
-    vocab_idx = torch.arange(vocab_size, device=logits.device)
-    is_max = vocab_idx == argmax
-    s_other = torch.where(is_max, 0.0, exp_s).sum(dim=-1)
-    s_rest = torch.where(is_max | (vocab_idx == xt_idx), 0.0, exp_s).sum(dim=-1)
-    del exp_s, is_max
+    sym_shapes = getattr(
+        getattr(getattr(torch, "fx", None), "experimental", None),
+        "symbolic_shapes",
+        None,
+    )
+    guard_or_false = getattr(sym_shapes, "guard_or_false", None)
+    if (
+        logits.is_cuda
+        and not torch.jit.is_tracing()
+        and guard_or_false is not None
+        and guard_or_false(logits.numel() == vocab_size)
+    ):
+        # Single-row out-of-place scatter avoids a PyTorch 2.16 Inductor reduction
+        # scheduler assertion on xnumel == 1 with large V (e.g. (1, 50257)) without
+        # adding scatter copies on multi-row training batches.
+        others = exp_s.scatter(-1, argmax, 0.0)
+        s_other = others.sum(dim=-1)
+        s_rest = others.scatter(-1, xt_idx, 0.0).sum(dim=-1)
+        del exp_s, others
+    else:
+        vocab_idx = torch.arange(vocab_size, device=logits.device)
+        is_max = vocab_idx == argmax
+        s_other = torch.where(is_max, 0.0, exp_s).sum(dim=-1)
+        s_rest = torch.where(is_max | (vocab_idx == xt_idx), 0.0, exp_s).sum(dim=-1)
+        del exp_s, is_max
 
     z_tot = e_max + s_other
     inv_z = 1.0 / z_tot
