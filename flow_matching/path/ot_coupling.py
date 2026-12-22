@@ -149,12 +149,12 @@ def _pairwise_cost_matrix(
     b_n = b / safe_pre
     total_scale = safe_si * safe_pre
 
-    # Direct differences for small tensors or grad-enabled paths; exact non-MM cdist
-    # for large non-grad tensors keeps O(B^2) memory with ZERO dot-product cancellation!
+    # Direct differences for small tensors; exact non-MM cdist for non-grad large tensors;
+    # and exact chunked squared differences for grad-enabled large tensors (bounded ~16 MB
+    # memory, ZERO dot-product cancellation, and smooth exact 0 gradient at a_i == b_j!).
     needs_grad = a_n.requires_grad or b_n.requires_grad
-    if x0_flat.shape[1] <= 32 or (
-        needs_grad and batch_size * batch_size * x0_flat.shape[1] <= 4_000_000
-    ):
+    feat_dim = x0_flat.shape[1]
+    if feat_dim <= 32:
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
         sq_dist_n = (diff_n * diff_n).sum(dim=-1)
     elif not needs_grad:
@@ -162,11 +162,16 @@ def _pairwise_cost_matrix(
             a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
         ).square()
     else:
-        a_sq = (a_n * a_n).sum(dim=-1, keepdim=True)
-        b_sq = (b_n * b_n).sum(dim=-1).unsqueeze(0)
-        sq_dist_n = (
-            a_sq + b_sq - 2.0 * torch.matmul(a_n, b_n.transpose(-2, -1))
-        ).clamp_min(0.0)
+        row_chunk = max(1, 4_000_000 // max(1, batch_size * feat_dim))
+        sq_dist_n = torch.cat(
+            [
+                (a_n[i0 : i0 + row_chunk].unsqueeze(1) - b_n.unsqueeze(0))
+                .square()
+                .sum(dim=-1)
+                for i0 in range(0, batch_size, row_chunk)
+            ],
+            dim=0,
+        )
 
     if cost == "sq_euclidean":
         unit_cost = sq_dist_n
@@ -247,9 +252,12 @@ def sinkhorn_plan(
         x_1 (Tensor): Target minibatch tensor of shape ``(B, ...)`` matching
             ``x_0.shape`` and ``x_0.device``.
         reg (float): Positive entropic regularization strength
-            :math:`\varepsilon > 0`. Smaller values approach exact discrete OT;
-            larger values approach the independent uniform plan :math:`1/B^2`.
-            Defaults to ``0.05``.
+            :math:`\varepsilon > 0`. With sufficient ``num_iters``, smaller
+            values concentrate around exact discrete OT while larger values
+            approach the independent uniform plan :math:`1/B^2`; very small
+            ``reg`` may require more iterations for tight primal optimality
+            (marginals are always projected to :math:`1/B`). Defaults to
+            ``0.05``.
         num_iters (int): Number of log-domain Sinkhorn iterations (``>= 1``).
             Defaults to ``100``.
         cost (str): Ground cost metric: ``"sq_euclidean"`` (squared L2,

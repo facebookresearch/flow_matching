@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import itertools
+import math
 import unittest
 
 import torch
@@ -113,6 +114,24 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 p_hi_c = sinkhorn_plan(x_hi_c, x_hi_c, reg=0.05, num_iters=80)
                 self.assertTrue(torch.isfinite(p_hi_c).all())
                 torch.testing.assert_close(p_hi_c, p_base2, rtol=1e-5, atol=1e-5)
+                # High-D requires_grad=True vs False parity (B=64, D=3072 -> >4M elements,
+                # chunked exact differences avoid dot-product cancellation match reversal!).
+                x_hi_d = (
+                    torch.arange(64, dtype=torch.float32, device=dev)
+                    .unsqueeze(1)
+                    .repeat(1, 3072)
+                )
+                x_hi_d[1] = 0.01
+                p_nograd = sinkhorn_plan(x_hi_d, x_hi_d, normalize_cost=False)
+                x_hi_dg = x_hi_d.clone().requires_grad_(True)
+                p_grad = sinkhorn_plan(x_hi_dg, x_hi_dg, normalize_cost=False)
+                torch.testing.assert_close(p_grad, p_nograd, rtol=1e-5, atol=1e-6)
+                self.assertAlmostEqual(
+                    float(p_grad[0, 0].item()),
+                    1.0 / (64.0 * (1.0 + math.exp(-3072.0 * 1e-4 / 0.05))),
+                    delta=1e-5,
+                )
+
                 # Image-shaped FP32 under CPU FP16 autocast stays finite and exact!
                 if dev == "cpu":
                     img_big = torch.stack(
