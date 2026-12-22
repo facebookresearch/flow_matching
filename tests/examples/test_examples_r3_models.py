@@ -393,6 +393,33 @@ class TestExamplesR3Models(unittest.TestCase):
             finally:
                 torch.__future__.set_swap_module_params_on_conversion(prev_swap)
 
+            # (b2) Direct EMA load inside torch.inference_mode() with assign=False
+            # on destination inference-mode parameter & buffer must also roll back cleanly.
+            with torch.inference_mode():
+                inf_lin = nn.Linear(4, 4, bias=False)
+                inf_lin.weight.fill_(11.0)
+                inf_unet = unet_mod.UNetModel(**kw)
+                inf_seq = nn.Sequential(inf_lin, inf_unet)
+                inf_seq.register_buffer("ibuf", torch.full((2,), 13.0))
+                inf_seq.register_load_state_dict_pre_hook(_migrate_container_key)
+                ema_inf = ema_mod.EMA(inf_seq)
+                sd_inf_bad = {
+                    k: (
+                        torch.full_like(v, 42.0)
+                        if (k != "num_updates" and not k.endswith("_time_factor"))
+                        else v.clone()
+                    )
+                    for k, v in ema_inf.state_dict().items()
+                }
+                sd_inf_bad.pop("model.1._time_factor")
+                sd_inf_bad["model.1.legacy_scale"] = torch.tensor(
+                    1.0, dtype=torch.float64
+                )
+                with self.assertRaisesRegex(ValueError, "time_factor"):
+                    ema_inf.load_state_dict(sd_inf_bad, strict=True, assign=False)
+                self.assertEqual(float(inf_lin.weight.view(-1)[0]), 11.0)
+                self.assertEqual(float(inf_seq.get_buffer("ibuf").view(-1)[0]), 13.0)
+
             # (c) Repeated failing user pre-hook in parent container must NEVER accumulate
             # dynamic hooks or break subsequent recovery loads with OrderedDict errors.
             hooks_before = len(unet_m._load_state_dict_pre_hooks)

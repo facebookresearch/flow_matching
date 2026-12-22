@@ -85,7 +85,7 @@ def _snapshot_ema_state(module: "EMA"):
         for name, param in module.named_parameters(remove_duplicate=False):
             clone_val = (
                 None
-                if (id(param) in seen_ids or param.is_meta or param.is_inference())
+                if (id(param) in seen_ids or param.is_meta)
                 else param.detach().clone()
             )
             seen_ids.add(id(param))
@@ -96,12 +96,7 @@ def _snapshot_ema_state(module: "EMA"):
         for name, buf in module.named_buffers(remove_duplicate=False):
             clone_val = (
                 None
-                if (
-                    buf is None
-                    or id(buf) in seen_ids
-                    or buf.is_meta
-                    or buf.is_inference()
-                )
+                if (buf is None or id(buf) in seen_ids or buf.is_meta)
                 else buf.detach().clone()
             )
             if buf is not None:
@@ -110,7 +105,7 @@ def _snapshot_ema_state(module: "EMA"):
         saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
             (
                 b,
-                None if (b.is_meta or b.is_inference()) else b.detach().clone(),
+                None if b.is_meta else b.detach().clone(),
             )
             for b in module.backup_params
         ]
@@ -119,23 +114,26 @@ def _snapshot_ema_state(module: "EMA"):
 
 def _restore_ema_state(module: "EMA", snapshot) -> None:
     saved_params, saved_buffers, saved_backups = snapshot
-    with torch.inference_mode(False), torch.no_grad():
-        for name, orig_param, saved_val in saved_params:
-            _set_submodule_param(module, name, orig_param)
-            # Always restore values when snapshotted (even under assign=True),
-            # because swap_module_params_on_conversion(True) mutates orig_param
-            # storage in place; inference/meta tensors have saved_val=None.
-            if saved_val is not None:
+    for name, orig_param, saved_val in saved_params:
+        _set_submodule_param(module, name, orig_param)
+        # Always restore values when snapshotted (even under assign=True,
+        # because swap_module_params_on_conversion(True) mutates storage in
+        # place), using the destination tensor's inference_mode state with
+        # inner no_grad() so inference_mode(False) never re-enables autograd.
+        if saved_val is not None:
+            with torch.inference_mode(orig_param.is_inference()), torch.no_grad():
                 orig_param.copy_(saved_val)
-        for name, orig_buf, saved_val in saved_buffers:
-            if orig_buf is not None:
-                _set_submodule_buffer(module, name, orig_buf)
-                if saved_val is not None:
-                    orig_buf.copy_(saved_val)
-        for orig_backup, saved_val in saved_backups:
+    for name, orig_buf, saved_val in saved_buffers:
+        if orig_buf is not None:
+            _set_submodule_buffer(module, name, orig_buf)
             if saved_val is not None:
+                with torch.inference_mode(orig_buf.is_inference()), torch.no_grad():
+                    orig_buf.copy_(saved_val)
+    for orig_backup, saved_val in saved_backups:
+        if saved_val is not None:
+            with torch.inference_mode(orig_backup.is_inference()), torch.no_grad():
                 orig_backup.copy_(saved_val)
-        module.backup_params = [b for b, _ in saved_backups]
+    module.backup_params = [b for b, _ in saved_backups]
 
 
 def _preflight_time_factor_submodules(
