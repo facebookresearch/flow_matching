@@ -4,16 +4,75 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
+import numbers
 from typing import Callable, Optional, overload, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 from torchdiffeq import odeint  # type: ignore[import-untyped]
 
 from flow_matching.solver.solver import Solver
+from flow_matching.solver.utils import _is_in_transform
 from flow_matching.utils import gradient, ModelWrapper
 
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
+
+
+def _validate_step_size(
+    step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
+) -> Optional[Union[float, Tensor]]:
+    if step_size is None:
+        return None
+    if isinstance(step_size, Tensor):
+        if (
+            step_size.numel() != 1
+            or step_size.dtype == torch.bool
+            or step_size.dtype.is_complex
+        ):
+            raise TypeError(
+                f"step_size tensor must be a single-element real tensor, got shape {tuple(step_size.shape)} and dtype {step_size.dtype}."
+            )
+        if not _is_in_transform(step_size):
+            val = float(step_size.detach().item())
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"step_size must be positive and finite, got {val}.")
+        return step_size.reshape(()) if step_size.ndim > 1 else step_size
+    if isinstance(step_size, np.ndarray):
+        if step_size.size != 1 or step_size.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"step_size array must be a single-element real array, got shape {step_size.shape} and dtype {step_size.dtype}."
+            )
+        val = float(step_size.item())
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"step_size must be positive and finite, got {val}.")
+        return val
+    if isinstance(step_size, bool) or not isinstance(step_size, numbers.Real):
+        raise TypeError(
+            f"step_size must be a positive real number or None, got {type(step_size).__name__}."
+        )
+    val = float(step_size)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"step_size must be positive and finite, got {step_size}.")
+    return val
+
+
+def _validate_time_grid_values(time_grid: Tensor) -> None:
+    if not time_grid.is_floating_point():
+        raise TypeError(
+            f"time_grid must have a floating-point dtype, got {time_grid.dtype}."
+        )
+    if _is_in_transform(time_grid):
+        return
+    ok = torch.isfinite(time_grid).all()
+    if time_grid.numel() > 1:
+        diffs = time_grid[1:] - time_grid[:-1]
+        ok = ok & ((diffs > 0).all() | (diffs < 0).all())
+    if not bool(ok):
+        if not bool(torch.isfinite(time_grid).all()):
+            raise ValueError("time_grid must contain only finite values.")
+        raise ValueError("time_grid must be strictly monotonic.")
 
 
 class ODESolver(Solver):
@@ -32,7 +91,7 @@ class ODESolver(Solver):
     def _integrate_with_divergence(
         self,
         x_start: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, Tensor]],
         method: str,
         atol: float,
         rtol: float,
@@ -189,7 +248,7 @@ class ODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
         atol: float = 1e-5,
         rtol: float = 1e-5,
@@ -207,7 +266,7 @@ class ODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
         atol: float = 1e-5,
         rtol: float = 1e-5,
@@ -226,7 +285,7 @@ class ODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str,
         atol: float,
         rtol: float,
@@ -244,7 +303,7 @@ class ODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
         atol: float = 1e-5,
         rtol: float = 1e-5,
@@ -261,7 +320,7 @@ class ODESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
         atol: float = 1e-5,
         rtol: float = 1e-5,
@@ -301,7 +360,7 @@ class ODESolver(Solver):
 
         Args:
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].
-            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.
+            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
@@ -315,17 +374,46 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``return_intermediates``, ``enable_grad``,
+                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
+                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
+                empty/multi-element tensor or array, or ``time_grid`` does not have
+                a floating-point dtype.
+            ValueError: If ``step_size`` is non-positive or non-finite, or
+                ``time_grid`` is empty, non-1D, non-finite, or not strictly
+                monotonic (when length > 1).
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
         Returns:
             Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if type(return_intermediates) is not bool:
+            raise TypeError(
+                f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
+            )
+        if type(enable_grad) is not bool:
+            raise TypeError(
+                f"enable_grad must be a bool, got {type(enable_grad).__name__}."
+            )
+        if type(exact_divergence) is not bool:
+            raise TypeError(
+                f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
+        if type(allow_unused_x) is not bool:
+            raise TypeError(
+                f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
+            )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
+        step_size_val = _validate_step_size(step_size)
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+            )
+        _validate_time_grid_values(time_grid)
         if log_p0 is not None:
             if not (time_grid[0] == 0.0 and time_grid[-1] == 1.0):
                 raise AssertionError(
@@ -334,7 +422,7 @@ class ODESolver(Solver):
             state_dtype = x_init.dtype
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
-                step_size=step_size,
+                step_size=step_size_val,
                 method=method,
                 atol=atol,
                 rtol=rtol,
@@ -361,7 +449,7 @@ class ODESolver(Solver):
         def ode_func(t, x):
             return self.velocity_model(x=x, t=t, **model_extras)
 
-        ode_opts = {"step_size": step_size} if step_size is not None else {}
+        ode_opts = {"step_size": step_size_val} if step_size_val is not None else {}
 
         with torch.set_grad_enabled(enable_grad):
             # Approximate ODE solution with numerical ODE solver
@@ -381,7 +469,7 @@ class ODESolver(Solver):
         self,
         x_1: Tensor,
         log_p0: Callable[[Tensor], Tensor],
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
         atol: float = 1e-5,
         rtol: float = 1e-5,
@@ -401,7 +489,7 @@ class ODESolver(Solver):
         Args:
             x_1 (Tensor): target sample (e.g., samples :math:`X_1 \sim p_1`).
             log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.
-            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.
+            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
             atol (float): Absolute tolerance, used for adaptive step solvers.
             rtol (float): Relative tolerance, used for adaptive step solvers.
@@ -414,16 +502,45 @@ class ODESolver(Solver):
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``batched_divergence`` is not a ``bool``.
+            TypeError: If ``return_intermediates``, ``enable_grad``,
+                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
+                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
+                empty/multi-element tensor or array, or ``time_grid`` does not have
+                a floating-point dtype.
+            ValueError: If ``step_size`` is non-positive or non-finite, or
+                ``time_grid`` is empty, non-1D, non-finite, or not strictly
+                monotonic (when length > 1).
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if type(return_intermediates) is not bool:
+            raise TypeError(
+                f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
+            )
+        if type(enable_grad) is not bool:
+            raise TypeError(
+                f"enable_grad must be a bool, got {type(enable_grad).__name__}."
+            )
+        if type(exact_divergence) is not bool:
+            raise TypeError(
+                f"exact_divergence must be a bool, got {type(exact_divergence).__name__}."
+            )
+        if type(allow_unused_x) is not bool:
+            raise TypeError(
+                f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
+            )
         if type(batched_divergence) is not bool:
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
+        step_size_val = _validate_step_size(step_size)
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+            )
+        _validate_time_grid_values(time_grid)
         if not (time_grid[0] == 1.0 and time_grid[-1] == 0.0):
             raise AssertionError(
                 f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
@@ -432,7 +549,7 @@ class ODESolver(Solver):
         state_dtype = x_1.dtype
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
-            step_size=step_size,
+            step_size=step_size_val,
             method=method,
             atol=atol,
             rtol=rtol,
