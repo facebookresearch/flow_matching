@@ -476,6 +476,14 @@ and non-negative, with <code class="docutils literal notranslate"><span class="p
 </ul>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>When <code class="docutils literal notranslate"><span class="pre">beta_min</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">sigma_t</span></code> and <code class="docutils literal notranslate"><span class="pre">d_sigma_t</span></code> have a singular
+derivative at <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">=</span> <span class="pre">1</span></code>; autograd uses a finite <code class="docutils literal notranslate"><span class="pre">0.0</span></code> subgradient
+surrogate at <code class="docutils literal notranslate"><span class="pre">variance</span> <span class="pre">==</span> <span class="pre">0</span></code> so unselected endpoint rows do not
+contaminate sibling gradients across reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vmap</span></code>,
+<code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, or <code class="docutils literal notranslate"><span class="pre">torch.jit.trace</span></code>.</p>
+</div>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.scheduler.VPScheduler.snr_inverse">
 <span class="sig-name descname"><span class="pre">snr_inverse</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">snr</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/path/scheduler/scheduler.html#VPScheduler.snr_inverse"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.scheduler.VPScheduler.snr_inverse" title="Link to this definition">#</a></dt>
