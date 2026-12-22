@@ -8,7 +8,7 @@
 - `expand_tensor_like` now raises `AssertionError` when `expand_to.ndim == 0` (scalar target), and `ProbPath.assert_sample_shape` raises `AssertionError` for 0-D endpoints (#186).
 - `ODESolver` (#162) now validates boolean flags, `step_size`, and `time_grid` with `TypeError`/`ValueError`, and `RiemannianODESolver` (#188) validates `step_size` and `time_grid` with `TypeError`/`ValueError` (including under `python -O`).
 - `VPScheduler` now requires real-number betas: 0-D tensors and `bool` raise `TypeError`; negative, non-finite, or both-zero betas raise `ValueError`; betas are stored as `float` (#138).
-- `PolynomialConvexScheduler(n=True)` now raises `AssertionError` instead of acting as `n=1` (#152), and non-finite `n` is rejected (#187).
+- `PolynomialConvexScheduler` now rejects `bool` or non-`float`/`int` `n` (including NumPy scalars) and non-positive or non-finite `n` with an exception that subclasses both `ValueError` and `AssertionError` (#152, #187); `n=True` previously acted as `n=1`.
 - `MixtureDiscreteEulerSolver.sample` now raises `ValueError` for non-`torch.long` `x_init`, 0-D `x_init`, token IDs outside `[0, vocabulary_size)`, model outputs not shaped `(*x_t.shape, vocabulary_size)` (#123, #159), negative/non-finite/non-scalar `div_free`, non-positive/non-finite `step_size` (`TypeError` for `bool`/non-real `div_free` or `step_size`) (#159), and non-finite, negative, zero-sum, or CDF-overflowing `source_distribution_p` when `div_free > 0` (#147, #159); callable `div_free` is evaluated upfront before any model calls (#159).
 - `MixtureDiscreteEulerSolver.sample` replaced the singular `k_t == 0` step when `div_free > 0` with the per-coordinate entrance marginal `(1 - k_next) * p0 + k_next * p_{1|0}` (#110), changing the `t = 0` transition probabilities relative to `1.0.10`; separately, fixed-seed RNG draw order changed for `div_free == 0` (#123), `div_free > 0` (#147), and `div_free > 0` at `t = 0` or on `float64` fixed-step grids (#159) while preserving the post-#110 transition law.
 - `RiemannianODESolver.sample` now raises `ValueError` for `step_size <= 0`, 0-D, empty, or `(1, N)` `time_grid`, and NaN times when `return_intermediates=True` (previously returned `x_init` unchanged or raised other errors) (#125).
@@ -16,7 +16,7 @@
 - `FlatTorus.projx` and `FlatTorus.expmap` now wrap strictly into half-open `[0, 2 * pi)` (returning `0.0` instead of `dtype(2 * pi)`), and `Euclidean.logmap` returns exact `int64` for narrow integer pairs, `float64` for 64-bit integer pairs, and raises `TypeError` on complex tensors (#181).
 - On older PyTorch versions, instantiate `Sphere()` / `Euclidean()` outside `torch.compile` regions on PyTorch `2.1–2.3` (#181) and `SO3()` / `PoincareBall()` outside `torch.compile` regions on PyTorch `2.1–2.4` (#182).
 - `ODESolver.sample` and `ODESolver.compute_likelihood` now consume the `batched_divergence=` keyword themselves instead of forwarding it in `**model_extras` (#133).
-- `MixturePathGeneralizedKL` now raises `ValueError` for invalid `reduction`, 0-D `x_1`, `logits.ndim < 2`, empty vocabulary, or mismatched `x_1`/`x_t`/`t` shapes (#119, #172), and `TypeError` for non-integer token dtypes or non-floating `logits` (#172).
+- `MixturePathGeneralizedKL` now raises `ValueError` for 0-D `x_1`, `logits.ndim < 2`, empty vocabulary, or mismatched `x_1`/`x_t`/`t` shapes (#119, #172), and `TypeError` for non-integer token dtypes or non-floating `logits` (#172).
 - `Solver.sample` changed its ABC signature to `(x_init, step_size, *args, **kwargs)`; with `py.typed`, static type checkers validate subclasses against this signature (#131).
 
 ### Core library features and fixes
@@ -68,7 +68,7 @@
 - Fixed `examples/image/` evaluation `rtol` lookup, checkpoint save/load, `EMA.train` default/return value, `UNetModel` `extra`-dict mutation, and checkpoint loading notebook (#115).
 - Added runnable Sphinx User Guide covering continuous, discrete, and Riemannian workflows and fixed missing/copy-pasted API docstrings (#114).
 - Required Python `>=3.10`, upgraded `black` to `26.10.1`, and restricted wheel packaging to `flow_matching*` (#112).
-- Expanded unit, analytic oracle, CUDA parity, `torch.compile`, and example smoke tests (`>=95%` CI coverage gate; `99%` at #105, `96%` combined line+branch / `97%` line at `8305e05`) (#105).
+- Expanded unit, analytic oracle, CUDA parity, `torch.compile`, and example smoke tests (`>=95%` CI coverage gate; `99%` at #105) (#105).
 - Added scoped `AGENTS.md` guides for repository navigation (#106).
 - Upgraded GitHub Actions CI with parallel lint, multi-version CPU matrix, wheel/sdist packaging checks, dedicated CUDA T4 unit tests, path-scoped notebook CI, and gated read-only docs builds (#107).
 - Updated `README.md`, `examples/README.md`, `examples/text/README.md`, `RELEASE.md`, and Sphinx API documentation to cover all public exports, feature the top-level gallery notebooks, and build with zero Sphinx warnings (#113).

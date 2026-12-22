@@ -232,7 +232,7 @@ Keep these contracts in mind when writing custom models:
    * - ``SDESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape`` (plus optional score tensor)
-     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any increasing subgrid), using either an explicit ``score_model`` or affine standard-Gaussian ``velocity_to_score`` via ``scheduler`` (zero diffusion needs no score).
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``), using either an explicit ``score_model`` or affine standard-Gaussian ``velocity_to_score`` via ``scheduler`` (zero diffusion needs no score).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
