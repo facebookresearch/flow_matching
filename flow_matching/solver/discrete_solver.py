@@ -196,12 +196,21 @@ class MixtureDiscreteEulerSolver(Solver):
                 torch.expm1(-n * torch.log(safe_t)),
                 one_minus_kt / k_t.to(device=calc_device, dtype=torch.float64),
             )
-            safe_odds = torch.where(in_unit, odds_f64, torch.ones_like(odds_f64))
-            d_k_t_f64 = d_k_t.to(device=calc_device, dtype=torch.float64)
-            fwd_num = torch.where(in_unit, n / safe_odds, d_k_t_f64).to(
+            # Use (n / odds) / t only when odds is finite and well below float64
+            # overflow (so n / odds never flushes to 0, e.g. Poly(1) at t=2^-1025);
+            # whenever odds >= 1e290 on t in (0, 1), n > 0.89 so n * t^(n - 1) is
+            # guaranteed finite in float64 and matches CondOT directly.
+            use_odds = in_unit & torch.isfinite(odds_f64) & (odds_f64 < 1e290)
+            safe_odds = torch.where(use_odds, odds_f64, torch.ones_like(odds_f64))
+            d_k_t_f64 = torch.where(
+                in_unit,
+                n * torch.pow(safe_t, n - 1.0),
+                d_k_t.to(device=calc_device, dtype=torch.float64),
+            )
+            fwd_num = torch.where(use_odds, n / safe_odds, d_k_t_f64).to(
                 device=k_t.device, dtype=rate_dtype
             )
-            fwd_den = torch.where(in_unit, t_f64, one_minus_kt).to(
+            fwd_den = torch.where(use_odds, t_f64, one_minus_kt).to(
                 device=k_t.device, dtype=rate_dtype
             )
             rev_num = torch.full_like(t_f64, n).to(device=k_t.device, dtype=rate_dtype)

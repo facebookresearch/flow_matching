@@ -777,32 +777,61 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                             return out
 
                     q_c = 2.0**-1025
-                    sol_c = MixtureDiscreteEulerSolver(
-                        model=_TargetOne(),
-                        path=MixtureDiscreteProbPath(CondOTScheduler()),
-                        vocabulary_size=3,
-                        source_distribution_p=p0_s,
-                    )
-                    traj_c = sol_c.sample(
-                        x0_s,
-                        step_size=None,
-                        div_free=q_c,
-                        time_grid=torch.tensor(
-                            [q_c, 0.5, 1.0], device=dev, dtype=torch.float64
-                        ),
-                        return_intermediates=True,
-                    )
-                    mid_c = traj_c[1]
-                    n_stay = int((mid_c == 0).sum().item())
-                    n_t1 = int((mid_c == 1).sum().item())
-                    n_t2 = int((mid_c == 2).sum().item())
-                    self.assertAlmostEqual(n_stay / n_s, math.exp(-1.0), delta=0.015)
-                    self.assertAlmostEqual(
-                        n_t1 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
-                    )
-                    self.assertAlmostEqual(
-                        n_t2 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
-                    )
+                    for sched_c in (
+                        CondOTScheduler(),
+                        PolynomialConvexScheduler(1.0),
+                        PolynomialConvexScheduler(1.001),
+                    ):
+                        sol_c = MixtureDiscreteEulerSolver(
+                            model=_TargetOne(),
+                            path=MixtureDiscreteProbPath(sched_c),
+                            vocabulary_size=3,
+                            source_distribution_p=p0_s,
+                        )
+                        traj_c = sol_c.sample(
+                            x0_s,
+                            step_size=None,
+                            div_free=q_c,
+                            time_grid=torch.tensor(
+                                [q_c, 0.5, 1.0], device=dev, dtype=torch.float64
+                            ),
+                            return_intermediates=True,
+                        )
+                        mid_c = traj_c[1]
+                        n_stay = int((mid_c == 0).sum().item())
+                        n_t1 = int((mid_c == 1).sum().item())
+                        n_t2 = int((mid_c == 2).sum().item())
+                        if isinstance(sched_c, CondOTScheduler) or sched_c.n == 1.0:
+                            self.assertAlmostEqual(
+                                n_stay / n_s, math.exp(-1.0), delta=0.015
+                            )
+                            self.assertAlmostEqual(
+                                n_t1 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
+                            )
+                            self.assertAlmostEqual(
+                                n_t2 / n_s, 0.5 * (1.0 - math.exp(-1.0)), delta=0.015
+                            )
+                        else:
+                            self.assertAlmostEqual(n_t1 / n_s, 0.1733, delta=0.015)
+                        traj_z = sol_c.sample(
+                            x0_s,
+                            step_size=None,
+                            div_free=0.0,
+                            time_grid=torch.tensor(
+                                [q_c, 0.25, 1.0], device=dev, dtype=torch.float64
+                            ),
+                            return_intermediates=True,
+                        )
+                        if isinstance(sched_c, CondOTScheduler) or sched_c.n == 1.0:
+                            self.assertAlmostEqual(
+                                int((traj_z[1] == 1).sum().item()) / n_s,
+                                1.0 - math.exp(-0.25),
+                                delta=0.015,
+                            )
+                        else:
+                            self.assertGreater(
+                                int((traj_z[1] == 1).sum().item()), n_s // 10
+                            )
 
                     q_p = 2.0**-1040
                     sol_p = MixtureDiscreteEulerSolver(
