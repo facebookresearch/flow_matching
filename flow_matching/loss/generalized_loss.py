@@ -347,9 +347,17 @@ def _jump_rate_parts(
         near_one = t_pos & (log_k >= -0.7)
         safe_expm1_arg = torch.where(near_one, log_k, torch.zeros_like(log_k))
         safe_pow_base = torch.where(near_one, torch.zeros_like(t_w), t_w)
+        # Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0
+        # from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under
+        # both eager execution and Inductor.
+        expm1_one_minus = torch.where(
+            safe_expm1_arg == 0.0,
+            torch.zeros_like(safe_expm1_arg),
+            -torch.expm1(safe_expm1_arg),
+        )
         one_minus_k = torch.where(
             near_one,
-            -torch.expm1(safe_expm1_arg),
+            expm1_one_minus,
             1.0 - torch.pow(safe_pow_base, n),
         )
         d_kappa = sched(t_w).d_alpha_t

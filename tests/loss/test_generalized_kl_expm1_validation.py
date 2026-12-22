@@ -1379,3 +1379,50 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 )
                 self.assertTrue(torch.isfinite(g_m).all())
                 self.assertEqual(g_m[0, 2].item(), 0.0)
+
+    def test_polynomial_t_eq_one_imperfect_logits_positive_inf(self) -> None:
+        """At t = 1.0 with imperfect logits, Poly(n != 1) returns +inf (not -inf from -0.0)."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for n in (0.25, 0.5, 2.0, 3.0):
+                path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n))
+                loss_none = MixturePathGeneralizedKL(path=path, reduction="none")
+                loss_mean = MixturePathGeneralizedKL(path=path, reduction="mean")
+                for dt in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                    with self.subTest(device=dev, n=n, dtype=dt):
+                        lg = torch.tensor(
+                            [[0.0, 1.0], [0.0, 1.0]], device=dev, dtype=dt
+                        )
+                        x_1 = torch.tensor([0, 0], device=dev, dtype=torch.long)
+                        x_t = torch.tensor([0, 1], device=dev, dtype=torch.long)
+                        t_one = torch.ones(2, device=dev, dtype=dt)
+                        out = loss_none(lg, x_1, x_t, t_one)
+                        self.assertTrue(torch.isposinf(out).all())
+                with self.subTest(device=dev, n=n, case="mixed_batch_plus_inf"):
+                    lg_m = torch.tensor(
+                        [[0.0, 1.0], [float("-inf"), 0.0]],
+                        device=dev,
+                        dtype=torch.float32,
+                    )
+                    x1_m = torch.tensor([0, 0], device=dev, dtype=torch.long)
+                    xt_m = torch.tensor([1, 1], device=dev, dtype=torch.long)
+                    t_m = torch.tensor([1.0, 0.5], device=dev, dtype=torch.float32)
+                    self.assertTrue(torch.isposinf(loss_mean(lg_m, x1_m, xt_m, t_m)))
+                if dev == "cuda":
+                    with self.subTest(device=dev, n=n, case="cuda_inductor_t_one"):
+                        fn = torch.compile(loss_none, fullgraph=True)
+                        try:
+                            lg_c = torch.tensor(
+                                [[0.0, 1.0], [0.0, 1.0]],
+                                device=dev,
+                                dtype=torch.float32,
+                            )
+                            out_c = fn(
+                                lg_c,
+                                torch.tensor([0, 0], device=dev),
+                                torch.tensor([0, 1], device=dev),
+                                torch.ones(2, device=dev),
+                            )
+                            self.assertTrue(torch.isposinf(out_c).all())
+                        finally:
+                            torch._dynamo.reset()
