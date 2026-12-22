@@ -937,3 +937,34 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-5,
                 )
+                for s_dt, v_dt, d_val in (
+                    (torch.bfloat16, torch.float16, 2.0**-10),
+                    (torch.float16, torch.bfloat16, 2.0**-13),
+                ):
+
+                    def _mh_fn(
+                        x: torch.Tensor,
+                        t: torch.Tensor,
+                        dv: float = d_val,
+                        od: torch.dtype = v_dt,
+                    ) -> torch.Tensor:
+                        return (2.0 * (x.float() - 0.5) + 2.0 * dv).to(dtype=od)
+
+                    y_mh = RiemannianODESolver(
+                        Euclidean(),
+                        _FnModel(_mh_fn),
+                    ).sample(
+                        torch.full((1, 1), 0.5, device=dev, dtype=s_dt),
+                        step_size=None,
+                        method="euler",
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                    )
+                    self.assertEqual(y_mh.dtype, torch.float32)
+                    torch.testing.assert_close(
+                        y_mh,
+                        torch.tensor(
+                            [[0.5 + 3.0 * d_val]], device=dev, dtype=torch.float32
+                        ),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )

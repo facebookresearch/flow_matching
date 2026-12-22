@@ -157,13 +157,12 @@ class RiemannianODESolver(Solver):
         state_dtype = x_init.dtype
         promote_half = state_dtype in (torch.float16, torch.bfloat16)
         saw_wider_velocity = False
-        saw_fp32_or_wider = False
 
         if promote_half:
 
             def velocity_func(x, t):
-                nonlocal saw_wider_velocity, saw_fp32_or_wider
-                if saw_fp32_or_wider:
+                nonlocal saw_wider_velocity
+                if saw_wider_velocity:
                     x_m = x
                 else:
                     x_m = x.to(dtype=state_dtype)
@@ -175,8 +174,6 @@ class RiemannianODESolver(Solver):
                         saw_wider_velocity = True
                     if vt.dtype in (torch.float16, torch.bfloat16):
                         return vt.to(dtype=torch.float32)
-                    if vt.dtype.is_floating_point or vt.dtype.is_complex:
-                        saw_fp32_or_wider = True
                 return vt
 
         else:
@@ -222,11 +219,12 @@ class RiemannianODESolver(Solver):
             or _is_abstract_or_proxy(raw_time_grid)
             or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
         )
-        if is_eager_concrete and time_grid_cpu_orig is None:
-            time_grid_cpu_orig = raw_time_grid.detach().reshape(-1).to(device="cpu")
-        if is_eager_concrete and time_grid.dtype.is_floating_point:
-            assert time_grid_cpu_orig is not None
-            if not bool(torch.isfinite(time_grid_cpu_orig).all()):
+        if is_eager_concrete:
+            if time_grid_cpu_orig is None:
+                time_grid_cpu_orig = raw_time_grid.detach().reshape(-1).to(device="cpu")
+            if time_grid.dtype.is_floating_point and not bool(
+                torch.isfinite(time_grid_cpu_orig).all()
+            ):
                 raise ValueError("time_grid must contain only finite values.")
 
         if step_size is None:
