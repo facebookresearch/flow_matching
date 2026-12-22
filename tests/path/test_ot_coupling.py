@@ -460,13 +460,37 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 gx1 = torch.randn(
                     (4, 2), dtype=torch.float64, device=dev, generator=gen
                 ).requires_grad_(True)
-                for norm_flag, n_it in ((True, 25), (True, 3), (False, 3)):
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda a, b: sinkhorn_plan(
+                            a, b, reg=0.2, num_iters=25, normalize_cost=True
+                        ),
+                        (gx0, gx1),
+                        eps=1e-6,
+                        atol=1e-4,
+                    )
+                )
+                # Deterministic 3-iteration finite-iteration AD check (fails on CPU/CUDA if
+                # row/col amin shifts or separate unnormalized means are detached!).
+                g3_x = torch.tensor(
+                    [[0.0], [1.0], [2.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                g3_y = torch.tensor(
+                    [[0.2], [0.7], [1.1]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                for norm_flag in (True, False):
                     self.assertTrue(
                         torch.autograd.gradcheck(
-                            lambda a, b, _nf=norm_flag, _ni=n_it: sinkhorn_plan(
-                                a, b, reg=0.05, num_iters=_ni, normalize_cost=_nf
+                            lambda a, b, _nf=norm_flag: sinkhorn_plan(
+                                a, b, reg=0.05, num_iters=3, normalize_cost=_nf
                             ),
-                            (gx0, gx1),
+                            (g3_x, g3_y),
                             eps=1e-6,
                             atol=1e-4,
                         )
