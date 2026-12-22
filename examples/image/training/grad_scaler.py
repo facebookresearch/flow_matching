@@ -141,13 +141,16 @@ class NativeScalerWithGradNormCount:
             if callable(amp_check):
                 ones_inv_scale = torch.ones((), dtype=torch.float32, device=dev)
                 amp_check(dev_grads, found_inf, ones_inv_scale)
+                found_inf.clamp_(max=1.0)
             else:
                 for g in dev_grads:
-                    found_inf.add_((~torch.isfinite(g)).any().to(found_inf.dtype))
+                    is_nonfinite = (~torch.isfinite(g)).any().to(found_inf.dtype)
+                    torch.maximum(found_inf, is_nonfinite, out=found_inf)
         for g in fallback_grads:
             found_inf = found_inf_per_dev[g.device]
             vals = g.coalesce().values() if g.is_sparse else g
-            found_inf.add_((~torch.isfinite(vals)).any().to(found_inf.dtype))
+            is_nonfinite = (~torch.isfinite(vals)).any().to(found_inf.dtype)
+            torch.maximum(found_inf, is_nonfinite, out=found_inf)
 
     def _unscale_and_step(
         self,

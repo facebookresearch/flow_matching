@@ -307,9 +307,11 @@ def eval_model(
             break
 
     # If any rank received an empty real shard under multi-rank unpadded sharding,
-    # share sample shape & representative label across ranks so every rank can
-    # fulfill its local fid_samples quota without skipping generation. Every rank
+    # share sample shape & the global label sequence across ranks so every empty
+    # rank fulfills its local fid_samples quota with balanced classes. Every rank
     # participates in this collective whenever need_full_generation is True.
+    global_fallback_labels = None
+    fallback_label_offset = 0
     if (
         need_full_generation
         and not args.test_run
@@ -326,14 +328,23 @@ def eval_model(
         gathered_meta = [None] * distributed_mode.get_world_size()
         dist.all_gather_object(gathered_meta, local_meta)
         if last_sample_shape is None:
+            all_labels = []
+            max_batch = 0
+            spatial_shape = None
             for item in gathered_meta:
                 if item is not None:
                     shape_tuple, lbl_list = item
-                    last_sample_shape = torch.Size(shape_tuple)
-                    last_labels = torch.tensor(
-                        lbl_list, dtype=torch.long, device=device
-                    )
-                    break
+                    if spatial_shape is None:
+                        spatial_shape = shape_tuple[1:]
+                    max_batch = max(max_batch, shape_tuple[0])
+                    all_labels.extend(lbl_list)
+            if spatial_shape is not None and all_labels:
+                eff_batch = max(max_batch, len(all_labels))
+                last_sample_shape = torch.Size((eff_batch, *spatial_shape))
+                global_fallback_labels = torch.tensor(
+                    all_labels, dtype=torch.long, device=device
+                )
+                last_labels = global_fallback_labels
 
     # If fid_samples exceeds the dataset pass length, re-iterate data_loader for
     # synthetic generation only (keeping full batch sizes and label diversity,
@@ -371,11 +382,25 @@ def eval_model(
         if not yielded_any:
             cur_batch = min(last_sample_shape[0], fid_samples - num_synthetic)
             gen_shape = torch.Size((cur_batch, *last_sample_shape[1:]))
+            if global_fallback_labels is not None:
+                n_gl = int(global_fallback_labels.shape[0])
+                idx = (
+                    torch.arange(
+                        fallback_label_offset,
+                        fallback_label_offset + cur_batch,
+                        device=device,
+                    )
+                    % n_gl
+                )
+                fallback_label_offset = (fallback_label_offset + cur_batch) % n_gl
+                batch_labels = global_fallback_labels[idx]
+            else:
+                batch_labels = last_labels[:cur_batch]
             cfg_scaled_model.reset_nfe_counter()
             synthetic_samples = _sample_batch(
                 solver=solver,
                 sample_shape=gen_shape,
-                labels=last_labels[:cur_batch],
+                labels=batch_labels,
                 device=device,
                 args=args,
             )

@@ -102,10 +102,14 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
             test_run=False,
         )
         local_gen_count = 0
+        local_gen_labels: List[int] = []
         orig_sample = el._sample_batch
 
         def _counting_sample(*a, **kw):
             nonlocal local_gen_count
+            lbls = kw.get("labels")
+            if lbls is not None:
+                local_gen_labels.extend(int(v) for v in lbls.detach().cpu().tolist())
             out = orig_sample(*a, **kw)
             local_gen_count += int(out.shape[0])
             return out
@@ -130,9 +134,18 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
             )
         counts = torch.tensor([local_gen_count], dtype=torch.long)
         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        gathered_labels: List[Any] = [None] * 3
+        dist.all_gather_object(gathered_labels, local_gen_labels)
         if rank == 0:
+            flat_labels = [lbl for sub in gathered_labels for lbl in sub]
             pathlib.Path(out_file).write_text(
-                json.dumps({"fid": res["fid"], "total_gen": int(counts.item())}),
+                json.dumps(
+                    {
+                        "fid": res["fid"],
+                        "total_gen": int(counts.item()),
+                        "labels": flat_labels,
+                    }
+                ),
                 encoding="utf-8",
             )
         gc.collect()
@@ -222,6 +235,56 @@ class TestImageR3Fixes(unittest.TestCase):
                     scaler.finalize_step(
                         opt, parameters=[p_cpu], grad_scale_factor=bad_factor
                     )
+
+            # CPU AMP GradScaler + fused AdamW must keep found_inf as a {0, 1} flag (never 2):
+            # test (a) already-inf grad, (b) two overflowing 2e38 grads, (c) two inf grads,
+            # verifying params stay 1.0, optimizer step stays 0, and a follow-up finite step succeeds.
+            for case_name, vals in (
+                ("one_inf", [float("inf")]),
+                ("two_overflow", [2e38, 2e38]),
+                ("two_inf", [float("inf"), float("inf")]),
+            ):
+                with self.subTest(cpu_fused_case=case_name):
+                    params = [
+                        nn.Parameter(torch.tensor([1.0], dtype=torch.float32))
+                        for _ in vals
+                    ]
+                    opt_f = torch.optim.AdamW(params, lr=0.1, fused=True)
+                    sc_cpu = gs_mod.NativeScalerWithGradNormCount(
+                        device="cpu", enabled=True
+                    )
+                    sc_cpu._scaler.load_state_dict(
+                        {
+                            "scale": 1.0,
+                            "growth_factor": 2.0,
+                            "backoff_factor": 0.5,
+                            "growth_interval": 2000,
+                            "_growth_tracker": 0,
+                        }
+                    )
+                    loss_bad = sum((p * v).sum() for p, v in zip(params, vals))
+                    sc_cpu(loss_bad, opt_f, parameters=params, update_grad=False)
+                    sc_cpu.finalize_step(
+                        opt_f, parameters=params, grad_scale_factor=2.0
+                    )
+                    self.assertTrue(sc_cpu.last_step_skipped)
+                    for p in params:
+                        self.assertEqual(float(p.item()), 1.0)
+                        st = opt_f.state.get(p, {})
+                        if "step" in st:
+                            self.assertEqual(float(st["step"].item()), 0.0)
+                    # Follow-up finite step advances cleanly with finite params & moments.
+                    opt_f.zero_grad()
+                    loss_ok = sum((p * 1.0).sum() for p in params)
+                    sc_cpu(loss_ok, opt_f, parameters=params, update_grad=True)
+                    self.assertFalse(sc_cpu.last_step_skipped)
+                    for p in params:
+                        self.assertTrue(bool(torch.isfinite(p).all()))
+                        self.assertLess(float(p.item()), 1.0)
+                        st = opt_f.state[p]
+                        self.assertEqual(float(st["step"].item()), 1.0)
+                        self.assertTrue(bool(torch.isfinite(st["exp_avg"]).all()))
+                        self.assertTrue(bool(torch.isfinite(st["exp_avg_sq"]).all()))
 
     @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
     def test_grad_scaler_cuda_tail_rescale_overflow_and_large_finite_norm(
@@ -511,6 +574,8 @@ class TestImageR3Fixes(unittest.TestCase):
             data = json.loads(pathlib.Path(out_file).read_text(encoding="utf-8"))
             self.assertEqual(data["total_gen"], 6)
             self.assertTrue(np.isfinite(data["fid"]))
+            self.assertEqual(data["labels"].count(0), 3)
+            self.assertEqual(data["labels"].count(1), 3)
 
             # Collective safety when compute_fid=False:
             # Case A: save_fid_samples=True with uneven real shards (rank 0 finishes early).
@@ -602,7 +667,8 @@ class TestImageR3Fixes(unittest.TestCase):
                 self.assertTrue(created)
                 self.assertEqual(ns.gpu, 1)
 
-            # 2) Interactive SLURM bash job with SLURM_NTASKS > 1 enables DDP; NTASKS=1 stays local.
+            # 2) Interactive SLURM bash job enables DDP only with explicit rendezvous;
+            # a standalone bash allocation with SLURM_NTASKS=4 and no MASTER_ADDR stays local.
             with (
                 patch.dict(
                     os.environ,
@@ -610,6 +676,8 @@ class TestImageR3Fixes(unittest.TestCase):
                         "SLURM_PROCID": "0",
                         "SLURM_JOB_NAME": "bash",
                         "SLURM_NTASKS": "4",
+                        "MASTER_ADDR": "127.0.0.1",
+                        "MASTER_PORT": "29500",
                     },
                     clear=True,
                 ),
@@ -625,7 +693,7 @@ class TestImageR3Fixes(unittest.TestCase):
                 {
                     "SLURM_PROCID": "0",
                     "SLURM_JOB_NAME": "bash",
-                    "SLURM_NTASKS": "1",
+                    "SLURM_NTASKS": "4",
                 },
                 clear=True,
             ):
