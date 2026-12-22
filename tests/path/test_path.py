@@ -1092,6 +1092,30 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 p_pkl.__setstate__({"scheduler": VPScheduler(0.1, 20.0)})
                 self.assertIs(p_pkl._builtin_scheduler_kind, VPScheduler)
 
+                # CondOT subclasses (plain and with unrelated n=3.0 attribute) use n=1.0
+                class _SubCondOT(CondOTScheduler):
+                    pass
+
+                class _SubCondOTWithN(CondOTScheduler):
+                    n = 3.0
+
+                for cot_s in (_SubCondOT(), _SubCondOTWithN()):
+                    t_c = torch.tensor([0.5], device=dev, dtype=torch.float64)
+                    p_cot = AffineProbPath(cot_s)
+                    p_ref = AffineProbPath(CondOTScheduler())
+                    torch.testing.assert_close(
+                        p_cot.velocity_to_target(u_s, x_s, t_c),
+                        p_ref.velocity_to_target(u_s, x_s, t_c),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        p_cot.velocity_to_epsilon(u_s, x_s, t_c),
+                        p_ref.velocity_to_epsilon(u_s, x_s, t_c),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

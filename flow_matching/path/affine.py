@@ -21,6 +21,8 @@ from flow_matching.path.scheduler.scheduler import (
     VPScheduler,
 )
 
+from flow_matching.utils import expand_tensor_like
+
 
 def _builtin_kind(scheduler: Scheduler) -> Optional[type[Scheduler]]:
     """Return the matching built-in scheduler class if ``scheduler`` uses its unmodified ``__call__``."""
@@ -34,9 +36,6 @@ def _builtin_kind(scheduler: Scheduler) -> Optional[type[Scheduler]]:
         if isinstance(scheduler, cls) and type(scheduler).__call__ is cls.__call__:
             return cls
     return None
-
-
-from flow_matching.utils import expand_tensor_like
 
 
 def _guard_or_false(cond: Any) -> bool:
@@ -423,7 +422,7 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             n = (
                 1.0
-                if type(self.scheduler) is CondOTScheduler
+                if self._builtin_scheduler_kind is CondOTScheduler
                 else float(self.scheduler.n)  # type: ignore[attr-defined]
             )
             a_t = torch.ones_like(t_f)
@@ -596,7 +595,7 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             n = (
                 1.0
-                if type(self.scheduler) is CondOTScheduler
+                if self._builtin_scheduler_kind is CondOTScheduler
                 else float(self.scheduler.n)  # type: ignore[attr-defined]
             )
             a_t = torch.ones_like(t_f)
