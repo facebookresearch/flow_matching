@@ -85,46 +85,37 @@ class ODESolver(Solver):
                     ut_flat = ut.flatten(start_dim=1)
                     bsz, n_coords = ut_flat.shape
                     div = torch.zeros(bsz, device=xt.device, dtype=compute_dtype)
-                    if batched_divergence and n_coords > 1:
-                        if allow_unused_x and not ut_flat.requires_grad:
-                            pass
-                        else:
-                            for start in range(
-                                0, n_coords, _EXACT_DIVERGENCE_CHUNK_SIZE
-                            ):
-                                end = min(
-                                    start + _EXACT_DIVERGENCE_CHUNK_SIZE, n_coords
-                                )
-                                k = end - start
-                                row_idx = torch.arange(k, device=ut_flat.device)
-                                col_idx = torch.arange(
-                                    start, end, device=ut_flat.device
-                                )
-                                basis = torch.zeros(
-                                    k,
-                                    n_coords,
-                                    device=ut_flat.device,
-                                    dtype=compute_dtype,
-                                )
-                                basis[row_idx, col_idx] = 1.0
-                                grad_outputs = basis.unsqueeze(1).expand(
-                                    k, bsz, n_coords
-                                )
-                                grads = torch.autograd.grad(
-                                    ut_flat,
-                                    xt,
-                                    grad_outputs=grad_outputs,
-                                    retain_graph=enable_grad or (end < n_coords),
-                                    create_graph=enable_grad,
-                                    allow_unused=allow_unused_x,
-                                    is_grads_batched=True,
-                                )[0]
-                                if grads is None:
-                                    break
-                                diag = grads.flatten(start_dim=2)[row_idx, :, col_idx]
-                                if not enable_grad:
-                                    diag = diag.detach()
-                                div = div + diag.sum(dim=0)
+                    if allow_unused_x and not ut_flat.requires_grad:
+                        pass
+                    elif batched_divergence and n_coords > 1:
+                        for start in range(0, n_coords, _EXACT_DIVERGENCE_CHUNK_SIZE):
+                            end = min(start + _EXACT_DIVERGENCE_CHUNK_SIZE, n_coords)
+                            k = end - start
+                            basis = torch.zeros(
+                                k,
+                                n_coords,
+                                device=ut_flat.device,
+                                dtype=compute_dtype,
+                            )
+                            basis[:, start:end].fill_diagonal_(1.0)
+                            grad_outputs = basis.unsqueeze(1).expand(k, bsz, n_coords)
+                            grads = torch.autograd.grad(
+                                ut_flat,
+                                xt,
+                                grad_outputs=grad_outputs,
+                                retain_graph=enable_grad or (end < n_coords),
+                                create_graph=enable_grad,
+                                allow_unused=allow_unused_x,
+                                is_grads_batched=True,
+                            )[0]
+                            if grads is None:
+                                break
+                            diag = grads.flatten(start_dim=2)[:, :, start:end].diagonal(
+                                dim1=0, dim2=2
+                            )
+                            if not enable_grad:
+                                diag = diag.detach()
+                            div = div + diag.sum(dim=1)
                     else:
                         for i in range(n_coords):
                             need_retain = enable_grad or (i < n_coords - 1)
@@ -141,20 +132,17 @@ class ODESolver(Solver):
                             div += g
                 else:
                     # Compute Hutchinson divergence estimator E[z^T D_x(ut) z]
-                    ut_dot_z = torch.einsum(
-                        "ij,ij->i", ut.flatten(start_dim=1), z.flatten(start_dim=1)
-                    )
+                    # via a direct VJP with grad_outputs=z (skipping forward/backward einsum).
+                    # Flatten non-batch axes first so velocity models that return flattened
+                    # (B, D) tensors for higher-rank states match z's shape.
                     grad_ut_dot_z = gradient(
-                        ut_dot_z,
+                        ut.flatten(start_dim=1),
                         xt,
+                        grad_outputs=z.flatten(start_dim=1),
                         create_graph=enable_grad,
                         allow_unused=allow_unused_x,
                     )
-                    div = torch.einsum(
-                        "ij,ij->i",
-                        grad_ut_dot_z.flatten(start_dim=1),
-                        z.flatten(start_dim=1),
-                    )
+                    div = (grad_ut_dot_z * z).flatten(start_dim=1).sum(dim=1)
 
             if not enable_grad:
                 ut = ut.detach()
