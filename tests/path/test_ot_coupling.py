@@ -1,0 +1,352 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import itertools
+import unittest
+
+import torch
+from flow_matching.path import (
+    CondOTProbPath,
+    GeodesicProbPath,
+    sample_ot_coupling,
+    sinkhorn_plan,
+)
+from flow_matching.path.scheduler import CondOTScheduler
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    PoincareBall,
+    ProductManifold,
+    SO3,
+    Sphere,
+)
+
+
+def _exact_min_assignment_perm(cost_mat: torch.Tensor) -> tuple[int, ...]:
+    """Independent brute-force exact optimal assignment oracle for small B."""
+    b = cost_mat.shape[0]
+    best_cost = float("inf")
+    best_perm: tuple[int, ...] = tuple(range(b))
+    c_list = cost_mat.detach().cpu().tolist()
+    for perm in itertools.permutations(range(b)):
+        total = sum(c_list[i][perm[i]] for i in range(b))
+        if total < best_cost:
+            best_cost = total
+            best_perm = perm
+    return best_perm
+
+
+class TestMinibatchOTCoupling(unittest.TestCase):
+    def _devices(self) -> list[str]:
+        return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+    def test_exact_assignment_oracle_marginals_invariance_and_transport_reduction(
+        self,
+    ) -> None:
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                gen = torch.Generator(device=dev).manual_seed(42)
+                # 1. Exact assignment oracle on B=6 for both sq_euclidean and euclidean costs!
+                x0 = torch.randn((6, 3), dtype=torch.float64, device=dev, generator=gen)
+                perm_true = torch.tensor([3, 5, 0, 4, 1, 2], device=dev)
+                x1 = x0[perm_true] + 0.05 * torch.randn(
+                    (6, 3), dtype=torch.float64, device=dev, generator=gen
+                )
+                for cost_name in ("sq_euclidean", "euclidean"):
+                    plan = sinkhorn_plan(
+                        x0, x1, reg=2e-3, num_iters=200, cost=cost_name
+                    )
+                    self.assertEqual(plan.shape, (6, 6))
+                    self.assertEqual(plan.dtype, torch.float64)
+                    # Doubly-stochastic marginals == 1/B!
+                    target_marg = torch.full(
+                        (6,), 1.0 / 6.0, dtype=torch.float64, device=dev
+                    )
+                    torch.testing.assert_close(
+                        plan.sum(dim=1), target_marg, rtol=1e-6, atol=1e-6
+                    )
+                    torch.testing.assert_close(
+                        plan.sum(dim=0), target_marg, rtol=1e-6, atol=1e-6
+                    )
+                    self.assertAlmostEqual(float(plan.sum().item()), 1.0, delta=1e-7)
+                    # Compare argmax pairing against independent brute-force exact assignment oracle!
+                    diff = x0.unsqueeze(1) - x1.unsqueeze(0)
+                    c_oracle = (diff * diff).sum(dim=-1)
+                    if cost_name == "euclidean":
+                        c_oracle = c_oracle.sqrt()
+                    expected_perm = _exact_min_assignment_perm(c_oracle)
+                    got_perm = tuple(int(v) for v in plan.argmax(dim=1).cpu().tolist())
+                    self.assertEqual(got_perm, expected_perm)
+
+                # 2. Scale invariance (normalize_cost=True) & unnormalized entropy limit (reg -> inf -> 1/B^2)!
+                p_orig = sinkhorn_plan(
+                    x0, x1, reg=0.05, num_iters=80, normalize_cost=True
+                )
+                p_scaled = sinkhorn_plan(
+                    100.0 * x0, 100.0 * x1, reg=0.05, num_iters=80, normalize_cost=True
+                )
+                torch.testing.assert_close(p_orig, p_scaled, rtol=1e-10, atol=1e-10)
+                p_unif = sinkhorn_plan(
+                    x0, x1, reg=1e6, num_iters=20, normalize_cost=False
+                )
+                torch.testing.assert_close(
+                    p_unif,
+                    torch.full((6, 6), 1.0 / 36.0, dtype=torch.float64, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
+                # 3. High-D (D > 32, e.g. images (B, 3, 8, 8)) & translation invariance (x + 1e4)!
+                img0 = torch.randn(
+                    (16, 3, 8, 8), dtype=torch.float32, device=dev, generator=gen
+                )
+                img1 = torch.randn(
+                    (16, 3, 8, 8), dtype=torch.float32, device=dev, generator=gen
+                )
+                p_img = sinkhorn_plan(img0, img1, reg=0.05, num_iters=60)
+                p_img_shift = sinkhorn_plan(
+                    img0 + 1e4, img1 + 1e4, reg=0.05, num_iters=60
+                )
+                torch.testing.assert_close(p_img, p_img_shift, rtol=1e-4, atol=1e-4)
+
+                # 4. Measured transport-cost reduction vs independent pairing + CondOTProbPath integration!
+                n_b = 128
+                src = torch.randn(
+                    (n_b, 2), dtype=torch.float32, device=dev, generator=gen
+                )
+                tgt = (
+                    torch.randn(
+                        (n_b, 2), dtype=torch.float32, device=dev, generator=gen
+                    )
+                    + 2.0
+                )
+                indep_cost = (tgt - src).square().sum(dim=-1).mean().item()
+                src_ot, tgt_ot = sample_ot_coupling(
+                    src, tgt, reg=0.02, num_iters=100, generator=gen
+                )
+                ot_cost = (tgt_ot - src_ot).square().sum(dim=-1).mean().item()
+                # OT coupling dramatically lowers squared transport cost (> 30% reduction)!
+                self.assertLess(ot_cost, 0.7 * indep_cost)
+                self.assertTrue(torch.equal(src_ot, src))
+                t_batch = torch.rand((n_b,), device=dev, generator=gen)
+                path_sample = CondOTProbPath().sample(src_ot, tgt_ot, t_batch)
+                self.assertEqual(path_sample.x_t.shape, (n_b, 2))
+                self.assertTrue(torch.isfinite(path_sample.dx_t).all())
+
+                # 5. Determinism with explicit generator & replace=False joint sampling!
+                for rep in (True, False):
+                    g1 = torch.Generator(device=dev).manual_seed(77)
+                    g2 = torch.Generator(device=dev).manual_seed(77)
+                    a1, b1 = sample_ot_coupling(
+                        src[:16], tgt[:16], reg=0.05, replace=rep, generator=g1
+                    )
+                    a2, b2 = sample_ot_coupling(
+                        src[:16], tgt[:16], reg=0.05, replace=rep, generator=g2
+                    )
+                    self.assertTrue(torch.equal(a1, a2))
+                    self.assertTrue(torch.equal(b1, b2))
+                    self.assertEqual(a1.shape, (16, 2))
+                    self.assertEqual(b1.shape, (16, 2))
+
+    def test_riemannian_ot_manifolds_autograd_compile_and_zero_cuda_syncs(self) -> None:
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                gen = torch.Generator(device=dev).manual_seed(123)
+                # 1. Riemannian OT on Sphere, SO3, PoincareBall, and ProductManifold!
+                sphere = Sphere()
+                so3 = SO3()
+                pb = PoincareBall(c=1.0)
+                se3 = ProductManifold((Euclidean(), 3), (so3, 9))
+
+                s0 = sphere.projx(
+                    torch.randn((6, 3), dtype=torch.float64, device=dev, generator=gen)
+                )
+                perm = torch.tensor([2, 0, 5, 1, 4, 3], device=dev)
+                s1 = sphere.projx(
+                    s0[perm]
+                    + 0.05
+                    * torch.randn(
+                        (6, 3), dtype=torch.float64, device=dev, generator=gen
+                    )
+                )
+                for c_mode in ("manifold_sq", "manifold"):
+                    p_sph = sinkhorn_plan(
+                        s0, s1, reg=2e-3, num_iters=200, cost=c_mode, manifold=sphere
+                    )
+                    d_mat = sphere.dist(s0.unsqueeze(1), s1.unsqueeze(0))
+                    c_mat = d_mat.square() if c_mode == "manifold_sq" else d_mat
+                    self.assertEqual(
+                        tuple(int(v) for v in p_sph.argmax(dim=1).cpu().tolist()),
+                        _exact_min_assignment_perm(c_mat),
+                    )
+                # Integrate Riemannian OT pairs directly into GeodesicProbPath on SO3, PoincareBall, SE3!
+                r0 = so3.projx(torch.randn((8, 9), device=dev, generator=gen))
+                r1 = so3.projx(torch.randn((8, 9), device=dev, generator=gen))
+                r0_ot, r1_ot = sample_ot_coupling(
+                    r0, r1, reg=0.05, cost="manifold_sq", manifold=so3, generator=gen
+                )
+                g_samp = GeodesicProbPath(CondOTScheduler(), so3).sample(
+                    r0_ot, r1_ot, torch.full((8,), 0.5, device=dev)
+                )
+                self.assertEqual(g_samp.x_t.shape, (8, 9))
+                self.assertTrue(torch.isfinite(g_samp.dx_t).all())
+
+                p0 = pb.projx(0.4 * torch.randn((8, 3), device=dev, generator=gen))
+                p1 = pb.projx(0.4 * torch.randn((8, 3), device=dev, generator=gen))
+                p_pb = sinkhorn_plan(
+                    p0, p1, reg=0.1, num_iters=200, cost="manifold_sq", manifold=pb
+                )
+                torch.testing.assert_close(
+                    p_pb.sum(dim=0),
+                    torch.full((8,), 0.125, device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    p_pb.sum(dim=1),
+                    torch.full((8,), 0.125, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
+                se0 = torch.cat(
+                    (torch.randn((6, 3), device=dev, generator=gen), r0[:6]), dim=-1
+                )
+                se1 = torch.cat(
+                    (torch.randn((6, 3), device=dev, generator=gen), r1[:6]), dim=-1
+                )
+                p_se3 = sinkhorn_plan(
+                    se0, se1, reg=0.05, cost="manifold_sq", manifold=se3
+                )
+                self.assertTrue(torch.isfinite(p_se3).all())
+
+                # 2. Differentiable sinkhorn_plan passes torch.autograd.gradcheck in float64 +
+                #    sample_ot_coupling preserves autograd through indexed tensors!
+                gx0 = torch.randn(
+                    (4, 2), dtype=torch.float64, device=dev, generator=gen
+                ).requires_grad_(True)
+                gx1 = torch.randn(
+                    (4, 2), dtype=torch.float64, device=dev, generator=gen
+                ).requires_grad_(True)
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda a, b: sinkhorn_plan(
+                            a, b, reg=0.2, num_iters=25, normalize_cost=True
+                        ),
+                        (gx0, gx1),
+                        eps=1e-6,
+                        atol=1e-4,
+                    )
+                )
+                sx0, sx1 = sample_ot_coupling(gx0, gx1, reg=0.1, generator=gen)
+                dg0, dg1 = torch.autograd.grad((sx0 + sx1).sum(), (gx0, gx1))
+                self.assertTrue(torch.isfinite(dg0).all() and torch.isfinite(dg1).all())
+
+                # 3. Edge shapes (B=0, B=1, empty feature D=0, identical zero-cost batches)!
+                e0 = torch.empty((0, 3), device=dev)
+                self.assertEqual(sinkhorn_plan(e0, e0).shape, (0, 0))
+                self.assertEqual(sample_ot_coupling(e0, e0)[0].shape, (0, 3))
+                one = torch.ones((1, 3), device=dev)
+                torch.testing.assert_close(
+                    sinkhorn_plan(one, one), torch.ones((1, 1), device=dev)
+                )
+                self.assertTrue(torch.equal(sample_ot_coupling(one, one)[1], one))
+                z_feat = torch.empty((4, 0), device=dev)
+                torch.testing.assert_close(
+                    sinkhorn_plan(z_feat, z_feat),
+                    torch.full((4, 4), 1.0 / 16.0, device=dev),
+                )
+                same = torch.ones((4, 3), device=dev)
+                torch.testing.assert_close(
+                    sinkhorn_plan(same, same),
+                    torch.full((4, 4), 1.0 / 16.0, device=dev),
+                )
+
+                # 4. torch.compile(fullgraph=True) + zero CUDA host syncs!
+                try:
+                    c_plan = torch.compile(
+                        lambda a, b: sinkhorn_plan(a, b, reg=0.05, num_iters=20),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    a_c = torch.randn((8, 4), device=dev, generator=gen)
+                    b_c = torch.randn((8, 4), device=dev, generator=gen)
+                    torch.testing.assert_close(
+                        c_plan(a_c, b_c),
+                        sinkhorn_plan(a_c, b_c, reg=0.05, num_iters=20),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    if dev == "cuda":
+                        _ = sinkhorn_plan(a_c, b_c, reg=0.05, num_iters=20)
+                        _ = sample_ot_coupling(
+                            a_c, b_c, reg=0.05, num_iters=20, generator=gen
+                        )
+                        torch.cuda.synchronize()
+                        torch.cuda.set_sync_debug_mode("error")
+                        try:
+                            _ = sinkhorn_plan(a_c, b_c, reg=0.05, num_iters=20)
+                            _ = sample_ot_coupling(
+                                a_c, b_c, reg=0.05, num_iters=20, generator=gen
+                            )
+                        finally:
+                            torch.cuda.set_sync_debug_mode(0)
+                finally:
+                    torch._dynamo.reset()
+
+    def test_validation_errors_and_nonfinite_handling(self) -> None:
+        x = torch.zeros((4, 2))
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(torch.zeros((4, 2), dtype=torch.int64), x)
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, torch.zeros((4, 2), dtype=torch.int64))
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(torch.tensor(1.0), torch.tensor(1.0))
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, torch.zeros((5, 2)))
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, x, reg=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, reg=0.0)
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, reg=float("inf"))
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, reg=10**400)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, x, num_iters=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, num_iters=0)
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, x, cost=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, cost="manhattan")
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, x, normalize_cost=1)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            sinkhorn_plan(x, x, cost="manifold_sq", manifold=None)
+        with self.assertRaises(ValueError):
+            sinkhorn_plan(x, x, cost="sq_euclidean", manifold=Euclidean())
+        with self.assertRaises(TypeError):
+            sample_ot_coupling(x, x, replace=1)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            sample_ot_coupling(x, x, generator="bad")  # type: ignore[arg-type]
+        if torch.cuda.is_available():
+            with self.assertRaisesRegex(ValueError, "same device"):
+                sinkhorn_plan(x, x.cuda())
+
+        # Non-finite inputs produce NaN plan in sinkhorn_plan and raise ValueError in sample_ot_coupling on CPU!
+        bad_1 = torch.tensor([[float("nan"), 0.0]])
+        self.assertTrue(torch.isnan(sinkhorn_plan(bad_1, bad_1)).all())
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            sample_ot_coupling(bad_1, bad_1)
+        bad_4 = torch.zeros((4, 2))
+        bad_4[0, 0] = float("nan")
+        self.assertTrue(torch.isnan(sinkhorn_plan(bad_4, x)).all())
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            sample_ot_coupling(bad_4, x)
+
+
+if __name__ == "__main__":
+    unittest.main()
