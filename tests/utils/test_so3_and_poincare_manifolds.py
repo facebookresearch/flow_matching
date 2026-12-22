@@ -1041,6 +1041,58 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-6,
                 )
+                # Compiled ProductManifold.dist honors subclass dist overrides across PyTorch 2.1-2.16!
+                pm_sub_b = ProductManifold(
+                    (Euclidean(), 1), (_ScaledManifoldBall(c=1.0), 2)
+                )
+                pm_sub_s = ProductManifold((Euclidean(), 1), (_ScaledCompSO3(), 9))
+                xb_p = torch.cat(
+                    (
+                        torch.zeros((1, 1), dtype=torch.float64, device=dev),
+                        xm.unsqueeze(0),
+                    ),
+                    dim=-1,
+                )
+                yb_p = torch.cat(
+                    (
+                        torch.ones((1, 1), dtype=torch.float64, device=dev),
+                        ym.unsqueeze(0),
+                    ),
+                    dim=-1,
+                )
+                xs_p = torch.cat(
+                    (
+                        torch.zeros((1, 1), dtype=torch.float64, device=dev),
+                        rz_a.double(),
+                    ),
+                    dim=-1,
+                )
+                ys_p = torch.cat(
+                    (
+                        torch.ones((1, 1), dtype=torch.float64, device=dev),
+                        rz_b.double(),
+                    ),
+                    dim=-1,
+                )
+                try:
+                    torch.testing.assert_close(
+                        torch.compile(
+                            pm_sub_b.dist, backend="aot_eager", fullgraph=True
+                        )(xb_p, yb_p),
+                        pm_sub_b.dist(xb_p, yb_p),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        torch.compile(
+                            pm_sub_s.dist, backend="aot_eager", fullgraph=True
+                        )(xs_p, ys_p),
+                        pm_sub_s.dist(xs_p, ys_p),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                finally:
+                    torch._dynamo.reset()
                 # Instance overrides delegating to Manifold.dist or to subclass dist must NOT recurse!
                 mb_inst = PoincareBall(c=1.0)
                 mb_inst.dist = (  # type: ignore[method-assign]

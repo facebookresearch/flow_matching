@@ -88,6 +88,11 @@ class PoincareBall(Manifold):
     Args:
         c (float): Positive curvature magnitude (sectional curvature is ``-c``).
             Defaults to ``1.0``.
+
+    Note:
+        On PyTorch 2.1–2.4, construct ``PoincareBall(...)`` outside functions
+        traced by ``torch.compile`` (preconstructed instances trace cleanly with
+        ``fullgraph=True`` across PyTorch 2.1+).
     """
 
     def __init__(self, c: float = 1.0) -> None:

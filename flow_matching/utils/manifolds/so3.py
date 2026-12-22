@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
-from typing import Any, Callable, ContextManager, Optional, Tuple
+from typing import Any, Callable, ContextManager, Optional, Tuple, TypeVar
 
 import torch
 from torch import Tensor
@@ -15,6 +15,14 @@ from flow_matching.utils.manifolds.manifold import (
     _safe_l2_norm,
     Manifold,
 )
+
+_FnT = TypeVar("_FnT", bound=Callable[..., Any])
+
+
+def _mark_dynamo_constant(fn: _FnT) -> _FnT:
+    """Set the same marker as ``torch.compiler.assume_constant_result`` without importing ``torch._dynamo``."""
+    setattr(fn, "_dynamo_marked_constant", True)
+    return fn
 
 
 def _parse_torch_major_minor() -> Tuple[int, int]:
@@ -218,6 +226,11 @@ class SO3(Manifold):
     e.g. ``ProductManifold((Euclidean(), 3), (SO3(), 9))`` for :math:`SE(3)`).
     Use :meth:`from_matrix` and :meth:`to_matrix` to convert between
     ``(..., 3, 3)`` and ``(..., 9)``.
+
+    Note:
+        On PyTorch 2.1–2.4, construct ``SO3()`` outside functions traced by
+        ``torch.compile`` (preconstructed instances trace cleanly with
+        ``fullgraph=True`` across PyTorch 2.1+).
     """
 
     def __init__(self) -> None:

@@ -17,7 +17,7 @@ from flow_matching.utils.manifolds.manifold import (
     Manifold,
 )
 from flow_matching.utils.manifolds.poincare import PoincareBall
-from flow_matching.utils.manifolds.so3 import SO3
+from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant, SO3
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
 
@@ -188,6 +188,28 @@ class ProductManifold(Manifold):
         )
 
     @staticmethod
+    @_mark_dynamo_constant
+    def _class_uses_custom_dist(cls: type) -> bool:
+        if (
+            cls.dist is Manifold.dist  # type: ignore[attr-defined]
+            or cls.dist is Euclidean.dist  # type: ignore[attr-defined]
+            or cls.dist is Sphere.dist  # type: ignore[attr-defined]
+            or cls.dist is SO3.dist  # type: ignore[attr-defined]
+            or cls.dist is PoincareBall.dist  # type: ignore[attr-defined]
+            or cls.dist is ProductManifold.dist  # type: ignore[attr-defined]
+        ):
+            return False
+        return (
+            cls._dist_components is Manifold._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is Euclidean._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is FlatTorus._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is Sphere._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is SO3._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is PoincareBall._dist_components  # type: ignore[attr-defined]
+            or cls._dist_components is ProductManifold._dist_components  # type: ignore[attr-defined]
+        )
+
+    @staticmethod
     def _uses_custom_dist(manifold: Manifold) -> bool:
         if (
             isinstance(manifold, (SO3, PoincareBall))
@@ -195,25 +217,7 @@ class ProductManifold(Manifold):
             and manifold._custom_dist is not None
         ):
             return True
-        cls = type(manifold)
-        if (
-            cls.dist is Manifold.dist
-            or cls.dist is Euclidean.dist
-            or cls.dist is Sphere.dist
-            or cls.dist is SO3.dist
-            or cls.dist is PoincareBall.dist
-            or cls.dist is ProductManifold.dist
-        ):
-            return False
-        return (
-            cls._dist_components is Manifold._dist_components
-            or cls._dist_components is Euclidean._dist_components
-            or cls._dist_components is FlatTorus._dist_components
-            or cls._dist_components is Sphere._dist_components
-            or cls._dist_components is SO3._dist_components
-            or cls._dist_components is PoincareBall._dist_components
-            or cls._dist_components is ProductManifold._dist_components
-        )
+        return ProductManifold._class_uses_custom_dist(type(manifold))
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
         out_dtype = _promoted_float_dtype(x, y)
