@@ -956,8 +956,11 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                 (torch.zeros(4, 3, 4, 4), torch.tensor([0, 1, 2, 3])),
                 (torch.zeros(1, 3, 4, 4), torch.tensor([999])),
             ]
-            ov_args = argparse.Namespace(**{**vars(save_args), "output_dir": ""})
-            with patch.object(el_mod, "_sample_batch", side_effect=_spy_sample):
+            ov_args = argparse.Namespace(**vars(save_args))
+            with (
+                patch.object(el_mod, "_sample_batch", side_effect=_spy_sample),
+                patch.object(el_mod, "_save_fid_images"),
+            ):
                 el_mod.eval_model(uncond, dl_tail1, torch.device("cpu"), 0, 12, ov_args)
             self.assertEqual(overflow_batches, [4, 1, 4, 1, 2])
             self.assertEqual(overflow_labels, [0, 1, 2, 3, 999, 0, 1, 2, 3, 999, 0, 1])

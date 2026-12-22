@@ -149,6 +149,18 @@ def _sample_batch(
         time_grid = get_time_discretization(nfes=nfe).to(device=device)
         step_size = None
     else:
+        if isinstance(ode_opts, dict):
+            if "nfe" in ode_opts:
+                raise ValueError(
+                    "'nfe' in --ode_options is only used with --edm_schedule; "
+                    "pass --edm_schedule or specify 'step_size'."
+                )
+            unknown_keys = sorted(set(ode_opts.keys()) - {"step_size", "atol", "rtol"})
+            if unknown_keys:
+                raise ValueError(
+                    f"Unsupported key(s) in --ode_options: {unknown_keys}. "
+                    "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
+                )
         time_grid = torch.tensor([0.0, 1.0], device=device)
         step_size = ode_opts.get("step_size")
 
@@ -210,7 +222,13 @@ def eval_model(
         fid_metric = FrechetInceptionDistance(normalize=True).to(
             device=device, non_blocking=True
         )
+        # Initialize orig_dtype so ranks whose unpadded real shard is empty
+        # (2 <= len(dataset) < world_size) can still participate in compute().
+        if not hasattr(fid_metric, "orig_dtype"):
+            fid_metric.orig_dtype = torch.float32
 
+    should_save_fid = bool(args.save_fid_samples and args.output_dir)
+    need_full_generation = fid_metric is not None or should_save_fid
     num_real = 0
     num_synthetic = 0
     snapshots_saved = False
@@ -267,16 +285,12 @@ def eval_model(
                 )
                 snapshots_saved = True
 
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
 
         if fid_metric is None:
-            if (
-                not args.save_fid_samples
-                or num_synthetic >= fid_samples
-                or args.test_run
-            ):
-                return {}
+            if not should_save_fid or num_synthetic >= fid_samples or args.test_run:
+                break
             continue
 
         if data_iter_step % PRINT_FREQUENCY == 0:
@@ -292,13 +306,43 @@ def eval_model(
         if args.test_run:
             break
 
+    # If any rank received an empty real shard under multi-rank unpadded sharding,
+    # share sample shape & representative label across ranks so every rank can
+    # fulfill its local fid_samples quota without skipping generation. Every rank
+    # participates in this collective whenever need_full_generation is True.
+    if (
+        need_full_generation
+        and not args.test_run
+        and distributed_mode.is_dist_avail_and_initialized()
+    ):
+        local_meta = (
+            (
+                tuple(int(d) for d in last_sample_shape),
+                last_labels.detach().cpu().tolist(),
+            )
+            if last_sample_shape is not None and last_labels is not None
+            else None
+        )
+        gathered_meta = [None] * distributed_mode.get_world_size()
+        dist.all_gather_object(gathered_meta, local_meta)
+        if last_sample_shape is None:
+            for item in gathered_meta:
+                if item is not None:
+                    shape_tuple, lbl_list = item
+                    last_sample_shape = torch.Size(shape_tuple)
+                    last_labels = torch.tensor(
+                        lbl_list, dtype=torch.long, device=device
+                    )
+                    break
+
     # If fid_samples exceeds the dataset pass length, re-iterate data_loader for
     # synthetic generation only (keeping full batch sizes and label diversity,
     # without adding duplicate real samples). Fall back to the last seen batch
     # only if data_loader is a single-pass exhausted iterator.
     extra_step = last_step + 1
     while (
-        not args.test_run
+        need_full_generation
+        and not args.test_run
         and num_synthetic < fid_samples
         and last_sample_shape is not None
         and last_labels is not None
@@ -321,7 +365,7 @@ def eval_model(
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, extra_step)
             extra_step += 1
         if not yielded_any:
@@ -338,7 +382,7 @@ def eval_model(
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, extra_step)
             extra_step += 1
 

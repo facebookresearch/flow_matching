@@ -14,8 +14,8 @@ examples/
 │   ├── load_model_checkpoint.ipynb
 │   ├── requirements.txt        # submitit, torchmetrics[image], torchvision
 │   ├── models/                 # unet.py, discrete_unet.py, ema.py, model_configs.py, nn.py
-│   └── training/               # train_loop.py, eval_loop.py, load_and_save.py, grad_scaler.py,
-│                               # edm_time_discretization.py, distributed_mode.py, data_transform.py
+│   └── training/               # train_loop.py, eval_loop.py, load_and_save.py, checkpoint_download.py,
+│                               # grad_scaler.py, edm_time_discretization.py, distributed_mode.py, data_transform.py
 └── text/                       # FineWeb-EDU / WikiText-103 discrete flow matching Transformer (DDiT)
     ├── run_train.py            # Hydra + torch.multiprocessing entrypoint
     ├── train.py                # DDP training loop
@@ -42,9 +42,9 @@ examples/
 
 - **Import style:** Scripts assume `examples/image/` is on `sys.path` (`from models...`, `from training...`). Note `models/` and `training/` are PEP 420 namespace packages (no `__init__.py`).
 - **Model constraints:**
-  - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:104`), so `model_channels * mult` must be divisible by `32`.
-  - `DiscreteUNetModel` additionally asserts `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:55`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
-  - `zero_module` (`models/nn.py:73`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
+  - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:112`), so `model_channels * mult` must be divisible by `32`.
+  - `DiscreteUNetModel` additionally raises `ValueError` if `(model_channels * channel_mult[0]) % in_channels != 0` (`models/discrete_unet.py:54`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
+  - `zero_module` (`models/nn.py:81`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
   - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
 - **Known traps to be aware of before editing:**
   - `models/nn.py` / `UNetModel`: `timestep_embedding` and `UNetModel` accept optional `time_factor` (default `1.0` for released image checkpoints; pass `--time_factor 1000.0` for scaled continuous `[0, 1]` runs). If a checkpoint's `_time_factor` differs from the configured `time_factor`, loading raises `ValueError` (also with `strict=False`); a strict load of a checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).

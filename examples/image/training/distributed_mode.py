@@ -34,6 +34,24 @@ def cleanup_distributed_mode() -> None:
         dist.destroy_process_group()
 
 
+def _parse_local_gpu_index(env_var: str, fallback: int) -> int:
+    num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if num_gpus <= 0:
+        return 0
+    raw = os.environ.get(env_var)
+    if raw is not None and raw.isascii() and raw.isdigit():
+        candidate = int(raw)
+        return candidate if 0 <= candidate < num_gpus else fallback % num_gpus
+    return fallback % num_gpus
+
+
+def _slurm_ntasks(default: int) -> int:
+    raw = os.environ.get("SLURM_NTASKS")
+    if raw is not None and raw.isascii() and raw.isdigit():
+        return int(raw)
+    return default
+
+
 def init_distributed_mode(args) -> bool:
     if is_dist_avail_and_initialized():
         args.distributed = True
@@ -73,23 +91,13 @@ def init_distributed_mode(args) -> bool:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
-        args.gpu = int(os.environ.get("LOCAL_RANK", 0))
-    elif "SLURM_PROCID" in os.environ and os.environ.get("SLURM_JOB_NAME") != "bash":
+        args.gpu = _parse_local_gpu_index("LOCAL_RANK", fallback=0)
+    elif "SLURM_PROCID" in os.environ and (
+        os.environ.get("SLURM_JOB_NAME") != "bash" or _slurm_ntasks(args.world_size) > 1
+    ):
         args.rank = int(os.environ["SLURM_PROCID"])
-        args.world_size = int(os.environ.get("SLURM_NTASKS", args.world_size))
-        num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-        if num_gpus > 0:
-            slurm_local_id = os.environ.get("SLURM_LOCALID")
-            if (
-                slurm_local_id is not None
-                and slurm_local_id.isascii()
-                and slurm_local_id.isdigit()
-            ):
-                args.gpu = int(slurm_local_id) % num_gpus
-            else:
-                args.gpu = args.rank % num_gpus
-        else:
-            args.gpu = 0
+        args.world_size = _slurm_ntasks(args.world_size)
+        args.gpu = _parse_local_gpu_index("SLURM_LOCALID", fallback=args.rank)
     else:
         logger.info("Not using distributed mode")
         args.distributed = False

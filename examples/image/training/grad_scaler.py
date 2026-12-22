@@ -38,7 +38,16 @@ def get_grad_norm_(
 
     if norm_type == 0.0:
         return (
-            torch.stack([torch.count_nonzero(g).to(device) for g in grads])
+            torch.stack(
+                [
+                    (
+                        torch.count_nonzero(g.coalesce().values())
+                        if g.is_sparse
+                        else torch.count_nonzero(g)
+                    ).to(device)
+                    for g in grads
+                ]
+            )
             .sum()
             .to(torch.float32)
         )
@@ -98,6 +107,48 @@ class NativeScalerWithGradNormCount:
         self._scaler = torch.amp.GradScaler(device_type, enabled=enabled)
         self.last_step_skipped = False
 
+    def _check_rescaled_grads_finite(
+        self, optimizer: torch.optim.Optimizer, param_list: List[Tensor]
+    ) -> None:
+        """Record any newly non-finite gradient elements into GradScaler's found_inf
+        without host syncs and without equating large finite L2 norms with overflow."""
+        opt_states = getattr(self._scaler, "_per_optimizer_states", None)
+        if not isinstance(opt_states, dict):
+            return
+        opt_state = opt_states.get(id(optimizer))
+        if not isinstance(opt_state, dict):
+            return
+        found_inf_per_dev = opt_state.get("found_inf_per_device")
+        if not isinstance(found_inf_per_dev, dict):
+            return
+
+        by_device: Dict[torch.device, List[Tensor]] = {}
+        fallback_grads: List[Tensor] = []
+        for p in param_list:
+            g = p.grad
+            if g is None or g.numel() == 0 or not g.dtype.is_floating_point:
+                continue
+            if g.device not in found_inf_per_dev:
+                continue
+            if g.device.type == "cuda" and not g.is_sparse:
+                by_device.setdefault(g.device, []).append(g)
+            else:
+                fallback_grads.append(g)
+
+        amp_check = getattr(torch, "_amp_foreach_non_finite_check_and_unscale_", None)
+        for dev, dev_grads in by_device.items():
+            found_inf = found_inf_per_dev[dev]
+            if callable(amp_check):
+                ones_inv_scale = torch.ones((), dtype=torch.float32, device=dev)
+                amp_check(dev_grads, found_inf, ones_inv_scale)
+            else:
+                for g in dev_grads:
+                    found_inf.add_((~torch.isfinite(g)).any().to(found_inf.dtype))
+        for g in fallback_grads:
+            found_inf = found_inf_per_dev[g.device]
+            vals = g.coalesce().values() if g.is_sparse else g
+            found_inf.add_((~torch.isfinite(vals)).any().to(found_inf.dtype))
+
     def _unscale_and_step(
         self,
         optimizer: torch.optim.Optimizer,
@@ -105,20 +156,36 @@ class NativeScalerWithGradNormCount:
         parameters: Optional[Iterable[Tensor]] = None,
         grad_scale_factor: float = 1.0,
     ) -> Optional[Tensor]:
+        if (
+            isinstance(grad_scale_factor, bool)
+            or not isinstance(grad_scale_factor, (int, float))
+            or not math.isfinite(grad_scale_factor)
+            or float(grad_scale_factor) <= 0.0
+        ):
+            raise ValueError(
+                f"grad_scale_factor must be a positive finite number, got {grad_scale_factor!r}."
+            )
+        scale_factor = float(grad_scale_factor)
         norm: Optional[Tensor] = None
         if parameters is not None:
             param_list = list(parameters)
             self._scaler.unscale_(optimizer)
-            if grad_scale_factor != 1.0:
+            if scale_factor != 1.0:
                 for p in param_list:
                     if p.grad is not None:
-                        p.grad.mul_(grad_scale_factor)
+                        p.grad.mul_(scale_factor)
+                if self._scaler.is_enabled():
+                    self._check_rescaled_grads_finite(optimizer, param_list)
             if clip_grad is not None:
                 norm = torch.nn.utils.clip_grad_norm_(param_list, clip_grad)
             else:
                 norm = get_grad_norm_(param_list)
         elif clip_grad is not None:
             raise ValueError("`parameters` must be provided when `clip_grad` is set.")
+        elif scale_factor != 1.0:
+            raise ValueError(
+                "`parameters` must be provided when `grad_scale_factor != 1.0`."
+            )
 
         if not self._scaler.is_enabled():
             self._scaler.step(optimizer)
