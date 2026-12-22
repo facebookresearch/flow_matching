@@ -7,6 +7,7 @@
 import argparse
 import email.message
 import importlib
+import importlib.util
 import io
 import logging
 import os
@@ -431,21 +432,23 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                             cfg={},
                         )
 
-                # _safe_output_subdir_resolver must preserve commas in requested output_subdir.
+                # _quote_omegaconf_resolver_arg + _safe_output_subdir_resolver preserve
+                # commas, spaces, booleans, and null prefixes in output_subdir on fresh dirs
+                # while still disabling writes on existing checkpoint dirs.
                 fresh_dir = pathlib.Path(tmpdir) / "fresh_run"
                 fresh_dir.mkdir()
                 self.assertEqual(
                     ckpt_mod._safe_output_subdir_resolver(
-                        None, None, None, [str(fresh_dir), "a", "b"], ""
+                        None, None, None, [str(fresh_dir), "foo, 2026"], ""
                     ),
-                    "a,b",
+                    "foo, 2026",
                 )
                 ckpt_dir = fresh_dir / "checkpoints"
                 ckpt_dir.mkdir()
                 (ckpt_dir / "checkpoint.pth").write_bytes(b"ok")
                 self.assertIsNone(
                     ckpt_mod._safe_output_subdir_resolver(
-                        None, None, None, [str(fresh_dir), "a", "b"], ""
+                        None, None, None, [str(fresh_dir), "foo, 2026"], ""
                     )
                 )
         finally:
@@ -454,6 +457,68 @@ class TestR3ExamplesSecurity(unittest.TestCase):
                     sys.modules.pop(mod_name, None)
                 else:
                     sys.modules[mod_name] = prev
+
+        # Real OmegaConf composition round-trip (runs whenever omegaconf is installed).
+        if importlib.util.find_spec("omegaconf") is not None:
+            from omegaconf import OmegaConf
+            from omegaconf.basecontainer import BaseContainer
+
+            resolver_name = "_fm_test_safe_output_subdir"
+            saved_real = {}
+            for mod_name in ("logic", "logic.flow", "model"):
+                saved_real[mod_name] = sys.modules.get(mod_name)
+            try:
+                with (
+                    _scoped_sys_path(_TEXT_DIR, ("utils", "logic", "model")),
+                    tempfile.TemporaryDirectory() as tmpdir,
+                ):
+                    for k in ("logic", "logic.flow", "model"):
+                        sys.modules[k] = stubs[k]
+                    ckpt_mod = importlib.import_module("utils.checkpointing")
+                    BaseContainer._resolvers[resolver_name] = (
+                        ckpt_mod._safe_output_subdir_resolver
+                    )
+                    try:
+                        fresh_dir = pathlib.Path(tmpdir) / "fresh"
+                        fresh_dir.mkdir()
+                        existing_dir = pathlib.Path(tmpdir) / "existing"
+                        (existing_dir / "checkpoints").mkdir(parents=True)
+                        (existing_dir / "checkpoints" / "checkpoint.pth").write_bytes(
+                            b"ckpt"
+                        )
+                        for raw_sub, expected in (
+                            ("foo, 2026", "foo, 2026"),
+                            ("foo,true", "foo,true"),
+                            ("null,bar", "null,bar"),
+                            ("${job_name}", "myjob"),
+                            ("a, ${job_name}", "a, myjob"),
+                        ):
+                            quoted = ckpt_mod._quote_omegaconf_resolver_arg(raw_sub)
+                            wrapped = f"${{{resolver_name}:${{out_dir}},{quoted}}}"
+                            fresh_cfg = OmegaConf.create(
+                                {
+                                    "job_name": "myjob",
+                                    "out_dir": str(fresh_dir),
+                                    "sub": wrapped,
+                                }
+                            )
+                            self.assertEqual(fresh_cfg.sub, expected)
+                            existing_cfg = OmegaConf.create(
+                                {
+                                    "job_name": "myjob",
+                                    "out_dir": str(existing_dir),
+                                    "sub": wrapped,
+                                }
+                            )
+                            self.assertIsNone(existing_cfg.sub)
+                    finally:
+                        BaseContainer._resolvers.pop(resolver_name, None)
+            finally:
+                for mod_name, prev in saved_real.items():
+                    if prev is None:
+                        sys.modules.pop(mod_name, None)
+                    else:
+                        sys.modules[mod_name] = prev
 
     def test_checkpoint_download_date_filename_and_error_redaction_and_ddp_digest_check(
         self,

@@ -630,10 +630,11 @@ def main(cfg: Any = None):
             if raw_sub is not None and not (
                 isinstance(raw_sub, str) and raw_sub.startswith(f"${{{resolver_name}:")
             ):
+                quoted_sub = checkpointing._quote_omegaconf_resolver_arg(str(raw_sub))
                 wrapped = (
-                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{raw_sub}}}"
+                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{quoted_sub}}}"
                 )
-                escaped = wrapped.replace("'", "\\'")
+                escaped = wrapped.replace("\\", "\\\\").replace("'", "\\'")
                 with open_dict(composed):
                     composed.hydra.output_subdir = wrapped
                     raw_h_ovs = OmegaConf.to_container(

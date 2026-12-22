@@ -6,6 +6,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,14 +18,17 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+def _quote_omegaconf_resolver_arg(value: str) -> str:
+    """Quote a string as a single OmegaConf double-quoted resolver argument."""
+    escaped = re.sub(r'(\\+)(?="|$)', lambda m: m.group(1) * 2, value).replace(
+        '"', r"\""
+    )
+    return f'"{escaped}"'
+
+
 def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
     """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
-    output_dir = args[0]
-    requested_subdir = (
-        None
-        if len(args) < 2 or args[1] is None
-        else ",".join(str(part) for part in args[1:])
-    )
+    output_dir, requested_subdir = args[0], args[1]
     if requested_subdir is None:
         return None
     if (
