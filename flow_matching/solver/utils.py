@@ -176,20 +176,23 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
         d = t_discretization.to(dtype=torch.float64)
 
     # O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.
-    # Adding a 1-element zero tensor from d_sorted ensures q stays contiguous
-    # when vmapped over d_sorted with in_dims=(None, 0) (avoiding PyTorch's
-    # non-contiguous searchsorted UserWarning). Resolve v_lo to the leftmost
-    # index of its equal run so stable=True order[] yields the exact first
-    # original index; pos is already the leftmost index for v_hi (and when pos
-    # clamps to M - 1, v_lo == v_hi so orig_lo wins the tie).
+    # Materializing contiguous tensors for d_sorted, q + 0, and v_lo eliminates
+    # PyTorch's non-contiguous searchsorted UserWarning across all vmap in_dims
+    # (including (None, 1) and (1, 1)) and strided/transposed views; each
+    # .contiguous() call is zero-copy when its operand is already contiguous.
+    # Resolve v_lo to the leftmost index of its equal run so stable=True order[]
+    # yields the exact first original index; pos is already the leftmost index
+    # for v_hi (and when pos clamps to M - 1, v_lo == v_hi so orig_lo wins).
     d_sorted, order = torch.sort(d, stable=True)
+    d_sorted = d_sorted.contiguous()
     m_len = d_sorted.shape[0]
-    pos = torch.searchsorted(d_sorted, q + torch.zeros_like(d_sorted[:1]), right=False)
+    q_search = (q + torch.zeros_like(d_sorted[:1])).contiguous()
+    pos = torch.searchsorted(d_sorted, q_search, right=False)
     lo_pos = (pos - 1).clamp(min=0)
     hi_pos = pos.clamp(max=m_len - 1)
     v_lo = d_sorted[lo_pos]
     v_hi = d_sorted[hi_pos]
-    orig_lo = order[torch.searchsorted(d_sorted, v_lo, right=False)]
+    orig_lo = order[torch.searchsorted(d_sorted, v_lo.contiguous(), right=False)]
     orig_hi = order[hi_pos]
 
     if not q_float and not d_float:

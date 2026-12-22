@@ -546,6 +546,51 @@ class TestGetNearestTimes(unittest.TestCase):
                         rtol=0.0,
                         atol=0.0,
                     )
+                    # Non-zero batch dims (in_dims=(None, 1), (1, 1), (0, 1), (1, 0))
+                    # and strided/transposed views must also emit zero UserWarnings.
+                    q_1d = torch.tensor(
+                        [0.1, 0.7, 0.4], device=dev, dtype=torch.float32
+                    )
+                    d_t = torch.tensor(
+                        [[0.0, 0.5, 1.0], [0.2, 0.3, 0.9]],
+                        device=dev,
+                        dtype=torch.float32,
+                    ).t()
+                    q_t = torch.tensor(
+                        [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                    ).t()
+                    out_n1 = torch.vmap(get_nearest_times, in_dims=(None, 1))(q_1d, d_t)
+                    torch.testing.assert_close(out_n1, out_vn, rtol=0.0, atol=0.0)
+                    out_11 = torch.vmap(get_nearest_times, in_dims=(1, 1))(q_t, db.t())
+                    torch.testing.assert_close(out_11, out_v, rtol=0.0, atol=0.0)
+                    out_01 = torch.vmap(get_nearest_times, in_dims=(0, 1))(qb, db.t())
+                    torch.testing.assert_close(out_01, out_v, rtol=0.0, atol=0.0)
+                    out_10 = torch.vmap(get_nearest_times, in_dims=(1, 0))(q_t, db)
+                    torch.testing.assert_close(out_10, out_v, rtol=0.0, atol=0.0)
+                    out_1n = torch.vmap(get_nearest_times, in_dims=(1, None))(
+                        q_t, db[0]
+                    )
+                    torch.testing.assert_close(
+                        out_1n,
+                        torch.tensor(
+                            [[1.0, 0.0], [1.0, 1.0]], device=dev, dtype=torch.float32
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    # Non-contiguous strided eager views (float64 & int64).
+                    q_strided = torch.tensor(
+                        [0.1, 9.0, 0.7, 9.0, 0.4], device=dev, dtype=torch.float64
+                    )[::2]
+                    d_strided = torch.tensor(
+                        [0.0, 9.0, 0.5, 9.0, 1.0], device=dev, dtype=torch.float64
+                    )[::2]
+                    torch.testing.assert_close(
+                        get_nearest_times(q_strided, d_strided),
+                        torch.tensor([0.0, 0.5, 0.5], device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
 
         # make_fx(..., tracing_mode="real") must trace cleanly via proxy-mode guard.
         from torch.fx.experimental.proxy_tensor import make_fx
