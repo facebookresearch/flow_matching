@@ -74,12 +74,13 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
-    # Keep a compact O(B) snapshot when autograd is enabled so downstream
+    # Keep a compact O(B) snapshot when autograd is enabled or under
+    # torch.jit.trace (whose check pass re-runs under no_grad) so downstream
     # differentiable callers (e.g. CondOTProbPath.sample) stay isolated from
     # subsequent in-place mutations to input_tensor and can save inference-mode
-    # time grids for backward across eager, torch.compile, and torch.jit.trace.
-    # Under no_grad / inference_mode, return a true zero-copy broadcast view.
-    if torch.is_grad_enabled():
+    # time grids for backward. Under no_grad / inference_mode, return a true
+    # zero-copy broadcast view.
+    if torch.is_grad_enabled() or torch.jit.is_tracing():
         input_tensor = input_tensor.clone()
     return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
         expand_to
