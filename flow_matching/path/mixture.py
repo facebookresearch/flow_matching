@@ -334,7 +334,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             and float(self.scheduler.n) < 1.0
             and posterior_logits.dtype == torch.float16
             and posterior_logits.requires_grad
-            and (t.dtype == torch.float16 or not t.dtype.is_floating_point)
+        )
+        narrow_fp16_poly_grad = promote_fp16_poly_grad and (
+            t.dtype == torch.float16 or not t.dtype.is_floating_point
         )
         if promote_fp16_poly_grad:
             posterior = torch.softmax(posterior_logits, dim=-1, dtype=torch.float32)
@@ -355,7 +357,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         # data-dependent guards and fuses into a single output buffer under Inductor.
         if _is_compiling():
             return self._one_hot_velocity(
-                posterior, x_t.long(), t, vocabulary_size, t_target_ndim
+                posterior,
+                x_t.long(),
+                t,
+                vocabulary_size,
+                t_target_ndim,
+                narrow_to_fp16=narrow_fp16_poly_grad,
             )
 
         if x_t.shape != posterior.shape[:-1]:
@@ -372,12 +379,17 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     dim=0, keepdim=True
                 )
                 posterior = posterior.expand(*batch_shape, vocabulary_size)
-                return (
-                    self._one_hot_velocity(
-                        posterior, x_t_long, t, vocabulary_size, t_target_ndim
-                    )
-                    + marker
+                out_empty = self._one_hot_velocity(
+                    posterior,
+                    x_t_long,
+                    t,
+                    vocabulary_size,
+                    t_target_ndim,
+                    narrow_to_fp16=narrow_fp16_poly_grad,
+                ) + (
+                    marker.to(dtype=torch.float16) if narrow_fp16_poly_grad else marker
                 )
+                return out_empty
             if posterior.shape[:-1] != batch_shape:
                 posterior = posterior.expand(*batch_shape, vocabulary_size)
             if x_t.shape != batch_shape:
@@ -443,4 +455,4 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 dtype=torch.float16
             )
         res = scale * delta
-        return res.to(dtype=torch.float16) if promote_fp16_poly_grad else res
+        return res.to(dtype=torch.float16) if narrow_fp16_poly_grad else res

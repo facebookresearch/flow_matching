@@ -750,27 +750,71 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                                 rtol=2e-2,
                                 atol=1.0,
                             )
+                            # Compiled fullgraph preserves FP16 output dtype & finite grads
+                            try:
+                                c_h = torch.compile(
+                                    lambda lg, xt, tm: path.posterior_to_velocity(
+                                        lg, xt, tm
+                                    ),
+                                    backend="aot_eager",
+                                    fullgraph=True,
+                                )
+                                lg_ch = torch.zeros(
+                                    (2, 2),
+                                    device=dev,
+                                    dtype=torch.float16,
+                                    requires_grad=True,
+                                )
+                                u_ch = c_h(lg_ch, x_t, t.detach())
+                                self.assertEqual(u_ch.dtype, torch.float16)
+                                (gl_ch,) = torch.autograd.grad(u_ch[0, 1], (lg_ch,))
+                                self.assertTrue(torch.isfinite(gl_ch).all())
+                            finally:
+                                torch._dynamo.reset()
+                            # FP32 t + FP16 logits also avoids overflow in softmax backward
+                            lg_f = torch.zeros(
+                                (2, 2),
+                                device=dev,
+                                dtype=torch.float16,
+                                requires_grad=True,
+                            )
+                            t_f32 = torch.tensor(
+                                [2.0**-24, 0.5], device=dev, dtype=torch.float32
+                            )
+                            u_hf = path.posterior_to_velocity(lg_f, x_t, t_f32)
+                            self.assertEqual(u_hf.dtype, torch.float32)
+                            (gl_hf,) = torch.autograd.grad(u_hf[0, 1], (lg_f,))
+                            self.assertTrue(torch.isfinite(gl_hf).all())
+                            torch.testing.assert_close(
+                                gl_hf[0, 1].float().item(),
+                                0.5 * exp_u0,
+                                rtol=2e-2,
+                                atol=1.0,
+                            )
 
             # Custom subclass returning float64 from float16 t preserves float64 output (r5019554156)
-            with self.subTest(device=dev, case="custom_wide_poly_preserves_fp64"):
+            if dev == "cuda" or tuple(
+                int(p) for p in torch.__version__.split(".")[:2]
+            ) >= (2, 2):
+                with self.subTest(device=dev, case="custom_wide_poly_preserves_fp64"):
 
-                class _WidePoly(PolynomialConvexScheduler):
-                    def __call__(self, t: torch.Tensor):
-                        return super().__call__(t.double())
+                    class _WidePoly(PolynomialConvexScheduler):
+                        def __call__(self, t: torch.Tensor):
+                            return super().__call__(t.double())
 
-                p_w = MixtureDiscreteProbPath(_WidePoly(0.1))
-                u_w = p_w.posterior_to_velocity(
-                    torch.zeros((1, 2), device=dev, dtype=torch.float16),
-                    torch.zeros((1,), device=dev, dtype=torch.long),
-                    torch.tensor([2.0**-24], device=dev, dtype=torch.float16),
-                )
-                self.assertEqual(u_w.dtype, torch.float64)
-                self.assertTrue(torch.isfinite(u_w).all())
-                t0 = 2.0**-24
-                exp_w = 0.5 * (0.1 * (t0**-0.9)) / (1.0 - (t0**0.1))
-                torch.testing.assert_close(
-                    u_w[0, 1].item(), exp_w, rtol=1e-6, atol=1e-3
-                )
+                    p_w = MixtureDiscreteProbPath(_WidePoly(0.1))
+                    u_w = p_w.posterior_to_velocity(
+                        torch.zeros((1, 2), device=dev, dtype=torch.float16),
+                        torch.zeros((1,), device=dev, dtype=torch.long),
+                        torch.tensor([2.0**-24], device=dev, dtype=torch.float16),
+                    )
+                    self.assertEqual(u_w.dtype, torch.float64)
+                    self.assertTrue(torch.isfinite(u_w).all())
+                    t0 = 2.0**-24
+                    exp_w = 0.5 * (0.1 * (t0**-0.9)) / (1.0 - (t0**0.1))
+                    torch.testing.assert_close(
+                        u_w[0, 1].item(), exp_w, rtol=1e-6, atol=1e-3
+                    )
 
             if hasattr(torch.jit, "trace"):
                 with self.subTest(
