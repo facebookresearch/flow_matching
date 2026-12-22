@@ -11,7 +11,7 @@
 <header>
     <div class="content">
         <h1>Coverage report:
-            <span class="pc_cov">97%</span>
+            <span class="pc_cov">96%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -27,6 +27,8 @@
                         <kbd>s</kbd>
                         <kbd>m</kbd>
                         <kbd>x</kbd>
+                        <kbd>b</kbd>
+                        <kbd>p</kbd>
                         <kbd>c</kbd>
                         &nbsp; change column sorting
                     </p>
@@ -55,20 +57,35 @@
         </h2>
         <p class="text">
             <a class="nav" href="https://coverage.readthedocs.io/en/7.16.2">coverage.py v7.16.2</a>,
-            created at 2026-12-22 08:04 +0000
+            created at 2026-12-22 08:08 +0000
         </p>
     </div>
 </header>
 <main id="index">
     <table class="index" data-sortable>
         <thead>
+            <tr class="tablehead grouphead">
+                <th class="spacer">&nbsp;</th>
+                <th class="spacer">&nbsp;</th>
+                <th class="spacer">&nbsp;</th>
+                <th class="left" colspan="4">Statements</th>
+                <th class="spacer">&nbsp;</th>
+                <th class="left" colspan="3">Branches</th>
+                <th class="spacer">&nbsp;</th>
+                <th>Total</th>
+            </tr>
             <tr class="tablehead" title="Click to sort">
                 <th id="file" class="name" aria-sort="none" data-shortcut="f">File<span class="arrows"></span></th>
                 <th id="region" class="name" aria-sort="none" data-default-sort-order="ascending" data-shortcut="n">class<span class="arrows"></span></th>
                 <th class="spacer">&nbsp;</th>
+                <th id="statements_coverage" aria-sort="none" data-default-sort-order="descending">coverage<span class="arrows"></span></th>
                 <th id="statements" aria-sort="none" data-default-sort-order="descending" data-shortcut="s">statements<span class="arrows"></span></th>
                 <th id="missing" aria-sort="none" data-default-sort-order="descending" data-shortcut="m">missing<span class="arrows"></span></th>
                 <th id="excluded" aria-sort="none" data-default-sort-order="descending" data-shortcut="x">excluded<span class="arrows"></span></th>
+                <th class="spacer">&nbsp;</th>
+                <th id="branches_coverage" aria-sort="none" data-default-sort-order="descending">coverage<span class="arrows"></span></th>
+                <th id="branches" aria-sort="none" data-default-sort-order="descending" data-shortcut="b">branches<span class="arrows"></span></th>
+                <th id="partial" aria-sort="none" data-default-sort-order="descending" data-shortcut="p">partial<span class="arrows"></span></th>
                 <th class="spacer">&nbsp;</th>
                 <th id="coverage" aria-sort="none" data-shortcut="c">coverage<span class="arrows"></span></th>
             </tr>
@@ -78,7 +95,12 @@
                 <td class="name"><a href="z_330a05f35ea2454d___init___py.html">flow_matching<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_330a05f35ea2454d___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="1 1">100%</td>
                 <td>1</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -88,7 +110,12 @@
                 <td class="name"><a href="z_41c550664b3465df___init___py.html">flow_matching<span class="sep">/</span>loss<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_41c550664b3465df___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="2 2">100%</td>
                 <td>2</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -98,17 +125,27 @@
                 <td class="name"><a href="z_41c550664b3465df_generalized_loss_py.html#t14">flow_matching<span class="sep">/</span>loss<span class="sep">/</span>generalized_loss.py</a></td>
                 <td class="name"><a href="z_41c550664b3465df_generalized_loss_py.html#t14"><data value='MixturePathGeneralizedKL'>MixturePathGeneralizedKL</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="23 23">100%</td>
                 <td>23</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="23 23">100%</td>
+                <td data-ratio="10 10">100%</td>
+                <td>10</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="33 33">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_41c550664b3465df_generalized_loss_py.html">flow_matching<span class="sep">/</span>loss<span class="sep">/</span>generalized_loss.py</a></td>
                 <td class="name"><a href="z_41c550664b3465df_generalized_loss_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="7 7">100%</td>
                 <td>7</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -118,7 +155,12 @@
                 <td class="name"><a href="z_a504574777c5b981___init___py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="6 6">100%</td>
                 <td>6</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -128,7 +170,12 @@
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html#t15">flow_matching<span class="sep">/</span>path<span class="sep">/</span>affine.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html#t15"><data value='AffineProbPath'>AffineProbPath</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="54 54">100%</td>
                 <td>54</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -138,7 +185,12 @@
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html#t255">flow_matching<span class="sep">/</span>path<span class="sep">/</span>affine.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html#t255"><data value='CondOTProbPath'>CondOTProbPath</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="1 1">100%</td>
                 <td>1</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -148,7 +200,12 @@
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>affine.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_affine_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="16 16">100%</td>
                 <td>16</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -158,17 +215,27 @@
                 <td class="name"><a href="z_a504574777c5b981_geodesic_py.html#t17">flow_matching<span class="sep">/</span>path<span class="sep">/</span>geodesic.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_geodesic_py.html#t17"><data value='GeodesicProbPath'>GeodesicProbPath</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="17 17">100%</td>
                 <td>17</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="17 17">100%</td>
+                <td data-ratio="6 6">100%</td>
+                <td>6</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="23 23">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_a504574777c5b981_geodesic_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>geodesic.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_geodesic_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="9 9">100%</td>
                 <td>9</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -178,37 +245,57 @@
                 <td class="name"><a href="z_a504574777c5b981_mixture_py.html#t32">flow_matching<span class="sep">/</span>path<span class="sep">/</span>mixture.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_mixture_py.html#t32"><data value='MixtureDiscreteProbPath'>MixtureDiscreteProbPath</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="40 42">95%</td>
                 <td>42</td>
                 <td>2</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="40 42">95%</td>
+                <td data-ratio="16 18">89%</td>
+                <td>18</td>
+                <td>2</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="56 60">93%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_a504574777c5b981_mixture_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>mixture.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_mixture_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="18 21">86%</td>
                 <td>21</td>
                 <td>3</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="18 21">86%</td>
+                <td data-ratio="1 4">25%</td>
+                <td>4</td>
+                <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="19 25">76%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_a504574777c5b981_path_py.html#t17">flow_matching<span class="sep">/</span>path<span class="sep">/</span>path.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_path_py.html#t17"><data value='ProbPath'>ProbPath</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="4 4">100%</td>
                 <td>4</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="4 4">100%</td>
+                <td>4</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="8 8">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_a504574777c5b981_path_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>path.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_path_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="9 9">100%</td>
                 <td>9</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -218,7 +305,12 @@
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html#t13">flow_matching<span class="sep">/</span>path<span class="sep">/</span>path_sample.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html#t13"><data value='PathSample'>PathSample</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -228,7 +320,12 @@
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html#t37">flow_matching<span class="sep">/</span>path<span class="sep">/</span>path_sample.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html#t37"><data value='DiscretePathSample'>DiscretePathSample</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -238,7 +335,12 @@
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>path_sample.py</a></td>
                 <td class="name"><a href="z_a504574777c5b981_path_sample_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="15 15">100%</td>
                 <td>15</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -248,37 +350,57 @@
                 <td class="name"><a href="z_0b8785edc5391bdf___init___py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="3 3">100%</td>
                 <td>3</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="3 3">100%</td>
             </tr>
             <tr class="region">
-                <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html#t64">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>schedule_transform.py</a></td>
-                <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html#t64"><data value='ScheduleTransformedModel'>ScheduleTransformedModel</data></a></td>
+                <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html#t78">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>schedule_transform.py</a></td>
+                <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html#t78"><data value='ScheduleTransformedModel'>ScheduleTransformedModel</data></a></td>
                 <td class="spacer">&nbsp;</td>
-                <td>156</td>
+                <td data-ratio="244 244">100%</td>
+                <td>244</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="156 156">100%</td>
+                <td data-ratio="58 58">100%</td>
+                <td>58</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="302 302">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>schedule_transform.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_schedule_transform_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
-                <td>39</td>
+                <td data-ratio="41 49">84%</td>
+                <td>49</td>
                 <td>8</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="31 39">79%</td>
+                <td data-ratio="16 24">67%</td>
+                <td>24</td>
+                <td>2</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="57 73">78%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t20">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t20"><data value='SchedulerOutput'>SchedulerOutput</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -288,9 +410,14 @@
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t37">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t37"><data value='Scheduler'>Scheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td>2</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="0 0">100%</td>
             </tr>
@@ -298,9 +425,14 @@
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t65">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t65"><data value='ConvexScheduler'>ConvexScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="4 4">100%</td>
                 <td>4</td>
                 <td>0</td>
                 <td>2</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="4 4">100%</td>
             </tr>
@@ -308,7 +440,12 @@
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t117">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t117"><data value='CondOTScheduler'>CondOTScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="2 2">100%</td>
                 <td>2</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -318,37 +455,57 @@
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t132">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t132"><data value='PolynomialConvexScheduler'>PolynomialConvexScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="7 7">100%</td>
                 <td>7</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="7 7">100%</td>
+                <td data-ratio="4 4">100%</td>
+                <td>4</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="11 11">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t155">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t155"><data value='VPScheduler'>VPScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="92 92">100%</td>
                 <td>92</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="92 92">100%</td>
+                <td data-ratio="20 20">100%</td>
+                <td>20</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="112 112">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t359">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t359"><data value='LinearVPScheduler'>LinearVPScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="8 8">100%</td>
                 <td>8</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="8 8">100%</td>
+                <td data-ratio="2 2">100%</td>
+                <td>2</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="10 10">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t383">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html#t383"><data value='CosineScheduler'>CosineScheduler</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="3 3">100%</td>
                 <td>3</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -358,9 +515,14 @@
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html">flow_matching<span class="sep">/</span>path<span class="sep">/</span>scheduler<span class="sep">/</span>scheduler.py</a></td>
                 <td class="name"><a href="z_0b8785edc5391bdf_scheduler_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="41 41">100%</td>
                 <td>41</td>
                 <td>0</td>
                 <td>5</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="41 41">100%</td>
             </tr>
@@ -368,7 +530,12 @@
                 <td class="name"><a href="z_3103dfbf40f4f071___init___py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="5 5">100%</td>
                 <td>5</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -378,18 +545,28 @@
                 <td class="name"><a href="z_3103dfbf40f4f071_discrete_solver_py.html#t29">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>discrete_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_discrete_solver_py.html#t29"><data value='MixtureDiscreteEulerSolver'>MixtureDiscreteEulerSolver</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="164 165">99%</td>
                 <td>165</td>
                 <td>1</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="164 165">99%</td>
+                <td data-ratio="59 60">98%</td>
+                <td>60</td>
+                <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="223 225">99%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_3103dfbf40f4f071_discrete_solver_py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>discrete_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_discrete_solver_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="18 20">90%</td>
                 <td>20</td>
                 <td>2</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="18 20">90%</td>
@@ -398,19 +575,29 @@
                 <td class="name"><a href="z_3103dfbf40f4f071_ode_solver_py.html#t19">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>ode_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_ode_solver_py.html#t19"><data value='ODESolver'>ODESolver</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="106 106">100%</td>
                 <td>106</td>
                 <td>0</td>
                 <td>4</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="106 106">100%</td>
+                <td data-ratio="46 46">100%</td>
+                <td>46</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="152 152">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_3103dfbf40f4f071_ode_solver_py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>ode_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_ode_solver_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="14 14">100%</td>
                 <td>14</td>
                 <td>0</td>
                 <td>69</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="14 14">100%</td>
             </tr>
@@ -418,29 +605,44 @@
                 <td class="name"><a href="z_3103dfbf40f4f071_riemannian_ode_solver_py.html#t66">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>riemannian_ode_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_riemannian_ode_solver_py.html#t66"><data value='RiemannianODESolver'>RiemannianODESolver</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="166 180">92%</td>
                 <td>180</td>
                 <td>14</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="166 180">92%</td>
+                <td data-ratio="94 104">90%</td>
+                <td>104</td>
+                <td>6</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="260 284">92%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_3103dfbf40f4f071_riemannian_ode_solver_py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>riemannian_ode_solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_riemannian_ode_solver_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="63 71">89%</td>
                 <td>71</td>
                 <td>8</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="63 71">89%</td>
+                <td data-ratio="5 8">62%</td>
+                <td>8</td>
+                <td>3</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="68 79">86%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_3103dfbf40f4f071_solver_py.html#t13">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_solver_py.html#t13"><data value='Solver'>Solver</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="0 0">100%</td>
             </tr>
@@ -448,9 +650,14 @@
                 <td class="name"><a href="z_3103dfbf40f4f071_solver_py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>solver.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_solver_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="4 4">100%</td>
                 <td>4</td>
                 <td>0</td>
                 <td>3</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
+                <td>0</td>
+                <td>0</td>
                 <td class="spacer">&nbsp;</td>
                 <td data-ratio="4 4">100%</td>
             </tr>
@@ -458,17 +665,27 @@
                 <td class="name"><a href="z_3103dfbf40f4f071_utils_py.html">flow_matching<span class="sep">/</span>solver<span class="sep">/</span>utils.py</a></td>
                 <td class="name"><a href="z_3103dfbf40f4f071_utils_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="63 65">97%</td>
                 <td>65</td>
                 <td>2</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="63 65">97%</td>
+                <td data-ratio="32 34">94%</td>
+                <td>34</td>
+                <td>2</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="95 99">96%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_17545a66ce17710e___init___py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_17545a66ce17710e___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="4 4">100%</td>
                 <td>4</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -478,17 +695,27 @@
                 <td class="name"><a href="z_17545a66ce17710e_categorical_sampler_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>categorical_sampler.py</a></td>
                 <td class="name"><a href="z_17545a66ce17710e_categorical_sampler_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="14 15">93%</td>
                 <td>15</td>
                 <td>1</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="14 15">93%</td>
+                <td data-ratio="7 8">88%</td>
+                <td>8</td>
+                <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="21 23">91%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c___init___py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>__init__.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c___init___py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="6 6">100%</td>
                 <td>6</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -498,47 +725,72 @@
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html#t141">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>manifold.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html#t141"><data value='Manifold'>Manifold</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="42 48">88%</td>
                 <td>48</td>
                 <td>6</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="42 48">88%</td>
+                <td data-ratio="14 14">100%</td>
+                <td>14</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="56 62">90%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html#t354">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>manifold.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html#t354"><data value='Euclidean'>Euclidean</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="27 27">100%</td>
                 <td>27</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="27 27">100%</td>
+                <td data-ratio="12 12">100%</td>
+                <td>12</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="39 39">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>manifold.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_manifold_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="101 106">95%</td>
                 <td>106</td>
                 <td>5</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="101 106">95%</td>
+                <td data-ratio="17 20">85%</td>
+                <td>20</td>
+                <td>3</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="118 126">94%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_product_py.html#t23">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>product.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_product_py.html#t23"><data value='ProductManifold'>ProductManifold</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="68 68">100%</td>
                 <td>68</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="68 68">100%</td>
+                <td data-ratio="32 32">100%</td>
+                <td>32</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="100 100">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_product_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>product.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_product_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="21 21">100%</td>
                 <td>21</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -548,17 +800,27 @@
                 <td class="name"><a href="z_f90f1312a8080e2c_sphere_py.html#t16">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>sphere.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_sphere_py.html#t16"><data value='Sphere'>Sphere</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="104 104">100%</td>
                 <td>104</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="104 104">100%</td>
+                <td data-ratio="9 10">90%</td>
+                <td>10</td>
+                <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="113 114">99%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_sphere_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>sphere.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_sphere_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="18 18">100%</td>
                 <td>18</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -568,17 +830,27 @@
                 <td class="name"><a href="z_f90f1312a8080e2c_torus_py.html#t17">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>torus.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_torus_py.html#t17"><data value='FlatTorus'>FlatTorus</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="21 21">100%</td>
                 <td>21</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="21 21">100%</td>
+                <td data-ratio="4 4">100%</td>
+                <td>4</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="25 25">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_f90f1312a8080e2c_torus_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>torus.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_torus_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="13 13">100%</td>
                 <td>13</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -588,17 +860,27 @@
                 <td class="name"><a href="z_f90f1312a8080e2c_utils_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>manifolds<span class="sep">/</span>utils.py</a></td>
                 <td class="name"><a href="z_f90f1312a8080e2c_utils_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="16 16">100%</td>
                 <td>16</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="16 16">100%</td>
+                <td data-ratio="4 4">100%</td>
+                <td>4</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="20 20">100%</td>
             </tr>
             <tr class="region">
                 <td class="name"><a href="z_17545a66ce17710e_model_wrapper_py.html#t12">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>model_wrapper.py</a></td>
                 <td class="name"><a href="z_17545a66ce17710e_model_wrapper_py.html#t12"><data value='ModelWrapper'>ModelWrapper</data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="3 3">100%</td>
                 <td>3</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -608,7 +890,12 @@
                 <td class="name"><a href="z_17545a66ce17710e_model_wrapper_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>model_wrapper.py</a></td>
                 <td class="name"><a href="z_17545a66ce17710e_model_wrapper_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="5 5">100%</td>
                 <td>5</td>
+                <td>0</td>
+                <td>0</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="0 0">100%</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
@@ -618,11 +905,16 @@
                 <td class="name"><a href="z_17545a66ce17710e_utils_py.html">flow_matching<span class="sep">/</span>utils<span class="sep">/</span>utils.py</a></td>
                 <td class="name"><a href="z_17545a66ce17710e_utils_py.html"><data value=''><span class='no-noun'>(no class)</span></data></a></td>
                 <td class="spacer">&nbsp;</td>
+                <td data-ratio="35 35">100%</td>
                 <td>35</td>
                 <td>0</td>
                 <td>0</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="35 35">100%</td>
+                <td data-ratio="21 22">95%</td>
+                <td>22</td>
+                <td>1</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="56 57">98%</td>
             </tr>
         </tbody>
         <tfoot>
@@ -630,11 +922,16 @@
                 <td class="name">Total</td>
                 <td class="name">&nbsp;</td>
                 <td class="spacer">&nbsp;</td>
-                <td>1722</td>
+                <td data-ratio="1768 1820">97%</td>
+                <td>1820</td>
                 <td>52</td>
                 <td>86</td>
                 <td class="spacer">&nbsp;</td>
-                <td data-ratio="1670 1722">97%</td>
+                <td data-ratio="493 528">93%</td>
+                <td>528</td>
+                <td>23</td>
+                <td class="spacer">&nbsp;</td>
+                <td data-ratio="2261 2348">96%</td>
             </tr>
         </tfoot>
     </table>
@@ -646,7 +943,7 @@
     <div class="content">
         <p>
             <a class="nav" href="https://coverage.readthedocs.io/en/7.16.2">coverage.py v7.16.2</a>,
-            created at 2026-12-22 08:04 +0000
+            created at 2026-12-22 08:08 +0000
         </p>
     </div>
     <aside class="hidden">
