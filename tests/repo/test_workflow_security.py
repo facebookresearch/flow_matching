@@ -31,15 +31,21 @@ _UNTRUSTED_CTX_RE = re.compile(
 # Reject predictable shell redirects to fixed paths inside /tmp/ (CWE-377);
 # use mktemp inside $RUNNER_TEMP (or stdin heredocs) instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
+_HEREDOC_OPENER_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
 def _has_fixed_tmp_write(run_text: str) -> bool:
-    """Detect shell redirections to fixed /tmp/ paths while ignoring comments and quoted '>'."""
+    """Detect shell redirections to fixed /tmp/ paths while ignoring comments, heredoc bodies, and quoted '>'."""
+    heredoc_delim: Optional[str] = None
+    in_single = False
+    in_double = False
     for raw_line in run_text.splitlines():
+        if heredoc_delim is not None:
+            if raw_line.strip() == heredoc_delim:
+                heredoc_delim = None
+            continue
         out: List[str] = []
-        in_single = False
-        in_double = False
         i = 0
         while i < len(raw_line):
             ch = raw_line[i]
@@ -59,8 +65,13 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
             else:
                 out.append(ch)
             i += 1
-        if _FIXED_TMP_WRITE_RE.search("".join(out)):
+        sanitized = "".join(out)
+        if _FIXED_TMP_WRITE_RE.search(sanitized):
             return True
+        if not in_single and not in_double:
+            hd_match = _HEREDOC_OPENER_RE.search(sanitized)
+            if hd_match:
+                heredoc_delim = hd_match.group(2)
     return False
 
 
@@ -762,7 +773,11 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - run: |\n"
                 f"          # old: cat <<'EOF' > /tmp/run.py\n"
                 f'          echo "copying artifact -> /tmp/out"\n'
-                f'          python -c \'assert "z" > "/tmp/a"\'\n'
+                f'          echo "diagnostic line 1\n'
+                f'          > /tmp/not_a_redirect"\n'
+                f"          python - <<'PY'\n"
+                f'          assert "z" > "/tmp/a"\n'
+                f"          PY\n"
                 f'          SCRIPT=$(mktemp --suffix=.py "${{RUNNER_TEMP:-/tmp}}/audit.XXXXXX")\n'
                 f"          cat <<'EOF' > \"$SCRIPT\"\n"
                 f"          print(1)\n"
