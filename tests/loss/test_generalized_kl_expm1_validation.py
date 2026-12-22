@@ -1455,3 +1455,282 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                             self.assertTrue(torch.isposinf(out_c).all())
                         finally:
                             torch._dynamo.reset()
+
+    def test_unselected_singular_endpoint_rows_do_not_poison_shared_grads(
+        self,
+    ) -> None:
+        """Unselected t=1 or Poly(n<1) t=0 rows must not poison shared logit/weight/t grads."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Shared logit scalar w with CondOT t=[1.0, 0.5] and Poly(0.5) t=[0.0, 0.5]
+            for name, sched, t_vals, expected_dw in (
+                ("condot_t1", CondOTScheduler(), [1.0, 0.5], -0.5),
+                (
+                    "poly05_t0",
+                    PolynomialConvexScheduler(0.5),
+                    [0.0, 0.5],
+                    -(0.5 * (0.5**-0.5) / (1.0 - math.sqrt(0.5))) * 0.25,
+                ),
+            ):
+                kl = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(sched), reduction="none"
+                )
+                for compiled in (False, True):
+                    with self.subTest(device=dev, case=name, compiled=compiled):
+                        w = torch.tensor(0.0, device=dev, requires_grad=True)
+                        z = torch.stack([w, torch.tensor(0.0, device=dev)]).expand(2, 2)
+                        x = torch.zeros(2, device=dev, dtype=torch.long)
+                        t = torch.tensor(t_vals, device=dev, requires_grad=True)
+                        fn = (
+                            torch.compile(kl, backend="aot_eager", fullgraph=True)
+                            if compiled
+                            else kl
+                        )
+                        try:
+                            losses = fn(z, x, x, t)
+                            self.assertTrue(torch.isposinf(losses[0]))
+                            gw, gt = torch.autograd.grad(losses[1], (w, t))
+                            torch.testing.assert_close(
+                                gw.item(), expected_dw, rtol=1e-5, atol=1e-6
+                            )
+                            self.assertEqual(gt[0].item(), 0.0)
+                            self.assertTrue(torch.isfinite(gt[1]))
+                        finally:
+                            if compiled:
+                                torch._dynamo.reset()
+
+            # 2. Shared Linear weights with CondOT t=[0.5, 1.0] & Poly(0.5) t=[0.0, 0.5]
+            with self.subTest(device=dev, case="shared_linear_weights"):
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    inp = torch.randn(2, 4, device=dev)
+                    lin = torch.nn.Linear(4, 5, bias=False, device=dev)
+                for sched, t_vals, sel in (
+                    (CondOTScheduler(), [0.5, 1.0], 0),
+                    (PolynomialConvexScheduler(0.5), [0.0, 0.5], 1),
+                ):
+                    kl = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(sched), reduction="none"
+                    )
+                    lin.zero_grad(set_to_none=True)
+                    t = torch.tensor(t_vals, device=dev, requires_grad=True)
+                    losses = kl(
+                        lin(inp),
+                        torch.tensor([0, 0], device=dev),
+                        torch.tensor([1, 1], device=dev),
+                        t,
+                    )
+                    losses[sel].backward()
+                    self.assertIsNotNone(lin.weight.grad)
+                    assert lin.weight.grad is not None
+                    self.assertTrue(torch.isfinite(lin.weight.grad).all())
+                    self.assertIsNotNone(t.grad)
+                    assert t.grad is not None
+                    self.assertTrue(torch.isfinite(t.grad).all())
+                    self.assertEqual(t.grad[1 - sel].item(), 0.0)
+
+            # 3. Poly(0.5) at t = 0.0 aligned point mass returns 0.0 (not NaN) with finite grads
+            with self.subTest(device=dev, case="poly05_t0_aligned_point_mass"):
+                kl05 = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(PolynomialConvexScheduler(0.5)),
+                    reduction="none",
+                )
+                lg = torch.tensor(
+                    [[0.0, float("-inf")]], device=dev, requires_grad=True
+                )
+                t0 = torch.tensor([0.0], device=dev, requires_grad=True)
+                out = kl05(
+                    lg,
+                    torch.tensor([0], device=dev),
+                    torch.tensor([0], device=dev),
+                    t0,
+                )
+                self.assertEqual(out.item(), 0.0)
+                glg, gt0 = torch.autograd.grad(out.sum(), (lg, t0))
+                self.assertTrue(torch.isfinite(glg).all())
+                self.assertTrue(torch.isfinite(gt0).all())
+
+            # 4. Unselected additively-masked all-(-inf) row under reduction="none"
+            #    does not poison shared logit weights or time gradients across eager,
+            #    create_graph=True, and torch.compile(fullgraph=True).
+            for mode in ("eager", "create_graph", "compiled"):
+                with self.subTest(
+                    device=dev, case="unselected_additive_all_neg_inf_row", mode=mode
+                ):
+                    kl_p = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+                    )
+                    fn_p = (
+                        torch.compile(kl_p, backend="aot_eager", fullgraph=True)
+                        if mode == "compiled"
+                        else kl_p
+                    )
+                    try:
+                        w_p = torch.arange(
+                            3.0, device=dev, dtype=torch.float64, requires_grad=True
+                        )
+                        add_mask = torch.tensor(
+                            [[0.0], [float("-inf")]], device=dev, dtype=torch.float64
+                        )
+                        logits_p = w_p.expand(2, 3) + add_mask
+                        t_p = torch.tensor(
+                            [0.5, 0.5],
+                            device=dev,
+                            dtype=torch.float64,
+                            requires_grad=True,
+                        )
+                        losses_p = fn_p(
+                            logits_p,
+                            torch.tensor([0, 0], device=dev),
+                            torch.tensor([1, 1], device=dev),
+                            t_p,
+                        )
+                        self.assertTrue(torch.isnan(losses_p[1]))
+                        gw_p, gt_p = torch.autograd.grad(
+                            losses_p[0],
+                            (w_p, t_p),
+                            retain_graph=True,
+                            create_graph=(mode == "create_graph"),
+                        )
+                        self.assertTrue(torch.isfinite(gw_p).all())
+                        self.assertTrue(torch.isfinite(gt_p).all())
+                        self.assertEqual(gt_p[1].item(), 0.0)
+                        (gw_bad,) = torch.autograd.grad(losses_p[1], (w_p,))
+                        self.assertTrue(torch.isnan(gw_bad).all())
+                    finally:
+                        if mode == "compiled":
+                            torch._dynamo.reset()
+
+            # 6. Selected invalid/NaN rows at singular endpoints STILL propagate NaN/inf
+            with self.subTest(device=dev, case="selected_singular_propagates_nan"):
+                for sc_s, t_val, lg_val in (
+                    (CondOTScheduler(), [1.0], [[float("nan"), 0.0]]),
+                    (PolynomialConvexScheduler(0.5), [0.0], [[float("nan"), 0.0]]),
+                    (PolynomialConvexScheduler(2.0), [float("nan")], [[0.0, 0.0]]),
+                ):
+                    kl_s = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(sc_s), reduction="none"
+                    )
+                    z_s = torch.tensor(
+                        lg_val, device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    t_s = torch.tensor(
+                        t_val, device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    out_s = kl_s(
+                        z_s,
+                        torch.zeros(1, device=dev, dtype=torch.long),
+                        torch.ones(1, device=dev, dtype=torch.long),
+                        t_s,
+                    )
+                    self.assertTrue(torch.isnan(out_s).all())
+                    gz_s, gt_s = torch.autograd.grad(out_s.sum(), (z_s, t_s))
+                    self.assertTrue(torch.isnan(gz_s).all())
+                    self.assertTrue(torch.isnan(gt_s).all())
+
+            # 5. Higher-order derivative at stationary point (grad_out == 0) on finite inputs
+            with self.subTest(
+                device=dev, case="second_order_stationary_point_finite_operands"
+            ):
+                kl_h = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+                )
+                lg_h = torch.zeros((1, 2), device=dev, dtype=torch.float64)
+                x_h = torch.zeros(1, device=dev, dtype=torch.long)
+                t_h = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                L_h = kl_h(lg_h, x_h, x_h, t_h)
+                F_h = (L_h - 1.0).square().sum()
+                (g1_h,) = torch.autograd.grad(F_h, (t_h,), create_graph=True)
+                (g2_h,) = torch.autograd.grad(g1_h.sum(), (t_h,))
+                torch.testing.assert_close(g2_h.item(), 8.0, rtol=1e-12, atol=1e-12)
+
+            # 7. Higher-order derivative with additively-masked all-(-inf) sibling gives exact 8.0 (not NaN)
+            with self.subTest(device=dev, case="second_order_additive_neg_inf_sibling"):
+                kl_h2 = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+                )
+                w_h2 = torch.zeros(
+                    2, device=dev, dtype=torch.float64, requires_grad=True
+                )
+                lg_h2 = w_h2[None, :] + torch.tensor(
+                    [[0.0], [float("-inf")]], device=dev, dtype=torch.float64
+                )
+                s_h2 = torch.tensor(
+                    0.5, device=dev, dtype=torch.float64, requires_grad=True
+                )
+                t_h2 = s_h2 + torch.tensor([0.0, 0.1], device=dev, dtype=torch.float64)
+                x_h2 = torch.zeros(2, device=dev, dtype=torch.long)
+                y_h2 = kl_h2(lg_h2, x_h2, x_h2, t_h2)
+                (g1_s,) = torch.autograd.grad(y_h2[0], (s_h2,), create_graph=True)
+                (g2_s,) = torch.autograd.grad(g1_s, (s_h2,))
+                torch.testing.assert_close(g2_s.item(), 8.0, rtol=1e-12, atol=1e-12)
+
+            # 8. Custom ConvexScheduler uses scheduler_output.sigma_t directly near t = 1
+            #    and torch.compile(torch.func.vmap(kl), fullgraph=True) runs without graph breaks
+            with self.subTest(
+                device=dev, case="custom_convex_sigma_t_and_compiled_vmap"
+            ):
+                from flow_matching.path.scheduler import (
+                    ConvexScheduler,
+                    SchedulerOutput,
+                )
+
+                class _CubicSigmaSched(ConvexScheduler):
+                    def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                        s = (1.0 - t) ** 3
+                        return SchedulerOutput(
+                            alpha_t=1.0 - s,
+                            sigma_t=s,
+                            d_alpha_t=3.0 * (1.0 - t) ** 2,
+                            d_sigma_t=-3.0 * (1.0 - t) ** 2,
+                        )
+
+                    def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                        return 1.0 - (1.0 - kappa) ** (1.0 / 3.0)
+
+                kl_cs = MixturePathGeneralizedKL(
+                    MixtureDiscreteProbPath(_CubicSigmaSched()), reduction="none"
+                )
+                t_c = torch.tensor([1.0 - 1e-6], device=dev, dtype=torch.float64)
+                z_c = torch.tensor([[[0.0, 0.0]]], device=dev, dtype=torch.float64)
+                x1_c = torch.tensor([[1]], device=dev)
+                xt_c = torch.tensor([[0]], device=dev)
+                loss_c = kl_cs(z_c, x1_c, xt_c, t_c)
+                expected_c = -(3.0 / 1e-6) * (0.5 + math.log(0.5))
+                self.assertTrue(torch.isfinite(loss_c).all())
+                torch.testing.assert_close(
+                    loss_c.item(), expected_c, rtol=1e-6, atol=1e-4
+                )
+
+                if tuple(int(p) for p in torch.__version__.split(".")[:2]) >= (2, 5):
+                    kl_vm = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(CondOTScheduler()), reduction="none"
+                    )
+                    try:
+                        c_vm = torch.compile(
+                            lambda z, a, b, tm: torch.func.vmap(kl_vm)(z, a, b, tm),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        z_v = (
+                            torch.arange(24, device=dev, dtype=torch.float64)
+                            .reshape(3, 2, 1, 4)
+                            .mul(0.05)
+                            .requires_grad_(True)
+                        )
+                        x1_v = torch.zeros((3, 2, 1), device=dev, dtype=torch.long)
+                        xt_v = torch.ones((3, 2, 1), device=dev, dtype=torch.long)
+                        t_v = torch.full((3, 2), 0.5, device=dev, dtype=torch.float64)
+                        out_v = c_vm(z_v, x1_v, xt_v, t_v)
+                        (gz_v,) = torch.autograd.grad(out_v.sum(), (z_v,))
+                        self.assertTrue(torch.isfinite(out_v).all())
+                        self.assertTrue(torch.isfinite(gz_v).all())
+                    finally:
+                        torch._dynamo.reset()
