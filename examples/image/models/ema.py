@@ -52,7 +52,6 @@ def _ema_state_dict_hook(
 _BUILTIN_PRE_HOOK_NAMES = {
     "_validate_time_factor_pre_hook",
     "_ema_pre_load_state_dict",
-    "_ema_post_migration_validate",
 }
 
 
@@ -118,30 +117,25 @@ def _snapshot_ema_state(module: "EMA"):
     return saved_params, saved_buffers, saved_backups
 
 
-def _restore_ema_state(module: "EMA", snapshot, assign: bool) -> None:
+def _restore_ema_state(module: "EMA", snapshot) -> None:
     saved_params, saved_buffers, saved_backups = snapshot
     with torch.inference_mode(False), torch.no_grad():
         for name, orig_param, saved_val in saved_params:
             _set_submodule_param(module, name, orig_param)
-            if not assign and saved_val is not None:
+            # Always restore values when snapshotted (even under assign=True),
+            # because swap_module_params_on_conversion(True) mutates orig_param
+            # storage in place; inference/meta tensors have saved_val=None.
+            if saved_val is not None:
                 orig_param.copy_(saved_val)
         for name, orig_buf, saved_val in saved_buffers:
             if orig_buf is not None:
                 _set_submodule_buffer(module, name, orig_buf)
-                if not assign and saved_val is not None:
+                if saved_val is not None:
                     orig_buf.copy_(saved_val)
         for orig_backup, saved_val in saved_backups:
-            if not assign and saved_val is not None:
+            if saved_val is not None:
                 orig_backup.copy_(saved_val)
         module.backup_params = [b for b, _ in saved_backups]
-
-
-def _cleanup_migration_handles(module: "EMA") -> None:
-    handles = getattr(module, "_pending_migration_handles", None)
-    if handles is not None:
-        delattr(module, "_pending_migration_handles")
-        for handle in handles:
-            handle.remove()
 
 
 def _preflight_time_factor_submodules(
@@ -180,16 +174,13 @@ def _ema_pre_load_state_dict(
     unexpected_keys,
     error_msgs,
 ) -> None:
+    # Clear any stale pending state from an earlier aborted parent-mediated load.
+    if hasattr(module, "_pending_load_info"):
+        delattr(module, "_pending_load_info")
     module._check_tracked_aliases()
-    has_user_hooks = _preflight_time_factor_submodules(
+    _preflight_time_factor_submodules(
         module.model, state_dict, f"{prefix}model.", strict=False, check_root=module
     )
-    assign_flag = (
-        bool(local_metadata.get("assign_to_params_buffers", False))
-        if isinstance(local_metadata, dict)
-        else False
-    )
-    rollback_snapshot = _snapshot_ema_state(module) if has_user_hooks else None
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -247,79 +238,8 @@ def _ema_pre_load_state_dict(
         orig_entries,
     )
 
-    # When user migration pre-hooks exist on EMA or inside module.model, attach
-    # one-shot post-migration validation hooks (appended AFTER user hooks in
-    # registration order) so even parent-mediated loads like nn.Sequential(ema)
-    # validate migrated _time_factor and roll back EMA + model state cleanly.
-    if has_user_hooks and rollback_snapshot is not None:
-        targets: List[torch.nn.Module] = []
-        seen_target_ids: Set[int] = set()
-        if _module_has_user_pre_hooks(module):
-            targets.append(module.model)
-            seen_target_ids.add(id(module.model))
-        for _, sub_mod in module.model.named_modules(remove_duplicate=False):
-            if (
-                _module_has_user_pre_hooks(sub_mod)
-                and id(sub_mod) not in seen_target_ids
-            ):
-                targets.append(sub_mod)
-                seen_target_ids.add(id(sub_mod))
-
-        handles: List[Any] = []
-        rolled_back = [False]
-
-        def _make_validator(target_mod: torch.nn.Module):
-            handle_box: List[Any] = []
-
-            def _ema_post_migration_validate(
-                _mod,
-                local_sd,
-                local_prefix,
-                _local_meta,
-                _local_strict,
-                _missing,
-                _unexpected,
-                _err,
-            ) -> None:
-                if handle_box:
-                    handle_box[0].remove()
-                try:
-                    for sub_name, sub_m in target_mod.named_modules(
-                        remove_duplicate=False
-                    ):
-                        check_tf = getattr(sub_m, "_check_time_factor_state_dict", None)
-                        if callable(check_tf):
-                            sub_p = (
-                                f"{local_prefix}{sub_name}."
-                                if sub_name
-                                else local_prefix
-                            )
-                            check_tf(local_sd, sub_p, strict=False)
-                except BaseException:
-                    _cleanup_migration_handles(module)
-                    if not rolled_back[0]:
-                        rolled_back[0] = True
-                        for key, orig_val in orig_entries.items():
-                            state_dict[key] = orig_val
-                        _restore_ema_state(
-                            module, rollback_snapshot, assign=assign_flag
-                        )
-                    if hasattr(module, "_pending_load_info"):
-                        delattr(module, "_pending_load_info")
-                    raise
-
-            return _ema_post_migration_validate, handle_box
-
-        for target_mod in targets:
-            validator, handle_box = _make_validator(target_mod)
-            h = target_mod.register_load_state_dict_pre_hook(validator)
-            handle_box.append(h)
-            handles.append(h)
-        module._pending_migration_handles = handles
-
 
 def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
-    _cleanup_migration_handles(module)
     load_info = getattr(module, "_pending_load_info", None)
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
@@ -723,25 +643,26 @@ class EMA(Module):
         has_user_hooks = _preflight_time_factor_submodules(
             self.model, state_dict, "model.", strict=strict, check_root=self
         )
-        # When user migration pre-hooks exist on self or its descendants,
-        # snapshot EMA + model bindings and tensor values so a post-migration
-        # mismatch/missing key rolls back cleanly under both assign=False and
-        # assign=True without leaving partial EMA state updates.
+        # For direct EMA.load_state_dict calls when user migration pre-hooks exist
+        # on self or its descendants, snapshot EMA + model bindings and tensor
+        # values so any post-migration failure rolls back cleanly under assign=False,
+        # assign=True, and swap_module_params_on_conversion(True) without registering
+        # dynamic hooks. (Parent containers like nn.Sequential(ema).load_state_dict
+        # bypass EMA.load_state_dict via PyTorch's child recursion, so atomic
+        # rollback for post-migration hook exceptions is scoped to direct loads.)
         rollback_state = _snapshot_ema_state(self) if has_user_hooks else None
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
         except BaseException:
-            _cleanup_migration_handles(self)
             load_info = getattr(self, "_pending_load_info", None)
             if load_info is not None:
                 orig_sd, orig_entries = load_info[6], load_info[7]
                 for key, orig_val in orig_entries.items():
                     orig_sd[key] = orig_val
             if rollback_state is not None:
-                _restore_ema_state(self, rollback_state, assign=assign)
+                _restore_ema_state(self, rollback_state)
             raise
         finally:
-            _cleanup_migration_handles(self)
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")
 
