@@ -795,35 +795,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 (gt_q,) = torch.autograd.grad(out_q[1].sum(), (t_q,))
                 self.assertTrue(torch.isfinite(gt_q).all())
 
-            with self.subTest(device=dev, case="bf16_linear_with_fp32_scalar_t"):
-                with torch.random.fork_rng(
-                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
-                ):
-                    if dev == "cpu":
-                        torch.default_generator.manual_seed(0)
-                    else:
-                        torch.cuda.manual_seed(0)
-                    lin = torch.nn.Linear(
-                        4, 4, bias=False, device=dev, dtype=torch.bfloat16
-                    )
-
-                class _BF16Model(ModelWrapper):
-                    def __init__(self, mod: torch.nn.Module) -> None:
-                        super().__init__(mod)
-
-                    def forward(
-                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
-                    ) -> torch.Tensor:
-                        return self.model(x)
-
-                stm_b = ScheduleTransformedModel(
-                    _BF16Model(lin), CondOTScheduler(), CondOTScheduler()
-                )
-                xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
-                tf = torch.tensor(0.5, device=dev, dtype=torch.float32)
-                ob = stm_b(x=xb, t=tf)
-                self.assertTrue(torch.isfinite(ob).all())
-
+            with self.subTest(
+                device=dev, case="uniform_dtype_and_identity_passthrough"
+            ):
                 with torch.random.fork_rng(
                     devices=[] if dev == "cpu" else [torch.cuda.current_device()]
                 ):
@@ -834,15 +808,48 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     lin32 = torch.nn.Linear(
                         4, 4, bias=False, device=dev, dtype=torch.float32
                     )
-                stm_p = ScheduleTransformedModel(
-                    _BF16Model(lin32),
-                    CondOTScheduler(),
-                    PolynomialConvexScheduler(2.0),
+
+                class _LinModel(ModelWrapper):
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return self.model(x)
+
+                xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
+                for sched_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                    stm_u = ScheduleTransformedModel(
+                        _LinModel(lin32), CondOTScheduler(), sched_new
+                    )
+                    ou = stm_u(
+                        x=xb,
+                        t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32),
+                    )
+                    self.assertEqual(ou.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(ou).all())
+
+                class _ConstNegZero(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.full_like(x, -0.0)
+
+                m_id_nz = ScheduleTransformedModel(
+                    _ConstNegZero(), CondOTScheduler(), CondOTScheduler()
                 )
-                op = stm_p(
-                    x=xb, t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32)
+                out_inf = m_id_nz(
+                    x=torch.tensor([[float("inf"), float("-inf")]], device=dev),
+                    t=torch.tensor([0.5], device=dev),
                 )
-                self.assertTrue(torch.isfinite(op).all())
+                self.assertTrue(torch.isfinite(out_inf).all())
+                self.assertTrue(
+                    torch.equal(
+                        out_inf.signbit(),
+                        torch.ones_like(out_inf, dtype=torch.bool),
+                    )
+                )
 
             # 4. LinearVP -> VP(b>0) stays smooth and finite at r = 1.0 (value, grad, and RK4),
             #    and declining-VP disc <= 0 guards isolate unselected out-of-domain rows

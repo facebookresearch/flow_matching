@@ -250,12 +250,31 @@ class ScheduleTransformedModel(ModelWrapper):
             )
         )
         if is_identity:
-            zero_r = 0.0 * r
-            t_acc = r
-            s_r = 1.0 + zero_r
-            dt_r = 1.0 + zero_r
-            d_log_s_r = zero_r
-        elif orig_type is VPScheduler and new_type is VPScheduler:
+            r_out_dtype = r_dtype if r_dtype.is_floating_point else acc_dtype
+            x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
+            t_model_raw = (
+                r_orig if r_dtype.is_floating_point else r_orig.to(dtype=acc_dtype)
+            )
+            x_in = x.to(dtype=x_in_dtype)
+            invalid_t = ~torch.isfinite(t_model_raw)
+            t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
+            u_t = self.model(x=x_in, t=t_model, **extras)
+            out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+            u_out = u_t.to(dtype=out_dtype)
+            # Keep r connected to the autograd graph for time-independent models
+            # via multiplicative (1 + 0 * t_model), which preserves -0.0 signbit
+            # and +-inf without forming 0 * x.
+            if t_model.requires_grad:
+                u_out = u_out * unsqueeze_to_match(
+                    1.0 + 0.0 * t_model.to(dtype=out_dtype), u_out
+                )
+            invalid_t_x = unsqueeze_to_match(invalid_t, u_out)
+            return torch.where(
+                invalid_t_x,
+                torch.full_like(u_out, float("nan")),
+                u_out,
+            )
+        if orig_type is VPScheduler and new_type is VPScheduler:
             # Both schedules are unit-norm VP, so matching SNR is equivalent to
             # matching integrated rates T_orig(t) = T_new(r) with s_r == 1 and
             # d_log_s_r == 0 identically (avoiding float32 cancellation near r = 1
@@ -689,11 +708,7 @@ class ScheduleTransformedModel(ModelWrapper):
         t_model_raw = t_acc.to(dtype=r_dtype) if r_dtype.is_floating_point else t_acc
         comb_dtype = _promote_float_dtypes(x.dtype, acc_dtype)
         x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
-        model_x_dtype = (
-            x.dtype
-            if is_identity and (x.dtype.is_floating_point or x.dtype.is_complex)
-            else x_in_dtype
-        )
+
         # Identify rows with nonfinite schedule coefficients before computing x_in
         # or calling self.model so singular derivatives (e.g. LinearVP at r = 1.0
         # or out-of-domain VP at r = 0.0) cannot poison unselected rows, broadcast
@@ -707,7 +722,7 @@ class ScheduleTransformedModel(ModelWrapper):
             | invalid_t_x
         )
         safe_s = torch.where(nonfin, torch.ones_like(s_r), s_r)
-        x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=model_x_dtype)
+        x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
         t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
         u_t = self.model(x=x_in, t=t_model, **extras)
         out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
