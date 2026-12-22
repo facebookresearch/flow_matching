@@ -460,8 +460,10 @@ class TestR3ExamplesSecurity(unittest.TestCase):
 
         # Real OmegaConf composition round-trip (runs whenever omegaconf is installed).
         if importlib.util.find_spec("omegaconf") is not None:
-            from omegaconf import OmegaConf
-            from omegaconf.basecontainer import BaseContainer
+            from omegaconf import OmegaConf  # type: ignore[import-not-found]
+            from omegaconf.basecontainer import (  # type: ignore[import-not-found]
+                BaseContainer,
+            )
 
             resolver_name = "_fm_test_safe_output_subdir"
             saved_real = {}
