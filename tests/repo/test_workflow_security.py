@@ -31,7 +31,8 @@ _UNTRUSTED_CTX_RE = re.compile(
 # Reject predictable shell redirects to fixed paths inside /tmp/ (CWE-377);
 # use mktemp inside $RUNNER_TEMP (or stdin heredocs) instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
-_HEREDOC_OPENER_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+_ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
@@ -60,7 +61,7 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 if i == 0 or raw_line[i - 1].isspace():
                     break
                 out.append(ch)
-            elif ch == ">" and (in_single or in_double):
+            elif ch in "<>" and (in_single or in_double):
                 out.append(" ")
             else:
                 out.append(ch)
@@ -69,7 +70,7 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
         if _FIXED_TMP_WRITE_RE.search(sanitized):
             return True
         if not in_single and not in_double:
-            hd_match = _HEREDOC_OPENER_RE.search(sanitized)
+            hd_match = _HEREDOC_OPENER_RE.search(_ARITHMETIC_RE.sub(" ", sanitized))
             if hd_match:
                 heredoc_delim = hd_match.group(2)
     return False
@@ -1006,6 +1007,36 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - {{ run: "echo hi > /tmp/out.py" }}\n'
+            ),
+            "fixed_tmp_after_herestring": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          grep -q x <<< x\n"
+                f"          echo hi > /tmp/out.py\n"
+            ),
+            "fixed_tmp_after_quoted_heredoc_text": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f'          echo "usage: cat <<EOF"\n'
+                f"          echo hi > /tmp/out.py\n"
+            ),
+            "fixed_tmp_after_arithmetic_shift": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo $(( a << b ))\n"
+                f"          echo hi > /tmp/out.py\n"
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
