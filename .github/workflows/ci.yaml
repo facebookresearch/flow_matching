@@ -355,9 +355,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  deploy-docs:
+  check-deploy-head:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [lint, test-cpu, package, docs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      is_head: ${{ steps.check_head.outputs.is_head }}
+    steps:
+      - name: Pre-check that commit is still main HEAD before entering deploy queue
+        id: check_head
+        run: |
+          set -o pipefail
+          MAIN_SHA=$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | awk '{print $1}')
+          if [ -z "$MAIN_SHA" ]; then
+            echo "Failed to resolve refs/heads/main." >&2
+            exit 1
+          fi
+          if [ "$MAIN_SHA" != "$GITHUB_SHA" ]; then
+            echo "Skipping stale docs deploy before queue entry ($GITHUB_SHA != main $MAIN_SHA)."
+            echo "is_head=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_head=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-docs:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.check-deploy-head.outputs.is_head == 'true'
+    needs: [check-deploy-head]
     concurrency:
       group: deploy-docs-gh-pages
       cancel-in-progress: false
@@ -366,7 +390,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check that commit is still main HEAD
+      - name: Re-check that commit is still main HEAD
         id: check_head
         run: |
           set -o pipefail

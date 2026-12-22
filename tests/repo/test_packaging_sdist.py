@@ -105,8 +105,8 @@ class TestPackagingAndManifest(unittest.TestCase):
         self.assertIsInstance(version, str)
         self.assertRegex(
             version,
-            r"^\d+\.\d+\.\d+((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$",
-            f"__version__ must follow PEP 440 semantic versioning, got {version!r}",
+            r"^(\d+!)?\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$",
+            f"__version__ must follow PEP 440 versioning, got {version!r}",
         )
 
 
