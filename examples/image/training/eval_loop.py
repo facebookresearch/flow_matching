@@ -307,9 +307,9 @@ def eval_model(
             break
 
     # If any rank received an empty real shard under multi-rank unpadded sharding,
-    # share sample shape & the global label sequence across ranks so every empty
-    # rank fulfills its local fid_samples quota with balanced classes. Every rank
-    # participates in this collective whenever need_full_generation is True.
+    # share sample shape, global label sequence, and per-rank quotas across ranks
+    # so multiple empty ranks distribute labels evenly with bounded batch sizes.
+    # Every rank participates in this collective whenever need_full_generation is True.
     global_fallback_labels = None
     fallback_label_offset = 0
     if (
@@ -321,29 +321,38 @@ def eval_model(
             (
                 tuple(int(d) for d in last_sample_shape),
                 last_labels.detach().cpu().tolist(),
+                int(fid_samples),
             )
             if last_sample_shape is not None and last_labels is not None
-            else None
+            else (None, None, int(fid_samples))
         )
         gathered_meta = [None] * distributed_mode.get_world_size()
         dist.all_gather_object(gathered_meta, local_meta)
         if last_sample_shape is None:
+            my_rank = distributed_mode.get_rank()
             all_labels = []
             max_batch = 0
             spatial_shape = None
-            for item in gathered_meta:
-                if item is not None:
-                    shape_tuple, lbl_list = item
+            preceding_empty_quota = 0
+            for r_idx, item in enumerate(gathered_meta):
+                if item is None:
+                    continue
+                shape_tuple, lbl_list, rank_quota = item
+                if shape_tuple is None:
+                    if r_idx < my_rank:
+                        preceding_empty_quota += int(rank_quota)
+                else:
                     if spatial_shape is None:
                         spatial_shape = shape_tuple[1:]
                     max_batch = max(max_batch, shape_tuple[0])
                     all_labels.extend(lbl_list)
             if spatial_shape is not None and all_labels:
-                eff_batch = max(max_batch, len(all_labels))
-                last_sample_shape = torch.Size((eff_batch, *spatial_shape))
+                # Keep empty-rank batch size bounded to observed per-rank batch size.
+                last_sample_shape = torch.Size((max_batch, *spatial_shape))
                 global_fallback_labels = torch.tensor(
                     all_labels, dtype=torch.long, device=device
                 )
+                fallback_label_offset = preceding_empty_quota % len(all_labels)
                 last_labels = global_fallback_labels
 
     # If fid_samples exceeds the dataset pass length, re-iterate data_loader for

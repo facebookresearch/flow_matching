@@ -57,11 +57,18 @@ def _scoped_image_env() -> Iterator[None]:
             sys.path.remove(_IMAGE_DIR)
 
 
-def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> None:
+def _three_rank_empty_shard_worker(
+    rank: int,
+    init_file: str,
+    out_file: str,
+    world_size: int = 3,
+    total_budget: int = 6,
+    batch_size: int = 2,
+) -> None:
     torch.set_num_threads(1)
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
-        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=3
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
     )
     try:
         sys.path.insert(0, _IMAGE_DIR)
@@ -87,9 +94,9 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
         gen = torch.Generator().manual_seed(101)
         all_ds: Any = [(torch.rand(3, 8, 8, generator=gen), i) for i in range(2)]
         shard: torch.utils.data.Subset[Any] = torch.utils.data.Subset(
-            all_ds, list(range(rank, 2, 3))
+            all_ds, list(range(rank, 2, world_size))
         )
-        dl = torch.utils.data.DataLoader(shard, batch_size=2)
+        dl = torch.utils.data.DataLoader(shard, batch_size=batch_size)
         args = argparse.Namespace(
             discrete_flow_matching=False,
             edm_schedule=False,
@@ -102,16 +109,18 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
             test_run=False,
         )
         local_gen_count = 0
+        local_max_batch = 0
         local_gen_labels: List[int] = []
         orig_sample = el._sample_batch
 
         def _counting_sample(*a, **kw):
-            nonlocal local_gen_count
+            nonlocal local_gen_count, local_max_batch
             lbls = kw.get("labels")
             if lbls is not None:
                 local_gen_labels.extend(int(v) for v in lbls.detach().cpu().tolist())
             out = orig_sample(*a, **kw)
             local_gen_count += int(out.shape[0])
+            local_max_batch = max(local_max_batch, int(out.shape[0]))
             return out
 
         torch.manual_seed(55 + rank)
@@ -129,12 +138,14 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
                 dl,
                 torch.device("cpu"),
                 0,
-                train_mod._local_fid_sample_count(6, 3),
+                train_mod._local_fid_sample_count(total_budget, world_size),
                 args,
             )
         counts = torch.tensor([local_gen_count], dtype=torch.long)
         dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-        gathered_labels: List[Any] = [None] * 3
+        max_bs_t = torch.tensor([local_max_batch], dtype=torch.long)
+        dist.all_reduce(max_bs_t, op=dist.ReduceOp.MAX)
+        gathered_labels: List[Any] = [None] * world_size
         dist.all_gather_object(gathered_labels, local_gen_labels)
         if rank == 0:
             flat_labels = [lbl for sub in gathered_labels for lbl in sub]
@@ -143,6 +154,7 @@ def _three_rank_empty_shard_worker(rank: int, init_file: str, out_file: str) -> 
                     {
                         "fid": res["fid"],
                         "total_gen": int(counts.item()),
+                        "max_batch": int(max_bs_t.item()),
                         "labels": flat_labels,
                     }
                 ),
@@ -563,19 +575,22 @@ class TestImageR3Fixes(unittest.TestCase):
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
-            init_file = os.path.join(td, "gloo_init")
-            out_file = os.path.join(td, "out.json")
-            mp.spawn(
-                _three_rank_empty_shard_worker,
-                args=(init_file, out_file),
-                nprocs=3,
-                join=True,
-            )
-            data = json.loads(pathlib.Path(out_file).read_text(encoding="utf-8"))
-            self.assertEqual(data["total_gen"], 6)
-            self.assertTrue(np.isfinite(data["fid"]))
-            self.assertEqual(data["labels"].count(0), 3)
-            self.assertEqual(data["labels"].count(1), 3)
+            for ws, budget, bs in ((3, 6, 2), (4, 4, 1), (4, 12, 1)):
+                with self.subTest(world_size=ws, budget=budget, batch_size=bs):
+                    init_f = os.path.join(td, f"gloo_{ws}_{budget}")
+                    out_f = os.path.join(td, f"out_{ws}_{budget}.json")
+                    mp.spawn(
+                        _three_rank_empty_shard_worker,
+                        args=(init_f, out_f, ws, budget, bs),
+                        nprocs=ws,
+                        join=True,
+                    )
+                    data = json.loads(pathlib.Path(out_f).read_text(encoding="utf-8"))
+                    self.assertEqual(data["total_gen"], budget)
+                    self.assertLessEqual(data["max_batch"], bs)
+                    self.assertTrue(np.isfinite(data["fid"]))
+                    self.assertEqual(data["labels"].count(0), budget // 2)
+                    self.assertEqual(data["labels"].count(1), budget // 2)
 
             # Collective safety when compute_fid=False:
             # Case A: save_fid_samples=True with uneven real shards (rank 0 finishes early).
