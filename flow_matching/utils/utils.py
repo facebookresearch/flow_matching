@@ -80,13 +80,14 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
-    # Materialize a normal tensor only when an inference-mode tensor enters
-    # non-inference execution (so downstream differentiable ops such as
-    # CondOTProbPath.sample can save alpha_t for backward); ordinary tensors
-    # stay a zero-copy broadcast view.
-    if (
-        not _is_compiling()
-        and not torch.jit.is_tracing()
+    # Preserve backward-saveability for inference-mode tensors entering
+    # differentiable execution (eagerly when an inference tensor is passed
+    # outside inference_mode, and inside captured grad-enabled graphs where
+    # runtime is_inference() cannot be checked without a graph break); ordinary
+    # eager calls and inference_mode/no_grad calls remain zero-copy views.
+    in_capture = _is_compiling() or torch.jit.is_tracing()
+    if (in_capture and torch.is_grad_enabled()) or (
+        not in_capture
         and input_tensor.is_inference()
         and not torch.is_inference_mode_enabled()
     ):

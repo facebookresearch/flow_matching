@@ -112,6 +112,30 @@ class TestUtils(unittest.TestCase):
             rtol=1e-6,
             atol=1e-6,
         )
+        # Warm torch.compile(backend="eager", fullgraph=True) and torch.jit.trace
+        # replayed with an inference-mode t outside inference_mode must also save
+        # alpha_t cleanly for backward.
+        cond_ot = CondOTProbPath()
+        expected_inf_g = torch.tensor([[0.2, 0.2, 0.2], [0.5, 0.5, 0.5]])
+
+        def _sample_xt(x_in: torch.Tensor, time_in: torch.Tensor) -> torch.Tensor:
+            return cond_ot.sample(torch.zeros_like(x_in), x_in, time_in).x_t
+
+        try:
+            comp_eager = torch.compile(_sample_xt, backend="eager", fullgraph=True)
+            _ = comp_eager(x_req, t_inf.clone())
+            y_ce = comp_eager(x_req, t_inf)
+            (g_ce,) = torch.autograd.grad(y_ce.sum(), (x_req,))
+            torch.testing.assert_close(g_ce, expected_inf_g, rtol=1e-6, atol=1e-6)
+        finally:
+            torch._dynamo.reset()
+
+        jit_trace = getattr(torch.jit, "trace", None)
+        if jit_trace is not None:
+            traced_xt = jit_trace(_sample_xt, (x_req, t_inf.clone()))
+            y_tr = traced_xt(x_req, t_inf)
+            (g_tr,) = torch.autograd.grad(y_tr.sum(), (x_req,))
+            torch.testing.assert_close(g_tr, expected_inf_g, rtol=1e-6, atol=1e-6)
         # dim_diff == 0 (1-D target), torch.vmap (incl. empty batch V == 0), and
         # torch.compile(dynamic=True, fullgraph=True).
         out_1d = expand_tensor_like(input_tensor, torch.empty(3))
