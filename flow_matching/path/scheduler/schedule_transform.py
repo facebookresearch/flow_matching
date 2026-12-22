@@ -261,12 +261,21 @@ class ScheduleTransformedModel(ModelWrapper):
             u_t = self.model(x=x_in, t=t_model, **extras)
             out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
             u_out = u_t.to(dtype=out_dtype)
-            # Keep r connected to the autograd graph for time-independent models
-            # via multiplicative (1 + 0 * t_model), which preserves -0.0 signbit
-            # and +-inf without forming 0 * x.
+            # Keep x and r connected to the autograd graph for constant or
+            # time-independent models via boolean-true torch.where, which
+            # preserves -0.0 signbits, +-inf outputs, and zero gradients on
+            # +-inf rows without arithmetic.
+            if x_in.requires_grad and not u_out.requires_grad:
+                u_out = torch.where(
+                    torch.ones((), device=u_out.device, dtype=torch.bool),
+                    u_out,
+                    x_in.to(dtype=out_dtype),
+                )
             if t_model.requires_grad:
-                u_out = u_out * unsqueeze_to_match(
-                    1.0 + 0.0 * t_model.to(dtype=out_dtype), u_out
+                u_out = torch.where(
+                    torch.ones((), device=u_out.device, dtype=torch.bool),
+                    u_out,
+                    unsqueeze_to_match(t_model.to(dtype=out_dtype), u_out),
                 )
             invalid_t_x = unsqueeze_to_match(invalid_t, u_out)
             return torch.where(

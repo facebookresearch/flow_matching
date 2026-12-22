@@ -851,6 +851,58 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     )
                 )
 
+                # Constant model under identity keeps zero x-grad for ODESolver exact_divergence
+                from flow_matching.solver import ODESolver
+
+                class _ConstOnes(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x)
+
+                sol_id = ODESolver(
+                    ScheduleTransformedModel(
+                        _ConstOnes(), CondOTScheduler(), CondOTScheduler()
+                    )
+                )
+                x_c = torch.ones((2, 1), device=dev, dtype=torch.float64)
+                lp_fn = lambda z: -0.5 * z.square().sum(dim=1)
+                yf, lpf = sol_id.sample(
+                    x_c,
+                    step_size=0.5,
+                    method="euler",
+                    log_p0=lp_fn,
+                    exact_divergence=True,
+                )
+                xb_o, lpb = sol_id.compute_likelihood(
+                    x_c,
+                    log_p0=lp_fn,
+                    step_size=0.5,
+                    method="euler",
+                    exact_divergence=True,
+                )
+                torch.testing.assert_close(
+                    yf, torch.full_like(x_c, 2.0), rtol=0.0, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    lpf,
+                    torch.full((2,), -0.5, device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    xb_o, torch.zeros_like(x_c), rtol=0.0, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    lpb,
+                    torch.zeros((2,), device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
             # 4. LinearVP -> VP(b>0) stays smooth and finite at r = 1.0 (value, grad, and RK4),
             #    and declining-VP disc <= 0 guards isolate unselected out-of-domain rows
             with self.subTest(
