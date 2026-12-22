@@ -876,6 +876,84 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                         int((traj_1074[1] == 1).sum().item()) / 4096.0, 0.95
                     )
 
+                    # Custom ConvexScheduler zero-div-free handles both small-num/small-den
+                    # (sigma=exp(-1488*t) at t=0.5) and large-num (q=2^-1024) without underflow/overflow
+                    from flow_matching.path.scheduler import (
+                        ConvexScheduler,
+                        SchedulerOutput,
+                    )
+
+                    class _TinyTailSched(ConvexScheduler):
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            sig = torch.exp(-1488.0 * t)
+                            return SchedulerOutput(
+                                alpha_t=1.0 - sig,
+                                sigma_t=sig,
+                                d_alpha_t=1488.0 * sig,
+                                d_sigma_t=-1488.0 * sig,
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            return -torch.log1p(-kappa) / 1488.0
+
+                    class _HugeRateSched(ConvexScheduler):
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            q_t = torch.tensor(
+                                2.0**-1024, device=t.device, dtype=t.dtype
+                            )
+                            a = (t / q_t).clamp(max=50.0)
+                            sig = torch.exp(-(a * a))
+                            return SchedulerOutput(
+                                alpha_t=1.0 - sig,
+                                sigma_t=sig,
+                                d_alpha_t=(2.0 * a * sig) / q_t,
+                                d_sigma_t=-(2.0 * a * sig) / q_t,
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            return kappa
+
+                    sol_sm = MixtureDiscreteEulerSolver(
+                        model=_TargetOne(),
+                        path=MixtureDiscreteProbPath(_TinyTailSched()),
+                        vocabulary_size=3,
+                    )
+                    traj_sm = sol_sm.sample(
+                        torch.zeros((8192, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        div_free=0.0,
+                        time_grid=torch.tensor(
+                            [0.5, 0.5001, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                    self.assertAlmostEqual(
+                        int((traj_sm[1] == 1).sum().item()) / 8192.0,
+                        -math.expm1(-0.1488),
+                        delta=0.02,
+                    )
+
+                    q_h = 2.0**-1024
+                    sol_lg = MixtureDiscreteEulerSolver(
+                        model=_TargetOne(),
+                        path=MixtureDiscreteProbPath(_HugeRateSched()),
+                        vocabulary_size=3,
+                    )
+                    traj_lg = sol_lg.sample(
+                        torch.zeros((8192, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        div_free=0.0,
+                        time_grid=torch.tensor(
+                            [q_h, 2.0 * q_h, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                    self.assertAlmostEqual(
+                        int((traj_lg[1] == 1).sum().item()) / 8192.0,
+                        -math.expm1(-2.0),
+                        delta=0.02,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
