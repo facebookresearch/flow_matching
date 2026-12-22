@@ -146,10 +146,8 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         object.__setattr__(self, "_sqrt_c", sqrt_c)
 
     def _acc_dtype(self, out_dtype: torch.dtype, device_type: str) -> torch.dtype:
-        """Promote accumulation to ``float64`` for ``float64`` inputs or extreme curvatures."""
-        if device_type != "mps" and (
-            out_dtype == torch.float64 or self._sqrt_c > 1e18 or self._sqrt_c < 1e-18
-        ):
+        """Promote accumulation to ``float64`` for ``float64`` inputs or non-unit curvature ``c != 1``."""
+        if device_type != "mps" and (out_dtype == torch.float64 or self._c != 1.0):
             return torch.float64
         return torch.float32
 
@@ -294,7 +292,8 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
                 f"PoincareBall expects tensors with ndim >= 1, got shape {tuple(x_acc.shape)}."
             )
         if x_acc.shape[-1] == 0:
-            return x_acc.to(dtype=out_dtype)
+            # Keep both x_acc and u_acc in the autograd graph so grad(u) is exact zero!
+            return (x_acc + u_acc).to(dtype=out_dtype)
         non_finite = (~torch.isfinite(x_acc)).any(dim=-1, keepdim=True) | (
             ~torch.isfinite(u_acc)
         ).any(dim=-1, keepdim=True)

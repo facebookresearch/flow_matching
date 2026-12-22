@@ -1835,12 +1835,33 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-26,
                 )
-                # Empty last dimension (3, 0) works cleanly across projx/expmap/logmap/dist!
+                # Empty last dimension (3, 0) works cleanly across projx/expmap/logmap/dist
+                # AND keeps u connected in autograd when broadcast with (3, 1)!
                 e30 = torch.empty((3, 0), dtype=torch.float32, device=dev)
+                u31 = torch.zeros(
+                    (3, 1), dtype=torch.float32, device=dev, requires_grad=True
+                )
                 self.assertEqual(pb1.projx(e30).shape, (3, 0))
-                self.assertEqual(pb1.expmap(e30, e30).shape, (3, 0))
+                out_e30 = pb1.expmap(e30, u31)
+                self.assertEqual(out_e30.shape, (3, 0))
+                out_e30.sum().backward()
+                self.assertIsNotNone(u31.grad)
+                torch.testing.assert_close(u31.grad, torch.zeros_like(u31))
                 self.assertEqual(pb1.logmap(e30, e30).shape, (3, 0))
                 self.assertEqual(pb1.dist(e30, e30).shape, (3,))
+                # Non-unit moderate curvature c=1e-32 with tiny x=1e-30 stays exact!
+                pb_32 = PoincareBall(c=1e-32)
+                x_30 = torch.tensor([[1e-30, 0.0]], dtype=torch.float32, device=dev)
+                z_30 = torch.zeros_like(x_30)
+                torch.testing.assert_close(
+                    pb_32.expmap(x_30, z_30), x_30, rtol=1e-6, atol=0.0
+                )
+                torch.testing.assert_close(
+                    pb_32.logmap(z_30, x_30), x_30, rtol=1e-6, atol=0.0
+                )
+                self.assertAlmostEqual(
+                    float(pb_32.dist(z_30, x_30).item()), 2e-30, delta=1e-35
+                )
                 mid_lo = torch.tensor([[0.5e20, 0.0]], dtype=torch.float32, device=dev)
                 self.assertTrue(torch.isfinite(pb_lo.projx(mid_lo)).all())
                 self.assertTrue(torch.isfinite(pb_lo.logmap(z_hi, mid_lo)).all())
