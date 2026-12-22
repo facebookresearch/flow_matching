@@ -155,14 +155,20 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
                     _math_sdp_context(),
                 ):
                     out = F.scaled_dot_product_attention(q, k, v)
-                grads = torch.autograd.grad(
-                    out,
-                    (q, k, v),
-                    grad_out,
-                    create_graph=True,
-                    allow_unused=True,
+                req = ctx.needs_input_grad
+                if not any(req):
+                    return None, None, None
+                req_inputs = [t for t, need in zip((q, k, v), req) if need]
+                req_grads = iter(
+                    torch.autograd.grad(
+                        out,
+                        req_inputs,
+                        grad_out,
+                        create_graph=True,
+                        allow_unused=True,
+                    )
                 )
-            return grads
+            return tuple(next(req_grads) if need else None for need in req)
         req = ctx.needs_input_grad
         forward_graph, ctx.forward_graph = ctx.forward_graph, None
         if not any(req):
@@ -334,7 +340,10 @@ class Upsample(nn.Module):
             self.conv = conv_nd(dims, self.channels, self.out_channels, 3, padding=1)
 
     def forward(self, x):
-        assert x.shape[1] == self.channels
+        if x.shape[1] != self.channels:
+            raise ValueError(
+                f"Expected input with {self.channels} channels, got {x.shape[1]}."
+            )
         if self.dims == 3:
             x = F.interpolate(
                 x, (x.shape[2], x.shape[3] * 2, x.shape[4] * 2), mode="nearest"
@@ -367,11 +376,18 @@ class Downsample(nn.Module):
                 dims, self.channels, self.out_channels, 3, stride=stride, padding=1
             )
         else:
-            assert self.channels == self.out_channels
+            if self.channels != self.out_channels:
+                raise ValueError(
+                    f"Downsample with use_conv=False requires channels == out_channels, "
+                    f"got {self.channels} and {self.out_channels}."
+                )
             self.op = avg_pool_nd(dims, kernel_size=stride, stride=stride)
 
     def forward(self, x):
-        assert x.shape[1] == self.channels
+        if x.shape[1] != self.channels:
+            raise ValueError(
+                f"Expected input with {self.channels} channels, got {x.shape[1]}."
+            )
         return self.op(x)
 
 
@@ -524,9 +540,15 @@ class AttentionBlock(nn.Module):
         if num_head_channels == -1:
             self.num_heads = num_heads
         else:
-            assert (
-                channels % num_head_channels == 0
-            ), f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
+            if (
+                isinstance(num_head_channels, bool)
+                or not isinstance(num_head_channels, int)
+                or num_head_channels <= 0
+                or channels % num_head_channels != 0
+            ):
+                raise ValueError(
+                    f"q,k,v channels {channels} is not divisible by num_head_channels {num_head_channels}"
+                )
             self.num_heads = channels // num_head_channels
         self.use_checkpoint = use_checkpoint
         self.norm = normalization(channels)
@@ -584,6 +606,8 @@ class QKVAttentionLegacy(nn.Module):
 
     def __init__(self, n_heads):
         super().__init__()
+        if isinstance(n_heads, bool) or not isinstance(n_heads, int) or n_heads <= 0:
+            raise ValueError(f"n_heads must be a positive integer, got {n_heads!r}.")
         self.n_heads = n_heads
 
     def forward(self, qkv):
@@ -619,6 +643,8 @@ class QKVAttention(nn.Module):
 
     def __init__(self, n_heads):
         super().__init__()
+        if isinstance(n_heads, bool) or not isinstance(n_heads, int) or n_heads <= 0:
+            raise ValueError(f"n_heads must be a positive integer, got {n_heads!r}.")
         self.n_heads = n_heads
 
     def forward(self, qkv):
@@ -744,38 +770,6 @@ class UNetModel(nn.Module):
         if key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
-            if not self.ignore_time:
-                loaded_val = state_dict[key]
-                if (
-                    not isinstance(loaded_val, torch.Tensor)
-                    or loaded_val.numel() != 1
-                    or loaded_val.dtype == torch.bool
-                ):
-                    error_msgs.append(
-                        f"Invalid {key} in state_dict: expected numeric scalar tensor."
-                    )
-                    return
-                if loaded_val.is_meta:
-                    has_real_weights = any(
-                        isinstance(state_dict.get(prefix + k), torch.Tensor)
-                        and not state_dict[prefix + k].is_meta
-                        for k in self._LEGACY_TIME_EMBED_KEYS
-                    )
-                    if has_real_weights:
-                        error_msgs.append(
-                            f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
-                        )
-                    return
-                _, validated_tf = validate_timestep_embedding_params(
-                    dim=self.model_channels,
-                    max_period=10000,
-                    time_factor=float(loaded_val.item()),
-                )
-                if validated_tf != self.time_factor:
-                    raise ValueError(
-                        f"Checkpoint time_factor ({validated_tf}) does not match "
-                        f"configured UNetModel time_factor ({self.time_factor})."
-                    )
             return
 
         if (
@@ -797,6 +791,7 @@ class UNetModel(nn.Module):
                 not isinstance(loaded_val, torch.Tensor)
                 or loaded_val.numel() != 1
                 or loaded_val.dtype == torch.bool
+                or loaded_val.dtype.is_complex
             ):
                 raise RuntimeError(
                     f"Invalid {key} in state_dict: expected numeric scalar tensor."
@@ -838,8 +833,9 @@ class UNetModel(nn.Module):
         self._check_time_factor_state_dict(state_dict, "", strict=strict)
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
+    @staticmethod
     def _validate_time_factor_pre_hook(
-        self,
+        module,
         state_dict,
         prefix,
         local_metadata,
@@ -848,7 +844,7 @@ class UNetModel(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
-        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
+        module._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
     def __post_init__(self):
         super().__init__()
@@ -856,7 +852,11 @@ class UNetModel(nn.Module):
         _, self.time_factor = validate_timestep_embedding_params(
             dim=self.model_channels, max_period=10000, time_factor=self.time_factor
         )
-        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+        # Register unbound function with with_module=True so the hook dict never
+        # captures a bound reference cycle to self (allowing immediate `del model` free).
+        self._register_load_state_dict_pre_hook(
+            type(self)._validate_time_factor_pre_hook, with_module=True
+        )
 
         if self.with_fourier_features:
             if not self.input_projection:
@@ -870,8 +870,11 @@ class UNetModel(nn.Module):
 
         self.time_embed_dim = self.model_channels * 4
         if self.ignore_time:
+            # Capture local dim (never `self`) so ignore_time=True / DiscreteUNetModel
+            # does not form a closure reference cycle preventing immediate free on `del`.
+            time_embed_dim = self.time_embed_dim
             self.time_embed = lambda x: torch.zeros(
-                x.shape[0], self.time_embed_dim, device=x.device, dtype=x.dtype
+                x.shape[0], time_embed_dim, device=x.device, dtype=x.dtype
             )
         else:
             self.time_embed = nn.Sequential(
@@ -1072,9 +1075,10 @@ class UNetModel(nn.Module):
                 y = torch.full(
                     (x.size(0),), self.num_classes, dtype=torch.long, device=x.device
                 )
-            assert (
-                y.shape == x.shape[:1]
-            ), f"Labels have shape {y.shape}, which does not match the batch dimension of the input {x.shape}"
+            if y.shape != x.shape[:1]:
+                raise ValueError(
+                    f"Labels have shape {y.shape}, which does not match the batch dimension of the input {x.shape}"
+                )
             emb = emb + self.label_emb(y)
 
         h = x
@@ -1097,14 +1101,23 @@ class UNetModel(nn.Module):
 def base2_fourier_features(
     inputs: torch.Tensor, start: int = 0, stop: int = 8, step: int = 1
 ) -> torch.Tensor:
-    freqs = torch.arange(start, stop, step, device=inputs.device, dtype=inputs.dtype)
+    # Compute frequencies and trig in >= float32 with AMP autocast disabled so
+    # bf16/fp16 inputs do not suffer phase collapse or overflow on high octaves.
+    compute_dtype = torch.float64 if inputs.dtype == torch.float64 else torch.float32
+    autocast_dev = (
+        inputs.device.type if inputs.device.type in ("cuda", "cpu") else "cpu"
+    )
+    with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+        freqs = torch.arange(
+            start, stop, step, device=inputs.device, dtype=compute_dtype
+        )
 
-    # Create Base 2 Fourier features
-    w = 2.0**freqs * 2 * np.pi
-    w = torch.tile(w[None, :], (1, inputs.size(1)))
+        # Create Base 2 Fourier features
+        w = 2.0**freqs * 2 * np.pi
+        w = torch.tile(w[None, :], (1, inputs.size(1)))
 
-    # Compute features
-    h = torch.repeat_interleave(inputs, len(freqs), dim=1)
-    h = w.view(1, -1, *([1] * (inputs.ndim - 2))) * h
-    h = torch.cat([torch.sin(h), torch.cos(h)], dim=1)
-    return h
+        # Compute features
+        h = torch.repeat_interleave(inputs.to(dtype=compute_dtype), len(freqs), dim=1)
+        h = w.view(1, -1, *([1] * (inputs.ndim - 2))) * h
+        h = torch.cat([torch.sin(h), torch.cos(h)], dim=1)
+    return h.to(dtype=inputs.dtype)

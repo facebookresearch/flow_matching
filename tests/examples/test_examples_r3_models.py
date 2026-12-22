@@ -1,0 +1,502 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import gc
+import importlib
+import importlib.util
+import pathlib
+import sys
+import unittest
+import weakref
+from contextlib import contextmanager
+from typing import Iterator, List
+
+import torch
+import torch.nn as nn
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_IMAGE_DIR = str(_REPO_ROOT / "examples" / "image")
+_TEXT_DIR = str(_REPO_ROOT / "examples" / "text")
+_TIMESTEP_EMBEDDER_PATH = (
+    _REPO_ROOT / "examples" / "text" / "model" / "timestep_embedder.py"
+)
+_HAS_EINOPS = importlib.util.find_spec("einops") is not None
+_HAS_OMEGACONF = importlib.util.find_spec("omegaconf") is not None
+
+
+def _load_timestep_embedder_module():
+    """Load timestep_embedder.py directly without pulling optional einops via model/__init__.py."""
+    spec = importlib.util.spec_from_file_location(
+        "_test_r3_timestep_embedder", _TIMESTEP_EMBEDDER_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@contextmanager
+def _scoped_dir(directory: str, top_names: tuple) -> Iterator[None]:
+    added = directory not in sys.path
+    if added:
+        sys.path.insert(0, directory)
+    prefixes = tuple(f"{name}." for name in top_names)
+    saved = {
+        k: sys.modules[k]
+        for k in list(sys.modules)
+        if k in top_names or k.startswith(prefixes)
+    }
+    try:
+        for k in list(saved):
+            sys.modules.pop(k, None)
+        yield
+    finally:
+        for k in [
+            k for k in list(sys.modules) if k in top_names or k.startswith(prefixes)
+        ]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved)
+        if added and directory in sys.path:
+            sys.path.remove(directory)
+
+
+class TestExamplesR3Models(unittest.TestCase):
+    def test_no_hook_reference_cycles_freed_immediately_on_del(self) -> None:
+        was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            with _scoped_dir(_IMAGE_DIR, ("models",)), torch.random.fork_rng(
+                devices=[]
+            ):
+                torch.default_generator.manual_seed(5)
+                unet_mod = importlib.import_module("models.unet")
+                ema_mod = importlib.import_module("models.ema")
+
+                kw = dict(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    time_factor=1000.0,
+                )
+                u = unet_mod.UNetModel(**kw)
+                u_ref = weakref.ref(u)
+                del u
+                self.assertIsNone(
+                    u_ref(), "UNetModel kept alive by hook reference cycle"
+                )
+
+                e = ema_mod.EMA(unet_mod.UNetModel(**kw))
+                e_ref = weakref.ref(e)
+                m_ref = weakref.ref(e.model)
+                del e
+                self.assertIsNone(
+                    e_ref(), "EMA(UNetModel) kept alive by hook reference cycle"
+                )
+                self.assertIsNone(
+                    m_ref(), "EMA inner UNetModel kept alive by hook cycle"
+                )
+
+                # ignore_time=True and DiscreteUNetModel must also free without cyclic GC.
+                u_ign = unet_mod.UNetModel(**{**kw, "ignore_time": True})
+                u_ign_ref = weakref.ref(u_ign)
+                del u_ign
+                self.assertIsNone(
+                    u_ign_ref(),
+                    "UNetModel(ignore_time=True) kept alive by closure cycle",
+                )
+                disc_mod = importlib.import_module("models.discrete_unet")
+                du = disc_mod.DiscreteUNetModel(
+                    vocab_size=8,
+                    in_channels=3,
+                    model_channels=96,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                )
+                du_ref = weakref.ref(du)
+                du_unet_ref = weakref.ref(du.unet)
+                del du
+                self.assertIsNone(du_ref(), "DiscreteUNetModel kept alive by cycle")
+                self.assertIsNone(
+                    du_unet_ref(), "DiscreteUNetModel.unet kept alive by closure cycle"
+                )
+
+            with _scoped_dir(_TEXT_DIR, ("model",)), torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(6)
+                te_mod = _load_timestep_embedder_module()
+                te = te_mod.TimestepEmbedder(
+                    hidden_size=16, frequency_embedding_size=32
+                )
+                te_ref = weakref.ref(te)
+                del te
+                self.assertIsNone(
+                    te_ref(), "TimestepEmbedder kept alive by hook reference cycle"
+                )
+
+                if _HAS_EINOPS and _HAS_OMEGACONF:
+                    OmegaConf = importlib.import_module("omegaconf").OmegaConf
+                    tf_mod = importlib.import_module("model.transformer")
+                    cfg = OmegaConf.create(
+                        {
+                            "hidden_size": 32,
+                            "cond_dim": 16,
+                            "n_heads": 4,
+                            "n_blocks": 1,
+                            "dropout": 0.0,
+                            "time_factor": 1000.0,
+                        }
+                    )
+                    tf = tf_mod.Transformer(vocab_size=16, masked=True, config=cfg)
+                    tf_ref = weakref.ref(tf)
+                    del tf
+                    self.assertIsNone(
+                        tf_ref(), "Transformer kept alive by hook reference cycle"
+                    )
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_no_cuda_memory_leak_across_unet_recreation_without_gc(self) -> None:
+        cuda_devs = list(range(torch.cuda.device_count()))
+        was_enabled = gc.isenabled()
+        gc.collect()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        baseline_alloc = torch.cuda.memory_allocated()
+        gc.disable()
+        try:
+            with (
+                _scoped_dir(_IMAGE_DIR, ("models",)),
+                torch.random.fork_rng(devices=cuda_devs),
+            ):
+                torch.default_generator.manual_seed(11)
+                torch.cuda.manual_seed_all(11)
+                unet_mod = importlib.import_module("models.unet")
+                for _ in range(4):
+                    m = unet_mod.UNetModel(
+                        in_channels=3,
+                        model_channels=64,
+                        out_channels=3,
+                        num_res_blocks=1,
+                        attention_resolutions=(),
+                        channel_mult=(1, 2),
+                    ).cuda()
+                    ref = weakref.ref(m)
+                    del m
+                    self.assertIsNone(ref())
+            torch.cuda.synchronize()
+            self.assertEqual(torch.cuda.memory_allocated(), baseline_alloc)
+        finally:
+            if was_enabled:
+                gc.enable()
+            gc.collect()
+
+    def test_composite_ema_preflight_atomic_and_complex_time_factor(self) -> None:
+        with _scoped_dir(_IMAGE_DIR, ("models",)), torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(19)
+            unet_mod = importlib.import_module("models.unet")
+            ema_mod = importlib.import_module("models.ema")
+
+            kw = dict(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                time_factor=1000.0,
+            )
+            l_src = nn.Linear(4, 4, bias=False)
+            l_dst = nn.Linear(4, 4, bias=False)
+            with torch.no_grad():
+                l_src.weight.fill_(99.0)
+                l_dst.weight.fill_(10.0)
+            ema_src = ema_mod.EMA(nn.Sequential(l_src, unet_mod.UNetModel(**kw)))
+            ema_dst = ema_mod.EMA(nn.Sequential(l_dst, unet_mod.UNetModel(**kw)))
+            with torch.no_grad():
+                ema_dst.shadow_params[0].fill_(2.0)
+            ema_dst.eval()
+
+            bad_sd = {f"0.{k}": v.clone() for k, v in ema_src.state_dict().items()}
+            bad_sd["0.model.1._time_factor"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                nn.Sequential(ema_dst).load_state_dict(bad_sd, strict=True)
+            self.assertFalse(hasattr(ema_dst, "_pending_load_info"))
+            self.assertEqual(float(l_dst.weight[0, 0].item()), 2.0)
+            self.assertEqual(float(ema_dst.backup_params[0][0, 0].item()), 10.0)
+
+            # Aliased submodule (self.a = self.b = UNetModel) must preflight BOTH paths!
+            class _AliasedWrapper(nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.a = unet_mod.UNetModel(**kw)
+                    self.b = self.a
+
+            ema_alias = ema_mod.EMA(_AliasedWrapper())
+            with torch.no_grad():
+                for p in ema_alias.model.parameters():
+                    p.fill_(10.0)
+                for sp in ema_alias.shadow_params:
+                    sp.fill_(2.0)
+            ema_alias.eval()
+            alias_sd = {f"0.{k}": v.clone() for k, v in ema_alias.state_dict().items()}
+            for k in alias_sd:
+                if k.startswith("0.model.a.") and not k.endswith("_time_factor"):
+                    alias_sd[k] = torch.full_like(alias_sd[k], 99.0)
+            alias_sd["0.model.b._time_factor"] = torch.tensor(1.0, dtype=torch.float64)
+            with self.assertRaisesRegex(ValueError, "time_factor"):
+                nn.Sequential(ema_alias).load_state_dict(alias_sd, strict=True)
+            self.assertFalse(hasattr(ema_alias, "_pending_load_info"))
+            self.assertEqual(
+                float(ema_alias.model.a.input_blocks[0][0].weight.detach().view(-1)[0]),
+                2.0,
+            )
+
+            # Complex _time_factor raises RuntimeError (not TypeError) on UNetModel.
+            u = unet_mod.UNetModel(**kw)
+            bad_cplx = u.state_dict()
+            bad_cplx["_time_factor"] = torch.tensor(1000.0 + 0j)
+            with self.assertRaisesRegex(RuntimeError, "numeric scalar"):
+                u.load_state_dict(bad_cplx)
+
+        with _scoped_dir(_TEXT_DIR, ("model",)), torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(20)
+            te_mod = _load_timestep_embedder_module()
+            te = te_mod.TimestepEmbedder(
+                hidden_size=8, frequency_embedding_size=16, time_factor=1000.0
+            )
+            bad_te = te.state_dict()
+            bad_te["_time_factor"] = torch.tensor(1000.0 + 0j)
+            with self.assertRaisesRegex(RuntimeError, "numeric scalar"):
+                te.load_state_dict(bad_te)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_ema_cross_device_update_float32_and_float64(self) -> None:
+        cuda_devs = list(range(torch.cuda.device_count()))
+        with (
+            _scoped_dir(_IMAGE_DIR, ("models",)),
+            torch.random.fork_rng(devices=cuda_devs),
+        ):
+            torch.default_generator.manual_seed(23)
+            torch.cuda.manual_seed_all(23)
+            ema_mod = importlib.import_module("models.ema")
+            for dtype in (torch.float16, torch.float32, torch.float64):
+                with self.subTest(dtype=str(dtype)):
+                    m = nn.Linear(4, 4).to(device="cuda", dtype=dtype)
+                    ema = ema_mod.EMA(m, decay=0.9)
+                    for sp in ema.shadow_params:
+                        sp.data = sp.data.cpu()
+                    with torch.no_grad():
+                        m.weight.add_(1.0)
+                    ema.update_ema()
+                    self.assertEqual(int(ema.num_updates.item()), 1)
+                    self.assertEqual(ema.shadow_params[0].device.type, "cpu")
+                    self.assertTrue(bool(torch.isfinite(ema.shadow_params[0]).all()))
+
+    def test_timestep_embedding_meta_context_and_float64_gradchecks(self) -> None:
+        with _scoped_dir(_IMAGE_DIR, ("models",)), torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(29)
+            nn_mod = importlib.import_module("models.nn")
+
+            # timestep_embedding inside `with torch.device("meta"):` must not raise NotImplementedError.
+            with torch.device("meta"):
+                emb_cpu = nn_mod.timestep_embedding(
+                    torch.tensor([0.2, 0.8], device="cpu"), dim=32
+                )
+            self.assertEqual(emb_cpu.device.type, "cpu")
+            self.assertEqual(tuple(emb_cpu.shape), (2, 32))
+
+            # nn.timestep_embedding preserves float64 precision (passes gradcheck).
+            t64_img = torch.tensor(
+                [0.25, 0.75], dtype=torch.float64, requires_grad=True
+            )
+            emb64 = nn_mod.timestep_embedding(t64_img, dim=16, time_factor=1000.0)
+            self.assertEqual(emb64.dtype, torch.float64)
+            self.assertTrue(
+                torch.autograd.gradcheck(
+                    lambda t: nn_mod.timestep_embedding(t, dim=16, time_factor=1000.0),
+                    (t64_img,),
+                    eps=1e-6,
+                    atol=1e-4,
+                )
+            )
+
+            # base2_fourier_features computes phases in float32 (no bf16 collapse / fp16 NaN).
+            unet_mod = importlib.import_module("models.unet")
+            x_bf = torch.tensor([[[[0.37, -0.61]]]], dtype=torch.bfloat16)
+            ref_f32 = unet_mod.base2_fourier_features(x_bf.float(), start=6, stop=8)
+            got_bf = unet_mod.base2_fourier_features(x_bf, start=6, stop=8)
+            self.assertEqual(got_bf.dtype, torch.bfloat16)
+            torch.testing.assert_close(got_bf.float(), ref_f32, rtol=2e-2, atol=2e-2)
+            got_fp16 = unet_mod.base2_fourier_features(
+                torch.tensor([[[[0.25]]]], dtype=torch.float16), start=14, stop=16
+            )
+            self.assertEqual(got_fp16.dtype, torch.float16)
+            self.assertTrue(bool(torch.isfinite(got_fp16).all()))
+
+            # GroupNorm32 preserves float64 precision (passes gradcheck).
+            gn = nn_mod.GroupNorm32(2, 4).double()
+            x64 = torch.randn(2, 4, 4, 4, dtype=torch.float64, requires_grad=True)
+            self.assertTrue(torch.autograd.gradcheck(gn, (x64,), eps=1e-6, atol=1e-4))
+
+        with _scoped_dir(_TEXT_DIR, ("model",)), torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(31)
+            te_mod = _load_timestep_embedder_module()
+            te = te_mod.TimestepEmbedder(
+                hidden_size=8, frequency_embedding_size=16, time_factor=1000.0
+            ).double()
+            t64 = torch.tensor([0.25, 0.75], dtype=torch.float64, requires_grad=True)
+            self.assertTrue(torch.autograd.gradcheck(te, (t64,), eps=1e-6, atol=1e-4))
+
+            if _HAS_EINOPS and _HAS_OMEGACONF:
+                tf_mod = importlib.import_module("model.transformer")
+                rot_mod = importlib.import_module("model.rotary")
+                blk = tf_mod.DDiTBlock(
+                    dim=8, n_heads=2, cond_dim=8, dropout=0.0
+                ).double()
+                with torch.no_grad():
+                    for p in blk.parameters():
+                        p.normal_(0.0, 0.25)
+                rot = rot_mod.Rotary(dim=4).double()
+                x_seq = torch.randn(1, 4, 8, dtype=torch.float64, requires_grad=True)
+                c_seq = torch.randn(1, 8, dtype=torch.float64, requires_grad=True)
+                rcos, rsin = rot(x_seq)
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda xi, ci: blk(xi, (rcos, rsin), ci),
+                        (x_seq, c_seq),
+                        eps=1e-6,
+                        atol=1e-4,
+                    )
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_image_timestep_embedding_zero_cuda_sync(self) -> None:
+        cuda_devs = list(range(torch.cuda.device_count()))
+        with (
+            _scoped_dir(_IMAGE_DIR, ("models",)),
+            torch.random.fork_rng(devices=cuda_devs),
+        ):
+            nn_mod = importlib.import_module("models.nn")
+            t_cu = torch.tensor([0.2, 0.8], device="cuda")
+            # Warm up CUDA allocator/kernels first.
+            _ = nn_mod.timestep_embedding(t_cu, dim=64)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                emb = nn_mod.timestep_embedding(t_cu, dim=64)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+                torch.cuda.synchronize()
+            self.assertEqual(emb.device.type, "cuda")
+            self.assertEqual(tuple(emb.shape), (2, 64))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and _HAS_EINOPS and _HAS_OMEGACONF,
+        "Requires CUDA, einops, and omegaconf",
+    )
+    def test_transformer_respects_outer_cuda_fp16_autocast(self) -> None:
+        cuda_devs = list(range(torch.cuda.device_count()))
+        with (
+            _scoped_dir(_TEXT_DIR, ("model",)),
+            torch.random.fork_rng(devices=cuda_devs),
+        ):
+            torch.default_generator.manual_seed(37)
+            torch.cuda.manual_seed_all(37)
+            OmegaConf = importlib.import_module("omegaconf").OmegaConf
+            tf_mod = importlib.import_module("model.transformer")
+            cfg = OmegaConf.create(
+                {
+                    "hidden_size": 32,
+                    "cond_dim": 16,
+                    "n_heads": 4,
+                    "n_blocks": 1,
+                    "dropout": 0.0,
+                    "time_factor": 1000.0,
+                }
+            )
+            m = tf_mod.Transformer(vocab_size=16, masked=True, config=cfg).cuda()
+            with torch.no_grad():
+                m.output_layer.linear.weight.zero_()
+                m.output_layer.linear.bias.fill_(1.001953125)
+            x = torch.randint(0, 16, (2, 8), device="cuda")
+            t = torch.tensor([0.25, 0.75], device="cuda")
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                out = m(x, t)
+            self.assertEqual(out.dtype, torch.float16)
+            torch.testing.assert_close(
+                out,
+                torch.full_like(out, 1.001953125),
+                rtol=0.0,
+                atol=0.0,
+            )
+
+    def test_sdpa_partial_requires_grad_double_backward_and_unet_guards(self) -> None:
+        devices: List[str] = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        cuda_devs = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
+        with (
+            _scoped_dir(_IMAGE_DIR, ("models",)),
+            torch.random.fork_rng(devices=cuda_devs),
+        ):
+            torch.default_generator.manual_seed(41)
+            if cuda_devs:
+                torch.cuda.manual_seed_all(41)
+            unet_mod = importlib.import_module("models.unet")
+
+            for dev in devices:
+                with self.subTest(sdpa_dev=dev):
+                    q = torch.randn(2, 2, 8, 16, device=dev, requires_grad=True)
+                    k = torch.randn(2, 2, 8, 16, device=dev, requires_grad=False)
+                    v = torch.randn(2, 2, 8, 16, device=dev, requires_grad=True)
+                    gq, gv = torch.autograd.grad(
+                        unet_mod._sdpa(q, k, v).sum(), (q, v), create_graph=True
+                    )
+                    (g2q,) = torch.autograd.grad(
+                        gq.square().sum() + gv.square().sum(), (q,)
+                    )
+                    self.assertTrue(bool(torch.isfinite(g2q).all()))
+
+            with self.assertRaises(ValueError):
+                unet_mod.AttentionBlock(96, num_head_channels=64)
+            with self.assertRaises(ValueError):
+                unet_mod.Downsample(32, False, out_channels=64)
+            with self.assertRaises(ValueError):
+                unet_mod.Upsample(32, False)(torch.randn(1, 16, 4, 4))
+            with self.assertRaises(ValueError):
+                unet_mod.Downsample(32, False)(torch.randn(1, 16, 4, 4))
+            for bad_h in (0, -2, True):
+                with self.assertRaises(ValueError):
+                    unet_mod.QKVAttention(bad_h)
+                with self.assertRaises(ValueError):
+                    unet_mod.QKVAttentionLegacy(bad_h)
+            u_cls = unet_mod.UNetModel(
+                in_channels=3,
+                model_channels=32,
+                out_channels=3,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+                num_classes=10,
+            )
+            with self.assertRaises(ValueError):
+                u_cls(
+                    torch.randn(2, 3, 8, 8),
+                    torch.tensor([0.2, 0.8]),
+                    extra={"label": torch.zeros(3, dtype=torch.long)},
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

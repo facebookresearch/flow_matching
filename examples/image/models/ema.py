@@ -49,6 +49,17 @@ def _ema_state_dict_hook(
                         destination[key] = cloned
 
 
+def _preflight_time_factor_submodules(
+    root: torch.nn.Module, state_dict, base_prefix: str, strict: bool
+) -> None:
+    """Validate _time_factor on root and every nested submodule (incl. aliases) before copying weights."""
+    for sub_name, sub_mod in root.named_modules(remove_duplicate=False):
+        check_tf = getattr(sub_mod, "_check_time_factor_state_dict", None)
+        if callable(check_tf):
+            sub_prefix = f"{base_prefix}{sub_name}." if sub_name else base_prefix
+            check_tf(state_dict, sub_prefix, strict=strict)
+
+
 def _ema_pre_load_state_dict(
     module: "EMA",
     state_dict,
@@ -60,9 +71,9 @@ def _ema_pre_load_state_dict(
     error_msgs,
 ) -> None:
     module._check_tracked_aliases()
-    check_tf = getattr(module.model, "_check_time_factor_state_dict", None)
-    if callable(check_tf):
-        check_tf(state_dict, f"{prefix}model.", strict=False)
+    _preflight_time_factor_submodules(
+        module.model, state_dict, f"{prefix}model.", strict=False
+    )
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -511,7 +522,7 @@ class EMA(Module):
                     else:
                         assert weight_t is not None
                         w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
-                    shadow.sub_(w_local * (shadow - param_val))
+                    shadow.sub_(w_local * (shadow - param_val.to(device=shadow.device)))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)
@@ -522,9 +533,9 @@ class EMA(Module):
                 param.copy_(shadow)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        check_tf = getattr(self.model, "_check_time_factor_state_dict", None)
-        if callable(check_tf):
-            check_tf(state_dict, "model.", strict=strict)
+        _preflight_time_factor_submodules(
+            self.model, state_dict, "model.", strict=strict
+        )
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
         finally:
