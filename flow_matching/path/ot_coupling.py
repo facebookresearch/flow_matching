@@ -110,35 +110,44 @@ def _pairwise_cost_matrix(
         x0_acc = x_0.to(dtype=acc_dtype)
         x1_acc = x_1.to(dtype=acc_dtype)
         d = manifold.dist(x0_acc.unsqueeze(1), x1_acc.unsqueeze(0)).to(dtype=acc_dtype)
-        raw_cost = d.square() if cost == "manifold_sq" else d
         if not normalize_cost:
-            return raw_cost
-        mean_c = raw_cost.mean()
+            return d.square() if cost == "manifold_sq" else d
+        # Pre-scale d before squaring when normalize_cost=True so 1e-23 / 2e19 never underflow/overflow!
+        d_scale = d.detach().abs().amax()
+        has_ds = (d_scale > 0.0) & torch.isfinite(d_scale)
+        safe_ds = torch.where(has_ds, d_scale, torch.ones_like(d_scale))
+        d_n = d / safe_ds
+        unit_m = d_n.square() if cost == "manifold_sq" else d_n
+        mean_c = unit_m.mean()
         has_scale = mean_c.detach() > 0.0
         scale_c = torch.where(has_scale, mean_c, torch.ones_like(mean_c))
-        return raw_cost / scale_c
+        return unit_m / scale_c
 
     x0_flat = x_0.reshape(batch_size, -1).to(dtype=acc_dtype)
     x1_flat = x_1.reshape(batch_size, -1).to(dtype=acc_dtype)
     if x0_flat.shape[1] == 0:
         return torch.zeros((batch_size, batch_size), device=x_0.device, dtype=acc_dtype)
 
-    # Center by shared detached batch mean (translation invariance) AND pre-scale by detached
-    # L-inf magnitude BEFORE squaring so extreme scales (1e-25 or 1e20 in FP32) never underflow
-    # or overflow! When normalize_cost=True, the global pre-scale cancels identically!
+    # First normalize by detached global L-inf magnitude so mean-centering never overflows
+    # near finfo.max (e.g. [2e38, 2.2e38]); then center and re-normalize before squaring!
+    s_init = torch.maximum(x0_flat.detach().abs().amax(), x1_flat.detach().abs().amax())
+    has_si = (s_init > 0.0) & torch.isfinite(s_init)
+    safe_si = torch.where(has_si, s_init, torch.ones_like(s_init))
+    x0_s = x0_flat / safe_si
+    x1_s = x1_flat / safe_si
+
     center = 0.5 * (
-        x0_flat.detach().mean(dim=0, keepdim=True)
-        + x1_flat.detach().mean(dim=0, keepdim=True)
+        x0_s.detach().mean(dim=0, keepdim=True)
+        + x1_s.detach().mean(dim=0, keepdim=True)
     )
-    a = x0_flat - center
-    b = x1_flat - center
-    a_max = a.detach().abs().amax()
-    b_max = b.detach().abs().amax()
-    pre_scale = torch.maximum(a_max, b_max)
+    a = x0_s - center
+    b = x1_s - center
+    pre_scale = torch.maximum(a.detach().abs().amax(), b.detach().abs().amax())
     has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
     safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
     a_n = a / safe_pre
     b_n = b / safe_pre
+    total_scale = safe_si * safe_pre
 
     # Direct differences for small tensors or grad-enabled paths; exact non-MM cdist
     # for large non-grad tensors keeps O(B^2) memory with ZERO dot-product cancellation!
@@ -174,7 +183,9 @@ def _pairwise_cost_matrix(
         has_mean = mean_u.detach() > 0.0
         scale_u = torch.where(has_mean, mean_u, torch.ones_like(mean_u))
         return unit_cost / scale_u
-    return unit_cost * (safe_pre * safe_pre if cost == "sq_euclidean" else safe_pre)
+    return unit_cost * (
+        total_scale * total_scale if cost == "sq_euclidean" else total_scale
+    )
 
 
 def _round_to_doubly_stochastic(plan: Tensor, target: float) -> Tensor:

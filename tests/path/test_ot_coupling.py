@@ -88,15 +88,45 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     100.0 * x0, 100.0 * x1, reg=0.05, num_iters=80, normalize_cost=True
                 )
                 torch.testing.assert_close(p_orig, p_scaled, rtol=1e-10, atol=1e-10)
-                # Extreme FP32 scale invariance (1e-25 and 1e20) & tiny reg=1e-9 mass == 1.0!
+                # Extreme FP32 scale invariance (1e-25 and 1e20) on both sq_euclidean and manifold_sq,
+                # near-finfo.max centering ([2e38, 2.2e38]), and tiny reg=1e-9 mass == 1.0!
                 base_2 = torch.tensor([[0.0], [1.0]], dtype=torch.float32, device=dev)
                 p_base2 = sinkhorn_plan(base_2, base_2, reg=0.05, num_iters=80)
+                euc_m = Euclidean()
                 for scale_ext in (1e-25, 1e20):
                     p_ext = sinkhorn_plan(
                         base_2 * scale_ext, base_2 * scale_ext, reg=0.05, num_iters=80
                     )
                     self.assertTrue(torch.isfinite(p_ext).all())
                     torch.testing.assert_close(p_ext, p_base2, rtol=1e-5, atol=1e-5)
+                    p_ext_m = sinkhorn_plan(
+                        base_2 * scale_ext,
+                        base_2 * scale_ext,
+                        reg=0.05,
+                        num_iters=80,
+                        cost="manifold_sq",
+                        manifold=euc_m,
+                    )
+                    self.assertTrue(torch.isfinite(p_ext_m).all())
+                    torch.testing.assert_close(p_ext_m, p_base2, rtol=1e-5, atol=1e-5)
+                x_hi_c = torch.tensor([2e38, 2.2e38], dtype=torch.float32, device=dev)
+                p_hi_c = sinkhorn_plan(x_hi_c, x_hi_c, reg=0.05, num_iters=80)
+                self.assertTrue(torch.isfinite(p_hi_c).all())
+                torch.testing.assert_close(p_hi_c, p_base2, rtol=1e-5, atol=1e-5)
+                # Image-shaped FP32 under CPU FP16 autocast stays finite and exact!
+                if dev == "cpu":
+                    img_big = torch.stack(
+                        (torch.zeros((3, 64, 64)), torch.ones((3, 64, 64)))
+                    )
+                    with torch.autocast("cpu", dtype=torch.float16):
+                        p_cpu_amp = sinkhorn_plan(img_big, img_big, reg=0.05)
+                    self.assertTrue(torch.isfinite(p_cpu_amp).all())
+                    torch.testing.assert_close(
+                        p_cpu_amp,
+                        torch.diag(torch.full((2,), 0.5)),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
                 p_tiny_reg = sinkhorn_plan(
                     base_2, base_2 + 10.0, reg=1e-9, num_iters=100
                 )
