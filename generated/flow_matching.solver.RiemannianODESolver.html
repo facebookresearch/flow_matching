@@ -490,9 +490,11 @@ and returning <span class="math">\(u_t(x)\)</span> which is assumed to lie on th
 <li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">method</span></code> is unknown or if <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not smaller
     than the integration interval.</p></li>
 <li><p><strong>ImportError</strong> – To run in verbose mode, tqdm must be installed.</p></li>
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> has a boolean or complex dtype, or if
+    <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is a boolean or not a real number.</p></li>
 <li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is 0-D, empty, has non-singleton trailing
-    dimensions, or contains <code class="docutils literal notranslate"><span class="pre">NaN</span></code> in eager intermediate mode, or if
-    <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not positive.</p></li>
+    dimensions, or contains non-finite values where finite bounds are
+    required, or if <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is not finite and positive.</p></li>
 </ul>
 </dd>
 </dl>

@@ -455,6 +455,17 @@ An affine transformation can be represented as:</p>
 \[X_t = \alpha_t X_1 + \sigma_t X_0,\]</div>
 <p>where <span class="math">\(X_t\)</span> is the transformed data point at time <cite>t</cite>. <span class="math">\(X_0\)</span> and <span class="math">\(X_1\)</span> are the source and target data points, respectively. <span class="math">\(\alpha_t\)</span> and <span class="math">\(\sigma_t\)</span> are the parameters of the affine transformation at time <cite>t</cite>.</p>
 <p>The scheduler is responsible for providing the time-dependent parameters <span class="math">\(\alpha_t\)</span> and <span class="math">\(\sigma_t\)</span>, as well as their derivatives, which define the affine transformation at any given time <cite>t</cite>.</p>
+<p>In <code class="docutils literal notranslate"><span class="pre">sample</span></code>, mixed-rank batched endpoints <code class="docutils literal notranslate"><span class="pre">x_0</span></code> and <code class="docutils literal notranslate"><span class="pre">x_1</span></code> always have
+missing event axes inserted after batch axis 0 (even when <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">==</span> <span class="pre">L</span></code>). In
+conversions with batched <code class="docutils literal notranslate"><span class="pre">t</span></code> (<code class="docutils literal notranslate"><span class="pre">t.ndim</span> <span class="pre">&gt;=</span> <span class="pre">1</span></code>), a lower-rank operand is
+aligned to batch axis 0 only when batched alignment is the unique valid
+reading (equal leading sizes, or a higher-rank singleton batch axis <code class="docutils literal notranslate"><span class="pre">1</span></code>
+paired with <code class="docutils literal notranslate"><span class="pre">narrow.shape[0]</span> <span class="pre">==</span> <span class="pre">t.shape[0]</span></code>); when both batched and
+right-aligned shared readings are valid (for example <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">==</span> <span class="pre">L</span></code>),
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> is raised asking for explicit axes (<code class="docutils literal notranslate"><span class="pre">v[:,</span> <span class="pre">None]</span></code> for a
+batch, <code class="docutils literal notranslate"><span class="pre">v[None]</span></code> for a shared tensor). With a 0-D scalar <code class="docutils literal notranslate"><span class="pre">t</span></code> (such as
+unbatched calls or inside <code class="docutils literal notranslate"><span class="pre">torch.vmap</span></code>), conversions keep standard
+right-aligned broadcasting.</p>
 <p>Using <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> in the flow matching framework:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiates a probability path</span>
 <span class="n">my_path</span> <span class="o">=</span> <span class="n">AffineProbPath</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>

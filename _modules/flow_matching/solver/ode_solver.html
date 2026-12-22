@@ -372,16 +372,75 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">overload</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torchdiffeq</span><span class="w"> </span><span class="kn">import</span> <span class="n">odeint</span>  <span class="c1"># type: ignore[import-untyped]</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">Solver</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_in_transform</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">gradient</span><span class="p">,</span> <span class="n">ModelWrapper</span>
 
 <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span> <span class="o">=</span> <span class="mi">64</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_step_size</span><span class="p">(</span>
+    <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span>
+    <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">step_size</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">!=</span> <span class="mi">1</span>
+            <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span>
+            <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+        <span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"step_size tensor must be a single-element real tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and dtype </span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">step_size</span><span class="p">):</span>
+            <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">or</span> <span class="n">val</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">val</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">step_size</span><span class="o">.</span><span class="n">reshape</span><span class="p">(())</span> <span class="k">if</span> <span class="n">step_size</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">step_size</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">step_size</span><span class="o">.</span><span class="n">size</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">kind</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"i"</span><span class="p">,</span> <span class="s2">"u"</span><span class="p">,</span> <span class="s2">"f"</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"step_size array must be a single-element real array, got shape </span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2"> and dtype </span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">or</span> <span class="n">val</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">val</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">val</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"step_size must be a positive real number or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">or</span> <span class="n">val</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">val</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"time_grid must have a floating-point dtype, got </span><span class="si">{</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">):</span>
+        <span class="k">return</span>
+    <span class="n">ok</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="n">diffs</span> <span class="o">=</span> <span class="n">time_grid</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">-</span> <span class="n">time_grid</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">ok</span> <span class="o">=</span> <span class="n">ok</span> <span class="o">&amp;</span> <span class="p">((</span><span class="n">diffs</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="n">diffs</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">())</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">ok</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must contain only finite values."</span><span class="p">)</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must be strictly monotonic."</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="ODESolver">
@@ -402,7 +461,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">_integrate_with_divergence</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_start</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
@@ -422,7 +481,6 @@
                 <span class="s2">"Likelihood computation requires autograd for divergence; "</span>
                 <span class="s2">"use torch.no_grad() instead of torch.inference_mode()."</span>
             <span class="p">)</span>
-        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_start</span><span class="o">.</span><span class="n">dtype</span>
         <span class="n">compute_dtype</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
@@ -456,46 +514,37 @@
                     <span class="n">ut_flat</span> <span class="o">=</span> <span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
                     <span class="n">bsz</span><span class="p">,</span> <span class="n">n_coords</span> <span class="o">=</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">shape</span>
                     <span class="n">div</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">bsz</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">xt</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span>
-                    <span class="k">if</span> <span class="n">batched_divergence</span> <span class="ow">and</span> <span class="n">n_coords</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
-                        <span class="k">if</span> <span class="n">allow_unused_x</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
-                            <span class="k">pass</span>
-                        <span class="k">else</span><span class="p">:</span>
-                            <span class="k">for</span> <span class="n">start</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span>
-                                <span class="mi">0</span><span class="p">,</span> <span class="n">n_coords</span><span class="p">,</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span>
-                            <span class="p">):</span>
-                                <span class="n">end</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span>
-                                    <span class="n">start</span> <span class="o">+</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span><span class="p">,</span> <span class="n">n_coords</span>
-                                <span class="p">)</span>
-                                <span class="n">k</span> <span class="o">=</span> <span class="n">end</span> <span class="o">-</span> <span class="n">start</span>
-                                <span class="n">row_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-                                <span class="n">col_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
-                                    <span class="n">start</span><span class="p">,</span> <span class="n">end</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span>
-                                <span class="p">)</span>
-                                <span class="n">basis</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
-                                    <span class="n">k</span><span class="p">,</span>
-                                    <span class="n">n_coords</span><span class="p">,</span>
-                                    <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-                                    <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">,</span>
-                                <span class="p">)</span>
-                                <span class="n">basis</span><span class="p">[</span><span class="n">row_idx</span><span class="p">,</span> <span class="n">col_idx</span><span class="p">]</span> <span class="o">=</span> <span class="mf">1.0</span>
-                                <span class="n">grad_outputs</span> <span class="o">=</span> <span class="n">basis</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span>
-                                    <span class="n">k</span><span class="p">,</span> <span class="n">bsz</span><span class="p">,</span> <span class="n">n_coords</span>
-                                <span class="p">)</span>
-                                <span class="n">grads</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span>
-                                    <span class="n">ut_flat</span><span class="p">,</span>
-                                    <span class="n">xt</span><span class="p">,</span>
-                                    <span class="n">grad_outputs</span><span class="o">=</span><span class="n">grad_outputs</span><span class="p">,</span>
-                                    <span class="n">retain_graph</span><span class="o">=</span><span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">end</span> <span class="o">&lt;</span> <span class="n">n_coords</span><span class="p">),</span>
-                                    <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
-                                    <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
-                                    <span class="n">is_grads_batched</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-                                <span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
-                                <span class="k">if</span> <span class="n">grads</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                                    <span class="k">break</span>
-                                <span class="n">diag</span> <span class="o">=</span> <span class="n">grads</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)[</span><span class="n">row_idx</span><span class="p">,</span> <span class="p">:,</span> <span class="n">col_idx</span><span class="p">]</span>
-                                <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
-                                    <span class="n">diag</span> <span class="o">=</span> <span class="n">diag</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
-                                <span class="n">div</span> <span class="o">=</span> <span class="n">div</span> <span class="o">+</span> <span class="n">diag</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">allow_unused_x</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">ut_flat</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+                        <span class="k">pass</span>
+                    <span class="k">elif</span> <span class="n">batched_divergence</span> <span class="ow">and</span> <span class="n">n_coords</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+                        <span class="k">for</span> <span class="n">start</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">n_coords</span><span class="p">,</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span><span class="p">):</span>
+                            <span class="n">end</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">start</span> <span class="o">+</span> <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span><span class="p">,</span> <span class="n">n_coords</span><span class="p">)</span>
+                            <span class="n">k</span> <span class="o">=</span> <span class="n">end</span> <span class="o">-</span> <span class="n">start</span>
+                            <span class="n">basis</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+                                <span class="n">k</span><span class="p">,</span>
+                                <span class="n">n_coords</span><span class="p">,</span>
+                                <span class="n">device</span><span class="o">=</span><span class="n">ut_flat</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                                <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">,</span>
+                            <span class="p">)</span>
+                            <span class="n">basis</span><span class="p">[:,</span> <span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span><span class="o">.</span><span class="n">fill_diagonal_</span><span class="p">(</span><span class="mf">1.0</span><span class="p">)</span>
+                            <span class="n">grad_outputs</span> <span class="o">=</span> <span class="n">basis</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">bsz</span><span class="p">,</span> <span class="n">n_coords</span><span class="p">)</span>
+                            <span class="n">grads</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span>
+                                <span class="n">ut_flat</span><span class="p">,</span>
+                                <span class="n">xt</span><span class="p">,</span>
+                                <span class="n">grad_outputs</span><span class="o">=</span><span class="n">grad_outputs</span><span class="p">,</span>
+                                <span class="n">retain_graph</span><span class="o">=</span><span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">end</span> <span class="o">&lt;</span> <span class="n">n_coords</span><span class="p">),</span>
+                                <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
+                                <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
+                                <span class="n">is_grads_batched</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+                            <span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+                            <span class="k">if</span> <span class="n">grads</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                                <span class="k">break</span>
+                            <span class="n">diag</span> <span class="o">=</span> <span class="n">grads</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">2</span><span class="p">)[:,</span> <span class="p">:,</span> <span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span><span class="o">.</span><span class="n">diagonal</span><span class="p">(</span>
+                                <span class="n">dim1</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">dim2</span><span class="o">=</span><span class="mi">2</span>
+                            <span class="p">)</span>
+                            <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
+                                <span class="n">diag</span> <span class="o">=</span> <span class="n">diag</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                            <span class="n">div</span> <span class="o">=</span> <span class="n">div</span> <span class="o">+</span> <span class="n">diag</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
                         <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_coords</span><span class="p">):</span>
                             <span class="n">need_retain</span> <span class="o">=</span> <span class="n">enable_grad</span> <span class="ow">or</span> <span class="p">(</span><span class="n">i</span> <span class="o">&lt;</span> <span class="n">n_coords</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
@@ -512,20 +561,17 @@
                             <span class="n">div</span> <span class="o">+=</span> <span class="n">g</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="c1"># Compute Hutchinson divergence estimator E[z^T D_x(ut) z]</span>
-                    <span class="n">ut_dot_z</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
-                        <span class="s2">"ij,ij-&gt;i"</span><span class="p">,</span> <span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">),</span> <span class="n">z</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-                    <span class="p">)</span>
+                    <span class="c1"># via a direct VJP with grad_outputs=z (skipping forward/backward einsum).</span>
+                    <span class="c1"># Flatten non-batch axes first so velocity models that return flattened</span>
+                    <span class="c1"># (B, D) tensors for higher-rank states match z's shape.</span>
                     <span class="n">grad_ut_dot_z</span> <span class="o">=</span> <span class="n">gradient</span><span class="p">(</span>
-                        <span class="n">ut_dot_z</span><span class="p">,</span>
+                        <span class="n">ut</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">),</span>
                         <span class="n">xt</span><span class="p">,</span>
+                        <span class="n">grad_outputs</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">),</span>
                         <span class="n">create_graph</span><span class="o">=</span><span class="n">enable_grad</span><span class="p">,</span>
                         <span class="n">allow_unused</span><span class="o">=</span><span class="n">allow_unused_x</span><span class="p">,</span>
                     <span class="p">)</span>
-                    <span class="n">div</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
-                        <span class="s2">"ij,ij-&gt;i"</span><span class="p">,</span>
-                        <span class="n">grad_ut_dot_z</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">),</span>
-                        <span class="n">z</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">),</span>
-                    <span class="p">)</span>
+                    <span class="n">div</span> <span class="o">=</span> <span class="p">(</span><span class="n">grad_ut_dot_z</span> <span class="o">*</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="n">start_dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
 
             <span class="k">if</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
                 <span class="n">ut</span> <span class="o">=</span> <span class="n">ut</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
@@ -549,7 +595,7 @@
             <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
                 <span class="n">dynamics_func</span><span class="p">,</span>
                 <span class="n">y_init</span><span class="p">,</span>
-                <span class="n">time_grid</span><span class="p">,</span>
+                <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
@@ -572,7 +618,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
@@ -590,7 +636,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
@@ -609,7 +655,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
@@ -627,7 +673,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
@@ -646,7 +692,7 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
@@ -686,7 +732,7 @@
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].</span>
-<span class="sd">            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.</span>
+<span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.</span>
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.</span>
 <span class="sd">            atol (float): Absolute tolerance, used for adaptive step solvers.</span>
 <span class="sd">            rtol (float): Relative tolerance, used for adaptive step solvers.</span>
@@ -700,17 +746,46 @@
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
-<span class="sd">            TypeError: If ``batched_divergence`` is not a ``bool``.</span>
+<span class="sd">            TypeError: If ``return_intermediates``, ``enable_grad``,</span>
+<span class="sd">                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``</span>
+<span class="sd">                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or</span>
+<span class="sd">                empty/multi-element tensor or array, or ``time_grid`` does not have</span>
+<span class="sd">                a floating-point dtype.</span>
+<span class="sd">            ValueError: If ``step_size`` is non-positive or non-finite, or</span>
+<span class="sd">                ``time_grid`` is empty, non-1D, non-finite, or not strictly</span>
+<span class="sd">                monotonic (when length &gt; 1).</span>
 <span class="sd">            AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start</span>
 <span class="sd">                at 0.0 and end at 1.0.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"return_intermediates must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"enable_grad must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">exact_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"exact_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">exact_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">allow_unused_x</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"allow_unused_x must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">allow_unused_x</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"batched_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
+        <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">log_p0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">):</span>
                 <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
@@ -719,7 +794,7 @@
             <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span>
             <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span><span class="p">,</span> <span class="n">compute_dtype</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_integrate_with_divergence</span><span class="p">(</span>
                 <span class="n">x_start</span><span class="o">=</span><span class="n">x_init</span><span class="p">,</span>
-                <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span>
+                <span class="n">step_size</span><span class="o">=</span><span class="n">step_size_val</span><span class="p">,</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
                 <span class="n">rtol</span><span class="o">=</span><span class="n">rtol</span><span class="p">,</span>
@@ -743,29 +818,24 @@
                     <span class="n">returned</span> <span class="o">=</span> <span class="n">returned</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">returned</span><span class="p">,</span> <span class="n">log_likelihood</span>
 
-        <span class="n">time_grid</span> <span class="o">=</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
-
         <span class="k">def</span><span class="w"> </span><span class="nf">ode_func</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
 
-        <span class="n">ode_opts</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
+        <span class="n">ode_opts</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size_val</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size_val</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
 
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="c1"># Approximate ODE solution with numerical ODE solver</span>
             <span class="n">sol</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
                 <span class="n">ode_func</span><span class="p">,</span>
                 <span class="n">x_init</span><span class="p">,</span>
-                <span class="n">time_grid</span><span class="p">,</span>
+                <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
                 <span class="n">rtol</span><span class="o">=</span><span class="n">rtol</span><span class="p">,</span>
             <span class="p">)</span>
-
-        <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">sol</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">sol</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span></div>
+            <span class="c1"># Select the final state while the requested grad mode is still active.</span>
+            <span class="k">return</span> <span class="n">sol</span> <span class="k">if</span> <span class="n">return_intermediates</span> <span class="k">else</span> <span class="n">sol</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span></div>
 
 
 <div class="viewcode-block" id="ODESolver.compute_likelihood">
@@ -774,7 +844,7 @@
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
         <span class="n">log_p0</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Tensor</span><span class="p">],</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler"</span><span class="p">,</span>
         <span class="n">atol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
         <span class="n">rtol</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">,</span>
@@ -794,7 +864,7 @@
 <span class="sd">        Args:</span>
 <span class="sd">            x_1 (Tensor): target sample (e.g., samples :math:`X_1 \sim p_1`).</span>
 <span class="sd">            log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.</span>
-<span class="sd">            step_size (Optional[float]): The step size. Must be None for adaptive step solvers.</span>
+<span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.</span>
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.</span>
 <span class="sd">            atol (float): Absolute tolerance, used for adaptive step solvers.</span>
 <span class="sd">            rtol (float): Relative tolerance, used for adaptive step solvers.</span>
@@ -807,16 +877,45 @@
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
-<span class="sd">            TypeError: If ``batched_divergence`` is not a ``bool``.</span>
+<span class="sd">            TypeError: If ``return_intermediates``, ``enable_grad``,</span>
+<span class="sd">                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``</span>
+<span class="sd">                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or</span>
+<span class="sd">                empty/multi-element tensor or array, or ``time_grid`` does not have</span>
+<span class="sd">                a floating-point dtype.</span>
+<span class="sd">            ValueError: If ``step_size`` is non-positive or non-finite, or</span>
+<span class="sd">                ``time_grid`` is empty, non-1D, non-finite, or not strictly</span>
+<span class="sd">                monotonic (when length &gt; 1).</span>
 <span class="sd">            AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"return_intermediates must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">return_intermediates</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"enable_grad must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">exact_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"exact_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">exact_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">allow_unused_x</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"allow_unused_x must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">allow_unused_x</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"batched_divergence must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">batched_divergence</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
+        <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Time grid must start at 1.0 and end at 0.0. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
@@ -825,7 +924,7 @@
         <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">dtype</span>
         <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span><span class="p">,</span> <span class="n">compute_dtype</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_integrate_with_divergence</span><span class="p">(</span>
             <span class="n">x_start</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span>
-            <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span>
+            <span class="n">step_size</span><span class="o">=</span><span class="n">step_size_val</span><span class="p">,</span>
             <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
             <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
             <span class="n">rtol</span><span class="o">=</span><span class="n">rtol</span><span class="p">,</span>

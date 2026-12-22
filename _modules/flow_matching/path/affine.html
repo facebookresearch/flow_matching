@@ -372,12 +372,71 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
+
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProbPath</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.path_sample</span><span class="w"> </span><span class="kn">import</span> <span class="n">PathSample</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">CondOTScheduler</span><span class="p">,</span> <span class="n">Scheduler</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">expand_tensor_like</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">expand_tensor_like</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_guard_or_false</span><span class="p">(</span><span class="n">cond</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""</span>
+    <span class="k">return</span> <span class="kc">True</span> <span class="k">if</span> <span class="n">cond</span> <span class="k">else</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_align_sample_axes</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Align event axes of batched sample endpoints (both have verified batch axis 0)."""</span>
+    <span class="k">while</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">x</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">while</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">y</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_align_conversion_axes</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Align a lower-rank operand to batch axis 0 only when that is the one valid reading."""</span>
+    <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">or</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+    <span class="n">wide</span><span class="p">,</span> <span class="n">narrow</span> <span class="o">=</span> <span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span> <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="k">else</span> <span class="p">(</span><span class="n">y</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+    <span class="n">batched</span> <span class="o">=</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">wide</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">narrow</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span> <span class="ow">or</span> <span class="p">(</span>
+        <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">wide</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">narrow</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">batched</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">narrow</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">):</span>
+        <span class="c1"># Standard right-aligned broadcasting (both readings agree for a size-1 axis).</span>
+        <span class="k">return</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span>
+    <span class="n">right_aligned</span> <span class="o">=</span> <span class="nb">all</span><span class="p">(</span>
+        <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">a</span> <span class="o">==</span> <span class="n">b</span><span class="p">)</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">a</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span> <span class="ow">or</span> <span class="n">_guard_or_false</span><span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">wide</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="n">wide</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="n">narrow</span><span class="o">.</span><span class="n">ndim</span> <span class="p">:],</span> <span class="n">narrow</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="k">if</span> <span class="n">right_aligned</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"Ambiguous operand shapes </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">y</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">: the "</span>
+            <span class="s2">"lower-rank operand can be a batch or a shared tensor. Insert the missing "</span>
+            <span class="s2">"axes explicitly (v[:, None] for a batch, v[None] for a shared tensor)."</span>
+        <span class="p">)</span>
+    <span class="k">while</span> <span class="n">narrow</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">wide</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="n">narrow</span> <span class="o">=</span> <span class="n">narrow</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="p">(</span><span class="n">wide</span><span class="p">,</span> <span class="n">narrow</span><span class="p">)</span> <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span> <span class="k">else</span> <span class="p">(</span><span class="n">narrow</span><span class="p">,</span> <span class="n">wide</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_unsqueeze_to_rank</span><span class="p">(</span><span class="n">source</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">target_ndim</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="n">dim_diff</span> <span class="o">=</span> <span class="n">target_ndim</span> <span class="o">-</span> <span class="n">source</span><span class="o">.</span><span class="n">ndim</span>
+    <span class="k">if</span> <span class="n">dim_diff</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">source</span>
+    <span class="k">return</span> <span class="n">source</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">*</span><span class="n">source</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">dim_diff</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_combine</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="n">x</span><span class="p">,</span> <span class="n">y</span> <span class="o">=</span> <span class="n">_align_conversion_axes</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+    <span class="n">target_ndim</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">ndim</span><span class="p">,</span> <span class="n">y</span><span class="o">.</span><span class="n">ndim</span><span class="p">)</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="n">_unsqueeze_to_rank</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">target_ndim</span><span class="p">)</span> <span class="o">*</span> <span class="n">x</span> <span class="o">+</span> <span class="n">_unsqueeze_to_rank</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">target_ndim</span><span class="p">)</span> <span class="o">*</span> <span class="n">y</span>
+    <span class="p">)</span>
 
 
 <div class="viewcode-block" id="AffineProbPath">
@@ -393,6 +452,18 @@
 <span class="sd">    where :math:`X_t` is the transformed data point at time `t`. :math:`X_0` and :math:`X_1` are the source and target data points, respectively. :math:`\alpha_t` and :math:`\sigma_t` are the parameters of the affine transformation at time `t`.</span>
 
 <span class="sd">    The scheduler is responsible for providing the time-dependent parameters :math:`\alpha_t` and :math:`\sigma_t`, as well as their derivatives, which define the affine transformation at any given time `t`.</span>
+
+<span class="sd">    In ``sample``, mixed-rank batched endpoints ``x_0`` and ``x_1`` always have</span>
+<span class="sd">    missing event axes inserted after batch axis 0 (even when ``B == L``). In</span>
+<span class="sd">    conversions with batched ``t`` (``t.ndim &gt;= 1``), a lower-rank operand is</span>
+<span class="sd">    aligned to batch axis 0 only when batched alignment is the unique valid</span>
+<span class="sd">    reading (equal leading sizes, or a higher-rank singleton batch axis ``1``</span>
+<span class="sd">    paired with ``narrow.shape[0] == t.shape[0]``); when both batched and</span>
+<span class="sd">    right-aligned shared readings are valid (for example ``B == L``),</span>
+<span class="sd">    ``ValueError`` is raised asking for explicit axes (``v[:, None]`` for a</span>
+<span class="sd">    batch, ``v[None]`` for a shared tensor). With a 0-D scalar ``t`` (such as</span>
+<span class="sd">    unbatched calls or inside ``torch.vmap``), conversions keep standard</span>
+<span class="sd">    right-aligned broadcasting.</span>
 
 <span class="sd">    Using ``AffineProbPath`` in the flow matching framework:</span>
 
@@ -442,24 +513,15 @@
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">assert_sample_shape</span><span class="p">(</span><span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span>
 
+        <span class="n">x0</span><span class="p">,</span> <span class="n">x1</span> <span class="o">=</span> <span class="n">_align_sample_axes</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
         <span class="n">scheduler_output</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="p">)</span>
+        <span class="n">alpha_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
+        <span class="n">sigma_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
+        <span class="n">d_alpha_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
+        <span class="n">d_sigma_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">x1</span><span class="p">)</span>
 
-        <span class="n">alpha_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span>
-            <span class="n">input_tensor</span><span class="o">=</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">expand_to</span><span class="o">=</span><span class="n">x_1</span>
-        <span class="p">)</span>
-        <span class="n">sigma_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span>
-            <span class="n">input_tensor</span><span class="o">=</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">,</span> <span class="n">expand_to</span><span class="o">=</span><span class="n">x_1</span>
-        <span class="p">)</span>
-        <span class="n">d_alpha_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span>
-            <span class="n">input_tensor</span><span class="o">=</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">expand_to</span><span class="o">=</span><span class="n">x_1</span>
-        <span class="p">)</span>
-        <span class="n">d_sigma_t</span> <span class="o">=</span> <span class="n">expand_tensor_like</span><span class="p">(</span>
-            <span class="n">input_tensor</span><span class="o">=</span><span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">expand_to</span><span class="o">=</span><span class="n">x_1</span>
-        <span class="p">)</span>
-
-        <span class="c1"># construct xt ~ p_t(x|x1).</span>
-        <span class="n">x_t</span> <span class="o">=</span> <span class="n">sigma_t</span> <span class="o">*</span> <span class="n">x_0</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">x_1</span>
-        <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">x_0</span> <span class="o">+</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">x_1</span>
+        <span class="n">x_t</span> <span class="o">=</span> <span class="n">sigma_t</span> <span class="o">*</span> <span class="n">x0</span> <span class="o">+</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">x1</span>
+        <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">x0</span> <span class="o">+</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">x1</span>
 
         <span class="k">return</span> <span class="n">PathSample</span><span class="p">(</span><span class="n">x_t</span><span class="o">=</span><span class="n">x_t</span><span class="p">,</span> <span class="n">dx_t</span><span class="o">=</span><span class="n">dx_t</span><span class="p">,</span> <span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">x_0</span><span class="o">=</span><span class="n">x_0</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">)</span></div>
 
@@ -490,7 +552,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="n">d_sigma_t</span> <span class="o">/</span> <span class="n">sigma_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span> <span class="o">/</span> <span class="n">sigma_t</span>
 
-        <span class="k">return</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_1</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.epsilon_to_velocity">
@@ -519,9 +581,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">/</span> <span class="n">alpha_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span> <span class="o">/</span> <span class="n">alpha_t</span>
 
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">epsilon</span>
-        <span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">epsilon</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.velocity_to_target">
@@ -550,9 +610,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">d_sigma_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="n">sigma_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span> <span class="o">-</span> <span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity</span>
-        <span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">velocity</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.epsilon_to_target">
@@ -579,9 +637,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">/</span> <span class="n">alpha_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">sigma_t</span> <span class="o">/</span> <span class="n">alpha_t</span>
 
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">epsilon</span>
-        <span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">epsilon</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.velocity_to_epsilon">
@@ -610,9 +666,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">d_alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="n">alpha_t</span> <span class="o">/</span> <span class="p">(</span><span class="n">d_sigma_t</span> <span class="o">*</span> <span class="n">alpha_t</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">sigma_t</span><span class="p">)</span>
 
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity</span>
-        <span class="p">)</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">velocity</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="AffineProbPath.target_to_epsilon">
@@ -639,7 +693,7 @@
         <span class="n">a_t</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">/</span> <span class="n">sigma_t</span>
         <span class="n">b_t</span> <span class="o">=</span> <span class="o">-</span><span class="n">alpha_t</span> <span class="o">/</span> <span class="n">sigma_t</span>
 
-        <span class="k">return</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_t</span> <span class="o">+</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">b_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">)</span> <span class="o">*</span> <span class="n">x_1</span></div>
+        <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span></div>
 </div>
 
 
