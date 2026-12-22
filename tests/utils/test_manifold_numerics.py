@@ -700,7 +700,28 @@ class TestManifoldNumerics(unittest.TestCase):
                 )
 
         if torch.cuda.is_available():
+            # Verify eager CUDA half-open wrapping for both low-precision dtypes.
             for dtype in (torch.float16, torch.bfloat16):
+                vals_g = torch.tensor(
+                    [-1e-20, -1e-7, -1e-4, 0.0, 2.0 * math.pi],
+                    dtype=dtype,
+                    device="cuda",
+                )
+                out_eager_g = torus.projx(vals_g)
+                lim_g = torch.tensor(2.0 * math.pi, dtype=dtype, device="cuda")
+                self.assertTrue(
+                    ((out_eager_g >= 0.0) & (out_eager_g < lim_g)).all(),
+                    f"cuda eager {dtype}: {out_eager_g}",
+                )
+
+            # PyTorch Dynamo skips CUDA bfloat16 frames on pre-Ampere GPUs
+            # (sm < 80, e.g. T4 sm_75) and raises under fullgraph=True in 2.16+.
+            inductor_dtypes = (
+                (torch.float16, torch.bfloat16)
+                if torch.cuda.get_device_capability()[0] >= 8
+                else (torch.float16,)
+            )
+            for dtype in inductor_dtypes:
                 with self.subTest(inductor_wrap_dtype=dtype):
                     try:
                         c_proj = torch.compile(
