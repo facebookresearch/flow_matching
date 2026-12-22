@@ -72,7 +72,9 @@ def _three_rank_empty_shard_worker(
     )
     try:
         sys.path.insert(0, _IMAGE_DIR)
-        from torchmetrics.image.fid import FrechetInceptionDistance
+        FrechetInceptionDistance = importlib.import_module(
+            "torchmetrics.image.fid"
+        ).FrechetInceptionDistance
 
         train_mod = importlib.import_module("train")
         el = importlib.import_module("training.eval_loop")
@@ -388,7 +390,7 @@ class TestImageR3Fixes(unittest.TestCase):
                 parser_mod = importlib.import_module("train_arg_parser")
 
                 # 1) train_one_epoch raises ValueError on empty DataLoader (never NaN loss).
-                from PIL import Image
+                Image = importlib.import_module("PIL.Image")
 
                 asym = np.zeros((4, 4, 3), dtype=np.uint8)
                 asym[:, 0, :] = 255
