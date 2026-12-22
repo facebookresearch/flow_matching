@@ -510,6 +510,15 @@ class TestMixtureDiscreteProbPath(unittest.TestCase):
         torch.testing.assert_close(velocity, expected, rtol=1e-12, atol=1e-12)
 
 
+_COMPILED_REASSIGN_PATH: AffineProbPath = AffineProbPath(LinearVPScheduler())
+
+
+def _compiled_v2t_global(
+    v: torch.Tensor, x: torch.Tensor, tm: torch.Tensor
+) -> torch.Tensor:
+    return _COMPILED_REASSIGN_PATH.velocity_to_target(v, x, tm)
+
+
 class TestAffineProbPathR3Endpoints(unittest.TestCase):
     def test_r3_removable_endpoint_singularities_and_fp16_conversions(self) -> None:
         """Verify exact endpoint limits and sibling-grad isolation in velocity_to_target, velocity_to_epsilon, sample, and fp16 conversions."""
@@ -1116,28 +1125,42 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         atol=1e-12,
                     )
 
-                # Reassigning path.scheduler on a compiled path must re-guard (PyTorch 2.1-2.2 Dynamo)
-                p_mut = AffineProbPath(LinearVPScheduler())
+                # Reassigning path.scheduler on a module-global compiled path must re-guard
+                # on PyTorch 2.1-2.2 Dynamo (compare against independent analytical values)
+                orig_sched = _COMPILED_REASSIGN_PATH.scheduler
                 try:
+                    _COMPILED_REASSIGN_PATH.scheduler = LinearVPScheduler()
                     c_v2t = torch.compile(
-                        lambda v, x, tm: p_mut.velocity_to_target(v, x, tm),
+                        _compiled_v2t_global,
                         backend="aot_eager",
                         fullgraph=True,
                     )
-                    t_m = torch.tensor([0.5], device=dev, dtype=torch.float64)
-                    for new_s in (
-                        LinearVPScheduler(),
-                        VPScheduler(0.1, 20.0),
-                        CondOTScheduler(),
+                    x_g = torch.tensor([[0.2], [0.2]], device=dev, dtype=torch.float64)
+                    v_g = torch.tensor([[0.3], [0.3]], device=dev, dtype=torch.float64)
+                    t_g = torch.tensor([0.3, 1.0], device=dev, dtype=torch.float64)
+                    # Analytical targets at t = [0.3, 1.0], x = 0.2, v = 0.3:
+                    # - LinearVP: t*x + (1-t^2)*v -> [0.333, 0.2]
+                    # - CondOT:   x + (1-t)*v     -> [0.41, 0.2]
+                    # - VP(0.1, 20): alpha*x + (-expm1(-T)/d_alpha)*v
+                    t0 = 0.3
+                    T0 = 0.5 * ((1.0 - t0) ** 2) * (20.0 - 0.1) + (1.0 - t0) * 0.1
+                    beta0 = 0.1 * t0 + 20.0 * (1.0 - t0)
+                    a0 = math.exp(-0.5 * T0)
+                    vp_0 = a0 * 0.2 + (-math.expm1(-T0) / (0.5 * beta0 * a0)) * 0.3
+                    for new_s, exp_vals in (
+                        (LinearVPScheduler(), [[0.333], [0.2]]),
+                        (VPScheduler(0.1, 20.0), [[vp_0], [0.2]]),
+                        (CondOTScheduler(), [[0.41], [0.2]]),
                     ):
-                        p_mut.scheduler = new_s
+                        _COMPILED_REASSIGN_PATH.scheduler = new_s
                         torch.testing.assert_close(
-                            c_v2t(u_s, x_s, t_m),
-                            p_mut.velocity_to_target(u_s, x_s, t_m),
+                            c_v2t(v_g, x_g, t_g),
+                            torch.tensor(exp_vals, device=dev, dtype=torch.float64),
                             rtol=1e-12,
                             atol=1e-12,
                         )
                 finally:
+                    _COMPILED_REASSIGN_PATH.scheduler = orig_sched
                     torch._dynamo.reset()
 
 

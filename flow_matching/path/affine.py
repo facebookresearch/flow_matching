@@ -583,6 +583,13 @@ class AffineProbPath(ProbPath[PathSample]):
             x_t (Tensor): path sample at time t.
             t (Tensor): time in [0,1].
 
+        Note:
+            For custom :class:`~flow_matching.path.scheduler.Scheduler`
+            subclasses overriding ``__call__``, removable endpoint limits where
+            ``alpha_t == 0`` and ``|d_alpha_t| == inf`` return the finite limit
+            value ``x_t / sigma_t`` (time gradients at that endpoint may remain
+            non-finite).
+
         Returns:
             Tensor: noise in the path sample.
         """
