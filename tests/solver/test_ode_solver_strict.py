@@ -71,6 +71,75 @@ class TestODESolverStrict(unittest.TestCase):
         self.assertLess(errors["heun3"], errors["midpoint"])
         self.assertLess(errors["rk4"], errors["heun3"])
 
+    def test_sample_tracks_final_state_inside_no_grad(self) -> None:
+        # One Euler step: x_out = x + h * x @ A.T, including descending grids.
+        for direction in (1.0, -1.0):
+            with self.subTest(direction=direction):
+                x = torch.tensor(
+                    [[1.0, 2.0, -0.5]], dtype=torch.float64, requires_grad=True
+                )
+                times = [0.0, 1.0] if direction > 0 else [1.0, 0.0]
+                grid = torch.tensor(times, dtype=x.dtype, requires_grad=True)
+                with torch.no_grad():
+                    out = self.solver.sample(x, None, time_grid=grid, enable_grad=True)
+                    self.assertFalse(torch.is_grad_enabled())
+                self.assertIsNotNone(out.grad_fn)
+                grad_x, grad_a, grad_t = torch.autograd.grad(
+                    out.sum(), (x, self.model.matrix, grid)
+                )
+                torch.testing.assert_close(
+                    grad_x,
+                    1 + direction * self.matrix.sum(0, keepdim=True),
+                    rtol=0,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    grad_a, direction * x.expand_as(self.matrix), rtol=0, atol=1e-12
+                )
+                rate = (x @ self.matrix.T).sum()
+                torch.testing.assert_close(
+                    grad_t, torch.stack((-rate, rate)), rtol=0, atol=1e-12
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_enable_grad_tracks_cpu_grid_for_cuda_states(self) -> None:
+        solver = ODESolver(lambda x, t: 0.25 * x)
+        x = torch.tensor([[1.0, 2.0]], device="cuda", requires_grad=True)
+        for mode in ("sample", "sample_with_density", "likelihood"):
+            with self.subTest(mode=mode):
+                times = [1.0, 0.0] if mode == "likelihood" else [0.0, 1.0]
+                grid = torch.tensor(times, device="cpu", requires_grad=True)
+                with torch.no_grad():
+                    if mode == "likelihood":
+                        out, _ = solver.compute_likelihood(
+                            x,
+                            _isotropic_gaussian_log_p0,
+                            None,
+                            time_grid=grid,
+                            enable_grad=True,
+                            exact_divergence=True,
+                        )
+                    else:
+                        result = solver.sample(
+                            x,
+                            None,
+                            time_grid=grid,
+                            enable_grad=True,
+                            exact_divergence=True,
+                            log_p0=(
+                                _isotropic_gaussian_log_p0
+                                if mode == "sample_with_density"
+                                else None
+                            ),
+                        )
+                        out = result[0] if isinstance(result, tuple) else result
+                grad = torch.autograd.grad(out.sum(), grid, allow_unused=True)[0]
+                self.assertIsNotNone(grad)
+                # Sum of a single Euler step = 3 + 0.75 * (t_end - t_start).
+                torch.testing.assert_close(
+                    grad, torch.tensor([-0.75, 0.75]), rtol=0, atol=0
+                )
+
     def test_sample_return_intermediates_and_descending_round_trip(self) -> None:
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(12)
