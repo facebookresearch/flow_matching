@@ -139,10 +139,10 @@ class RiemannianODESolver(Solver):
                 nonlocal saw_wider_velocity
                 vt = self.velocity_model(x=x.to(dtype=state_dtype), t=t, **model_extras)
                 if isinstance(vt, Tensor):
-                    if vt.dtype in (torch.float16, torch.bfloat16):
-                        return vt.to(dtype=torch.float32)
                     if vt.dtype != state_dtype:
                         saw_wider_velocity = True
+                    if vt.dtype in (torch.float16, torch.bfloat16):
+                        return vt.to(dtype=torch.float32)
                 return vt
 
         else:

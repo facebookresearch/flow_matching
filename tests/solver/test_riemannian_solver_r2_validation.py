@@ -834,3 +834,49 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     return_intermediates=True,
                 )
                 self.assertEqual(out_bf_inter.dtype, torch.bfloat16)
+
+            # 7. Mixed half dtypes (fp16 state + bf16 velocity, and bf16 state + fp16 velocity)
+            #    keep promoted float32 output instead of narrowing back to state_dtype
+            with self.subTest(device=dev, case="mixed_half_fp16_bf16_promotes_to_fp32"):
+                y_16_bf = RiemannianODESolver(
+                    Euclidean(),
+                    _FnModel(
+                        lambda x, t: torch.full_like(x, 100000.0, dtype=torch.bfloat16)
+                    ),
+                ).sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.float16),
+                    step_size=None,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float16),
+                )
+                self.assertEqual(y_16_bf.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(y_16_bf).all())
+                torch.testing.assert_close(
+                    y_16_bf,
+                    torch.full((1, 2), 99840.0, device=dev, dtype=torch.float32),
+                    rtol=1e-4,
+                    atol=1.0,
+                )
+                y_bf_16 = RiemannianODESolver(
+                    Euclidean(),
+                    _FnModel(
+                        lambda x, t: torch.full_like(x, 1.001, dtype=torch.float16)
+                    ),
+                ).sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.bfloat16),
+                    step_size=None,
+                    time_grid=torch.tensor(
+                        [0.0, 1.0], device=dev, dtype=torch.bfloat16
+                    ),
+                )
+                self.assertEqual(y_bf_16.dtype, torch.float32)
+                torch.testing.assert_close(
+                    y_bf_16,
+                    torch.full(
+                        (1, 2),
+                        float(torch.tensor(1.001, dtype=torch.float16).item()),
+                        device=dev,
+                        dtype=torch.float32,
+                    ),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
