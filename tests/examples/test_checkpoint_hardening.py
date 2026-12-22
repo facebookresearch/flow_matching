@@ -30,9 +30,9 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-try:
-    from tests.examples.test_examples_security import _scoped_sys_path
-except ModuleNotFoundError:
+if __package__:
+    from .test_examples_security import _scoped_sys_path
+else:
     from test_examples_security import (  # type: ignore[import-not-found,no-redef]
         _scoped_sys_path,
     )
