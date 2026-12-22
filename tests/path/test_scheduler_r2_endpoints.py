@@ -614,3 +614,151 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
         out = CosineScheduler().snr_inverse(torch.tensor([1.0 + 0j]))
         self.assertEqual(out.dtype, torch.complex64)
         torch.testing.assert_close(out, torch.tensor([0.5 + 0j]), rtol=0.0, atol=1e-7)
+
+    def test_r3_poly_near_one_vp_fp16_tiny_beta_and_linear_vp_int(self) -> None:
+        """Cover Poly near-1 sigma_t, VP fp16 d_alpha_t backward, tiny/huge/declining VP, LinearVP int, and compiled monkey-patch."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Poly(0.25) sigma_t at t = 1 - 2^-24 stays strictly positive and accurate (not 0.0)
+            with self.subTest(device=dev, case="poly_near_one_sigma_t"):
+                t32 = torch.tensor(
+                    [1.0 - 2.0**-24, 1.0],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                out = PolynomialConvexScheduler(0.25)(t32)
+                expected_sig0 = -math.expm1(0.25 * math.log1p(-(2.0**-24)))
+                torch.testing.assert_close(
+                    out.sigma_t[0].item(), expected_sig0, rtol=1e-5, atol=0.0
+                )
+                self.assertEqual(out.sigma_t[1].item(), 0.0)
+                self.assertFalse(math.copysign(1.0, out.sigma_t[1].item()) < 0.0)
+                (gt,) = torch.autograd.grad(out.sigma_t.sum(), (t32,))
+                torch.testing.assert_close(
+                    gt, torch.tensor([-0.25, -0.25], device=dev), rtol=1e-4, atol=1e-5
+                )
+
+            # 2. VPScheduler FP16 d_alpha_t scaled backward does not overflow (exact ~11599.44)
+            with self.subTest(device=dev, case="vp_fp16_d_alpha_t_grad"):
+                t16 = torch.tensor(
+                    [0.125], device=dev, dtype=torch.float16, requires_grad=True
+                )
+                out_vp = VPScheduler()(t16)
+                (gt16,) = torch.autograd.grad((8192.0 * out_vp.d_alpha_t).sum(), (t16,))
+                self.assertTrue(torch.isfinite(gt16).all())
+                t64 = torch.tensor(
+                    [0.125], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                (gt64,) = torch.autograd.grad(
+                    (8192.0 * VPScheduler()(t64).d_alpha_t).sum(), (t64,)
+                )
+                torch.testing.assert_close(
+                    gt16.float().item(), gt64.float().item(), rtol=2e-2, atol=0.0
+                )
+
+            # 3. Tiny beta VP round-trip at t=0.5, declining VP snr=0 -> nan, huge beta VP(0, 1e40) t=1 -> 1.0
+            with self.subTest(device=dev, case="vp_tiny_declining_huge"):
+                for b_v, big_b_v in ((0.0, 1e-25), (1e-25, 1e-25)):
+                    vp = VPScheduler(b_v, big_b_v)
+                    so = vp(torch.tensor([0.5], device=dev, dtype=torch.float32))
+                    rt = vp.snr_inverse(so.alpha_t / so.sigma_t)
+                    torch.testing.assert_close(rt.item(), 0.5, rtol=1e-4, atol=1e-4)
+                dec = VPScheduler(20.0, 0.1).snr_inverse(
+                    torch.tensor([0.0, 1e-10], device=dev, dtype=torch.float64)
+                )
+                self.assertTrue(torch.isnan(dec).all())
+                huge_out = VPScheduler(0.0, 1e40)(
+                    torch.tensor([1.0], device=dev, dtype=torch.float32)
+                )
+                self.assertEqual(huge_out.alpha_t.item(), 1.0)
+                self.assertEqual(huge_out.sigma_t.item(), 0.0)
+
+            # 4. LinearVPScheduler.snr_inverse supports integer tensors
+            with self.subTest(device=dev, case="linear_vp_int_snr_inverse"):
+                got_i = LinearVPScheduler().snr_inverse(
+                    torch.tensor([0, 1, 2], device=dev, dtype=torch.int64)
+                )
+                expected_i = torch.tensor(
+                    [0.0, 1.0 / math.sqrt(2.0), 2.0 / math.sqrt(5.0)],
+                    device=dev,
+                    dtype=torch.get_default_dtype(),
+                )
+                torch.testing.assert_close(got_i, expected_i, rtol=1e-5, atol=1e-6)
+
+            # 5. Monkey-patched CondOTScheduler eager vs compile parity on PyTorch >= 2.4
+            torch_mm = tuple(
+                int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+            )
+            if torch_mm >= (2, 4):
+                with self.subTest(device=dev, case="compiled_monkey_patch_parity"):
+                    s_mp = CondOTScheduler()
+                    seen_dt: list[torch.dtype] = []
+
+                    def _custom_k(kappa: torch.Tensor) -> torch.Tensor:
+                        seen_dt.append(kappa.dtype)
+                        return (kappa * 0.5).to(dtype=torch.float32)
+
+                    s_mp.kappa_inverse = _custom_k  # type: ignore[method-assign]
+                    snr16 = torch.tensor([1.0, 2.0], device=dev, dtype=torch.float16)
+                    oe = s_mp.snr_inverse(snr16)
+                    fn_c = torch.compile(
+                        s_mp.snr_inverse, backend="aot_eager", fullgraph=True
+                    )
+                    try:
+                        oc = fn_c(snr16)
+                        self.assertEqual(oe.dtype, torch.float32)
+                        self.assertEqual(oc.dtype, torch.float32)
+                        self.assertEqual(seen_dt, [torch.float16, torch.float16])
+                        torch.testing.assert_close(oc, oe, rtol=1e-5, atol=1e-5)
+                    finally:
+                        torch._dynamo.reset()
+
+            # 6. VPScheduler(1e155, 1e155).snr_inverse does not overflow b**2
+            with self.subTest(device=dev, case="vp_huge_b_1e155_snr_inverse"):
+                rt_big = VPScheduler(1e155, 1e155).snr_inverse(
+                    torch.tensor([1.0], device=dev, dtype=torch.float64)
+                )
+                self.assertTrue(torch.isfinite(rt_big).all())
+                torch.testing.assert_close(rt_big.item(), 1.0, rtol=1e-12, atol=1e-12)
+
+            # 7. VP(0, 20) at t=1 preserves exact curvature -10, and tiny b with ordinary B stays accurate
+            with self.subTest(
+                device=dev, case="vp_tiny_b_ordinary_B_and_zero_bmin_curvature"
+            ):
+                t_c = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                (g_da,) = torch.autograd.grad(
+                    VPScheduler(0.0, 20.0)(t_c).d_alpha_t.sum(), (t_c,)
+                )
+                torch.testing.assert_close(g_da.item(), -10.0, rtol=1e-12, atol=1e-12)
+                for b_t, dt_t in ((1e-25, torch.float32), (1e-170, torch.float64)):
+                    vp_m = VPScheduler(b_t, 20.0)
+                    so_m = vp_m(torch.tensor([0.5], device=dev, dtype=dt_t))
+                    snr_m = (so_m.alpha_t / so_m.sigma_t).detach().requires_grad_(True)
+                    rt_m = vp_m.snr_inverse(snr_m)
+                    torch.testing.assert_close(rt_m.item(), 0.5, rtol=1e-4, atol=1e-4)
+                    (gs_m,) = torch.autograd.grad(rt_m.sum(), (snr_m,))
+                    self.assertTrue(torch.isfinite(gs_m).all())
+                    self.assertGreater(gs_m.item(), 0.5)
+
+            # 8. CosineScheduler half-precision forward/backward promotion prevents fp16 overflow
+            with self.subTest(device=dev, case="cosine_half_precision_promotion"):
+                t_cos = torch.tensor(
+                    [0.125], device=dev, dtype=torch.float16, requires_grad=True
+                )
+                out_cos = CosineScheduler()(t_cos)
+                self.assertEqual(out_cos.alpha_t.dtype, torch.float16)
+                (g_cos,) = torch.autograd.grad(
+                    (45000.0 * out_cos.d_alpha_t).sum(), (t_cos,)
+                )
+                self.assertTrue(torch.isfinite(g_cos).all())
+                expected_g_cos = (
+                    -45000.0
+                    * ((math.pi / 2.0) ** 2)
+                    * math.cos((math.pi / 2.0) * (1.0 - 0.125))
+                )
+                torch.testing.assert_close(
+                    g_cos.float().item(), expected_g_cos, rtol=1e-2, atol=0.0
+                )
