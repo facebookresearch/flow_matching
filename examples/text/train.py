@@ -185,7 +185,25 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
     _validate_and_normalize_optim_betas(cfg)
 
-    eval_perplexity = bool(cfg.eval.get("perplexity", True))
+    raw_eval_perplexity = (
+        cfg.eval.get("perplexity", True)
+        if hasattr(cfg.eval, "get")
+        else getattr(cfg.eval, "perplexity", True)
+    )
+    if type(raw_eval_perplexity) is not bool:
+        raise ValueError(
+            f"eval.perplexity must be a bool, got {raw_eval_perplexity!r}."
+        )
+    eval_perplexity = raw_eval_perplexity
+    raw_enable_wandb = (
+        cfg.logging.get("enable_wandb", False)
+        if hasattr(cfg.logging, "get")
+        else getattr(cfg.logging, "enable_wandb", False)
+    )
+    if type(raw_enable_wandb) is not bool:
+        raise ValueError(
+            f"logging.enable_wandb must be a bool, got {raw_enable_wandb!r}."
+        )
     for freq_name, freq_val in (
         ("logging.log_freq", cfg.logging.log_freq),
         ("training.eval_freq", cfg.training.eval_freq),

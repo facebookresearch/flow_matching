@@ -23,10 +23,7 @@ from train import run_mp_training
 from utils import checkpointing
 
 try:
-    from utils.dist_utils import (
-        ensure_forkserver_start_method,
-        find_free_port as _find_free_port,
-    )
+    from utils.dist_utils import find_free_port as _find_free_port
 except ModuleNotFoundError:
     import importlib.util as _importlib_util
 
@@ -38,7 +35,6 @@ except ModuleNotFoundError:
     _dist_mod = _importlib_util.module_from_spec(_dist_spec)
     _dist_spec.loader.exec_module(_dist_mod)
     _find_free_port = _dist_mod.find_free_port
-    ensure_forkserver_start_method = _dist_mod.ensure_forkserver_start_method
 
 
 def _snapshot_struct_flags(
@@ -614,7 +610,6 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
     if ngpus == 1:
         run_mp_training(rank=0, world_size=1, cfg=cfg, port=port)
     else:
-        ensure_forkserver_start_method()
         mp.spawn(
             run_mp_training,
             args=(ngpus, cfg, port),

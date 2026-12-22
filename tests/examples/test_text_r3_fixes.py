@@ -199,14 +199,25 @@ class TestTextR3Fixes(unittest.TestCase):
 
         with _scoped_text_env(stubs):
             run_eval = importlib.import_module("scripts.run_eval")
+            dist_utils = importlib.import_module("utils.dist_utils")
 
-            # Bind port 12346 and verify run_eval picks a free port (and respects MASTER_PORT).
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("127.0.0.1", 12346))
-            sock.listen(1)
+            # Verify find_free_port picks a usable free port (avoiding an ephemeral
+            # busy listener without touching hardcoded port 12346) and run_eval forwards it.
+            busy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            busy_sock.bind(("127.0.0.1", 0))
+            busy_sock.listen(1)
+            busy_port = int(busy_sock.getsockname()[1])
             try:
                 with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("MASTER_PORT", None)
+                    free_port = dist_utils.find_free_port()
+                self.assertNotEqual(free_port, busy_port)
+                self.assertTrue(1 <= free_port <= 65535)
+
+                with (
+                    patch.dict(os.environ, {}, clear=False),
+                    patch.object(run_eval, "find_free_port", return_value=31789),
+                ):
                     os.environ.pop("MASTER_PORT", None)
                     run_eval.main(
                         argparse.Namespace(
@@ -221,8 +232,7 @@ class TestTextR3Fixes(unittest.TestCase):
                             elbo_data="wikitext103",
                         )
                     )
-                self.assertNotEqual(recorded[-1]["port"], 12346)
-                self.assertGreater(recorded[-1]["port"], 0)
+                self.assertEqual(recorded[-1]["port"], 31789)
 
                 with patch.dict(os.environ, {"MASTER_PORT": "29431"}):
                     run_eval.main(
@@ -240,7 +250,7 @@ class TestTextR3Fixes(unittest.TestCase):
                     )
                 self.assertEqual(recorded[-1]["port"], 29431)
             finally:
-                sock.close()
+                busy_sock.close()
 
             # Invalid sampling_steps fails fast.
             for bad_steps in (0, -3, True):
@@ -259,7 +269,8 @@ class TestTextR3Fixes(unittest.TestCase):
                         )
                     )
 
-            # Repeated ngpus=2 calls must not raise RuntimeError("context has already been set").
+            # Repeated ngpus=2 calls must succeed AND never overwrite the process-wide start method.
+            start_method_before = run_eval.mp.get_start_method(allow_none=True)
             with patch.object(
                 run_eval.mp,
                 "spawn",
@@ -282,6 +293,9 @@ class TestTextR3Fixes(unittest.TestCase):
                         )
                     )
             self.assertEqual(len(spawn_calls), 2)
+            self.assertEqual(
+                run_eval.mp.get_start_method(allow_none=True), start_method_before
+            )
 
     @unittest.skipUnless(_HAS_OMEGACONF and _HAS_HYDRA, "Requires omegaconf and hydra")
     def test_run_train_rejects_nonpositive_ngpus_null_load_dir_and_null_optim(
@@ -437,6 +451,42 @@ class TestTextR3Fixes(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(loss)))
             for p in model.parameters():
                 self.assertTrue(bool(torch.isfinite(p).all()))
+
+            # Small positive draw below time_epsilon (e.g. 5e-4 < 1e-3) must be
+            # preserved verbatim (not truncated to [time_epsilon, 1 - time_epsilon)).
+            seen_t: List[torch.Tensor] = []
+            orig_fwd = model.forward
+
+            def _record_t(x_t, time):
+                seen_t.append(time.detach().clone())
+                return orig_fwd(x_t, time)
+
+            with (
+                patch.object(model, "forward", side_effect=_record_t),
+                patch.object(
+                    torch,
+                    "rand",
+                    side_effect=lambda *sz, **kw: torch.zeros(*sz, **kw).fill_(5e-4),
+                ),
+            ):
+                _ = training_mod.step(
+                    state=ts,
+                    loss_fn=loss_fn,
+                    path=path,
+                    scaler=scaler,
+                    iterator=iter([{"input_ids": torch.randint(0, 8, (2, 4))}]),
+                    device=torch.device("cpu"),
+                    source_distribution=src,
+                    logger=logger,
+                    training=False,
+                    time_epsilon=1e-3,
+                )
+            torch.testing.assert_close(
+                seen_t[-1],
+                torch.full((2,), 5e-4 * (1.0 - 1e-3)),
+                rtol=0.0,
+                atol=1e-7,
+            )
 
             # python -O guards: missing optim_params and path=None raise ValueError.
             with self.assertRaises(ValueError):
@@ -702,6 +752,32 @@ class TestTextR3Fixes(unittest.TestCase):
                 self.assertEqual(s1.train.sampler.seed, 42)
                 self.assertEqual(s2.train.sampler.seed, 9999)
 
+            # 3b) StatefulDistributedSampler persists seed across resume AND defaults
+            # missing legacy checkpoints (without 'seed' key) to seed=0 without duplicates.
+            ds12 = TensorDataset(torch.arange(12))
+            legacy_src = utils_mod.StatefulDistributedSampler(
+                ds12, num_replicas=1, rank=0, shuffle=True, seed=0
+            )
+            full_legacy_order = list(iter(legacy_src))
+            resumed_from_legacy = utils_mod.StatefulDistributedSampler(
+                ds12, num_replicas=1, rank=0, shuffle=True, seed=42
+            )
+            resumed_from_legacy.load_state_dict({"yielded": 6, "epoch": 0})
+            self.assertEqual(resumed_from_legacy.seed, 0)
+            self.assertEqual(list(iter(resumed_from_legacy)), full_legacy_order[6:])
+
+            new_src = utils_mod.StatefulDistributedSampler(
+                ds12, num_replicas=1, rank=0, shuffle=True, seed=42
+            )
+            full_new_order = list(iter(new_src))
+            saved_sd = {"yielded": 6, "epoch": 0, "seed": 42}
+            resumed_override = utils_mod.StatefulDistributedSampler(
+                ds12, num_replicas=1, rank=0, shuffle=True, seed=999
+            )
+            resumed_override.load_state_dict(saved_sd)
+            self.assertEqual(resumed_override.seed, 42)
+            self.assertEqual(list(iter(resumed_override)), full_new_order[6:])
+
             # 4) cycle_loader fails loud on empty DataLoader instead of infinite spin.
             empty_ds = TensorDataset(torch.empty(0, dtype=torch.long))
             empty_smp = utils_mod.StatefulDistributedSampler(
@@ -893,7 +969,12 @@ class TestTextR3Fixes(unittest.TestCase):
                     OmegaConf.update(cfg, k, v)
                 return cfg
 
-            # 1) Frequency == 0 raises ValueError cleanly before loop (no ZeroDivisionError).
+            # 1) Frequency == 0 and quoted string booleans ("false") raise ValueError cleanly.
+            for bad_bool_key in ("eval.perplexity", "logging.enable_wandb"):
+                with self.assertRaisesRegex(ValueError, "must be a bool"):
+                    train_mod.run_train(
+                        rank=0, cfg=_base_cfg(td, **{bad_bool_key: "false"})
+                    )
             for freq_key in (
                 "logging.log_freq",
                 "training.eval_freq",

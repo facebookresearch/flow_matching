@@ -78,6 +78,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
 
     _YIELDED = "yielded"
     _EPOCH = "epoch"
+    _SEED = "seed"
 
     def __init__(
         self,
@@ -124,7 +125,11 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
 
     def state_dict(self) -> Dict[str, Any]:
         cursor = self.consumed if self._tracking_consumed else self.yielded
-        return {self._YIELDED: cursor, self._EPOCH: int(self.epoch)}
+        return {
+            self._YIELDED: cursor,
+            self._EPOCH: int(self.epoch),
+            self._SEED: int(self.seed),
+        }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         if self._YIELDED not in state_dict:
@@ -146,6 +151,16 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
                     f"Sampler epoch must be a non-negative exact int, got {raw_epoch!r}"
                 )
             self.set_epoch(raw_epoch)
+        if self._SEED in state_dict:
+            raw_seed = state_dict[self._SEED]
+            if type(raw_seed) is not int:
+                raise ValueError(
+                    f"Sampler seed must be an exact int, got {type(raw_seed).__name__}: {raw_seed!r}"
+                )
+            self.seed = raw_seed
+        else:
+            # Legacy checkpoints predating seed persistence shuffled with seed=0.
+            self.seed = 0
         self.yielded = raw
         self.next_yielded = raw
         self.consumed = raw

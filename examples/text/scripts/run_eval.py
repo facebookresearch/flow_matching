@@ -17,10 +17,7 @@ if _TEXT_ROOT not in sys.path:
     sys.path.insert(0, _TEXT_ROOT)
 
 from scripts.eval import run_mp_eval  # noqa: E402
-from utils.dist_utils import (  # noqa: E402
-    ensure_forkserver_start_method,
-    find_free_port,
-)
+from utils.dist_utils import find_free_port  # noqa: E402
 
 
 def main(args: argparse.Namespace):
@@ -78,8 +75,6 @@ def main(args: argparse.Namespace):
             port=port,
         )
     else:
-        ensure_forkserver_start_method()
-
         mp.spawn(
             run_mp_eval,
             args=(

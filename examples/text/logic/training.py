@@ -41,6 +41,12 @@ def optimization_step(
     optim_params: DictConfig,
     logger: TrainLogger,
 ) -> None:
+    log_lr_every = optim_params.log_lr_every
+    if type(log_lr_every) is not int or log_lr_every <= 0:
+        raise ValueError(
+            f"optim.log_lr_every must be a positive integer, got {log_lr_every!r}."
+        )
+
     scaler.scale(loss).backward()
     scaler.unscale_(state.optimizer)
 
@@ -56,11 +62,6 @@ def optimization_step(
     for g in state.optimizer.param_groups:
         g["lr"] = lr
 
-    log_lr_every = optim_params.log_lr_every
-    if type(log_lr_every) is not int or log_lr_every <= 0:
-        raise ValueError(
-            f"optim.log_lr_every must be a positive integer, got {log_lr_every!r}."
-        )
     if state.step % log_lr_every == 0:
         logger.log_lr(value=lr, step=state.step)
 
@@ -111,15 +112,13 @@ def step(
     with torch.no_grad():
         x_0 = source_distribution.sample_like(x_1)
         t_max = 1.0 - float(time_epsilon)
+        t = torch.rand(x_1.shape[0], device=x_1.device) * t_max
         if isinstance(loss_fn, MixturePathGeneralizedKL):
-            # Avoid exact t=0 as well as t=1 so schedulers with exponent < 1
-            # (d_alpha_t(0) = inf) never produce non-finite loss or gradients.
-            t_min = (
-                min(float(time_epsilon), 0.5 * t_max) if time_epsilon > 0.0 else 1e-6
-            )
-            t = t_min + (t_max - t_min) * torch.rand(x_1.shape[0], device=x_1.device)
-        else:
-            t = torch.rand(x_1.shape[0], device=x_1.device) * t_max
+            # Preserve every positive draw verbatim; replace only exact t == 0.0
+            # with a representable positive epsilon so sublinear schedulers
+            # (exponent < 1, d_alpha_t(0) = inf) never emit non-finite loss/grads.
+            eps_pos = min(float(torch.finfo(t.dtype).eps), 0.5 * t_max)
+            t = torch.where(t == 0.0, torch.full_like(t, eps_pos), t)
         path_sample = path.sample(t=t, x_0=x_0, x_1=x_1)
 
     # Forward and compute loss

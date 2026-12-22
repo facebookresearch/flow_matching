@@ -7,8 +7,6 @@
 import os
 import socket
 
-import torch.multiprocessing as mp
-
 
 def find_free_port() -> int:
     """Return validated MASTER_PORT from env or bind an ephemeral loopback port."""
@@ -23,9 +21,3 @@ def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-def ensure_forkserver_start_method() -> None:
-    """Set torch.multiprocessing start method to forkserver safely across repeated calls."""
-    if mp.get_start_method(allow_none=True) != "forkserver":
-        mp.set_start_method("forkserver", force=True)

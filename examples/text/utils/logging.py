@@ -120,9 +120,15 @@ class TrainLogger:
         self.log_dir = Path(log_dir)
         self.cfg = cfg
 
+        raw_enable_wandb = self.cfg.logging.enable_wandb
+        if type(raw_enable_wandb) is not bool:
+            raise ValueError(
+                f"logging.enable_wandb must be a bool, got {raw_enable_wandb!r}."
+            )
+
         self._init_text_logger(rank=rank)
 
-        self.enable_wandb = bool(self.cfg.logging.enable_wandb) and (rank == 0)
+        self.enable_wandb = raw_enable_wandb and (rank == 0)
 
         if self.enable_wandb:
             try:
