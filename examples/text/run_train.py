@@ -8,6 +8,9 @@
 
 import math
 import os
+import secrets
+import socket
+from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import hydra
@@ -111,26 +114,28 @@ def _validate_and_record_resume_override(
     override_cfg: DictConfig,
     loaded_cfg: DictConfig,
     explicit_optim_overrides: list,
+    allow_unchanged_protected: bool = False,
 ) -> bool:
     """Validate override structure/keys before merge; return whether model.compile was set."""
     model_compile_overridden = False
-    if "flow" in override_cfg:
+    if "flow" in override_cfg and not allow_unchanged_protected:
         raise ValueError(
             "Cannot override flow.* settings when resuming a checkpoint; "
             "evaluation reads flow settings from .hydra/config.yaml. Start a new run."
         )
     if "model" in override_cfg:
         model_sub = override_cfg["model"]
-        if not isinstance(model_sub, DictConfig) or any(
-            str(k) != "compile" for k in model_sub.keys()
+        if not allow_unchanged_protected and (
+            not isinstance(model_sub, DictConfig)
+            or any(str(k) != "compile" for k in model_sub.keys())
         ):
             raise ValueError(
                 "Cannot override model architecture or sequence length when resuming "
                 "a checkpoint (only model.compile may change on resume)."
             )
-        if "compile" in model_sub:
+        if isinstance(model_sub, DictConfig) and "compile" in model_sub:
             model_compile_overridden = True
-    if "data" in override_cfg:
+    if "data" in override_cfg and not allow_unchanged_protected:
         raise ValueError(
             "Cannot override data.* settings (including data.num_workers, which "
             "changes preprocessing shard count and block layout) when resuming a "
@@ -176,19 +181,114 @@ def _parse_resume_override_cfg(item: str) -> DictConfig:
     return OmegaConf.from_dotlist([item.lstrip("+")])
 
 
-def resolve_resume_config(
-    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
-) -> Tuple[DictConfig, str]:
-    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
-    work_dir = cfg.load_dir
-    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(
-            f"Explicit resume checkpoint does not exist: {ckpt_path}"
-        )
-    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(exist_ok=True, parents=True)
+    tmp_path: Optional[Path] = (
+        path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    )
+    try:
+        with open(tmp_path, "x", encoding="utf-8") as tmp_file:
+            tmp_file.write(text)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _find_free_port() -> int:
+    env_port = os.environ.get("MASTER_PORT", "").strip()
+    if env_port:
+        if not (env_port.isascii() and env_port.isdigit()):
+            raise ValueError(f"Invalid MASTER_PORT environment variable: {env_port!r}.")
+        port = int(env_port)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"MASTER_PORT must be in [1, 65535], got {port}.")
+        return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _snapshot_protected_sections(cfg: Any) -> Optional[Dict[str, Any]]:
+    """Return resolved snapshots of protected sections (flow, data, non-compile model)."""
+    if not isinstance(cfg, DictConfig) or not hasattr(OmegaConf, "to_container"):
+        return None
+    snapshot: Dict[str, Any] = {}
+    for section in ("flow", "data", "model"):
+        if section not in cfg:
+            continue
+        raw = cfg[section]
+        if isinstance(raw, DictConfig):
+            resolved = OmegaConf.to_container(raw, resolve=True)
+            if section == "model" and isinstance(resolved, dict):
+                resolved = {k: v for k, v in resolved.items() if k != "compile"}
+                if not resolved:
+                    continue
+            snapshot[section] = resolved
+        else:
+            snapshot[section] = raw
+    return snapshot
+
+
+def _freeze_protected_sections_for_snapshot(cfg: DictConfig) -> DictConfig:
+    """Return a copy of cfg with protected sections (flow, data, non-compile model) resolved."""
+    if not hasattr(OmegaConf, "to_container") or not hasattr(OmegaConf, "create"):
+        return cfg
+    raw_container = OmegaConf.to_container(cfg, resolve=False)
+    if not isinstance(raw_container, dict):
+        return cfg
+    for section in ("flow", "data", "model"):
+        if section not in cfg:
+            continue
+        sec_node = cfg[section]
+        if isinstance(sec_node, DictConfig):
+            resolved = OmegaConf.to_container(sec_node, resolve=True)
+            if (
+                section == "model"
+                and isinstance(resolved, dict)
+                and isinstance(raw_container.get("model"), dict)
+                and "compile" in raw_container["model"]
+            ):
+                resolved["compile"] = raw_container["model"]["compile"]
+            raw_container[section] = resolved
+    return OmegaConf.create(raw_container)
+
+
+def _protected_values_equal(actual: Any, expected: Any) -> bool:
+    """Compare resolved protected config structures without conflating bool, int, and float."""
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(actual) is type(expected) and actual == expected
+    # Preserve exact integer types for saved int fields (e.g. hidden_size, n_blocks,
+    # num_workers) so float overrides like 16.0 cannot leak into Transformer/DataLoader.
+    if isinstance(expected, int):
+        return type(actual) is int and actual == expected
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        if expected.keys() != actual.keys():
+            return False
+        return all(_protected_values_equal(actual[k], expected[k]) for k in expected)
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            return False
+        return all(_protected_values_equal(x, y) for x, y in zip(actual, expected))
+    return actual == expected
+
+
+def _apply_resume_overrides(
+    base_cfg: DictConfig,
+    task_overrides: Optional[Sequence[str]] = None,
+    allow_unchanged_protected: bool = False,
+) -> Tuple[DictConfig, list]:
+    """Validate and merge resume CLI overrides onto base_cfg."""
+    loaded_cfg = base_cfg
     explicit_optim_overrides: list = []
     model_compile_overridden = False
+    before_protected = _snapshot_protected_sections(loaded_cfg)
     if task_overrides:
         struct_flags = _snapshot_struct_flags(loaded_cfg)
         _set_struct_recursive(loaded_cfg, False)
@@ -208,7 +308,10 @@ def resolve_resume_config(
                     override_cfg = _parse_resume_override_cfg(item)
                     model_compile_overridden = (
                         _validate_and_record_resume_override(
-                            override_cfg, loaded_cfg, explicit_optim_overrides
+                            override_cfg,
+                            loaded_cfg,
+                            explicit_optim_overrides,
+                            allow_unchanged_protected=allow_unchanged_protected,
                         )
                         or model_compile_overridden
                     )
@@ -216,6 +319,14 @@ def resolve_resume_config(
             # Validate and freeze resolved values after all merges so OmegaConf
             # interpolations (e.g. optim.warmup=${training.snapshot}) resolve
             # against the complete merged config and stay immune to later restores.
+            if before_protected is not None:
+                after_protected = _snapshot_protected_sections(loaded_cfg)
+                if not _protected_values_equal(after_protected, before_protected):
+                    raise ValueError(
+                        "Cannot change resolved flow.*, data.*, or non-compile model.* "
+                        "settings when resuming a checkpoint (including via interpolated "
+                        "config keys)."
+                    )
             if model_compile_overridden:
                 compile_val = loaded_cfg.model["compile"]
                 if type(compile_val) is not bool:
@@ -236,11 +347,113 @@ def resolve_resume_config(
                 loaded_cfg._resume_optim_overrides = explicit_optim_overrides
         finally:
             _restore_struct_flags(loaded_cfg, struct_flags)
+    return loaded_cfg, explicit_optim_overrides
+
+
+def resolve_resume_config(
+    cfg: DictConfig, task_overrides: Optional[Sequence[str]] = None
+) -> Tuple[DictConfig, str]:
+    """Load saved run config for `load_dir` while preserving explicit CLI overrides."""
+    work_dir = cfg.load_dir
+    _, ckpt_path = checkpointing._resolve_root_and_checkpoint(work_dir)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(
+            f"Explicit resume checkpoint does not exist: {ckpt_path}"
+        )
+    loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    loaded_cfg, _ = _apply_resume_overrides(loaded_cfg, task_overrides=task_overrides)
     return loaded_cfg, work_dir
 
 
-@hydra.main(version_base=None, config_path="configs", config_name="config")
-def main(cfg: DictConfig):
+_KNOWN_OPTIM_KEYS = frozenset(_OPTIM_OVERRIDE_FIELDS) | {"optimizer", "log_lr_every"}
+
+
+def _validate_same_dir_relaunch_overrides(
+    task_overrides: Optional[Sequence[str]],
+) -> None:
+    """Enforce resume-safe override restrictions on a pre-existing checkpoint dir."""
+    if not task_overrides:
+        return
+    parser = OverridesParser.create()
+    schema_cfg = (
+        OmegaConf.create({"optim": {k: None for k in _KNOWN_OPTIM_KEYS}})
+        if hasattr(OmegaConf, "create")
+        else None
+    )
+    for raw in task_overrides:
+        item = str(raw)
+        stripped = item.lstrip("+~")
+        if stripped == "load_dir" or stripped.startswith("load_dir="):
+            continue
+        if item.startswith("~"):
+            del_root = item[1:].split("=", 1)[0].split(".", 1)[0]
+            if del_root in ("flow", "model", "data", "optim"):
+                raise ValueError(
+                    f"Cannot delete {del_root}.* settings when resuming a checkpoint."
+                )
+            continue
+        try:
+            parsed = parser.parse_overrides([item])[0]
+            key = parsed.key_or_group
+            val = parsed.value()
+        except Exception:
+            # Fall back to OmegaConf dotlist parsing for YAML-spaced dict syntax
+            # (e.g. "+optim={typo: 1}") that Hydra 1.3's ANTLR grammar rejects.
+            override_cfg = OmegaConf.from_dotlist([item.lstrip("+")])
+            _validate_and_record_resume_override(
+                override_cfg,
+                (
+                    schema_cfg
+                    if isinstance(schema_cfg, DictConfig)
+                    else OmegaConf.create({})
+                ),
+                [],
+            )
+            continue
+        root = key.split(".", 1)[0]
+        if root == "flow":
+            raise ValueError(
+                "Cannot override flow.* settings when resuming a checkpoint; "
+                "evaluation reads flow settings from .hydra/config.yaml. Start a new run."
+            )
+        if root == "data":
+            raise ValueError(
+                "Cannot override data.* settings (including data.num_workers, which "
+                "changes preprocessing shard count and block layout) when resuming a "
+                "checkpoint."
+            )
+        if root == "model":
+            if key == "model.compile":
+                continue
+            if (
+                key == "model"
+                and isinstance(val, dict)
+                and set(val.keys()) <= {"compile"}
+            ):
+                continue
+            raise ValueError(
+                "Cannot override model architecture or sequence length when resuming "
+                "a checkpoint (only model.compile may change on resume)."
+            )
+        if root == "optim":
+            if key == "optim":
+                if not isinstance(val, dict):
+                    raise ValueError(
+                        "optim override on resume must be a mapping or dotted key."
+                    )
+                opt_keys = [str(k) for k in val.keys()]
+            else:
+                opt_keys = [key.split(".", 1)[1].split(".", 1)[0]]
+            for opt_field in opt_keys:
+                if ":" in opt_field or opt_field not in _KNOWN_OPTIM_KEYS:
+                    raise ValueError(
+                        f"Unrecognized or malformed optim resume override key "
+                        f"{opt_field!r}; use dotted syntax (e.g. 'optim.lr=0.01') or "
+                        "add spaces after colons in grouped YAML ('optim={lr: 0.01}')."
+                    )
+
+
+def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
     def _extract_cli_optim_overrides(
         task_overrides: Optional[Sequence[str]],
     ) -> list:
@@ -269,6 +482,24 @@ def main(cfg: DictConfig):
     is_resume = "load_dir" in cfg
     cli_optim_overrides: list = []
     if is_resume:
+        if hasattr(RunMode, "RUN") and hasattr(hydra_cfg, "mode"):
+            hydra_output_dir = (
+                hydra_cfg.run.dir
+                if hydra_cfg.mode == RunMode.RUN
+                else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
+            )
+            root_dir, _ = checkpointing._resolve_root_and_checkpoint(cfg.load_dir)
+            saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+            if (
+                saved_run_cfg_path.is_file()
+                and Path(hydra_output_dir).resolve() == root_dir.resolve()
+            ):
+                hydra_config_path = root_dir / ".hydra" / "config.yaml"
+                if hydra_config_path.parent.is_dir():
+                    _write_text_atomic(
+                        hydra_config_path,
+                        saved_run_cfg_path.read_text(encoding="utf-8"),
+                    )
         cfg, work_dir = resolve_resume_config(
             cfg, task_overrides=hydra_cfg.overrides.task
         )
@@ -279,18 +510,74 @@ def main(cfg: DictConfig):
             else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
         )
         os.makedirs(work_dir, exist_ok=True)
-        # An existing checkpoint in work_dir is resumed automatically; preserve
-        # explicit CLI optim.* values rather than overwriting them with saved state.
-        cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
-        for opt_field in cli_optim_overrides:
-            opt_val = cfg.optim[opt_field]
-            if not _is_valid_optim_override_value(opt_field, opt_val):
-                raise ValueError(
-                    f"Invalid value {opt_val!r} for optim.{opt_field} override."
+        work_path = Path(work_dir)
+        existing_ckpt = work_path / "checkpoints" / "checkpoint.pth"
+        saved_run_cfg_path = work_path / "checkpoints" / "run_config.yaml"
+        hydra_config_path = work_path / ".hydra" / "config.yaml"
+        if existing_ckpt.is_file():
+            # Same-dir relaunch / SLURM requeue with an existing checkpoint:
+            # prefer checkpoints/run_config.yaml, or fall back to untouched
+            # .hydra/config.yaml for legacy checkpoints. Allow repeated original
+            # CLI overrides whose resolved protected values match the saved run
+            # (SLURM/Submitit requeues repeat the original command verbatim) while
+            # rejecting any actual value change.
+            if saved_run_cfg_path.is_file() and hasattr(OmegaConf, "load"):
+                original_yaml = saved_run_cfg_path.read_text(encoding="utf-8")
+                if hydra_config_path.parent.is_dir():
+                    _write_text_atomic(hydra_config_path, original_yaml)
+                base_cfg = OmegaConf.load(saved_run_cfg_path)
+                cfg, cli_optim_overrides = _apply_resume_overrides(
+                    base_cfg,
+                    task_overrides=hydra_cfg.overrides.task,
+                    allow_unchanged_protected=True,
                 )
-            cfg.optim[opt_field] = (
-                float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
-            )
+            elif (
+                cli_mode and hydra_config_path.is_file() and hasattr(OmegaConf, "load")
+            ):
+                base_cfg = OmegaConf.load(hydra_config_path)
+                cfg, cli_optim_overrides = _apply_resume_overrides(
+                    base_cfg,
+                    task_overrides=hydra_cfg.overrides.task,
+                    allow_unchanged_protected=True,
+                )
+            else:
+                _validate_same_dir_relaunch_overrides(hydra_cfg.overrides.task)
+                if "model" in cfg and "compile" in cfg.model:
+                    if type(cfg.model["compile"]) is not bool:
+                        raise ValueError(
+                            f"model.compile resume override must be a bool, got {cfg.model['compile']!r}."
+                        )
+                cli_optim_overrides = _extract_cli_optim_overrides(
+                    hydra_cfg.overrides.task
+                )
+                for opt_field in cli_optim_overrides:
+                    opt_val = cfg.optim[opt_field]
+                    if not _is_valid_optim_override_value(opt_field, opt_val):
+                        raise ValueError(
+                            f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                        )
+                    cfg.optim[opt_field] = (
+                        float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                    )
+        else:
+            # Fresh run (no checkpoint yet): validate/normalize CLI optim.* overrides
+            # BEFORE persisting checkpoints/run_config.yaml (which is independent of
+            # Hydra's own output_subdir metadata), overwriting any stale pre-checkpoint snapshot.
+            cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
+            for opt_field in cli_optim_overrides:
+                opt_val = cfg.optim[opt_field]
+                if not _is_valid_optim_override_value(opt_field, opt_val):
+                    raise ValueError(
+                        f"Invalid value {opt_val!r} for optim.{opt_field} override."
+                    )
+                cfg.optim[opt_field] = (
+                    float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
+                )
+            if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
+                frozen_snapshot = _freeze_protected_sections_for_snapshot(cfg)
+                _write_text_atomic(
+                    saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
+                )
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
@@ -299,7 +586,7 @@ def main(cfg: DictConfig):
         elif cli_optim_overrides:
             cfg._resume_optim_overrides = cli_optim_overrides
 
-    port = 12346
+    port = _find_free_port()
 
     if cfg.compute.ngpus == 1:
         run_mp_training(rank=0, world_size=1, cfg=cfg, port=port)
@@ -311,6 +598,65 @@ def main(cfg: DictConfig):
             nprocs=cfg.compute.ngpus,
             join=True,
         )
+
+
+@hydra.main(
+    version_base=None,
+    config_path=str(Path(__file__).resolve().parent / "configs"),
+    config_name="config",
+)
+def _cli_main(cfg: DictConfig) -> None:
+    _run_with_cfg(cfg, cli_mode=True)
+
+
+def main(cfg: Any = None):
+    if cfg is not None:
+        return _run_with_cfg(cfg, cli_mode=False)
+
+    from hydra._internal.hydra import Hydra
+    from omegaconf.basecontainer import BaseContainer
+
+    resolver_name = "_fm_safe_output_subdir"
+    prev_resolver = BaseContainer._resolvers.get(resolver_name)
+    BaseContainer._resolvers[resolver_name] = checkpointing._safe_output_subdir_resolver
+
+    orig_compose_config = Hydra.compose_config
+
+    def _guarded_compose_config(self: Any, *args: Any, **kwargs: Any) -> DictConfig:
+        composed = orig_compose_config(self, *args, **kwargs)
+        if "hydra" in composed and "output_subdir" in composed.hydra:
+            raw_node = composed.hydra._get_node("output_subdir")
+            raw_sub = raw_node._value() if raw_node is not None else None
+            if raw_sub is not None and not (
+                isinstance(raw_sub, str) and raw_sub.startswith(f"${{{resolver_name}:")
+            ):
+                wrapped = (
+                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{raw_sub}}}"
+                )
+                escaped = wrapped.replace("'", "\\'")
+                with open_dict(composed):
+                    composed.hydra.output_subdir = wrapped
+                    raw_h_ovs = OmegaConf.to_container(
+                        composed.hydra.overrides.hydra, resolve=False
+                    )
+                    h_ovs = [
+                        str(o)
+                        for o in (raw_h_ovs if isinstance(raw_h_ovs, list) else [])
+                        if not str(o).lstrip("+~").startswith("hydra.output_subdir=")
+                    ]
+                    h_ovs.append(f"hydra.output_subdir='{escaped}'")
+                    composed.hydra.overrides.hydra = h_ovs
+        return composed
+
+    Hydra.compose_config = _guarded_compose_config  # type: ignore[method-assign]
+    try:
+        return _cli_main()
+    finally:
+        Hydra.compose_config = orig_compose_config  # type: ignore[method-assign]
+        if prev_resolver is None:
+            BaseContainer._resolvers.pop(resolver_name, None)
+        else:
+            BaseContainer._resolvers[resolver_name] = prev_resolver
 
 
 if __name__ == "__main__":

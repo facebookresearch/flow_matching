@@ -5,6 +5,9 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import os
+import secrets
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -214,7 +217,34 @@ class TrainState:
             saved_state["optim_schedule"] = dict(self._optim_schedule)
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
-        torch.save(saved_state, ckpt_path)
+        # Reclaim stale temp files older than 1 hour from prior SIGKILLed saves
+        # without ever unlinking an active concurrent writer's fresh temp file.
+        stale_cutoff = time.time() - 3600.0
+        for stale in ckpt_path.parent.glob(f".{ckpt_path.name}.*.tmp"):
+            try:
+                if stale.stat().st_mtime < stale_cutoff:
+                    stale.unlink()
+            except OSError:
+                pass
+        tmp_path = (
+            ckpt_path.parent
+            / f".{ckpt_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        )
+        try:
+            # Exclusive create ("xb") applies the process umask (matching torch.save
+            # default permissions instead of 0o600) while preventing races.
+            with open(tmp_path, "xb") as tmp_file:
+                torch.save(saved_state, tmp_file)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, ckpt_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     def eval(self) -> None:
         self.train(training=False)
