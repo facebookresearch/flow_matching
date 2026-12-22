@@ -40,7 +40,7 @@ Train on many batches of real data before you use the model to generate samples.
      - ``CondOTScheduler``, ``CosineScheduler``, ``VPScheduler``, ``LinearVPScheduler``, ``PolynomialConvexScheduler``
      - ``AffineProbPath`` / ``CondOTProbPath``
      - MSE on velocity (or target / noise via path conversions)
-     - ``ODESolver``
+     - ``ODESolver`` / ``SDESolver``
    * - Discrete (Tokens)
      - Any ``ConvexScheduler`` (e.g., ``CondOTScheduler``, ``PolynomialConvexScheduler``)
      - ``MixtureDiscreteProbPath``
@@ -48,7 +48,7 @@ Train on many batches of real data before you use the model to generate samples.
      - ``MixtureDiscreteEulerSolver``
    * - Riemannian (Manifolds)
      - Any ``ConvexScheduler``
-     - ``GeodesicProbPath`` + ``Sphere`` / ``FlatTorus`` / ``Euclidean`` / ``ProductManifold``
+     - ``GeodesicProbPath`` + ``Sphere`` / ``FlatTorus`` / ``SO3`` / ``PoincareBall`` / ``Euclidean`` / ``ProductManifold``
      - Tangent-space MSE on ``dx_t``
      - ``RiemannianODESolver``
 
@@ -164,7 +164,7 @@ For discrete sequences over a vocabulary of size :math:`V`, sample conditional m
 Riemannian Flow Matching
 ------------------------
 
-For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class:`~flow_matching.utils.manifolds.FlatTorus`, :class:`~flow_matching.utils.manifolds.Euclidean`, or Cartesian products via :class:`~flow_matching.utils.manifolds.ProductManifold`), project source samples onto the manifold, train on tangent velocities ``sample.dx_t``, and integrate with :class:`~flow_matching.solver.RiemannianODESolver`. Every built-in manifold also provides gradient-safe geodesic distance (:meth:`~flow_matching.utils.manifolds.Manifold.dist`) and a closed-form geodesic fast path (:meth:`~flow_matching.utils.manifolds.Manifold.geodesic_and_velocity`):
+For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class:`~flow_matching.utils.manifolds.FlatTorus`, :class:`~flow_matching.utils.manifolds.SO3`, :class:`~flow_matching.utils.manifolds.PoincareBall`, :class:`~flow_matching.utils.manifolds.Euclidean`, or Cartesian products via :class:`~flow_matching.utils.manifolds.ProductManifold`), project source samples onto the manifold, train on tangent velocities ``sample.dx_t``, and integrate with :class:`~flow_matching.solver.RiemannianODESolver`. Every built-in manifold also provides gradient-safe geodesic distance (:meth:`~flow_matching.utils.manifolds.Manifold.dist`) and a closed-form geodesic fast path (:meth:`~flow_matching.utils.manifolds.Manifold.geodesic_and_velocity`):
 
 .. code-block:: python
 

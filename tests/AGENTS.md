@@ -45,7 +45,7 @@ CUDA_VISIBLE_DEVICES="" python -m unittest tests/path/test_scheduler.py
 # Lint, formatting & type checks on tests (exact CI commands; pinned ufmt==2.3.0 / black==26.10.1 / usort==1.0.4)
 git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
-mypy --ignore-missing-imports --follow-imports=silent flow_matching/
+mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs --warn-redundant-casts --no-implicit-optional flow_matching/
 mypy --follow-imports=silent tests/
 ```
 
@@ -61,6 +61,6 @@ mypy --follow-imports=silent tests/
    - For CPU tests: wrap random draws in `with torch.random.fork_rng(devices=[]):` and seed **`torch.default_generator.manual_seed(seed)`** (never bare `torch.manual_seed`, which resets global CUDA RNG!).
    - For CUDA tests: wrap in `with torch.random.fork_rng(devices=[torch.cuda.current_device()]):` and call `torch.cuda.manual_seed(seed)`.
 4. **Statistical headroom:** Give Monte Carlo tests **>= 5 sigma** headroom (accounting for both discretization bias and sampling SE) to reduce flake risk across PyTorch versions and CPU SIMD targets.
-5. **Portable `torch.compile` testing:** Use `backend="aot_eager"` for CPU/portable `fullgraph=True` tests (no `g++` dependency on CPU CI runners), guard `backend="inductor"` with `@unittest.skipUnless(torch.cuda.is_available(), ...)`, and call `torch._dynamo.reset()` in `finally:`.
+5. **Portable `torch.compile` testing:** Use `backend="aot_eager"` for CPU/portable `fullgraph=True` tests (no `g++` dependency on CPU CI runners), guard `backend="inductor"` with `@unittest.skipUnless(torch.cuda.is_available(), ...)` (and gate CUDA `bfloat16` Inductor on `torch.cuda.get_device_capability()[0] >= 8`, keeping eager `bfloat16` and `float16` Inductor active on T4 `sm_75` with zero skips), and call `torch._dynamo.reset()` in `finally:`.
 6. **Bug-fix PR proof:** Every bug-fix PR must include a regression test that fails a behavioral assertion (not `ImportError`/`TypeError`) on the parent commit and passes after the fix.
 7. **No optional third-party imports required in core tests:** The CI test jobs install their dependencies directly with `pip`. Guard or isolate any test touching `examples/` so missing `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics` never breaks `unittest discover tests`. When adding example paths to `sys.path`, clean up both file-backed modules and PEP 420 namespace packages (`__path__`) afterward.

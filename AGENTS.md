@@ -12,7 +12,7 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 | `tests/` | `unittest` / `pytest` tests for paths, solvers, loss, utilities, and examples. See `tests/test_compile_and_device.py` for device and compilation checks. | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests, `.[dev]` resolution, ≥95% combined line and branch coverage, core & test `mypy`, packaging, and strict Sphinx `-W` docs), `gpu-tests.yaml` (T4 CUDA tests with zero unexpected CUDA skips and compilation checks), `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, DDP, sdist, doc snippets, min-deps, repo hygiene), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks), and `ci-python-optimized.yaml` (`python -O`). | — |
+| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests, `.[dev]` resolution, ≥95% combined line and branch coverage, core & test `mypy`, packaging, and strict Sphinx `-W` docs), `gpu-tests.yaml` (T4 `sm_75` CUDA tests on PyTorch `>=2.16` `cu132` with zero skips and compilation checks), `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, DDP, `MANIFEST.in`/sdist, doc snippets, `torch>=2.1.2` min-deps, repo hygiene), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks), and `ci-python-optimized.yaml` (`python -O`). | — |
 
 ## Core Mathematical Conventions
 
@@ -25,7 +25,7 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`setup.py` requires Python `>=3.10.0` and lists `numpy`, `torch`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4.
+`setup.py` requires Python `>=3.10.0` and lists `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`PyTorch >= 2.16` `cu132`).
 
 ```bash
 # Run full unit test suite with whole-package branch coverage (exact CI command)
@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest test
 git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
 pydoclint --style=google flow_matching
-mypy --ignore-missing-imports --follow-imports=silent flow_matching/
+mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs --warn-redundant-casts --no-implicit-optional flow_matching/
 mypy --follow-imports=silent tests/
 
 # Build & validate wheel/sdist (exact CI package job)
