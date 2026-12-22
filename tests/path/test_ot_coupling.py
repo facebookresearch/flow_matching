@@ -460,16 +460,17 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 gx1 = torch.randn(
                     (4, 2), dtype=torch.float64, device=dev, generator=gen
                 ).requires_grad_(True)
-                self.assertTrue(
-                    torch.autograd.gradcheck(
-                        lambda a, b: sinkhorn_plan(
-                            a, b, reg=0.2, num_iters=25, normalize_cost=True
-                        ),
-                        (gx0, gx1),
-                        eps=1e-6,
-                        atol=1e-4,
+                for norm_flag, n_it in ((True, 25), (True, 3), (False, 3)):
+                    self.assertTrue(
+                        torch.autograd.gradcheck(
+                            lambda a, b, _nf=norm_flag, _ni=n_it: sinkhorn_plan(
+                                a, b, reg=0.05, num_iters=_ni, normalize_cost=_nf
+                            ),
+                            (gx0, gx1),
+                            eps=1e-6,
+                            atol=1e-4,
+                        )
                     )
-                )
                 sx0, sx1 = sample_ot_coupling(gx0, gx1, reg=0.1, generator=gen)
                 dg0, dg1 = torch.autograd.grad((sx0 + sx1).sum(), (gx0, gx1))
                 self.assertTrue(torch.isfinite(dg0).all() and torch.isfinite(dg1).all())

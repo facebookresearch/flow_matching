@@ -138,10 +138,10 @@ def _pairwise_cost_matrix(
         s1 = x1_flat.detach().abs().amax()
         s0_safe = torch.where((s0 > 0.0) & torch.isfinite(s0), s0, torch.ones_like(s0))
         s1_safe = torch.where((s1 > 0.0) & torch.isfinite(s1), s1, torch.ones_like(s1))
-        a0 = x0_flat - x0_flat.detach().mean(dim=0, keepdim=True)
-        b0 = x1_flat - x1_flat.detach().mean(dim=0, keepdim=True)
-        c0_s = (x0_flat / s0_safe).detach().mean(dim=0, keepdim=True)
-        c1_s = (x1_flat / s1_safe).detach().mean(dim=0, keepdim=True)
+        a0 = x0_flat - x0_flat.mean(dim=0, keepdim=True)
+        b0 = x1_flat - x1_flat.mean(dim=0, keepdim=True)
+        c0_s = (x0_flat / s0_safe).mean(dim=0, keepdim=True)
+        c1_s = (x1_flat / s1_safe).mean(dim=0, keepdim=True)
         a_ov = (x0_flat / s0_safe - c0_s) * s0_safe
         b_ov = (x1_flat / s1_safe - c1_s) * s1_safe
         a = torch.where(torch.isfinite(a0).all(), a0, a_ov)
@@ -364,10 +364,11 @@ def sinkhorn_plan(
         )
         non_finite = (~torch.isfinite(scaled_cost)).any()
         safe_cost = torch.where(non_finite, torch.zeros_like(scaled_cost), scaled_cost)
-        # Subtract row & column minima (pure OT potential shifts that leave the plan identical)
-        # and cap log_k magnitude so tiny reg (e.g. finfo.tiny) never overflows to -inf - (-inf) = NaN!
-        safe_cost = safe_cost - safe_cost.detach().amin(dim=1, keepdim=True)
-        safe_cost = safe_cost - safe_cost.detach().amin(dim=0, keepdim=True)
+        # Subtract row & column minima (kept differentiable so finite-iteration AD matches
+        # finite differences even before full Sinkhorn convergence) and cap log_k magnitude
+        # so tiny reg (e.g. finfo.tiny) never overflows to -inf - (-inf) = NaN!
+        safe_cost = safe_cost - safe_cost.amin(dim=1, keepdim=True)
+        safe_cost = safe_cost - safe_cost.amin(dim=0, keepdim=True)
         min_log_k = -1e30 if acc_dtype == torch.float32 else -1e200
 
         # Keep batch_size arithmetic on-device via torch.full so dynamic-shape compile
