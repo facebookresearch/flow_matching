@@ -952,6 +952,68 @@ class TestManifoldNumerics(unittest.TestCase):
                     (g2_t2,) = torch.autograd.grad(g1_t2.sum(), (u_t2,))
                     self.assertTrue(torch.isfinite(g1_t2).all())
                     self.assertTrue(torch.isfinite(g2_t2).all())
+
+                # 2e. Second-order HVP accuracy just above the 0.02 Taylor switch
+                #     (0.02 < ||u|| < 1.0 uses sinc(r/pi) to avoid sin(r)/r double-
+                #     backward cancellation; verified vs exact float64 Taylor oracle).
+                for dt_h, radii, h_tol in (
+                    (torch.float32, (0.025, 0.05), 1.5e-6),
+                    (torch.float64, (0.0201, 0.025), 1e-14),
+                ):
+                    for r_val in radii:
+                        x_h = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=dt_h)
+                        u_h = torch.tensor(
+                            [[0.0, 0.6 * r_val, 0.8 * r_val]],
+                            device=dev,
+                            dtype=dt_h,
+                            requires_grad=True,
+                        )
+                        (g_h,) = torch.autograd.grad(
+                            sp.expmap(x_h, u_h).sum(), (u_h,), create_graph=True
+                        )
+                        (h_h,) = torch.autograd.grad(g_h.sum(), (u_h,))
+                        # Independent closed-form Taylor oracle (exact to <1e-16 for
+                        # r <= 0.05) for H @ ones of f(u) = sum(expmap(e1, u)).
+                        u0_f = [float(v) for v in u_h[0].detach().cpu()]
+                        r2_f = sum(v * v for v in u0_f)
+                        su = sum(u0_f)
+                        g1 = (
+                            -1.0
+                            + r2_f / 6.0
+                            - r2_f**2 / 120.0
+                            + r2_f**3 / 5040.0
+                            - r2_f**4 / 362880.0
+                        )
+                        g2 = (
+                            1.0 / 3.0
+                            - r2_f / 30.0
+                            + r2_f**2 / 840.0
+                            - r2_f**3 / 45360.0
+                            + r2_f**4 / 3991680.0
+                        )
+                        s1 = -g2
+                        s2 = (
+                            1.0 / 15.0
+                            - r2_f / 210.0
+                            + r2_f**2 / 7560.0
+                            - r2_f**3 / 498960.0
+                            + r2_f**4 / 51891840.0
+                        )
+                        h_ref = torch.tensor(
+                            [
+                                [
+                                    (g1 + su * s1)
+                                    + (g2 + su * s2) * su * ui
+                                    + s1 * (3.0 * ui + su)
+                                    for ui in u0_f
+                                ]
+                            ],
+                            device=dev,
+                            dtype=torch.float64,
+                        )
+                        torch.testing.assert_close(
+                            h_h.double(), h_ref, rtol=0.0, atol=h_tol
+                        )
                 self.assertEqual(
                     sp.expmap(
                         torch.empty(4, 0, device=dev), torch.tensor(0.0, device=dev)
