@@ -16,9 +16,17 @@ _WORKFLOWS_DIR = _REPO_ROOT / ".github" / "workflows"
 _HAS_PYYAML = importlib.util.find_spec("yaml") is not None
 
 _PINNED_SHA_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+_TRAILING_VERSION_COMMENT_RE = re.compile(r"#\s*(\S+)")
 _EXPR_RE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+# Untrusted in run: steps: github.event/head_ref/base_ref, any whole-github or
+# bracket access, and any env context access (env values can come from
+# $GITHUB_ENV writes; read them as shell variables like $VAR instead). The
+# lookbehind skips names that are not these contexts (steps.env,
+# inputs.github-token, 'github').
 _UNTRUSTED_CTX_RE = re.compile(
-    r"\bgithub\.(event\.|head_ref\b|base_ref\b)", re.IGNORECASE
+    r"""(?<![\w.'-])(?:github\s*\.\s*(?:event|head_ref|base_ref)\b"""
+    r"""|github\b(?!\s*\.)|env\b)""",
+    re.IGNORECASE,
 )
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
@@ -209,16 +217,19 @@ def _parse_step_fields(
     # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
     if first_after_dash.startswith("{"):
         joined = " ".join(_strip_yaml_comment(ln).strip() for ln in item_lines)
-        uses_m = re.search(r"\buses\s*:\s*([^,}]+)", joined)
+        uses_m = re.search(r"""(?:^|[{,\s])['"]?uses['"]?\s*:\s*([^,}]+)""", joined)
         uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
-        run_m = re.search(r"\brun\s*:\s*([^,}]+)", joined)
+        run_m = re.search(r"""(?:^|[{,\s])['"]?run['"]?\s*:\s*([^,}]+)""", joined)
         run_texts = [run_m.group(1)] if run_m else []
-        with_m = re.search(r"\bwith\s*:\s*\{([^}]*)\}", joined)
+        with_m = re.search(r"""(?:^|[{,\s])['"]?with['"]?\s*:\s*\{([^}]*)\}""", joined)
         persist_val: Optional[str] = None
         if with_m:
-            pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", with_m.group(1))
+            pc_m = re.search(
+                r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
+                with_m.group(1),
+            )
             if pc_m:
-                persist_val = pc_m.group(1).strip().lower()
+                persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
         return uses_val, persist_val, run_texts
 
     # Normalize first line `- key: val` to the step key indentation (`item_indent + 2`).
@@ -250,7 +261,7 @@ def _parse_step_fields(
             idx += 1
             continue
 
-        uses_m = re.match(r"^uses:\s*(.*)$", text)
+        uses_m = re.match(r"""^['"]?uses['"]?:\s*(.*)$""", text)
         if uses_m:
             raw_val = uses_m.group(1).strip()
             if raw_val:
@@ -270,13 +281,16 @@ def _parse_step_fields(
                 uses_val = " ".join(parts).strip()
             continue
 
-        with_m = re.match(r"^with:\s*(.*)$", text)
+        with_m = re.match(r"""^['"]?with['"]?:\s*(.*)$""", text)
         if with_m:
             inline_with = with_m.group(1).strip()
             if inline_with.startswith("{"):
-                pc_m = re.search(r"\bpersist-credentials\s*:\s*([^,}]+)", inline_with)
+                pc_m = re.search(
+                    r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
+                    inline_with,
+                )
                 if pc_m:
-                    persist_val = pc_m.group(1).strip().lower()
+                    persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
                 idx += 1
             else:
                 idx += 1
@@ -284,13 +298,15 @@ def _parse_step_fields(
                     n_ind, n_text = norm_lines[idx]
                     if n_text and n_ind <= step_key_indent:
                         break
-                    pc_m = re.match(r"^persist-credentials:\s*(.+)$", n_text)
+                    pc_m = re.match(
+                        r"""^['"]?persist-credentials['"]?:\s*(.+)$""", n_text
+                    )
                     if pc_m:
                         persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
                     idx += 1
             continue
 
-        run_m = re.match(r"^run:\s*(.*)$", text)
+        run_m = re.match(r"""^['"]?run['"]?:\s*(.*)$""", text)
         if run_m:
             raw_run = run_m.group(1).strip()
             collected = []
@@ -384,6 +400,123 @@ def _validate_workflow(text: str, name: str) -> List[str]:
     return _validate_workflow_text_fallback(text, name)
 
 
+def _collect_action_shas_yaml(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, list[str]]]:
+    yaml_mod = importlib.import_module("yaml")
+    seen_shas: dict[str, dict[str, list[str]]] = {}
+    for wf_name, text in workflows:
+        data = yaml_mod.safe_load(text)
+        if not isinstance(data, dict):
+            continue
+        jobs = data.get("jobs") or {}
+        if not isinstance(jobs, dict):
+            continue
+        for job in jobs.values():
+            if not isinstance(job, dict):
+                continue
+            for step in job.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                uses_val = step.get("uses")
+                if isinstance(uses_val, str) and "@" in uses_val:
+                    action_name, sha = uses_val.rsplit("@", 1)
+                    seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                        sha, []
+                    ).append(wf_name)
+    return seen_shas
+
+
+def _collect_action_shas_fallback(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, list[str]]]:
+    seen_shas: dict[str, dict[str, list[str]]] = {}
+    for wf_name, text in workflows:
+        for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+            uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
+            if uses_val and "@" in uses_val:
+                action_name, sha = uses_val.rsplit("@", 1)
+                seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                    sha, []
+                ).append(wf_name)
+    return seen_shas
+
+
+def _extract_step_uses_version_comment(
+    item_lines: List[str], item_indent: int
+) -> Optional[str]:
+    """Extract the trailing `# <version>` comment attached to a step's `uses` entry."""
+    first_clean = _strip_yaml_comment(item_lines[0])
+    first_after_dash = first_clean[item_indent + 1 :].strip()
+
+    # Flow-mapping step: `- { uses: ..., with: ... } # vX.Y.Z`
+    if first_after_dash.startswith("{"):
+        for ln in item_lines:
+            stripped = _strip_yaml_comment(ln)
+            comment = ln[len(stripped) :].strip()
+            if comment:
+                m = _TRAILING_VERSION_COMMENT_RE.match(comment)
+                if m:
+                    return m.group(1)
+        return None
+
+    # Block-mapping step: inspect only the step-level `uses:` key (never `run:` blocks).
+    norm_entries: List[Tuple[int, str, str]] = []
+    if first_after_dash:
+        raw_comment = item_lines[0][len(first_clean) :].strip()
+        norm_entries.append((item_indent + 2, first_after_dash, raw_comment))
+    for ln in item_lines[1:]:
+        cleaned = _strip_yaml_comment(ln)
+        stripped = cleaned.lstrip()
+        indent = len(cleaned) - len(stripped)
+        raw_comment = ln[len(cleaned) :].strip()
+        norm_entries.append((indent, stripped, raw_comment))
+
+    step_key_indent: Optional[int] = None
+    for ind, text, _ in norm_entries:
+        if text:
+            step_key_indent = ind
+            break
+    if step_key_indent is None:
+        return None
+
+    for idx, (ind, text, raw_comment) in enumerate(norm_entries):
+        if not text or ind != step_key_indent:
+            continue
+        uses_m = re.match(r"""^['"]?uses['"]?:\s*(.*)$""", text)
+        if not uses_m:
+            continue
+        if uses_m.group(1).strip():
+            m = _TRAILING_VERSION_COMMENT_RE.match(raw_comment)
+            return m.group(1) if m else None
+        # Multiline scalar value: check comment on the indented scalar line(s).
+        for n_ind, n_text, n_comment in norm_entries[idx + 1 :]:
+            if n_text and n_ind <= step_key_indent:
+                break
+            if n_comment:
+                m = _TRAILING_VERSION_COMMENT_RE.match(n_comment)
+                if m:
+                    return m.group(1)
+        return None
+    return None
+
+
+def _collect_pin_version_comments(
+    workflows: List[Tuple[str, str]],
+) -> dict[str, dict[str, set[Optional[str]]]]:
+    versions: dict[str, dict[str, set[Optional[str]]]] = {}
+    for _, text in workflows:
+        for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+            uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
+            if uses_val and "@" in uses_val:
+                action_name, sha = uses_val.rsplit("@", 1)
+                version = _extract_step_uses_version_comment(item_lines, item_indent)
+                versions.setdefault(action_name.lower(), {}).setdefault(sha, set()).add(
+                    version
+                )
+    return versions
+
+
 class TestWorkflowSecurity(unittest.TestCase):
     @unittest.skipUnless(
         _WORKFLOWS_DIR.is_dir(),
@@ -404,6 +537,118 @@ class TestWorkflowSecurity(unittest.TestCase):
                 self.assertEqual(
                     _validate_workflow_text_fallback(text, wf_path.name), []
                 )
+
+    @unittest.skipUnless(
+        _WORKFLOWS_DIR.is_dir(),
+        "Workflow directory .github/workflows is not present in this distribution",
+    )
+    def test_shared_actions_use_consistent_sha_across_all_workflows(self) -> None:
+        workflow_files = sorted(
+            list(_WORKFLOWS_DIR.glob("*.yaml")) + list(_WORKFLOWS_DIR.glob("*.yml"))
+        )
+        workflows = [
+            (wf_path.name, wf_path.read_text(encoding="utf-8"))
+            for wf_path in workflow_files
+        ]
+        collectors: List[Tuple[str, Any]] = [
+            ("fallback", _collect_action_shas_fallback)
+        ]
+        if _HAS_PYYAML:
+            collectors.append(("yaml", _collect_action_shas_yaml))
+
+        for cname, collector in collectors:
+            seen_shas = collector(workflows)
+            self.assertGreater(len(seen_shas), 0)
+            for action_name, sha_map in sorted(seen_shas.items()):
+                with self.subTest(collector=cname, action=action_name):
+                    self.assertEqual(
+                        len(sha_map),
+                        1,
+                        f"[{cname}] Action {action_name!r} is pinned to inconsistent SHAs "
+                        f"across workflows: {sha_map}",
+                    )
+
+        # Synthetic drift fixture with a quoted `"uses"` key must be caught by both paths.
+        sha_new = "6d4fd22b20465ccc0f7354476588e8df7c9ca0e0"
+        sha_old = "ece7cb06caefa5fff74198d8649806c4678c61a1"
+        drift_workflows = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/setup-python@{sha_new}\n",
+            ),
+            (
+                "b.yaml",
+                f'jobs:\n  j:\n    steps:\n      - "uses": actions/setup-python@{sha_old}\n',
+            ),
+        ]
+        for cname, collector in collectors:
+            with self.subTest(drift_collector=cname):
+                drift_map = collector(drift_workflows)
+                self.assertEqual(
+                    set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
+                )
+
+        # Require one consistent non-empty `# vX.Y.Z` version comment per pinned SHA step.
+        pin_versions = _collect_pin_version_comments(workflows)
+        self.assertGreater(len(pin_versions), 0)
+        for action_name, by_sha in sorted(pin_versions.items()):
+            for sha, versions in sorted(by_sha.items()):
+                with self.subTest(version_comment=action_name, sha=sha):
+                    self.assertNotIn(
+                        None,
+                        versions,
+                        f"{action_name}@{sha} has a step missing its '# vX.Y.Z' version comment",
+                    )
+                    self.assertEqual(
+                        len(versions),
+                        1,
+                        f"{action_name}@{sha} has different version comments "
+                        f"across workflows: {sorted(v for v in versions if v is not None)}",
+                    )
+
+        # Heredoc `uses:` example inside `run: |` must NOT cause a false version conflict.
+        heredoc_wf = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v7.0.1\n",
+            ),
+            (
+                "b.yaml",
+                f"jobs:\n  j:\n    steps:\n"
+                f"      - uses: actions/checkout@{sha_new} # v7.0.1\n"
+                f"      - run: |\n"
+                f"          cat <<'EOF'\n"
+                f"          uses: actions/checkout@{sha_new} # v6.1.0\n"
+                f"          EOF\n",
+            ),
+        ]
+        self.assertEqual(
+            _collect_pin_version_comments(heredoc_wf)["actions/checkout"][sha_new],
+            {"v7.0.1"},
+        )
+
+        # Flow-mapping step drift and missing version comments MUST both be detected.
+        flow_and_missing = [
+            (
+                "a.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new} # v7.0.1\n",
+            ),
+            (
+                "b.yaml",
+                f"jobs:\n  j:\n    steps:\n"
+                f"      - {{uses: actions/checkout@{sha_new}, with: {{persist-credentials: false}}}} # v6.1.0\n",
+            ),
+            (
+                "c.yaml",
+                f"jobs:\n  j:\n    steps:\n      - uses: actions/checkout@{sha_new}\n",
+            ),
+        ]
+        self.assertEqual(
+            _collect_pin_version_comments(flow_and_missing)["actions/checkout"][
+                sha_new
+            ],
+            {"v7.0.1", "v6.1.0", None},
+        )
 
     def test_validator_handles_named_steps_comments_and_blocks_bypasses(self) -> None:
         sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
@@ -439,6 +684,28 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f"      - run: echo ok\n"
+            ),
+            "trusted_github_and_matrix_contexts": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.event_name }}}} ${{{{ github.event_path }}}} '
+                f"${{{{ github.ref }}}} ${{{{ github.sha }}}} ${{{{ matrix.python-version }}}} "
+                f'${{{{ github . ref }}}}"\n'
+            ),
+            "non_context_names_containing_env_or_github": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - id: env\n"
+                f'        run: echo "name=x" >> "$GITHUB_OUTPUT"\n'
+                f'      - run: echo "${{{{ steps.env.outputs.name }}}} ${{{{ matrix.env.name }}}} '
+                f"${{{{ inputs.github-token }}}} ${{{{ github.repository_owner == 'github' }}}} "
+                f'${{{{ vars.DEPLOY_ENV }}}} ${{{{ steps.setup-env.outputs.path }}}}"\n'
             ),
         }
 
@@ -516,6 +783,120 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"          persist-credentials: false\n"
                 f"      - run: echo ok &&\n"
                 f"          echo \"${{{{ format('{{0}}', github.event.pull_request.body) }}}}\"\n"
+            ),
+            "untrusted_bracket_event_field": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github.event['pull_request']['title'] }}}}\"\n"
+            ),
+            "untrusted_bracket_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github['event']['pull_request']['title'] }}}}\"\n"
+            ),
+            "untrusted_bracket_head_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: echo \"${{{{ github['head_ref'] }}}}\"\n"
+            ),
+            "untrusted_tojson_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(github.event) }}}}"\n'
+            ),
+            "untrusted_bare_github_event": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.event }}}}"\n'
+            ),
+            "untrusted_github_base_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.base_ref }}}}"\n'
+            ),
+            "untrusted_github_head_ref": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github.head_ref }}}}"\n'
+            ),
+            "untrusted_tojson_env": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(env) }}}}"\n'
+            ),
+            "untrusted_github_event_spaced_dot": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ github . event.pull_request.title }}}}"\n'
+            ),
+            "untrusted_github_event_mixed_case": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ GitHub.Event.pull_request.title }}}}"\n'
+            ),
+            "untrusted_whole_github_tojson": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ toJSON(github) }}}}"\n'
+            ),
+            "untrusted_whole_github_fromjson": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ fromJSON(toJSON(github)).event.pull_request.title }}}}"\n'
+            ),
+            "untrusted_env_indirection_in_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n"
+                f"    env:\n      TITLE: ${{{{ github.event.pull_request.title }}}}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: echo "${{{{ env.TITLE }}}}"\n'
+            ),
+            "quoted_uses_key_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - "uses": actions/setup-python@v6\n'
             ),
             "pull_request_target_trigger": (
                 f"name: Ex\non:\n  pull_request_target:\npermissions:\n  contents: read\n"
