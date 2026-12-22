@@ -132,20 +132,29 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     delta=1e-5,
                 )
 
-                # Image-shaped FP32 under CPU FP16 autocast stays finite and exact!
+                # Image-shaped FP32 under CPU autocast (bfloat16 on all PyTorch versions;
+                # float16 on PyTorch >= 2.4 where CPU FP16 autocast is supported) stays finite and exact!
                 if dev == "cpu":
+                    from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
                     img_big = torch.stack(
                         (torch.zeros((3, 64, 64)), torch.ones((3, 64, 64)))
                     )
-                    with torch.autocast("cpu", dtype=torch.float16):
-                        p_cpu_amp = sinkhorn_plan(img_big, img_big, reg=0.05)
-                    self.assertTrue(torch.isfinite(p_cpu_amp).all())
-                    torch.testing.assert_close(
-                        p_cpu_amp,
-                        torch.diag(torch.full((2,), 0.5)),
-                        rtol=1e-5,
-                        atol=1e-5,
+                    cpu_amp_dtypes = (
+                        (torch.bfloat16, torch.float16)
+                        if _TORCH_MAJOR_MINOR >= (2, 4)
+                        else (torch.bfloat16,)
                     )
+                    for amp_dt in cpu_amp_dtypes:
+                        with torch.autocast("cpu", dtype=amp_dt):
+                            p_cpu_amp = sinkhorn_plan(img_big, img_big, reg=0.05)
+                        self.assertTrue(torch.isfinite(p_cpu_amp).all())
+                        torch.testing.assert_close(
+                            p_cpu_amp,
+                            torch.diag(torch.full((2,), 0.5)),
+                            rtol=1e-5,
+                            atol=1e-5,
+                        )
                 p_tiny_reg = sinkhorn_plan(
                     base_2, base_2 + 10.0, reg=1e-9, num_iters=100
                 )
