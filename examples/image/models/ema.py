@@ -78,91 +78,249 @@ def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
     return False
 
 
-def _clone_preserving_inference(tensor: torch.Tensor) -> torch.Tensor:
-    with torch.inference_mode(tensor.is_inference()), torch.no_grad():
-        return tensor.detach().clone()
+def _clone_snapshot_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    # Keep rollback snapshots on CPU so a model with user/spectral_norm load
+    # pre-hooks never doubles peak GPU memory during load_state_dict.
+    with torch.inference_mode(False), torch.no_grad():
+        return tensor.detach().to(device="cpu", copy=True)
 
 
 def _restore_tensor_state(
     orig: torch.Tensor,
-    saved_val: torch.Tensor,
+    saved_cpu: torch.Tensor,
+    orig_device: torch.device,
+    orig_dtype: torch.dtype,
+    orig_shape: torch.Size,
+    orig_is_inference: bool,
+    orig_data_ptr: int,
+    sd_entries: List[torch.Tensor],
     orig_requires_grad: Optional[bool] = None,
 ) -> None:
     # Under set_swap_module_params_on_conversion(True) + assign=True, PyTorch
-    # swaps orig's underlying storage/dtype/device/shape in place; swap back
-    # whenever metadata diverged, preserving object identity and exact dtype.
-    if (
-        orig.dtype != saved_val.dtype
-        or orig.device != saved_val.device
-        or orig.shape != saved_val.shape
-        or orig.is_inference() != saved_val.is_inference()
-    ):
-        swap_fn = getattr(torch.utils, "swap_tensors", None)
-        if callable(swap_fn):
-            replacement = (
-                Parameter(
-                    saved_val,
-                    requires_grad=(
-                        orig_requires_grad
-                        if orig_requires_grad is not None
-                        else orig.requires_grad
-                    ),
-                )
-                if isinstance(orig, Parameter)
-                else saved_val
+    # swaps orig's underlying storage with the incoming checkpoint tensor in
+    # place. Undo that swap symmetrically when storage moved (so neither orig
+    # nor the caller's checkpoint tensor is mutated or truncated).
+    swap_fn = getattr(torch.utils, "swap_tensors", None)
+    storage_moved = orig.numel() > 0 and orig.data_ptr() != orig_data_ptr
+    metadata_diverged = (
+        orig.dtype != orig_dtype
+        or orig.device != orig_device
+        or orig.shape != orig_shape
+        or orig.is_inference() != orig_is_inference
+    )
+    if (storage_moved or metadata_diverged) and callable(swap_fn):
+        if storage_moved:
+            for sd_val in sd_entries:
+                if (
+                    sd_val is not orig
+                    and not sd_val.is_meta
+                    and sd_val.numel() > 0
+                    and sd_val.data_ptr() == orig_data_ptr
+                ):
+                    swap_fn(orig, sd_val)
+                    return
+        with torch.inference_mode(orig_is_inference), torch.no_grad():
+            restored = saved_cpu.to(device=orig_device, dtype=orig_dtype, copy=True)
+        replacement = (
+            Parameter(
+                restored,
+                requires_grad=(
+                    orig_requires_grad
+                    if orig_requires_grad is not None
+                    else orig.requires_grad
+                ),
             )
-            swap_fn(orig, replacement)
-            return
+            if isinstance(orig, Parameter)
+            else restored
+        )
+        swap_fn(orig, replacement)
+        return
     with torch.inference_mode(orig.is_inference()), torch.no_grad():
-        orig.copy_(saved_val)
+        orig.copy_(saved_cpu.to(device=orig_device, dtype=orig_dtype))
 
 
 def _snapshot_ema_state(module: "EMA"):
-    saved_params: List[Tuple[str, Parameter, Optional[torch.Tensor], bool]] = []
+    saved_params: List[
+        Tuple[
+            str,
+            Parameter,
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+            int,
+            bool,
+        ]
+    ] = []
     seen_ids: Set[int] = set()
     for name, param in module.named_parameters(remove_duplicate=False):
         clone_val = (
             None
             if (id(param) in seen_ids or param.is_meta)
-            else _clone_preserving_inference(param)
+            else _clone_snapshot_cpu(param)
         )
+        ptr = 0 if param.is_meta else int(param.data_ptr())
         seen_ids.add(id(param))
-        saved_params.append((name, param, clone_val, param.requires_grad))
-    saved_buffers: List[Tuple[str, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
-    for name, buf in module.named_buffers(remove_duplicate=False):
-        clone_val = (
-            None
-            if (buf is None or id(buf) in seen_ids or buf.is_meta)
-            else _clone_preserving_inference(buf)
+        saved_params.append(
+            (
+                name,
+                param,
+                clone_val,
+                param.device,
+                param.dtype,
+                param.shape,
+                param.is_inference(),
+                ptr,
+                param.requires_grad,
+            )
         )
-        if buf is not None:
-            seen_ids.add(id(buf))
-        saved_buffers.append((name, buf, clone_val))
-    saved_backups: List[Tuple[torch.Tensor, Optional[torch.Tensor]]] = [
+    saved_buffers: List[
+        Tuple[
+            str,
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+            int,
+        ]
+    ] = []
+    for name, buf in module.named_buffers(remove_duplicate=False):
+        if buf is None:
+            saved_buffers.append(
+                (
+                    name,
+                    None,
+                    None,
+                    torch.device("cpu"),
+                    torch.float32,
+                    torch.Size(),
+                    False,
+                    0,
+                )
+            )
+            continue
+        clone_val = (
+            None if (id(buf) in seen_ids or buf.is_meta) else _clone_snapshot_cpu(buf)
+        )
+        ptr = 0 if buf.is_meta else int(buf.data_ptr())
+        seen_ids.add(id(buf))
+        saved_buffers.append(
+            (
+                name,
+                buf,
+                clone_val,
+                buf.device,
+                buf.dtype,
+                buf.shape,
+                buf.is_inference(),
+                ptr,
+            )
+        )
+    saved_backups: List[
+        Tuple[
+            torch.Tensor,
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+            int,
+        ]
+    ] = [
         (
             b,
-            None if b.is_meta else _clone_preserving_inference(b),
+            None if b.is_meta else _clone_snapshot_cpu(b),
+            b.device,
+            b.dtype,
+            b.shape,
+            b.is_inference(),
+            0 if b.is_meta else int(b.data_ptr()),
         )
         for b in module.backup_params
     ]
     return saved_params, saved_buffers, saved_backups
 
 
-def _restore_ema_state(module: "EMA", snapshot) -> None:
+def _restore_ema_state(
+    module: "EMA", snapshot, state_dict: Optional[Dict[str, Any]] = None
+) -> None:
     saved_params, saved_buffers, saved_backups = snapshot
-    for name, orig_param, saved_val, orig_rg in saved_params:
+    sd_entries: List[torch.Tensor] = (
+        [v for v in state_dict.values() if isinstance(v, torch.Tensor)]
+        if state_dict is not None
+        else []
+    )
+    for (
+        name,
+        orig_param,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+        orig_ptr,
+        orig_rg,
+    ) in saved_params:
         _set_submodule_param(module, name, orig_param)
-        if saved_val is not None:
-            _restore_tensor_state(orig_param, saved_val, orig_requires_grad=orig_rg)
-    for name, orig_buf, saved_val in saved_buffers:
+        if saved_cpu is not None:
+            _restore_tensor_state(
+                orig_param,
+                saved_cpu,
+                orig_dev,
+                orig_dt,
+                orig_sh,
+                orig_inf,
+                orig_ptr,
+                sd_entries,
+                orig_requires_grad=orig_rg,
+            )
+    for (
+        name,
+        orig_buf,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+        orig_ptr,
+    ) in saved_buffers:
         if orig_buf is not None:
             _set_submodule_buffer(module, name, orig_buf)
-            if saved_val is not None:
-                _restore_tensor_state(orig_buf, saved_val)
-    for orig_backup, saved_val in saved_backups:
-        if saved_val is not None:
-            _restore_tensor_state(orig_backup, saved_val)
-    module.backup_params = [b for b, _ in saved_backups]
+            if saved_cpu is not None:
+                _restore_tensor_state(
+                    orig_buf,
+                    saved_cpu,
+                    orig_dev,
+                    orig_dt,
+                    orig_sh,
+                    orig_inf,
+                    orig_ptr,
+                    sd_entries,
+                )
+    for (
+        orig_backup,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+        orig_ptr,
+    ) in saved_backups:
+        if saved_cpu is not None:
+            _restore_tensor_state(
+                orig_backup,
+                saved_cpu,
+                orig_dev,
+                orig_dt,
+                orig_sh,
+                orig_inf,
+                orig_ptr,
+                sd_entries,
+            )
+    module.backup_params = [entry[0] for entry in saved_backups]
 
 
 def _preflight_time_factor_submodules(
@@ -687,7 +845,7 @@ class EMA(Module):
                 for key, orig_val in orig_entries.items():
                     orig_sd[key] = orig_val
             if rollback_state is not None:
-                _restore_ema_state(self, rollback_state)
+                _restore_ema_state(self, rollback_state, state_dict=state_dict)
             raise
         finally:
             if hasattr(self, "_pending_load_info"):

@@ -446,7 +446,59 @@ class TestExamplesR3Models(unittest.TestCase):
                     ema_f64.load_state_dict(sd_xdtype, strict=True, assign=True)
                 self.assertIs(lin_f64.weight, orig_f64_param)
                 self.assertEqual(lin_f64.weight.dtype, torch.float64)
+                self.assertTrue(lin_f64.weight.requires_grad)
                 self.assertEqual(float(lin_f64.weight.detach().view(-1)[0]), 2.0000001)
+                self.assertEqual(sd_xdtype["model.0.weight"].dtype, torch.float32)
+                self.assertEqual(float(sd_xdtype["model.0.weight"].view(-1)[0]), 99.0)
+
+                # Same-dtype training-mode swap+assign rollback must ALSO leave caller's
+                # checkpoint tensors (weights, buffers, num_updates) 100% untouched for retry.
+                lin_tr = nn.Linear(4, 4, bias=False)
+                with torch.no_grad():
+                    lin_tr.weight.fill_(11.0)
+                unet_tr = unet_mod.UNetModel(**kw)
+                seq_tr = nn.Sequential(lin_tr, unet_tr)
+                seq_tr.register_buffer("buf", torch.full((2,), 8.0))
+                seq_tr.register_load_state_dict_pre_hook(_migrate_container_key)
+                ema_tr = ema_mod.EMA(seq_tr)
+                sd_caller = {
+                    k: (
+                        torch.full_like(v, 42.0)
+                        if (
+                            k != "num_updates"
+                            and k != "model.buf"
+                            and not k.endswith("_time_factor")
+                        )
+                        else v.clone()
+                    )
+                    for k, v in ema_tr.state_dict().items()
+                }
+                sd_caller["num_updates"] = torch.tensor(
+                    123, dtype=ema_tr.num_updates.dtype
+                )
+                sd_caller["model.buf"] = torch.full((2,), 20.0)
+                sd_caller.pop("model.1._time_factor")
+                sd_caller["model.1.legacy_scale"] = torch.tensor(
+                    1.0, dtype=torch.float64
+                )
+                with self.assertRaisesRegex(ValueError, "time_factor"):
+                    ema_tr.load_state_dict(sd_caller, strict=True, assign=True)
+                self.assertEqual(float(lin_tr.weight.detach().view(-1)[0]), 11.0)
+                self.assertEqual(int(ema_tr.num_updates.item()), 0)
+                self.assertEqual(float(seq_tr.get_buffer("buf").view(-1)[0]), 8.0)
+                # Caller's checkpoint dict must still hold 42 / 123 / 20!
+                self.assertEqual(float(sd_caller["model.0.weight"].view(-1)[0]), 42.0)
+                self.assertEqual(int(sd_caller["num_updates"].item()), 123)
+                self.assertEqual(float(sd_caller["model.buf"].view(-1)[0]), 20.0)
+                # Correcting legacy_scale to 1000.0 and retrying succeeds with the untouched checkpoint!
+                sd_caller.pop("model.1._time_factor", None)
+                sd_caller["model.1.legacy_scale"] = torch.tensor(
+                    1000.0, dtype=torch.float64
+                )
+                ema_tr.load_state_dict(sd_caller, strict=True, assign=True)
+                self.assertEqual(float(lin_tr.weight.detach().view(-1)[0]), 42.0)
+                self.assertEqual(int(ema_tr.num_updates.item()), 123)
+                self.assertEqual(float(seq_tr.get_buffer("buf").view(-1)[0]), 20.0)
             finally:
                 torch.__future__.set_swap_module_params_on_conversion(prev_swap2)
 
