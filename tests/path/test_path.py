@@ -943,6 +943,21 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 (gt50,) = torch.autograd.grad(s50.dx_t[1].sum(), (t50,))
                 self.assertEqual(gt50[0].item(), 0.0)
 
+                # Mixed half + float64 keeps float64 precision (fp32 is floor, not ceiling)
+                t64 = torch.tensor([0.25 + 1e-12], device=dev, dtype=torch.float64)
+                s_mix64 = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                    torch.zeros((1, 1), device=dev, dtype=torch.float16),
+                    torch.ones((1, 1), device=dev, dtype=torch.float64),
+                    t64,
+                )
+                self.assertEqual(s_mix64.dx_t.dtype, torch.float64)
+                torch.testing.assert_close(
+                    s_mix64.dx_t.item(),
+                    0.5 * ((0.25 + 1e-12) ** (-0.5)),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
             # 3. Declining VP & tiny beta_min cancellation-free beta(t) (r5019126826)
             with self.subTest(device=dev, case="vp_declining_and_tiny_betamin"):
                 p_dec = AffineProbPath(VPScheduler(beta_min=1.0, beta_max=0.0))

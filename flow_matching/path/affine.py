@@ -124,7 +124,7 @@ def _combine_div(
         ) / d_r.to(dtype=torch.float32)
         return res.to(dtype=half_dt)
     if x.dtype == torch.bool:
-        x = x.to(dtype=torch.promote_types(c_r.dtype, y.dtype))
+        x = x.to(dtype=(c_r.new_empty(()) + y.new_empty(())).dtype)
     return (x - c_r * y) / d_r
 
 
@@ -226,18 +226,22 @@ class AffineProbPath(ProbPath[PathSample]):
                 # Evaluate negative-exponent power and difference in float32 so
                 # positive small fp16 times (e.g. t=2^-24, n=0.25/0.3/0.5) do not
                 # overflow d_alpha_t or poison unselected backward grads.
-                out_dx_dt = torch.promote_types(
-                    d_alpha_t.dtype, torch.promote_types(x0.dtype, x1.dtype)
+                out_dx_dt = (
+                    d_alpha_t.new_empty(()) + x0.new_empty(()) + x1.new_empty(())
+                ).dtype
+                work_dt = (
+                    torch.float64
+                    if torch.float64 in (t.dtype, x0.dtype, x1.dtype)
+                    else torch.float32
                 )
-                t_w = t_exp.to(dtype=torch.float32)
+                t_w = t_exp.to(dtype=work_dt)
                 at_sing = t_w == 0.0
                 safe_t_w = torch.where(at_sing, torch.ones_like(t_w), t_w)
                 da_w = n_poly * torch.pow(safe_t_w, n_poly - 1.0)
                 is_sing = at_sing | torch.isinf(da_w)
                 safe_da_w = torch.where(is_sing, torch.zeros_like(da_w), da_w)
                 finite_dx = (
-                    safe_da_w
-                    * (x1.to(dtype=torch.float32) - x0.to(dtype=torch.float32))
+                    safe_da_w * (x1.to(dtype=work_dt) - x0.to(dtype=work_dt))
                 ).to(dtype=out_dx_dt)
             else:
                 is_sing = (t_exp == 0.0) | torch.isinf(d_alpha_t)
