@@ -683,7 +683,7 @@ class MixtureDiscreteEulerSolver(Solver):
                         if zero_df_jump_prob_all is not None:
                             jump_prob = zero_df_jump_prob_all[i : i + 1]
                         else:
-                            h_fwd = h.to(dtype=fwd_num.dtype) * (fwd_num / fwd_den)
+                            h_fwd = (h.to(dtype=fwd_num.dtype) * fwd_num) / fwd_den
                             jump_prob = (-torch.expm1(-h_fwd)).to(dtype=k_t.dtype)
                             if need_singular_guard:
                                 # At singular initial points where the forward hazard
