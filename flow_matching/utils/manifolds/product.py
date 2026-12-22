@@ -4,7 +4,6 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import sys
 from typing import cast, Iterator, List, Tuple
 
 import torch
@@ -12,6 +11,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from flow_matching.utils.manifolds.manifold import (
+    _is_compiling,
     _promoted_float_dtype,
     _safe_l2_norm,
     Euclidean,
@@ -21,17 +21,6 @@ from flow_matching.utils.manifolds.poincare import PoincareBall
 from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant, SO3
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
-
-_COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
-
-
-def _is_compiling() -> bool:
-    if _COMPILER_IS_COMPILING is not None:
-        return bool(_COMPILER_IS_COMPILING())
-    if "torch._dynamo" not in sys.modules:
-        return False
-    return bool(torch._dynamo.is_compiling())
-
 
 _BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere)
 _MAX_SPHERE_RUN_COUNT = 8
