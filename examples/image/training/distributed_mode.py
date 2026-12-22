@@ -91,7 +91,7 @@ def init_distributed_mode(args) -> bool:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
-        args.gpu = _parse_local_gpu_index("LOCAL_RANK", fallback=0)
+        args.gpu = _parse_local_gpu_index("LOCAL_RANK", fallback=args.rank)
     elif "SLURM_PROCID" in os.environ and (
         os.environ.get("SLURM_JOB_NAME") != "bash" or _slurm_ntasks(args.world_size) > 1
     ):

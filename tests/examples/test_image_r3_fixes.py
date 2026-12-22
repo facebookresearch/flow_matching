@@ -583,20 +583,24 @@ class TestImageR3Fixes(unittest.TestCase):
             edm = importlib.import_module("training.edm_time_discretization")
             parser_mod = importlib.import_module("train_arg_parser")
 
-            # 1) Empty / non-ASCII LOCAL_RANK in RANK/WORLD_SIZE branch falls back cleanly.
+            # 1) Empty / non-ASCII LOCAL_RANK in RANK/WORLD_SIZE branch falls back
+            # to args.rank % num_gpus (avoiding multi-GPU rank->GPU 0 collisions).
             with (
                 patch.dict(
                     os.environ,
-                    {"RANK": "0", "WORLD_SIZE": "1", "LOCAL_RANK": ""},
+                    {"RANK": "1", "WORLD_SIZE": "2", "LOCAL_RANK": ""},
                     clear=False,
                 ),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch.cuda, "device_count", return_value=4),
+                patch.object(torch.cuda, "set_device"),
                 patch.object(dist, "init_process_group"),
                 patch.object(dist, "barrier"),
             ):
-                ns = argparse.Namespace(device="cpu", dist_url="env://", world_size=1)
+                ns = argparse.Namespace(device="cuda", dist_url="env://", world_size=1)
                 created = dm.init_distributed_mode(ns)
                 self.assertTrue(created)
-                self.assertEqual(ns.gpu, 0)
+                self.assertEqual(ns.gpu, 1)
 
             # 2) Interactive SLURM bash job with SLURM_NTASKS > 1 enables DDP; NTASKS=1 stays local.
             with (
@@ -631,10 +635,21 @@ class TestImageR3Fixes(unittest.TestCase):
                 self.assertFalse(dm.init_distributed_mode(ns_s1))
                 self.assertFalse(ns_s1.distributed)
 
-            # 3) get_time_discretization rejects invalid rho.
-            for bad_rho in (0, -2.0, float("nan"), float("inf"), True):
+            # 3) get_time_discretization rejects invalid or degenerate/overflowing rho.
+            for bad_rho in (
+                0,
+                -2.0,
+                float("nan"),
+                float("inf"),
+                True,
+                0.005,
+                0.05,
+                1e18,
+            ):
                 with self.assertRaisesRegex(ValueError, "rho"):
                     edm.get_time_discretization(10, rho=bad_rho)
+            default_ts = edm.get_time_discretization(10, rho=7)
+            self.assertTrue(bool((default_ts[1:] > default_ts[:-1]).all()))
 
             # 4) CLI parser rejects negative --seed, --start_epoch, --num_workers.
             parser = parser_mod.get_args_parser()
