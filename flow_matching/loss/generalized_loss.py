@@ -19,6 +19,7 @@ from flow_matching.utils import unsqueeze_to_match
 _VALID_REDUCTIONS = ("mean", "sum", "none")
 
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_TORCH_MM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
 
 
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
@@ -45,7 +46,11 @@ def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
 
 
 def _kl_bracket_pure(
-    logits: Tensor, x_1: Tensor, x_t: Tensor, acc_dtype: torch.dtype
+    logits: Tensor,
+    x_1: Tensor,
+    x_t: Tensor,
+    acc_dtype: torch.dtype,
+    compiling: bool = False,
 ) -> Tensor:
     """Pure-PyTorch exact generalized-KL bracket for compile, functorch, forward AD, and 2nd-order AD.
 
@@ -85,17 +90,13 @@ def _kl_bracket_pure(
     # Keep at most one full-vocabulary temporary alive besides logits_acc and exp_s
     # so unfused execution (functorch, forward AD, aot_eager) stays memory-bounded.
     exp_s = torch.exp(torch.where(an, 0.0, logits_acc - c_shift))
-    sym_shapes = getattr(
-        getattr(getattr(torch, "fx", None), "experimental", None),
-        "symbolic_shapes",
-        None,
-    )
-    guard_or_false = getattr(sym_shapes, "guard_or_false", None)
     if (
-        logits.is_cuda
-        and not torch.jit.is_tracing()
-        and guard_or_false is not None
-        and guard_or_false(logits.numel() == vocab_size)
+        _TORCH_MM >= (2, 15)
+        and compiling
+        and logits.is_cuda
+        and torch.fx.experimental.symbolic_shapes.guard_or_false(
+            logits.numel() == vocab_size
+        )
     ):
         # Single-row out-of-place scatter avoids a PyTorch 2.16 Inductor reduction
         # scheduler assertion on xnumel == 1 with large V (e.g. (1, 50257)) without
@@ -473,7 +474,9 @@ class MixturePathGeneralizedKL(_Loss):
             or torch.autograd.forward_ad.unpack_dual(logits).tangent is not None
         )
         if use_pure:
-            bracket = _kl_bracket_pure(logits, x_1_long, x_t_long, acc_dtype)
+            bracket = _kl_bracket_pure(
+                logits, x_1_long, x_t_long, acc_dtype, compiling=compiling
+            )
         else:
             bracket = cast(
                 Tensor,
