@@ -114,6 +114,31 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 p_hi_c = sinkhorn_plan(x_hi_c, x_hi_c, reg=0.05, num_iters=80)
                 self.assertTrue(torch.isfinite(p_hi_c).all())
                 torch.testing.assert_close(p_hi_c, p_base2, rtol=1e-5, atol=1e-5)
+                # Shifted FP32 [1e7, 1e7+1, 1e7+2] preserves exact normalized translation invariance!
+                x_tr0 = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float32, device=dev)
+                x_tr1 = torch.tensor(
+                    [1e7, 1e7 + 1.0, 1e7 + 2.0], dtype=torch.float32, device=dev
+                )
+                torch.testing.assert_close(
+                    sinkhorn_plan(x_tr1, x_tr1, reg=0.4),
+                    sinkhorn_plan(x_tr0, x_tr0, reg=0.4),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                # torch.func.jvp works cleanly at D=33 (above the 32-feature cutoff)!
+                x33_j = torch.randn(
+                    (3, 33), dtype=torch.float32, device=dev, generator=gen
+                )
+                t33_j = torch.ones_like(x33_j)
+                jvp_res = torch.func.jvp(
+                    lambda z: sinkhorn_plan(z, z, reg=0.2, num_iters=20),
+                    (x33_j,),
+                    (t33_j,),
+                )
+                p_jvp, dp_jvp = jvp_res[0], jvp_res[1]
+                self.assertTrue(
+                    torch.isfinite(p_jvp).all() and torch.isfinite(dp_jvp).all()
+                )
                 # High-D requires_grad=True vs False parity (B=64, D=3072 -> >4M elements,
                 # chunked exact differences avoid dot-product cancellation match reversal!).
                 x_hi_d = (

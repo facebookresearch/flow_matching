@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -16,6 +16,7 @@ from flow_matching.utils.manifolds.manifold import _is_compiling, _promoted_floa
 from flow_matching.utils.manifolds.so3 import _autocast_disabled
 
 _VALID_OT_COSTS = ("sq_euclidean", "euclidean", "manifold_sq", "manifold")
+_UNPACK_DUAL: Callable[[Tensor], Any] = torch.autograd.forward_ad.unpack_dual
 
 
 def _validate_positive_float(value: object, name: str) -> float:
@@ -152,32 +153,46 @@ def _pairwise_cost_matrix(
         b_n = b / safe_pre
         total_scale = safe_pre
     else:
+        # Subtract raw shared mean 0.5*mean(x0) + 0.5*mean(x1) directly first so shifted
+        # batches (e.g. FP32 [1e7, 1e7+1, 1e7+2]) keep full mantissa precision before scaling;
+        # fall back to L-inf pre-scaled centering only if raw mean overflows near finfo.max!
         s_init = torch.maximum(
             x0_flat.detach().abs().amax(), x1_flat.detach().abs().amax()
         )
         has_si = (s_init > 0.0) & torch.isfinite(s_init)
         safe_si = torch.where(has_si, s_init, torch.ones_like(s_init))
+        c_raw = 0.5 * x0_flat.detach().mean(
+            dim=0, keepdim=True
+        ) + 0.5 * x1_flat.detach().mean(dim=0, keepdim=True)
+        a_raw = x0_flat - c_raw
+        b_raw = x1_flat - c_raw
+        raw_ok = torch.isfinite(a_raw).all() & torch.isfinite(b_raw).all()
+
         x0_s = x0_flat / safe_si
         x1_s = x1_flat / safe_si
-
-        center = 0.5 * (
-            x0_s.detach().mean(dim=0, keepdim=True)
-            + x1_s.detach().mean(dim=0, keepdim=True)
+        c_s = 0.5 * x0_s.detach().mean(dim=0, keepdim=True) + 0.5 * x1_s.detach().mean(
+            dim=0, keepdim=True
         )
-        a = x0_s - center
-        b = x1_s - center
+        a_ov = x0_s - c_s
+        b_ov = x1_s - c_s
+
+        a = torch.where(raw_ok, a_raw, a_ov)
+        b = torch.where(raw_ok, b_raw, b_ov)
         pre_scale = torch.maximum(a.detach().abs().amax(), b.detach().abs().amax())
         has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
         safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
         a_n = a / safe_pre
         b_n = b / safe_pre
-        total_scale = safe_si * safe_pre
+        total_scale = torch.where(raw_ok, safe_pre, safe_si * safe_pre)
 
     # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for non-grad
-    # large tensors; and chunked squared differences for grad-enabled large tensors (zero
-    # dot-product cancellation and smooth exact 0 gradient at a_i == b_j; note autograd
-    # retains O(B^2 * D) intermediate activations until backward).
-    needs_grad = a_n.requires_grad or b_n.requires_grad
+    # large tensors; and chunked squared differences for grad-enabled or forward-AD (jvp)
+    # large tensors (zero dot-product cancellation and smooth exact 0 gradient at a_i == b_j;
+    # note autograd retains O(B^2 * D) intermediate activations until backward).
+    has_fwd_ad = not _is_compiling() and (
+        _UNPACK_DUAL(a_n).tangent is not None or _UNPACK_DUAL(b_n).tangent is not None
+    )
+    needs_grad = a_n.requires_grad or b_n.requires_grad or has_fwd_ad
     feat_dim = x0_flat.shape[1]
     if feat_dim <= 32:
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
