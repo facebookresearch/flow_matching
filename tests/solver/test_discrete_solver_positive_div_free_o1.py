@@ -11,7 +11,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from flow_matching.path import MixtureDiscreteProbPath
-from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    PolynomialConvexScheduler,
+    SchedulerOutput,
+)
 from flow_matching.solver import MixtureDiscreteEulerSolver
 from flow_matching.utils import ModelWrapper
 from torch import Tensor
@@ -586,6 +591,545 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     (residue_counts > 0).all(),
                     msg=f"residues={residue_counts.tolist()}",
                 )
+
+    def test_inf_base_rate_tiny_time_overflow_and_cuda_zero_sync(
+        self,
+    ) -> None:
+        # 1. When sigma_t underflows to 0 on a non-final step while d_alpha_t > 0,
+        # lam_1 == +inf must select x_1 (ratio 1.0), NOT fall through to random
+        # source noise via inf / inf == NaN.
+        class _UnderflowComplementScheduler(ConvexScheduler):
+            def __call__(self, t: Tensor) -> SchedulerOutput:
+                alpha_t = 1.0 - (1.0 - t) ** 4
+                return SchedulerOutput(
+                    alpha_t=alpha_t,
+                    sigma_t=1.0 - alpha_t,
+                    d_alpha_t=4.0 * (1.0 - t) ** 3,
+                    d_sigma_t=-4.0 * (1.0 - t) ** 3,
+                )
+
+            def kappa_inverse(self, kappa: Tensor) -> Tensor:
+                return 1.0 - (1.0 - kappa) ** 0.25
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(930)
+            s_inf = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=5),
+                path=MixtureDiscreteProbPath(scheduler=_UnderflowComplementScheduler()),
+                vocabulary_size=5,
+                source_distribution_p=torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0]),
+            )
+            # At t=0.99 in fp32, (1 - 0.99)^4 = 1e-8 so 1 - alpha_t rounds to 0.0
+            # while d_alpha_t = 4e-6 > 0 -> base_rate = +inf.
+            out_inf = s_inf.sample(
+                x_init=torch.zeros((100, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor([0.99, 0.995, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            self.assertTrue((out_inf[1] == 1).all())
+
+        # 2. Near-zero fp32 time (t=1e-39) with point-mass p0=[1, 0] and x_init=0:
+        # b_coef must divide in rate_dtype (float64) and guard other_mass == 0 so
+        # inf * 0 does not poison intensity to NaN (expected jump prob ~0.39347).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(934)
+            s_tiny = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            tiny_traj = s_tiny.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor([1e-39, 0.25, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )
+            jump_frac = (tiny_traj[1] == 1).float().mean().item()
+            self.assertAlmostEqual(jump_frac, -math.expm1(-0.25 * 2.0), delta=0.015)
+
+        # 2b. High-degree PolynomialConvexScheduler(16) at t=2^-10 in fp32 where
+        # k_t = t^16 underflows to 0.0: must NOT trigger entrance branch and must
+        # evaluate d_k_t / k_t = n / t directly (analytic jump prob 1 - exp(-1)).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(935)
+            t0_p = 2.0**-10
+            s_poly16 = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(16.0)),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            p16_traj = s_poly16.sample(
+                x_init=torch.ones((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor(
+                    [t0_p, t0_p + t0_p / 16.0, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )
+            jump_p16 = (p16_traj[1] == 0).float().mean().item()
+            self.assertAlmostEqual(jump_p16, -math.expm1(-1.0), delta=0.015)
+
+        # 2c. Custom ConvexScheduler returning direct sigma_t = (1 - t)^4 (not
+        # 1 - alpha_t): div_free=0 must use sigma_t (analytic 1 - exp(-2) ≈ 0.8647,
+        # not 1.0 from fp32 complement underflow).
+        class _DirectQuarticScheduler(ConvexScheduler):
+            def __call__(self, t: Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    alpha_t=1.0 - (1.0 - t) ** 4,
+                    sigma_t=(1.0 - t) ** 4,
+                    d_alpha_t=4.0 * (1.0 - t) ** 3,
+                    d_sigma_t=-4.0 * (1.0 - t) ** 3,
+                )
+
+            def kappa_inverse(self, kappa: Tensor) -> Tensor:
+                return 1.0 - (1.0 - kappa) ** 0.25
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(936)
+            s_q = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=5),
+                path=MixtureDiscreteProbPath(scheduler=_DirectQuarticScheduler()),
+                vocabulary_size=5,
+                source_distribution_p=torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0]),
+            )
+            q_mid = s_q.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.0,
+                time_grid=torch.tensor([0.99, 0.995, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )[1]
+            self.assertAlmostEqual(
+                (q_mid == 1).double().mean().item(), -math.expm1(-2.0), delta=0.015
+            )
+
+        # 2d. Extreme div_free rates:
+        # - 2e38 (float32 a_coef overflow -> 2/3 via float64)
+        # - 7e307 (float64 sum lam_1 + lam_0 overflow -> 2/3 via max_rate scaling)
+        # - 1e300 with point-mass p0=[1, 0] (other_mass == 0 mask -> 1.0, not NaN/0.0)
+        # - int8(127) callback (promoted before 1 + div_free -> 100% jumps, not 0%)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(937)
+            s_ext = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=torch.tensor([0.5, 0.0, 0.5]),
+            )
+            for c_val in (2e38, 7e307, 9e307):
+                with self.subTest(extreme_div_free=c_val):
+                    mid_ext = s_ext.sample(
+                        x_init=torch.zeros((32768, 1), dtype=torch.long),
+                        step_size=None,
+                        div_free=c_val,
+                        time_grid=torch.tensor([0.5, 0.75, 1.0], dtype=torch.float32),
+                        return_intermediates=True,
+                    )[1]
+                    self.assertAlmostEqual(
+                        (mid_ext == 1).double().mean().item(), 2.0 / 3.0, delta=0.015
+                    )
+
+            s_mask = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            mid_mask = s_mask.sample(
+                x_init=torch.zeros((4096, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1e300,
+                time_grid=torch.tensor([1e-9, 0.25, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )[1]
+            self.assertTrue((mid_mask == 1).all())
+
+            mid_i8 = s_mask.sample(
+                x_init=torch.zeros((4096, 1), dtype=torch.long),
+                step_size=None,
+                div_free=lambda t: torch.full_like(t, 127, dtype=torch.int8),
+                time_grid=torch.tensor([0.5, 0.75, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )[1]
+            self.assertTrue((mid_i8 == 1).all())
+
+        # 2e. Entrance mixture gate uses explicit cdf_dtype (not global default dtype):
+        # Poly(4) on [0, 1/16, 1] has k_next = 1/65536; BF16 default dtype must NOT
+        # bias the gate draw into ~140 target hits out of 65536.
+        prev_default = torch.get_default_dtype()
+        try:
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(311)
+                s_ent = MixtureDiscreteEulerSolver(
+                    model=_ConstantTargetModel(target_token=1, vocab_size=3),
+                    path=MixtureDiscreteProbPath(
+                        scheduler=PolynomialConvexScheduler(4.0)
+                    ),
+                    vocabulary_size=3,
+                    source_distribution_p=torch.tensor(
+                        [1.0, 0.0, 0.0], dtype=torch.float32
+                    ),
+                )
+                grid_ent = torch.tensor([0.0, 1.0 / 16.0, 1.0], dtype=torch.float32)
+                x0_ent = torch.zeros((65536, 1), dtype=torch.long)
+                torch.set_default_dtype(torch.bfloat16)
+                ent_mid = s_ent.sample(
+                    x_init=x0_ent,
+                    step_size=None,
+                    div_free=1.0,
+                    dtype_categorical=torch.float32,
+                    time_grid=grid_ent,
+                    return_intermediates=True,
+                )[1]
+                self.assertLess(int((ent_mid == 1).sum().item()), 15)
+        finally:
+            torch.set_default_dtype(prev_default)
+
+        # 2f. step_size validation accepts NumPy real scalars (float16/float32/float64)
+        # and rejects non-positive/NaN/inf/bool with ValueError; float64 fixed-step
+        # grid (0.03, 0.15, 0.3) trims rounding overshoot cleanly.
+        import numpy as np
+
+        s_step = MixtureDiscreteEulerSolver(
+            model=_ConstantTargetModel(target_token=1, vocab_size=3),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
+        for bad_step in (-0.1, 0.0, float("nan"), float("inf")):
+            with self.subTest(bad_step=bad_step), self.assertRaises(ValueError):
+                s_step.sample(
+                    x_init=torch.zeros((4, 1), dtype=torch.long),
+                    step_size=bad_step,
+                    div_free=0.0,
+                )
+        for bad_step_type in (True, "0.5", torch.tensor(True), np.array(True)):
+            with self.subTest(bad_step_type=repr(bad_step_type)), self.assertRaises(
+                TypeError
+            ):
+                s_step.sample(
+                    x_init=torch.zeros((4, 1), dtype=torch.long),
+                    step_size=bad_step_type,  # type: ignore[arg-type]
+                    div_free=0.0,
+                )
+        for np_step in (
+            np.float16(0.25),
+            np.float32(0.25),
+            np.float64(0.25),
+            np.array(0.25),
+            torch.tensor(0.25, dtype=torch.float32),
+            torch.tensor(0.25, dtype=torch.float64),
+        ):
+            with self.subTest(np_step=repr(np_step)):
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(938)
+                    out_np = s_step.sample(
+                        x_init=torch.zeros((4, 1), dtype=torch.long),
+                        step_size=np_step,  # type: ignore[arg-type]
+                        div_free=0.0,
+                    )
+                self.assertTrue((out_np == 1).all())
+
+        # 2g. SOL-7 validation: 0-D x_init -> ValueError; non-scalar / NaN /
+        # negative / inf div_free (constant or callable) -> ValueError; bool or
+        # non-real div_free -> TypeError; lambda t: 0.0 without source_distribution_p
+        # succeeds while lambda t: 1.0 raises AssertionError BEFORE any model call.
+        model_calls = 0
+
+        class _CountingTargetModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                nonlocal model_calls
+                model_calls += 1
+                p = torch.zeros(*x.shape, 3, device=x.device, dtype=torch.float32)
+                p[..., 1] = 1.0
+                return p
+
+        s_cnt = MixtureDiscreteEulerSolver(
+            model=_CountingTargetModel(),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(940)
+            with self.assertRaises(ValueError):
+                s_cnt.sample(x_init=torch.tensor(0, dtype=torch.long), step_size=0.5)
+            for bad_df_val in (
+                -1.0,
+                float("nan"),
+                float("inf"),
+                torch.tensor([1.0, 2.0]),
+                torch.tensor(-0.5),
+                torch.tensor(float("nan")),
+            ):
+                with self.subTest(bad_div_free_val=repr(bad_df_val)):
+                    with self.assertRaises(ValueError):
+                        s_cnt.sample(
+                            x_init=torch.zeros((4, 1), dtype=torch.long),
+                            step_size=None,
+                            div_free=bad_df_val,  # type: ignore[arg-type]
+                            time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                        )
+                    with self.assertRaises(ValueError):
+                        s_cnt.sample(
+                            x_init=torch.zeros((4, 1), dtype=torch.long),
+                            step_size=None,
+                            div_free=lambda t, _v=bad_df_val: _v,  # type: ignore[arg-type,misc]
+                            time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                        )
+            for bad_df_type in (True, False, torch.tensor(True), 1 + 0j, "0.5"):
+                with self.subTest(bad_div_free_type=repr(bad_df_type)):
+                    with self.assertRaises(TypeError):
+                        s_cnt.sample(
+                            x_init=torch.zeros((4, 1), dtype=torch.long),
+                            step_size=None,
+                            div_free=bad_df_type,  # type: ignore[arg-type]
+                            time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                        )
+                    with self.assertRaises(TypeError):
+                        s_cnt.sample(
+                            x_init=torch.zeros((4, 1), dtype=torch.long),
+                            step_size=None,
+                            div_free=lambda t, _v=bad_df_type: _v,  # type: ignore[arg-type,misc]
+                            time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                        )
+            self.assertEqual(model_calls, 0)
+
+            s_no_src = MixtureDiscreteEulerSolver(
+                model=_CountingTargetModel(),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=None,
+            )
+            with self.assertRaises(AssertionError):
+                s_no_src.sample(
+                    x_init=torch.zeros((4, 1), dtype=torch.long),
+                    step_size=None,
+                    div_free=lambda t: 1.0,
+                    time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                )
+            self.assertEqual(model_calls, 0)
+            out_zero_fn = s_no_src.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=None,
+                div_free=lambda t: 0.0,
+                time_grid=torch.tensor([0.0, 0.5, 1.0]),
+            )
+            self.assertTrue((out_zero_fn == 1).all())
+
+        # 2h. Dimensionless jump hazard regressions:
+        # - CondOT subnormal t=2^-1025, h=4*t, c=0.25 (h / t = 4 -> hazard = 1.0,
+        #   jump prob 63.21%, must not overflow 1/t before multiplying by h/c);
+        # - Poly(1/64) at fp32 t=2^-140, h=2^-136, c=1.0 (base_rate stays float64 ->
+        #   13.12%, not 100% from fp32 overflow);
+        # - Poly(16) at fp32 t=2^-11, h=0.25, c=2^163 (base_rate stays float64 ->
+        #   63.21%, not 0% from fp32 underflow).
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(941)
+            t_sub = 2.0**-1025
+            s_sub = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            sub_mid = s_sub.sample(
+                x_init=torch.ones((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.25,
+                time_grid=torch.tensor([t_sub, 5.0 * t_sub, 1.0], dtype=torch.float64),
+                return_intermediates=True,
+            )[1]
+            self.assertAlmostEqual(
+                (sub_mid == 0).double().mean().item(), -math.expm1(-1.0), delta=0.015
+            )
+
+            s_p_low = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(1.0 / 64.0)
+                ),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            t_low, h_low = 2.0**-140, 2.0**-136
+            low_mid = s_p_low.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=1.0,
+                time_grid=torch.tensor(
+                    [t_low, t_low + h_low, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )[1]
+            exp_low = -math.expm1(
+                -h_low
+                * 2.0
+                * (1.0 / 64.0)
+                * (t_low ** (1.0 / 64.0 - 1.0))
+                / (-math.expm1((1.0 / 64.0) * math.log(t_low)))
+            )
+            self.assertAlmostEqual(
+                (low_mid == 1).double().mean().item(), exp_low, delta=0.015
+            )
+            # Also verify div_free == 0 fast path preserves float64 hazard on Poly(1/64).
+            low_mid_zero = s_p_low.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=0.0,
+                time_grid=torch.tensor(
+                    [t_low, t_low + h_low, 1.0], dtype=torch.float32
+                ),
+                return_intermediates=True,
+            )[1]
+            exp_low_zero = -math.expm1(
+                -h_low
+                * (1.0 / 64.0)
+                * (t_low ** (1.0 / 64.0 - 1.0))
+                / (-math.expm1((1.0 / 64.0) * math.log(t_low)))
+            )
+            self.assertAlmostEqual(
+                (low_mid_zero == 1).double().mean().item(), exp_low_zero, delta=0.015
+            )
+
+            s_p_hi = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=1, vocab_size=2),
+                path=MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(16.0)),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([1.0, 0.0]),
+            )
+            t_hi = 2.0**-11
+            hi_mid = s_p_hi.sample(
+                x_init=torch.zeros((32768, 1), dtype=torch.long),
+                step_size=None,
+                div_free=2.0**163,
+                time_grid=torch.tensor([t_hi, t_hi + 0.25, 1.0], dtype=torch.float32),
+                return_intermediates=True,
+            )[1]
+            self.assertAlmostEqual(
+                (hi_mid == 1).double().mean().item(), -math.expm1(-1.0), delta=0.015
+            )
+
+        seen_t: list[float] = []
+
+        class _TimeRecordingModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                seen_t.append(float(t[0].item()))
+                p = torch.zeros(*x.shape, 3, device=x.device, dtype=torch.float32)
+                p[..., 1] = 1.0
+                return p
+
+        s_f64 = MixtureDiscreteEulerSolver(
+            model=_TimeRecordingModel(),
+            path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=torch.tensor([0.5, 0.25, 0.25]),
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(939)
+            traj_f64 = s_f64.sample(
+                x_init=torch.zeros((4, 1), dtype=torch.long),
+                step_size=0.03,
+                div_free=1.0,
+                time_grid=torch.tensor([0.03, 0.15, 0.3], dtype=torch.float64),
+                return_intermediates=True,
+            )
+        self.assertEqual(traj_f64.shape, (3, 4, 1))
+        self.assertEqual(len(seen_t), 9)
+        self.assertLess(seen_t[-1], 0.3)
+        self.assertTrue(
+            all(seen_t[j] < seen_t[j + 1] for j in range(len(seen_t) - 1)),
+            msg=f"Non-monotonic times: {seen_t}",
+        )
+
+        # 3. Scalar-only custom ConvexScheduler (rejecting multi-element t) still
+        # works because vectorized precompute runs only on exact built-in classes.
+        class _SingleElementOnlyScheduler(CondOTScheduler):
+            def __call__(self, t: Tensor) -> SchedulerOutput:
+                if t.numel() != 1:
+                    raise ValueError("Only 1-element t supported.")
+                return super().__call__(t)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(932)
+            s_single = MixtureDiscreteEulerSolver(
+                model=_ConstantTargetModel(target_token=2, vocab_size=3),
+                path=MixtureDiscreteProbPath(scheduler=_SingleElementOnlyScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=torch.tensor([0.5, 0.5, 0.0]),
+            )
+            out_single = s_single.sample(
+                x_init=torch.zeros((8, 1), dtype=torch.long),
+                step_size=0.25,
+                div_free=1.0,
+                time_grid=torch.tensor([0.0, 1.0]),
+            )
+            self.assertTrue((out_single == 2).all())
+
+        # 5. CUDA div_free > 0 loop must execute with ZERO GPU-CPU host syncs
+        # across both t_init == 0.0 (entrance step) and interior grids.
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+            dev_idx = torch.cuda.current_device()
+
+            class _SyncArmedModel(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(torch.nn.Identity())
+                    self.probs = torch.full(
+                        (4, 32, 64), 1.0 / 64.0, device=device, dtype=torch.float32
+                    )
+                    self.arm = False
+
+                def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+                    if self.arm:
+                        torch.cuda.set_sync_debug_mode("error")
+                    return self.probs
+
+            m_sync = _SyncArmedModel()
+            s_sync = MixtureDiscreteEulerSolver(
+                model=m_sync,
+                path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                vocabulary_size=64,
+                source_distribution_p=torch.full((64,), 1.0 / 64.0),
+            )
+            prev_mode = torch.cuda.get_sync_debug_mode()
+            try:
+                for grid in (
+                    torch.tensor([0.0, 1.0]),
+                    torch.tensor([0.2, 1.0]),
+                ):
+                    with self.subTest(cuda_sync_grid=grid.tolist()):
+                        torch.cuda.set_sync_debug_mode(0)
+                        torch.cuda.synchronize()
+                        m_sync.arm = True
+                        with torch.random.fork_rng(devices=[dev_idx]):
+                            torch.cuda.manual_seed(933)
+                            out_sync = s_sync.sample(
+                                x_init=torch.zeros(
+                                    (4, 32), dtype=torch.long, device=device
+                                ),
+                                step_size=0.1,
+                                div_free=1.0,
+                                time_grid=grid,
+                                verbose=False,
+                            )
+                        torch.cuda.set_sync_debug_mode(0)
+                        torch.cuda.synchronize()
+                        self.assertEqual(out_sync.shape, (4, 32))
+            finally:
+                torch.cuda.set_sync_debug_mode(prev_mode)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_positive_div_free_avoids_vocab_rate_buffers(self) -> None:
