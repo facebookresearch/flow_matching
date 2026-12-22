@@ -499,8 +499,42 @@ class TestExamplesR3Models(unittest.TestCase):
                 self.assertEqual(float(lin_tr.weight.detach().view(-1)[0]), 42.0)
                 self.assertEqual(int(ema_tr.num_updates.item()), 123)
                 self.assertEqual(float(seq_tr.get_buffer("buf").view(-1)[0]), 20.0)
+
+                # Transposed view sharing data_ptr in sd["shadow_params.0"] must NEVER
+                # be swapped into the live Parameter (must keep Parameter + requires_grad + exact values).
+                lin_tv = nn.Linear(8, 8, bias=False)
+                orig_mat = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+                with torch.no_grad():
+                    lin_tv.weight.copy_(orig_mat)
+                unet_tv = unet_mod.UNetModel(**kw)
+                seq_tv = nn.Sequential(lin_tv, unet_tv)
+                seq_tv.register_load_state_dict_pre_hook(_migrate_container_key)
+                ema_tv = ema_mod.EMA(seq_tv)
+                sd_tv = {k: v.clone() for k, v in ema_tv.state_dict().items()}
+                sd_tv["model.0.weight"] = torch.full_like(lin_tv.weight, 42.0)
+                sd_tv["shadow_params.0"] = lin_tv.weight.detach().T
+                sd_tv.pop("model.1._time_factor")
+                sd_tv["model.1.legacy_scale"] = torch.tensor(1.0, dtype=torch.float64)
+                with self.assertRaisesRegex(ValueError, "time_factor"):
+                    ema_tv.load_state_dict(sd_tv, strict=True, assign=True)
+                self.assertIsInstance(lin_tv.weight, nn.Parameter)
+                self.assertTrue(lin_tv.weight.requires_grad)
+                self.assertTrue(torch.equal(lin_tv.weight.detach(), orig_mat))
+                self.assertTrue(torch.equal(sd_tv["shadow_params.0"], orig_mat.T))
+                self.assertTrue(
+                    torch.equal(sd_tv["model.0.weight"], torch.full((8, 8), 42.0))
+                )
             finally:
                 torch.__future__.set_swap_module_params_on_conversion(prev_swap2)
+
+            # (b4) Non-strided sparse COO buffer + no-op pre-hook must load cleanly (no data_ptr crash).
+            m_sp = nn.Linear(4, 4)
+            m_sp.register_buffer("adj", torch.eye(4).to_sparse())
+            m_sp.register_load_state_dict_pre_hook(lambda *_a: None)
+            ema_sp = ema_mod.EMA(m_sp)
+            ema_sp.load_state_dict(
+                {k: v.clone() for k, v in ema_sp.state_dict().items()}
+            )
 
             # (c) Repeated failing user pre-hook in parent container must NEVER accumulate
             # dynamic hooks or break subsequent recovery loads with OrderedDict errors.
