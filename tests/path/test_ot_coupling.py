@@ -159,6 +159,29 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     base_2, base_2 + 10.0, reg=1e-9, num_iters=100
                 )
                 self.assertAlmostEqual(float(p_tiny_reg.sum().item()), 1.0, delta=1e-6)
+                # Separate source/target mean centering preserves exact unnormalized sq_euclidean
+                # under large target-only shift x1 = x0 + 1e6, and reg = finfo.tiny stays finite!
+                p_unnorm_base = sinkhorn_plan(
+                    base_2, base_2, reg=0.05, normalize_cost=False
+                )
+                p_unnorm_shift = sinkhorn_plan(
+                    base_2, base_2 + 1e6, reg=0.05, normalize_cost=False
+                )
+                torch.testing.assert_close(
+                    p_unnorm_shift, p_unnorm_base, rtol=1e-5, atol=1e-6
+                )
+                for dt_t in (torch.float32, torch.float64):
+                    z4 = torch.zeros((4, 1), dtype=dt_t, device=dev)
+                    z4_1 = z4.clone()
+                    z4_1[-1] = 1.0
+                    p_min_r = sinkhorn_plan(z4, z4_1, reg=float(torch.finfo(dt_t).tiny))
+                    self.assertTrue(torch.isfinite(p_min_r).all())
+                    torch.testing.assert_close(
+                        p_min_r,
+                        torch.full((4, 4), 1.0 / 16.0, dtype=dt_t, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
                 # Imbalanced duplicates [0,0,1] -> [0,1,1] & near-tied [0,0.01,1] -> [0,0.99,1]:
                 # exact doubly-stochastic 1/3 marginals!
                 for xa_vals, xb_vals, r_val in (

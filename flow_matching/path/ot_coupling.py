@@ -128,26 +128,50 @@ def _pairwise_cost_matrix(
     if x0_flat.shape[1] == 0:
         return torch.zeros((batch_size, batch_size), device=x_0.device, dtype=acc_dtype)
 
-    # First normalize by detached global L-inf magnitude so mean-centering never overflows
-    # near finfo.max (e.g. [2e38, 2.2e38]); then center and re-normalize before squaring!
-    s_init = torch.maximum(x0_flat.detach().abs().amax(), x1_flat.detach().abs().amax())
-    has_si = (s_init > 0.0) & torch.isfinite(s_init)
-    safe_si = torch.where(has_si, s_init, torch.ones_like(s_init))
-    x0_s = x0_flat / safe_si
-    x1_s = x1_flat / safe_si
+    # For unnormalized sq_euclidean, subtracting separate source and target means adds only
+    # pure row/column potentials (leaving the OT coupling invariant while avoiding catastrophic
+    # offset cancellation when e.g. x_0=[0,1] and x_1=[1e6, 1e6+1]). Otherwise subtract a
+    # shared mean after detached L-inf pre-scaling so mean(C) and Euclidean distances stay exact.
+    if cost == "sq_euclidean" and not normalize_cost:
+        s0 = x0_flat.detach().abs().amax()
+        s1 = x1_flat.detach().abs().amax()
+        s0_safe = torch.where((s0 > 0.0) & torch.isfinite(s0), s0, torch.ones_like(s0))
+        s1_safe = torch.where((s1 > 0.0) & torch.isfinite(s1), s1, torch.ones_like(s1))
+        a0 = x0_flat - x0_flat.detach().mean(dim=0, keepdim=True)
+        b0 = x1_flat - x1_flat.detach().mean(dim=0, keepdim=True)
+        c0_s = (x0_flat / s0_safe).detach().mean(dim=0, keepdim=True)
+        c1_s = (x1_flat / s1_safe).detach().mean(dim=0, keepdim=True)
+        a_ov = (x0_flat / s0_safe - c0_s) * s0_safe
+        b_ov = (x1_flat / s1_safe - c1_s) * s1_safe
+        a = torch.where(torch.isfinite(a0).all(), a0, a_ov)
+        b = torch.where(torch.isfinite(b0).all(), b0, b_ov)
+        pre_scale = torch.maximum(a.detach().abs().amax(), b.detach().abs().amax())
+        has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
+        safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
+        a_n = a / safe_pre
+        b_n = b / safe_pre
+        total_scale = safe_pre
+    else:
+        s_init = torch.maximum(
+            x0_flat.detach().abs().amax(), x1_flat.detach().abs().amax()
+        )
+        has_si = (s_init > 0.0) & torch.isfinite(s_init)
+        safe_si = torch.where(has_si, s_init, torch.ones_like(s_init))
+        x0_s = x0_flat / safe_si
+        x1_s = x1_flat / safe_si
 
-    center = 0.5 * (
-        x0_s.detach().mean(dim=0, keepdim=True)
-        + x1_s.detach().mean(dim=0, keepdim=True)
-    )
-    a = x0_s - center
-    b = x1_s - center
-    pre_scale = torch.maximum(a.detach().abs().amax(), b.detach().abs().amax())
-    has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
-    safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
-    a_n = a / safe_pre
-    b_n = b / safe_pre
-    total_scale = safe_si * safe_pre
+        center = 0.5 * (
+            x0_s.detach().mean(dim=0, keepdim=True)
+            + x1_s.detach().mean(dim=0, keepdim=True)
+        )
+        a = x0_s - center
+        b = x1_s - center
+        pre_scale = torch.maximum(a.detach().abs().amax(), b.detach().abs().amax())
+        has_pre = (pre_scale > 0.0) & torch.isfinite(pre_scale)
+        safe_pre = torch.where(has_pre, pre_scale, torch.ones_like(pre_scale))
+        a_n = a / safe_pre
+        b_n = b / safe_pre
+        total_scale = safe_si * safe_pre
 
     # Direct differences for small tensors; exact O(B^2)-memory non-MM cdist for non-grad
     # large tensors; and chunked squared differences for grad-enabled large tensors (zero
@@ -323,6 +347,11 @@ def sinkhorn_plan(
         )
         non_finite = (~torch.isfinite(scaled_cost)).any()
         safe_cost = torch.where(non_finite, torch.zeros_like(scaled_cost), scaled_cost)
+        # Subtract row & column minima (pure OT potential shifts that leave the plan identical)
+        # and cap log_k magnitude so tiny reg (e.g. finfo.tiny) never overflows to -inf - (-inf) = NaN!
+        safe_cost = safe_cost - safe_cost.detach().amin(dim=1, keepdim=True)
+        safe_cost = safe_cost - safe_cost.detach().amin(dim=0, keepdim=True)
+        min_log_k = -1e30 if acc_dtype == torch.float32 else -1e200
 
         log_marginal = -math.log(batch_size)
         u = torch.zeros((batch_size,), device=x_0.device, dtype=acc_dtype)
@@ -333,14 +362,14 @@ def sinkhorn_plan(
         reg_init = max(reg_f, 0.5)
         n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
         if n_anneal == 0:
-            log_k = -safe_cost / reg_f
+            log_k = (-safe_cost / reg_f).clamp_min(min_log_k)
             for _ in range(iters_i):
                 u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
                 v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
         else:
             for k in range(n_anneal):
                 rk = reg_init * ((reg_f / reg_init) ** ((k + 1) / float(n_anneal)))
-                log_k_step = -safe_cost / rk
+                log_k_step = (-safe_cost / rk).clamp_min(min_log_k)
                 u = log_marginal - torch.logsumexp(log_k_step + v.unsqueeze(0), dim=1)
                 v = log_marginal - torch.logsumexp(log_k_step + u.unsqueeze(1), dim=0)
                 if k + 1 < n_anneal:
@@ -350,7 +379,7 @@ def sinkhorn_plan(
                     scale_uv = rk / rk_next
                     u = u * scale_uv
                     v = v * scale_uv
-            log_k = -safe_cost / reg_f
+            log_k = (-safe_cost / reg_f).clamp_min(min_log_k)
             for _ in range(iters_i - n_anneal):
                 u = log_marginal - torch.logsumexp(log_k + v.unsqueeze(0), dim=1)
                 v = log_marginal - torch.logsumexp(log_k + u.unsqueeze(1), dim=0)
