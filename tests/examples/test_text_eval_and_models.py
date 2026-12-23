@@ -9,6 +9,7 @@ import gc
 import importlib
 import importlib.util
 import inspect
+import os
 import pathlib
 import subprocess
 import sys
@@ -677,6 +678,9 @@ class TestTextEvalAndModelFixes(unittest.TestCase):
     def test_run_eval_and_eval_scripts_batch_divisibility_samples_and_pg_ownership(
         self,
     ) -> None:
+        env_patcher = patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         recorded_get_dataset: List[Dict[str, Any]] = []
         recorded_run_mp: List[Dict[str, Any]] = []
 
