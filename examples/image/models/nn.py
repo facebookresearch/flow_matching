@@ -24,11 +24,12 @@ class SiLU(nn.Module):
 
 class GroupNorm32(nn.GroupNorm):
     def forward(self, x):
+        compute_dtype = th.float32 if x.dtype in (th.float16, th.bfloat16) else x.dtype
         return F.group_norm(
-            x.float(),
+            x.to(dtype=compute_dtype),
             self.num_groups,
-            None if self.weight is None else self.weight.float(),
-            None if self.bias is None else self.bias.float(),
+            None if self.weight is None else self.weight.to(dtype=compute_dtype),
+            None if self.bias is None else self.bias.to(dtype=compute_dtype),
             self.eps,
         ).to(dtype=x.dtype)
 
@@ -163,10 +164,13 @@ def timestep_embedding_unchecked(timesteps, dim, max_period=10000.0, time_factor
             f"Expected 1-D timesteps tensor of shape (N,), got shape {tuple(timesteps.shape)}."
         )
     half = dim // 2
+    compute_dtype = th.float64 if timesteps.dtype == th.float64 else th.float32
     freqs = th.exp(
-        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
-    ).to(device=timesteps.device)
-    args = (timesteps[:, None].float() * time_factor) * freqs[None]
+        -math.log(max_period)
+        * th.arange(start=0, end=half, dtype=compute_dtype, device=timesteps.device)
+        / half
+    )
+    args = (timesteps[:, None].to(dtype=compute_dtype) * time_factor) * freqs[None]
     embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
     if dim % 2:
         embedding = th.cat(

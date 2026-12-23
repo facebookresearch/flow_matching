@@ -124,12 +124,19 @@ class DDiTBlock(nn.Module):
         with torch.amp.autocast(device_type=autocast_dev, enabled=False):
             cos, sin = rotary_cos_sin
             original_dtype = q.dtype
+            compute_dtype = (
+                torch.float64 if original_dtype == torch.float64 else torch.float32
+            )
 
             q = rotary.apply_rotary_emb_torch(
-                x=q.float(), cos=cos.float(), sin=sin.float()
+                x=q.to(compute_dtype),
+                cos=cos.to(compute_dtype),
+                sin=sin.to(compute_dtype),
             ).to(original_dtype)
             k = rotary.apply_rotary_emb_torch(
-                x=k.float(), cos=cos.float(), sin=sin.float()
+                x=k.to(compute_dtype),
+                cos=cos.to(compute_dtype),
+                sin=sin.to(compute_dtype),
             ).to(original_dtype)
 
         q, k, v = (item.transpose(1, 2) for item in (q, k, v))
@@ -213,7 +220,11 @@ class Transformer(nn.Module):
             out_channels=vocab_size + add_token,
             cond_dim=config.cond_dim,
         )
-        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+        # Register unbound function with with_module=True so the hook dict never
+        # captures a bound reference cycle to self (allowing immediate `del model` free).
+        self._register_load_state_dict_pre_hook(
+            type(self)._validate_time_factor_pre_hook, with_module=True
+        )
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         self.time_embedding._check_time_factor_state_dict(
@@ -221,8 +232,9 @@ class Transformer(nn.Module):
         )
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
+    @staticmethod
     def _validate_time_factor_pre_hook(
-        self,
+        module,
         state_dict,
         prefix,
         local_metadata,
@@ -234,7 +246,7 @@ class Transformer(nn.Module):
         # PyTorch always passes strict=True into _load_from_state_dict hooks;
         # validate malformed/mismatched metadata here and enforce strict missing
         # legacy keys in load_state_dict() where the caller's strict flag is known.
-        self.time_embedding._check_time_factor_state_dict(
+        module.time_embedding._check_time_factor_state_dict(
             state_dict, prefix + "time_embedding.", strict=False
         )
 
@@ -244,11 +256,14 @@ class Transformer(nn.Module):
 
         rotary_cos_sin = self.rotary_emb(x=x)
 
-        # Apply default BF16 autocast only for FP32 CUDA runs; preserve explicit
-        # half/bfloat16/float64 model dtypes and any outer CPU autocast context.
+        # Apply default BF16 autocast only for FP32 CUDA runs when no outer CUDA
+        # autocast is active; preserve explicit half/bfloat16/float64 dtypes and
+        # any outer CPU or CUDA autocast context (e.g. FP16 on sm_75 GPUs).
         autocast_ctx = (
             torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-            if x.device.type == "cuda" and x.dtype == torch.float32
+            if x.device.type == "cuda"
+            and x.dtype == torch.float32
+            and not torch.is_autocast_enabled("cuda")
             else nullcontext()
         )
         with autocast_ctx:
