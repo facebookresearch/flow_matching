@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -36,9 +36,10 @@ jobs:
       - name: Lint examples and docs (flake8)
         run: flake8 examples docs
 
-      - name: Run ruff pyflakes, syntax, and escape checks across repository
+      - name: Run ruff pyflakes, security, syntax, and escape checks across repository
         run: |
-          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' flow_matching tests examples docs setup.py
+          ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
+          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' tests examples docs setup.py
           ruff check --select F821,E9,W605 examples
 
       - name: Run repository, notebook, and workflow hygiene checks (zero skips)
@@ -74,14 +75,15 @@ jobs:
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           python -m pip install \
             numpy "torchdiffeq>=0.2.4" tqdm pytest \
-            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit wandb
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Run all CPU-capable example tests with zero missing-dependency skips
+      - name: Run all CPU-capable example tests with zero missing-dependency skips (including offline W&B SDK)
         run: |
           AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_examples_full.XXXXXX")
           trap 'rm -f "$AUDIT_SCRIPT"' EXIT
           cat <<'EOF' > "$AUDIT_SCRIPT"
+          import importlib.util
           import unittest
           import torch
 
@@ -97,6 +99,11 @@ jobs:
 
 
           def main() -> None:
+              # Require real wandb and omegaconf so offline W&B SDK compatibility
+              # assertions execute rather than silently bypassing their real-SDK branch.
+              for dep in ("wandb", "omegaconf"):
+                  if importlib.util.find_spec(dep) is None:
+                      raise SystemExit(f"Required integration dependency missing: {dep}")
               suite = unittest.defaultTestLoader.discover("tests/examples", top_level_dir=".")
               runner = unittest.TextTestRunner(
                   verbosity=2, resultclass=_TrackingTextTestResult
@@ -129,6 +136,8 @@ jobs:
                   "test_text_transformer_real_deps_forward_backward_and_state_dict",
                   "tests.examples.test_ddp_and_real_deps.TestDDPAndRealExampleDeps."
                   "test_two_rank_cpu_gloo_ddp_unet_synchronizes_weights",
+                  "tests.examples.test_text_r3_fixes.TestTextR3Fixes."
+                  "test_wandb_032_runid_fallback_cleanup_rank_silence_and_step0",
               }
               missing = sorted(required_ids - result.successful_ids)
               if missing:
@@ -178,19 +187,24 @@ jobs:
           pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
+            -W error::ResourceWarning \
+            -W error::pytest.PytestUnraisableExceptionWarning \
             -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
 
-      - name: Verify per-test default_dtype, sys.path, and shadowed sys.modules isolation
+      - name: Verify per-test default_dtype, sys.path, shadowed sys.modules, env, and logging isolation
         run: |
           AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_isolation_audit.XXXXXX")
           trap 'rm -f "$AUDIT_SCRIPT"' EXIT
           cat <<'EOF' > "$AUDIT_SCRIPT"
+          import logging
+          import os
           import sys
           import unittest
           import torch
 
           SHADOWED = ("models", "training", "data", "logic", "model", "utils")
+          IGNORED_ENV_PREFIXES = ("TORCHINDUCTOR_", "_TORCHINDUCTOR_")
 
           class _IsolationResult(unittest.TestResult):
               def __init__(self) -> None:
@@ -204,11 +218,13 @@ jobs:
                       torch.get_default_dtype(),
                       list(sys.path),
                       set(sys.modules.keys()),
+                      dict(os.environ),
+                      list(logging.getLogger().handlers),
                   )
 
               def stopTest(self, test: unittest.TestCase) -> None:
                   assert self._snap is not None
-                  dtype_before, path_before, mods_before = self._snap
+                  dtype_before, path_before, mods_before, env_before, handlers_before = self._snap
                   if torch.get_default_dtype() != dtype_before:
                       self.leaks.append(
                           f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}"
@@ -226,6 +242,20 @@ jobs:
                   )
                   if extra_mods:
                       self.leaks.append(f"{test.id()}: leaked shadowed modules {extra_mods}")
+                  env_diff = sorted(
+                      k
+                      for k in (set(env_before) | set(os.environ))
+                      if not k.startswith(IGNORED_ENV_PREFIXES)
+                      and env_before.get(k) != os.environ.get(k)
+                  )
+                  if env_diff:
+                      self.leaks.append(f"{test.id()}: leaked os.environ keys {env_diff}")
+                  handlers_after = list(logging.getLogger().handlers)
+                  if handlers_after != handlers_before:
+                      self.leaks.append(
+                          f"{test.id()}: mutated root logger handlers "
+                          f"({len(handlers_before)} -> {len(handlers_after)})"
+                      )
                   super().stopTest(test)
 
           def main() -> None:
@@ -248,7 +278,7 @@ jobs:
                   raise SystemExit("No tests executed during isolation audit.")
               print(
                   f"Isolation audit passed: {executed} executed, {len(result.skipped)} skipped, "
-                  "0 default_dtype, sys.path, or shadowed sys.modules leaks."
+                  "0 default_dtype, sys.path, shadowed sys.modules, os.environ, or root-logger leaks."
               )
 
           if __name__ == "__main__":
@@ -287,17 +317,31 @@ jobs:
               CondOTProbPath,
               GeodesicProbPath,
               MixtureDiscreteProbPath,
+              sample_ot_coupling,
+              sinkhorn_plan,
           )
-          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+          from flow_matching.path.scheduler import (
+              CondOTScheduler,
+              PolynomialConvexScheduler,
+              edm_time_grid,
+              sample_logit_normal,
+          )
           from flow_matching.solver import (
               MixtureDiscreteEulerSolver,
               ODESolver,
               RiemannianODESolver,
+              SDESolver,
           )
-          from flow_matching.utils import ModelWrapper
-          from flow_matching.utils.manifolds import FlatTorus, ProductManifold, Sphere
+          from flow_matching.utils import CFGModelWrapper, ModelWrapper
+          from flow_matching.utils.manifolds import (
+              FlatTorus,
+              PoincareBall,
+              ProductManifold,
+              SO3,
+              Sphere,
+          )
 
-          for opt in ("tqdm", "matplotlib", "PIL", "torchvision", "datasets"):
+          for opt in ("tqdm", "matplotlib", "PIL", "torchvision", "datasets", "wandb"):
               assert importlib.util.find_spec(opt) is None, f"Unexpected optional pkg installed: {opt}"
 
           assert flow_matching.__version__ == importlib.metadata.version("flow_matching")
@@ -337,7 +381,37 @@ jobs:
               t=torch.tensor([0.2, 0.8]),
           )
           assert torch.isfinite(loss)
-          print("Source tarball (sdist) install without tqdm passed.")
+
+          cfg_out = CFGModelWrapper(
+              ZeroModel(torch.nn.Identity()), uncond_kwargs={"y": None}, guidance_scale=1.5
+          )(torch.zeros(2, 3), torch.tensor([0.5, 0.5]), y=torch.zeros(2, dtype=torch.long))
+          assert cfg_out.shape == (2, 3)
+
+          ts = sample_logit_normal((4,))
+          assert ts.shape == (4,) and bool(((ts > 0) & (ts < 1)).all())
+          grid = edm_time_grid(4)
+          assert grid.ndim == 1 and grid.numel() >= 4
+
+          sde_out = SDESolver(
+              velocity_model=ZeroModel(torch.nn.Identity()),
+              scheduler=CondOTScheduler(),
+          ).sample(
+              x_init=torch.zeros(2, 3),
+              step_size=0.5,
+              method="euler_maruyama",
+              diffusion_coeff=0.1,
+          )
+          assert sde_out.shape == (2, 3) and bool(torch.isfinite(sde_out).all())
+
+          so3_eye = SO3.from_matrix(torch.eye(3).unsqueeze(0))
+          assert torch.allclose(SO3().projx(so3_eye), so3_eye)
+          pb_zero = torch.zeros(2, 3)
+          assert torch.allclose(PoincareBall().projx(pb_zero), pb_zero)
+
+          ot_plan = sinkhorn_plan(torch.zeros(4, 2), torch.ones(4, 2))
+          ot_x0, ot_x1 = sample_ot_coupling(torch.zeros(4, 2), torch.ones(4, 2))
+          assert ot_plan.shape == (4, 4) and ot_x0.shape == (4, 2) and ot_x1.shape == (4, 2)
+          print("Source tarball (sdist) install without optional dependencies passed.")
           EOF
 
       - name: Execute Python snippets in README.md and docs/source/user_guide.rst against installed sdist
@@ -385,15 +459,16 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install core library minimum floor (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4)
+      - name: Install core library minimum floor (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4, no tqdm)
         run: |
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
-          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest mypy tqdm
+          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest mypy
           python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Run core library tests against PyTorch 2.1.2 floor (dynamic discovery)
+      - name: Run core library tests against PyTorch 2.1.2 floor without optional tqdm (dynamic discovery)
         run: |
+          python -c "import importlib.util; assert importlib.util.find_spec('tqdm') is None, 'Expected tqdm to be absent in min-deps-core'"
           python -m unittest discover -s tests/loss -t . -v
           python -m unittest discover -s tests/path -t . -v
           python -m unittest discover -s tests/solver -t . -v
