@@ -544,7 +544,7 @@ class VPScheduler(Scheduler):
             else torch.isinf(T)
         )
         T_s_raw = T / scale
-        is_zero_T = (T == 0) | (T_s_raw == 0)
+        is_zero_T = ((T == 0) | (T_s_raw == 0)) & (~is_inf_T)
         is_special = is_zero_T | is_inf_T
         T_s = torch.where(is_special, torch.zeros_like(T_s_raw), T_s_raw)
         at_vertex = None

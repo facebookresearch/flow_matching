@@ -895,3 +895,20 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                 self.assertEqual(g_ep_sel[2].item(), 0.0)
                 (g_ep_sum,) = torch.autograd.grad(y_ep.sum(), (t_ep,))
                 self.assertTrue(torch.isfinite(g_ep_sum).all())
+
+                # Huge beta scales must keep is_inf_T precedence over T/scale == 0 at snr = 0.0
+                for b_h, big_b_h, expect_nan in (
+                    (0.0, 1e39, False),
+                    (1e39, 1e39, False),
+                    (1e39, 0.0, True),
+                ):
+                    y_hb = VPScheduler(beta_min=b_h, beta_max=big_b_h).snr_inverse(
+                        torch.tensor(
+                            [0.0, float("inf")], device=dev, dtype=torch.float32
+                        )
+                    )
+                    if expect_nan:
+                        self.assertTrue(torch.isnan(y_hb[0]))
+                    else:
+                        self.assertEqual(y_hb[0].item(), float("-inf"))
+                    self.assertEqual(y_hb[1].item(), 1.0)
