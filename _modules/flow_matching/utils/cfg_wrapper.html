@@ -374,14 +374,19 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">FrozenSet</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">nn</span><span class="p">,</span> <span class="n">Tensor</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_compiling</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.model_wrapper</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
 
 <span class="n">_VALID_CFG_MODES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"linear"</span><span class="p">,</span> <span class="s2">"log_prob"</span><span class="p">)</span>
+<span class="n">_RESERVED_CFG_KEYS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">((</span><span class="s2">"x"</span><span class="p">,</span> <span class="s2">"t"</span><span class="p">,</span> <span class="s2">"guidance_scale"</span><span class="p">))</span>
+<span class="n">_IS_BATCHED_TENSOR</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span>
+    <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="p">,</span> <span class="s2">"_functorch"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_batchedtensor"</span><span class="p">,</span> <span class="kc">None</span>
+<span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_real_float</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
@@ -426,12 +431,40 @@
     <span class="n">uc</span> <span class="o">=</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">uu</span> <span class="o">=</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">mode</span> <span class="o">==</span> <span class="s2">"log_prob"</span><span class="p">:</span>
+        <span class="n">both_zero</span> <span class="o">=</span> <span class="p">(</span><span class="n">uc</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">uu</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">)</span>
+        <span class="c1"># Only mask mutually-zero entries to -inf on rows that have at least one positive</span>
+        <span class="c1"># entry; an all-zero row (e.g. a padded position) stays uniform rather than NaN.</span>
+        <span class="n">row_has_pos</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">both_zero</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+        <span class="n">mask_zero</span> <span class="o">=</span> <span class="n">both_zero</span> <span class="o">&amp;</span> <span class="n">row_has_pos</span>
         <span class="n">tiny</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span>
         <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">))</span>
         <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uu</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">))</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span><span class="p">)</span>
+        <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">mask_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">guided_logits</span>
+        <span class="p">)</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
-    <span class="k">return</span> <span class="p">(</span><span class="n">uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">uc</span> <span class="o">-</span> <span class="n">uu</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+    <span class="c1"># Preserve common masked -inf / +inf entries (e.g. masked discrete logits)</span>
+    <span class="c1"># without creating (-inf) - (-inf) = NaN, while letting genuine NaNs propagate.</span>
+    <span class="n">both_neginf</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isneginf</span><span class="p">(</span><span class="n">uc</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isneginf</span><span class="p">(</span><span class="n">uu</span><span class="p">)</span>
+    <span class="n">both_posinf</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isposinf</span><span class="p">(</span><span class="n">uc</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isposinf</span><span class="p">(</span><span class="n">uu</span><span class="p">)</span>
+    <span class="n">same_inf</span> <span class="o">=</span> <span class="n">both_neginf</span> <span class="o">|</span> <span class="n">both_posinf</span>
+    <span class="n">safe_uc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">same_inf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">uc</span><span class="p">),</span> <span class="n">uc</span><span class="p">)</span>
+    <span class="n">safe_uu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">same_inf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">uu</span><span class="p">),</span> <span class="n">uu</span><span class="p">)</span>
+    <span class="n">blended</span> <span class="o">=</span> <span class="n">safe_uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_uc</span> <span class="o">-</span> <span class="n">safe_uu</span><span class="p">)</span>
+    <span class="n">blended</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">both_neginf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">blended</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">blended</span><span class="p">)</span>
+    <span class="n">blended</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">both_posinf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">blended</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="n">blended</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">blended</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_contains_tensor</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="n">_contains_tensor</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="o">.</span><span class="n">values</span><span class="p">())</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="n">_contains_tensor</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="p">)</span>
+    <span class="k">return</span> <span class="kc">False</span>
 
 
 <div class="viewcode-block" id="CFGModelWrapper">
@@ -499,13 +532,22 @@
 <span class="sd">        mode (str): Guidance combination mode: ``"linear"`` (for continuous</span>
 <span class="sd">            velocities or logits) or ``"log_prob"`` (for discrete probability</span>
 <span class="sd">            posteriors on the simplex). Defaults to ``"linear"``.</span>
+<span class="sd">        batched_extras (Optional[Sequence[str]]): Optional names of unreplaced</span>
+<span class="sd">            non-scalar tensor extras whose leading dimension ``0`` is batch-aligned</span>
+<span class="sd">            and safe to concatenate along dimension ``0`` when ``batched=True``.</span>
+<span class="sd">            Unreplaced non-scalar tensors not listed here fall back conservatively</span>
+<span class="sd">            to two sequential forward passes so batch-independent shared tensors</span>
+<span class="sd">            whose length happens to equal ``B`` are never duplicated. Defaults to</span>
+<span class="sd">            ``None``.</span>
 
 <span class="sd">    Raises:</span>
 <span class="sd">        TypeError: If ``model`` is not an ``nn.Module``, ``guidance_scale`` or</span>
 <span class="sd">            ``guidance_interval`` entries are not real numbers, ``batched`` is</span>
-<span class="sd">            not a ``bool``, ``mode`` is not a ``str``, or ``uncond_kwargs`` is</span>
-<span class="sd">            not a string-keyed mapping.</span>
-<span class="sd">        ValueError: If ``uncond_kwargs`` is empty, ``guidance_scale`` is</span>
+<span class="sd">            not a ``bool``, ``mode`` is not a ``str``, ``uncond_kwargs`` is not</span>
+<span class="sd">            a string-keyed mapping, or ``batched_extras`` is not a sequence of</span>
+<span class="sd">            strings.</span>
+<span class="sd">        ValueError: If ``uncond_kwargs`` is empty or contains reserved keys</span>
+<span class="sd">            (``"x"``, ``"t"``, ``"guidance_scale"``), ``guidance_scale`` is</span>
 <span class="sd">            non-finite, ``guidance_interval`` does not satisfy</span>
 <span class="sd">            ``0.0 &lt;= t_min &lt;= t_max &lt;= 1.0``, or ``mode`` is not ``"linear"``</span>
 <span class="sd">            or ``"log_prob"``.</span>
@@ -519,6 +561,7 @@
         <span class="n">guidance_interval</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">),</span>
         <span class="n">batched</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="n">mode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"linear"</span><span class="p">,</span>
+        <span class="n">batched_extras</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Sequence</span><span class="p">[</span><span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"model must be an nn.Module, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">model</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
@@ -531,15 +574,31 @@
                 <span class="s2">"uncond_kwargs must be non-empty so the unconditional branch differs "</span>
                 <span class="s2">"from the conditional branch (for example {'y': None} or {'y': null_labels})."</span>
             <span class="p">)</span>
+        <span class="n">reserved</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">_RESERVED_CFG_KEYS</span><span class="o">.</span><span class="n">intersection</span><span class="p">(</span><span class="n">uncond_kwargs</span><span class="o">.</span><span class="n">keys</span><span class="p">()))</span>
+        <span class="k">if</span> <span class="n">reserved</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"uncond_kwargs cannot contain reserved key(s) </span><span class="si">{</span><span class="n">reserved</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">mode</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mode must be a str, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">mode</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">mode</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_VALID_CFG_MODES</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mode must be one of </span><span class="si">{</span><span class="n">_VALID_CFG_MODES</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="n">mode</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">batched_extras</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">batched_extra_set</span><span class="p">:</span> <span class="n">FrozenSet</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">()</span>
+        <span class="k">elif</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">batched_extras</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">))</span>
+            <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">batched_extras</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">)</span>
+            <span class="ow">or</span> <span class="ow">not</span> <span class="nb">all</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span> <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">batched_extras</span><span class="p">)</span>
+        <span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="s2">"batched_extras must be None or a sequence of str keys."</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">batched_extra_set</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span><span class="n">batched_extras</span><span class="p">)</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">guidance_scale</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">_validate_real_float</span><span class="p">(</span>
             <span class="n">guidance_scale</span><span class="p">,</span> <span class="s2">"guidance_scale"</span>
         <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">mode</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_batched_extras</span><span class="p">:</span> <span class="n">FrozenSet</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">batched_extra_set</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
@@ -597,6 +656,12 @@
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span>
         <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span>
+            <span class="ow">and</span> <span class="n">_IS_BATCHED_TENSOR</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="ow">and</span> <span class="n">_IS_BATCHED_TENSOR</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+        <span class="p">):</span>
+            <span class="k">return</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="nb">set</span><span class="p">(</span><span class="n">extras</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span> <span class="o">!=</span> <span class="nb">set</span><span class="p">(</span><span class="n">uncond_extras</span><span class="o">.</span><span class="n">keys</span><span class="p">()):</span>
             <span class="k">return</span> <span class="kc">None</span>
 
@@ -618,12 +683,18 @@
             <span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">is_replaced</span><span class="p">:</span>
                 <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">cond_val</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
-                    <span class="k">if</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">batch_size</span><span class="p">:</span>
-                        <span class="n">cat_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">((</span><span class="n">cond_val</span><span class="p">,</span> <span class="n">cond_val</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
-                    <span class="k">elif</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
                         <span class="n">cat_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">cond_val</span>
+                    <span class="k">elif</span> <span class="p">(</span>
+                        <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_batched_extras</span>
+                        <span class="ow">and</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span>
+                        <span class="ow">and</span> <span class="n">cond_val</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">batch_size</span>
+                    <span class="p">):</span>
+                        <span class="n">cat_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">((</span><span class="n">cond_val</span><span class="p">,</span> <span class="n">cond_val</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
                     <span class="k">else</span><span class="p">:</span>
                         <span class="k">return</span> <span class="kc">None</span>
+                <span class="k">elif</span> <span class="n">_contains_tensor</span><span class="p">(</span><span class="n">cond_val</span><span class="p">):</span>
+                    <span class="k">return</span> <span class="kc">None</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">cat_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">cond_val</span>
             <span class="k">elif</span> <span class="p">(</span>
@@ -662,8 +733,10 @@
 <span class="sd">                forwarded to ``self.model``).</span>
 
 <span class="sd">        Raises:</span>
-<span class="sd">            ValueError: If ``t`` has a shape that cannot broadcast cleanly to</span>
-<span class="sd">                the model output without expanding output dimensions.</span>
+<span class="sd">            ValueError: If any conditional keyword argument corresponding to</span>
+<span class="sd">                ``uncond_kwargs`` is missing from ``extras``, or if ``t`` has a</span>
+<span class="sd">                shape that cannot broadcast cleanly to the model output without</span>
+<span class="sd">                expanding output dimensions.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: Guided output tensor with the same shape as ``self.model``'s</span>
@@ -716,29 +789,36 @@
             <span class="n">u_cond</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">call_extras</span><span class="p">)</span>
             <span class="n">u_uncond</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">uncond_extras</span><span class="p">)</span>
 
-        <span class="k">if</span> <span class="n">scale</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
-            <span class="n">guided</span> <span class="o">=</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">_promote_cfg_dtype</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">dtype</span><span class="p">))</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">guided</span> <span class="o">=</span> <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">u_cond</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">)</span>
-
         <span class="k">if</span> <span class="n">full_interval</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">guided</span>
+            <span class="k">if</span> <span class="n">scale</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+                    <span class="n">dtype</span><span class="o">=</span><span class="n">_promote_cfg_dtype</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">u_cond</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">)</span>
 
-        <span class="n">t_dev</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">guided</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span> <span class="o">!=</span> <span class="n">guided</span><span class="o">.</span><span class="n">device</span> <span class="k">else</span> <span class="n">t</span>
+        <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_cfg_dtype</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+        <span class="n">t_dev</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">u_cond</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span> <span class="o">!=</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">device</span> <span class="k">else</span> <span class="n">t</span>
         <span class="n">mask</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_dev</span> <span class="o">&gt;=</span> <span class="n">t_min</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">t_dev</span> <span class="o">&lt;=</span> <span class="n">t_max</span><span class="p">)</span>
-        <span class="k">while</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">guided</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">and</span> <span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">while</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">and</span> <span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
             <span class="n">mask</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">guided</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Time tensor shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to output shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">guided</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="sa">f</span><span class="s2">"Time tensor shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to output shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">while</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">guided</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
+        <span class="k">while</span> <span class="n">mask</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">ndim</span><span class="p">:</span>
             <span class="n">mask</span> <span class="o">=</span> <span class="n">mask</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
-        <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">m</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">m</span> <span class="o">!=</span> <span class="n">g</span> <span class="k">for</span> <span class="n">m</span><span class="p">,</span> <span class="n">g</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">guided</span><span class="o">.</span><span class="n">shape</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">m</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">m</span> <span class="o">!=</span> <span class="n">g</span> <span class="k">for</span> <span class="n">m</span><span class="p">,</span> <span class="n">g</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">mask</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">shape</span><span class="p">)):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Time tensor shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to output shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">guided</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="sa">f</span><span class="s2">"Time tensor shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> cannot broadcast to output shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">u_cond</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">guided</span><span class="p">,</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">guided</span><span class="o">.</span><span class="n">dtype</span><span class="p">))</span></div>
+        <span class="c1"># Mask u_uncond outside guidance_interval BEFORE blending so singular</span>
+        <span class="c1"># unconditional predictions outside the interval never leak NaN gradients!</span>
+        <span class="n">safe_uncond</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">u_uncond</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_uncond</span><span class="p">))</span>
+        <span class="k">if</span> <span class="n">scale</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="n">guided</span> <span class="o">=</span> <span class="n">safe_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">guided</span> <span class="o">=</span> <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">u_cond</span><span class="p">,</span> <span class="n">safe_uncond</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mode</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">mask</span><span class="p">,</span> <span class="n">guided</span><span class="p">,</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">))</span></div>
 </div>
 
 </pre></div>

@@ -346,10 +346,10 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
-<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
@@ -460,7 +460,7 @@
 <h1>SO3<a class="headerlink" href="#so3" title="Link to this heading">#</a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.SO3">
-<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.utils.manifolds.</span></span><span class="sig-name descname"><span class="pre">SO3</span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/so3.html#SO3"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.SO3" title="Link to this definition">#</a></dt>
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.utils.manifolds.</span></span><span class="sig-name descname"><span class="pre">SO3</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span><span class="n"><span class="pre">args</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/so3.html#SO3"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.SO3" title="Link to this definition">#</a></dt>
 <dd><p>The special orthogonal group <span class="math">\(SO(3)\)</span> of 3D rotation matrices.</p>
 <p>Equipped with the canonical bi-invariant Riemannian metric
 <span class="math">\(\langle U, V \rangle_R = \frac{1}{2} \operatorname{tr}(U^\top V)\)</span>,
@@ -474,7 +474,7 @@ Use <a class="reference internal" href="#flow_matching.utils.manifolds.SO3.from_
 <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">3,</span> <span class="pre">3)</span></code> and <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">9)</span></code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>On PyTorch 2.1–2.4, construct <code class="docutils literal notranslate"><span class="pre">SO3()</span></code> outside functions traced by
+<p>On PyTorch 2.1–2.3, construct <code class="docutils literal notranslate"><span class="pre">SO3()</span></code> outside functions traced by
 <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> (preconstructed instances trace cleanly with
 <code class="docutils literal notranslate"><span class="pre">fullgraph=True</span></code> across PyTorch 2.1+).</p>
 </div>
@@ -518,9 +518,13 @@ Use <a class="reference internal" href="#flow_matching.utils.manifolds.SO3.from_
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.SO3.projx">
 <span class="sig-name descname"><span class="pre">projx</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/so3.html#SO3.projx"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.SO3.projx" title="Link to this definition">#</a></dt>
-<dd><p>Project ambient matrices onto <span class="math">\(SO(3)\)</span> via differentiable polar decomposition.</p>
-<p>Uses SVD polar projection in the forward pass and exact Sylvester
-implicit differentiation (<span class="math">\((\operatorname{tr}(S) I - S)\omega = \operatorname{vee}(R^T dX - dX^T R)\)</span>)
+<dd><p>Project ambient matrices onto <span class="math">\(SO(3)\)</span> via zero-sync Davenport polar decomposition.</p>
+<p>Uses 5 sweeps of branchless 4x4 cyclic Jacobi diagonalization on
+Davenport’s symmetric quaternion matrix in the forward pass (eliminating
+cuSOLVER CUDA host synchronizations while guaranteeing <span class="math">\(R^T R = I\)</span>,
+<span class="math">\(\det(R) = +1\)</span>, and global maximization of <span class="math">\(\operatorname{tr}(R^T X)\)</span>)
+and exact Sylvester implicit differentiation
+(<span class="math">\((\operatorname{tr}(S) I - S)\omega = \operatorname{vee}(R^T dX - dX^T R)\)</span>)
 so both reverse-mode autograd and forward-mode <code class="docutils literal notranslate"><span class="pre">torch.func.jvp</span></code> stay
 exact and finite even at equal singular values (including all of
 <span class="math">\(SO(3)\)</span> and the identity).</p>

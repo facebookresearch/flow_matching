@@ -14,10 +14,16 @@ Schedulers
    Scheduler
    ConvexScheduler
    SchedulerOutput
-   CondOTScheduler
    CosineScheduler
    VPScheduler
    LinearVPScheduler
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: inheritedclasstemplate.rst
+
+   CondOTScheduler
    PolynomialConvexScheduler
 
 ScheduleTransformedModel

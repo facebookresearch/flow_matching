@@ -380,6 +380,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">CondOTScheduler</span><span class="p">,</span>
     <span class="n">LinearVPScheduler</span><span class="p">,</span>
     <span class="n">PolynomialConvexScheduler</span><span class="p">,</span>
     <span class="n">Scheduler</span><span class="p">,</span>
@@ -474,8 +475,18 @@
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">True</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">beta_min</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">beta_min</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">beta_max</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
     <span class="k">return</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_safe_surrogate_t</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return an interior time in ``(0, 1)`` where ``scheduler`` stays well-conditioned in FP32."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+        <span class="n">b_scale</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span>
+            <span class="nb">abs</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">beta_min</span><span class="p">)),</span> <span class="nb">abs</span><span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">beta_max</span><span class="p">)),</span> <span class="mf">1.0</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="nb">max</span><span class="p">(</span><span class="mf">0.5</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="nb">max</span><span class="p">(</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">b_scale</span><span class="p">)))</span>
+    <span class="k">return</span> <span class="mf">0.5</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_poly_one_minus_t_pow</span><span class="p">(</span><span class="n">t_safe</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">n</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -497,6 +508,19 @@
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_expm1</span><span class="p">,</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">n</span> <span class="o">*</span> <span class="n">log_t</span><span class="p">),</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_pow</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_exact_poly_exponent</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Return polynomial exponent ``n`` for built-in ``CondOTScheduler`` or ``PolynomialConvexScheduler``."""</span>
+    <span class="bp">cls</span> <span class="o">=</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__class__</span>
+    <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="mf">1.0</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
+    <span class="k">return</span> <span class="kc">None</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_compute_score_from_velocity</span><span class="p">(</span>
     <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
     <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
@@ -512,11 +536,9 @@
 <span class="sd">    Inactive elements (where ``active_mask`` is ``False``) are masked before</span>
 <span class="sd">    differentiation so vanishing ``g(t) == 0`` never introduces ``0 * inf`` NaN.</span>
 <span class="sd">    """</span>
-    <span class="k">if</span> <span class="p">(</span>
-        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
-        <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span>
-    <span class="p">):</span>
-        <span class="n">n</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
+    <span class="n">n_poly</span> <span class="o">=</span> <span class="n">_exact_poly_exponent</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">n_poly</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">n_poly</span>
         <span class="n">t_det</span> <span class="o">=</span> <span class="n">t_b</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
         <span class="n">is_cusp_zero</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_det</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">n</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">)</span>
         <span class="n">is_sing_one</span> <span class="o">=</span> <span class="n">t_det</span> <span class="o">==</span> <span class="mf">1.0</span>
@@ -527,8 +549,33 @@
         <span class="k">else</span><span class="p">:</span>
             <span class="n">singular_mask</span> <span class="o">=</span> <span class="n">is_sing_one</span>
         <span class="n">t_safe</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">skip</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">),</span> <span class="n">t_b</span><span class="p">)</span>
-        <span class="n">one_minus_t_pow</span> <span class="o">=</span> <span class="n">_poly_one_minus_t_pow</span><span class="p">(</span><span class="n">t_safe</span><span class="p">,</span> <span class="n">n</span><span class="p">)</span>
-        <span class="n">score_poly</span> <span class="o">=</span> <span class="p">((</span><span class="n">t_safe</span> <span class="o">/</span> <span class="n">n</span><span class="p">)</span> <span class="o">*</span> <span class="n">u</span> <span class="o">-</span> <span class="n">x</span><span class="p">)</span> <span class="o">/</span> <span class="n">one_minus_t_pow</span>
+        <span class="k">if</span> <span class="n">n</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">:</span>
+            <span class="c1"># Use cancellation-free t*(u - x)/(1 - t) - x ONLY near t = 1 when u is close</span>
+            <span class="c1"># to x AND the intermediate quotient cannot overflow finfo.max; otherwise use</span>
+            <span class="c1"># range-safe direct (t*u - x)/(1 - t) (handles both x=0.65*max, u=-x, t=0 AND</span>
+            <span class="c1"># x=0.55*max, u=1.7*x, t=0.75 without overflow while keeping u==x near t=1 exact!).</span>
+            <span class="n">fmax</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">max</span><span class="p">)</span>
+            <span class="n">t_d</span> <span class="o">=</span> <span class="n">t_safe</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+            <span class="n">u_d</span> <span class="o">=</span> <span class="n">u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+            <span class="n">x_d</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+            <span class="n">diff_d</span> <span class="o">=</span> <span class="p">(</span><span class="n">u_d</span> <span class="o">-</span> <span class="n">x_d</span><span class="p">)</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
+            <span class="n">use_cancel</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="p">(</span><span class="n">t_d</span> <span class="o">&gt;</span> <span class="mf">0.5</span><span class="p">)</span>
+                <span class="o">&amp;</span> <span class="p">(</span><span class="n">diff_d</span> <span class="o">&lt;=</span> <span class="mf">0.25</span> <span class="o">*</span> <span class="p">(</span><span class="n">x_d</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">+</span> <span class="n">u_d</span><span class="o">.</span><span class="n">abs</span><span class="p">()))</span>
+                <span class="o">&amp;</span> <span class="p">(</span><span class="n">diff_d</span> <span class="o">*</span> <span class="n">t_d</span> <span class="o">&lt;=</span> <span class="mf">0.25</span> <span class="o">*</span> <span class="n">fmax</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_d</span><span class="p">))</span>
+            <span class="p">)</span>
+            <span class="n">t_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">t_safe</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_safe</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">))</span>
+            <span class="n">u_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">u</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u</span><span class="p">))</span>
+            <span class="n">x_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
+            <span class="n">t_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">t_safe</span><span class="p">),</span> <span class="n">t_safe</span><span class="p">)</span>
+            <span class="n">u_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u</span><span class="p">),</span> <span class="n">u</span><span class="p">)</span>
+            <span class="n">x_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">x</span><span class="p">),</span> <span class="n">x</span><span class="p">)</span>
+            <span class="n">score_cancel</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_c</span> <span class="o">*</span> <span class="p">(</span><span class="n">u_c</span> <span class="o">-</span> <span class="n">x_c</span><span class="p">))</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_c</span><span class="p">)</span> <span class="o">-</span> <span class="n">x_c</span>
+            <span class="n">score_direct</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_r</span> <span class="o">*</span> <span class="n">u_r</span> <span class="o">-</span> <span class="n">x_r</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_r</span><span class="p">)</span>
+            <span class="n">score_poly</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_cancel</span><span class="p">,</span> <span class="n">score_cancel</span><span class="p">,</span> <span class="n">score_direct</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">one_minus_t_pow</span> <span class="o">=</span> <span class="n">_poly_one_minus_t_pow</span><span class="p">(</span><span class="n">t_safe</span><span class="p">,</span> <span class="n">n</span><span class="p">)</span>
+            <span class="n">score_poly</span> <span class="o">=</span> <span class="p">((</span><span class="n">t_safe</span> <span class="o">/</span> <span class="n">n</span><span class="p">)</span> <span class="o">*</span> <span class="n">u</span> <span class="o">-</span> <span class="n">x</span><span class="p">)</span> <span class="o">/</span> <span class="n">one_minus_t_pow</span>
         <span class="n">score_poly</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_cusp_zero</span><span class="p">,</span> <span class="o">-</span><span class="n">x</span><span class="p">,</span> <span class="n">score_poly</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">score_poly</span><span class="p">,</span> <span class="n">singular_mask</span>
 
@@ -552,11 +599,12 @@
     <span class="k">else</span><span class="p">:</span>
         <span class="n">singular_mask</span> <span class="o">=</span> <span class="n">singular_non_src</span>
 
-    <span class="n">t_safe_non_src</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">skip_non_src</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">),</span> <span class="n">t_b</span><span class="p">)</span>
+    <span class="n">t_surr</span> <span class="o">=</span> <span class="n">_safe_surrogate_t</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
+    <span class="n">t_safe_non_src</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">skip_non_src</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="n">t_surr</span><span class="p">),</span> <span class="n">t_b</span><span class="p">)</span>
     <span class="n">alpha_t</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">denom</span> <span class="o">=</span> <span class="n">_scheduler_score_terms</span><span class="p">(</span>
         <span class="n">scheduler</span><span class="p">,</span> <span class="n">t_safe_non_src</span><span class="p">,</span> <span class="n">acc_dtype</span>
     <span class="p">)</span>
-    <span class="n">t_safe_src</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">src_active</span><span class="p">,</span> <span class="n">t_b</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">))</span>
+    <span class="n">t_safe_src</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">src_active</span><span class="p">,</span> <span class="n">t_b</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="n">t_surr</span><span class="p">))</span>
     <span class="n">sigma_sq_src</span> <span class="o">=</span> <span class="n">scheduler</span><span class="p">(</span><span class="n">t_safe_src</span><span class="p">)</span><span class="o">.</span><span class="n">sigma_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span>
     <span class="n">safe_sigma_sq</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">src_active</span><span class="p">,</span> <span class="n">sigma_sq_src</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">sigma_sq_src</span><span class="p">))</span>
     <span class="n">score_reg</span> <span class="o">=</span> <span class="p">(</span><span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span> <span class="o">-</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">x</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
@@ -623,7 +671,11 @@
             <span class="sa">f</span><span class="s2">"velocity and x_t must have the same shape, got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">velocity</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
     <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtype</span><span class="p">(</span><span class="n">velocity</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
-    <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="p">)</span>
     <span class="n">u</span> <span class="o">=</span> <span class="n">velocity</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">x</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">t_b</span> <span class="o">=</span> <span class="n">_align_time_to_state</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
@@ -687,17 +739,20 @@
             <span class="sa">f</span><span class="s2">"score and x_t must have the same shape, got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">score</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
     <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtype</span><span class="p">(</span><span class="n">score</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
-    <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="p">)</span>
     <span class="n">s</span> <span class="o">=</span> <span class="n">score</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">x</span> <span class="o">=</span> <span class="n">x_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">t_b</span> <span class="o">=</span> <span class="n">_align_time_to_state</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-    <span class="k">if</span> <span class="p">(</span>
-        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
-        <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span>
-    <span class="p">):</span>
-        <span class="n">n</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">scheduler</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
+    <span class="n">n_poly</span> <span class="o">=</span> <span class="n">_exact_poly_exponent</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">n_poly</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">n</span> <span class="o">=</span> <span class="n">n_poly</span>
         <span class="n">is_zero</span> <span class="o">=</span> <span class="n">t_b</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">==</span> <span class="mf">0.0</span>
-        <span class="n">t_safe</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">),</span> <span class="n">t_b</span><span class="p">)</span>
+        <span class="n">t_surr</span> <span class="o">=</span> <span class="n">_safe_surrogate_t</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
+        <span class="n">t_safe</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">t_b</span><span class="p">,</span> <span class="n">t_surr</span><span class="p">),</span> <span class="n">t_b</span><span class="p">)</span>
         <span class="n">t_pow</span> <span class="o">=</span> <span class="n">t_safe</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">n</span><span class="p">)</span>
         <span class="n">one_minus_t_pow</span> <span class="o">=</span> <span class="n">_poly_one_minus_t_pow</span><span class="p">(</span><span class="n">t_safe</span><span class="p">,</span> <span class="n">n</span><span class="p">)</span>
         <span class="n">small_pow</span> <span class="o">=</span> <span class="n">t_pow</span> <span class="o">&lt;</span> <span class="mf">0.5</span>
@@ -763,10 +818,7 @@
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Fast pre-flight mask (0 model evaluations) for singular endpoints on ``eval_times``."""</span>
     <span class="n">t_det</span> <span class="o">=</span> <span class="n">eval_times</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-    <span class="k">if</span> <span class="p">(</span>
-        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
-        <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span>
-    <span class="p">):</span>
+    <span class="k">if</span> <span class="n">_exact_poly_exponent</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">t_det</span> <span class="o">==</span> <span class="mf">1.0</span>
     <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
         <span class="n">a_p</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">da_p</span><span class="p">,</span> <span class="n">d_p</span> <span class="o">=</span> <span class="n">_scheduler_score_terms</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">t_det</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
@@ -799,23 +851,31 @@
 
 <span class="sd">    Supports ``method="euler_maruyama"`` (1st-order Euler-Maruyama) and</span>
 <span class="sd">    ``method="heun"`` (2nd-order stochastic Heun predictor-corrector for</span>
-<span class="sd">    additive noise). Every interval integrates the SDE with its diffusion</span>
-<span class="sd">    coefficient ``g(t)`` (including the final interval; pass a vanishing</span>
-<span class="sd">    ``g(t)`` schedule or run ``diffusion_coeff=0.0`` if a noise-free final step</span>
-<span class="sd">    is desired). Setting ``diffusion_coeff=0.0`` recovers the deterministic ODE</span>
-<span class="sd">    without consuming RNG or evaluating the score.</span>
+<span class="sd">    additive noise, using trapezoidal RMS diffusion</span>
+<span class="sd">    :math:`g_{\text{rms}} = \sqrt{\tfrac{1}{2}(g(t_0)^2 + g(t_1)^2)}` across</span>
+<span class="sd">    each interval—so vanishing ``g(1) = 0`` alone does not make the last Heun</span>
+<span class="sd">    interval noise-free unless ``g`` vanishes across the full interval).</span>
+<span class="sd">    Callable ``diffusion_coeff(t)`` callbacks must be pure deterministic</span>
+<span class="sd">    functions of ``t``. Setting ``diffusion_coeff=0.0`` recovers the</span>
+<span class="sd">    deterministic ODE without consuming RNG or evaluating the score.</span>
 
 <span class="sd">    Note:</span>
-<span class="sd">        When inferring the score from ``velocity_model`` and a terminal-singular</span>
-<span class="sd">        scheduler whose denominator :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)`</span>
+<span class="sd">        When supplying an explicit ``score_model``, in eager mode with</span>
+<span class="sd">        ``enable_grad=True`` calls are skipped whenever ``g(t) == 0`` for all</span>
+<span class="sd">        batch elements at that step; under ``torch.compile`` (or mixed-batch</span>
+<span class="sd">        ``g`` where some rows are non-zero), ``score_model`` must remain finite</span>
+<span class="sd">        and differentiable wherever evaluated. When inferring the score from</span>
+<span class="sd">        ``velocity_model`` and a terminal-singular scheduler whose denominator</span>
+<span class="sd">        :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)`</span>
 <span class="sd">        vanishes at :math:`t = 1` (such as ``CondOTScheduler`` or</span>
 <span class="sd">        ``PolynomialConvexScheduler``), evaluating with :math:`g(1) &gt; 0` raises</span>
 <span class="sd">        ``ValueError`` before running the integration loop (0 model evaluations</span>
-<span class="sd">        for constant ``diffusion_coeff``). Under ``torch.compile``, constant</span>
-<span class="sd">        non-zero ``diffusion_coeff`` with a terminal-singular scheduler is</span>
-<span class="sd">        rejected loudly because runtime grid endpoints cannot be checked without</span>
-<span class="sd">        a graph break; use a vanishing callable ``g(t)``, supply an explicit</span>
-<span class="sd">        ``score_model``, or use ``LinearVPScheduler`` / ``VPScheduler(beta_min &gt; 0)``.</span>
+<span class="sd">        for constant or callable ``diffusion_coeff``). Under ``torch.compile``,</span>
+<span class="sd">        constant non-zero ``diffusion_coeff`` with a terminal-singular</span>
+<span class="sd">        scheduler is rejected loudly because runtime grid endpoints cannot be</span>
+<span class="sd">        checked without a graph break; use a vanishing callable ``g(t)``,</span>
+<span class="sd">        supply an explicit ``score_model``, or use ``LinearVPScheduler`` /</span>
+<span class="sd">        ``VPScheduler(beta_min &gt; 0)``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (Union[ModelWrapper, Callable[..., Tensor]]): Velocity</span>
@@ -879,27 +939,51 @@
         <span class="n">is_zero_diffusion</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">state_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
         <span class="n">acc_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
+        <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
+        <span class="n">skip_score_call</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
         <span class="n">model_extras</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]]:</span>
         <span class="n">x_model</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">state_dtype</span> <span class="k">else</span> <span class="n">x</span>
-        <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">state_dtype</span> <span class="k">else</span> <span class="n">t</span>
-        <span class="n">u_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_model</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
-            <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span>
+        <span class="n">t_model</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">t</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">preserve_time_dtype</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">state_dtype</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
         <span class="p">)</span>
+        <span class="n">u_raw</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_model</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">u_raw</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">or</span> <span class="n">u_raw</span><span class="o">.</span><span class="n">shape</span> <span class="o">!=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+            <span class="n">got</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="nb">tuple</span><span class="p">(</span><span class="n">u_raw</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">u_raw</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span>
+                <span class="k">else</span> <span class="nb">type</span><span class="p">(</span><span class="n">u_raw</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span>
+            <span class="p">)</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"velocity_model must return a Tensor with shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="n">got</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">u_t</span> <span class="o">=</span> <span class="n">u_raw</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">is_zero_diffusion</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">u_t</span><span class="p">,</span> <span class="kc">None</span>
 
-        <span class="n">half_g_sq</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">g_aligned</span><span class="o">.</span><span class="n">square</span><span class="p">()</span>
         <span class="n">has_g</span> <span class="o">=</span> <span class="n">g_aligned</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">s_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_model</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
-                <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span>
+            <span class="k">if</span> <span class="n">skip_score_call</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">u_t</span><span class="p">,</span> <span class="kc">None</span>
+            <span class="n">s_raw</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_model</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">s_raw</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">or</span> <span class="n">s_raw</span><span class="o">.</span><span class="n">shape</span> <span class="o">!=</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">:</span>
+                <span class="n">got</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="nb">tuple</span><span class="p">(</span><span class="n">s_raw</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">s_raw</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span>
+                    <span class="k">else</span> <span class="nb">type</span><span class="p">(</span><span class="n">s_raw</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span>
+                <span class="p">)</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"score_model must return a Tensor with shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="n">got</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+            <span class="n">s_t</span> <span class="o">=</span> <span class="n">s_raw</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="c1"># Associate as (0.5 * g) * (g * s) so large g with s == 0 does not overflow g^2 * 0 to NaN.</span>
+            <span class="n">score_term</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">has_g</span><span class="p">,</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">g_aligned</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">g_aligned</span> <span class="o">*</span> <span class="n">s_t</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_t</span><span class="p">)</span>
             <span class="p">)</span>
-            <span class="k">return</span> <span class="p">(</span>
-                <span class="n">u_t</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">has_g</span><span class="p">,</span> <span class="n">half_g_sq</span> <span class="o">*</span> <span class="n">s_t</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_t</span><span class="p">)),</span>
-                <span class="kc">None</span><span class="p">,</span>
-            <span class="p">)</span>
+            <span class="k">return</span> <span class="n">u_t</span> <span class="o">+</span> <span class="n">score_term</span><span class="p">,</span> <span class="kc">None</span>
 
         <span class="n">sched</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span>
         <span class="k">if</span> <span class="n">sched</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -913,7 +997,9 @@
         <span class="n">score_term</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">singular_mask</span><span class="p">,</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">u_t</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">has_g</span><span class="p">,</span> <span class="n">half_g_sq</span> <span class="o">*</span> <span class="n">score_t</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_t</span><span class="p">)),</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">has_g</span><span class="p">,</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">g_aligned</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">g_aligned</span> <span class="o">*</span> <span class="n">score_t</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">u_t</span><span class="p">)</span>
+            <span class="p">),</span>
         <span class="p">)</span>
         <span class="k">return</span> <span class="n">u_t</span> <span class="o">+</span> <span class="n">score_term</span><span class="p">,</span> <span class="n">singular_mask</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
 
@@ -929,6 +1015,7 @@
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">generator</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Generator</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from the stochastic flow SDE along ``time_grid``.</span>
@@ -959,6 +1046,15 @@
 <span class="sd">                integration. Defaults to ``False``.</span>
 <span class="sd">            generator (Optional[torch.Generator]): Optional RNG for reproducible</span>
 <span class="sd">                Brownian increments. Defaults to ``None``.</span>
+<span class="sd">            preserve_time_dtype (bool): If ``False`` (default), cast scalar step</span>
+<span class="sd">                times ``t`` passed to ``velocity_model`` / ``score_model`` to</span>
+<span class="sd">                ``x_init.dtype`` (matching models that concatenate ``x`` and</span>
+<span class="sd">                ``t`` into a low-precision layer). Note that casting near-endpoint</span>
+<span class="sd">                times to ``bfloat16`` / ``float16`` can round values such as</span>
+<span class="sd">                ``0.999`` up to ``1.0`` (causing singularities or marginal bias</span>
+<span class="sd">                for endpoint-sensitive half-precision models); pass</span>
+<span class="sd">                ``preserve_time_dtype=True`` to keep ``t`` in the solver's</span>
+<span class="sd">                accumulation dtype (at least ``float32``). Defaults to ``False``.</span>
 <span class="sd">            **model_extras (Any): Additional keyword arguments forwarded to</span>
 <span class="sd">                ``velocity_model`` (and ``score_model`` if provided).</span>
 
@@ -967,10 +1063,11 @@
 <span class="sd">            ValueError: If ``method`` is unknown, ``step_size &lt;= 0``,</span>
 <span class="sd">                ``diffusion_coeff &lt; 0``, ``time_grid`` is not 1-D strictly</span>
 <span class="sd">                increasing finite with length ``&gt;= 2``, non-zero diffusion</span>
-<span class="sd">                lacks both ``scheduler`` and ``score_model``, or score</span>
-<span class="sd">                inference hits a singular endpoint with ``g(t) &gt; 0`` (or uses</span>
-<span class="sd">                constant ``g &gt; 0`` with a terminal-singular scheduler under</span>
-<span class="sd">                ``torch.compile``).</span>
+<span class="sd">                lacks both ``scheduler`` and ``score_model``, ``velocity_model``</span>
+<span class="sd">                or ``score_model`` returns a shape other than ``x_init.shape``,</span>
+<span class="sd">                or score inference hits a singular endpoint with ``g(t) &gt; 0``</span>
+<span class="sd">                (or uses constant ``g &gt; 0`` with a terminal-singular scheduler</span>
+<span class="sd">                under ``torch.compile``).</span>
 <span class="sd">            RuntimeError: If ``generator`` lives on a different device than</span>
 <span class="sd">                ``x_init``.</span>
 
@@ -990,6 +1087,10 @@
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"enable_grad must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"preserve_time_dtype must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">x_init</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
@@ -1051,9 +1152,8 @@
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be &gt; 0, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
 
         <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span>
-        <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
-
         <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
             <span class="n">raw_grid</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span>
                 <span class="p">(</span>
                     <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="mi">1</span><span class="p">,),</span> <span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">),</span>
@@ -1067,6 +1167,11 @@
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"time_grid must be a 1-D tensor with at least 2 points, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
                 <span class="p">)</span>
+            <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">state_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+                <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+            <span class="p">)</span>
             <span class="n">raw_grid</span> <span class="o">=</span> <span class="n">time_grid</span>
             <span class="n">skip_grid_check</span> <span class="o">=</span> <span class="kc">False</span>
 
@@ -1083,7 +1188,7 @@
                             <span class="s2">"time_grid must contain finite, strictly increasing values."</span>
                         <span class="p">)</span>
                 <span class="n">t_steps</span> <span class="o">=</span> <span class="n">raw_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-                <span class="n">snap_set</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="n">t_steps</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
+                <span class="n">snap_indices</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="n">t_steps</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">grid_cpu</span> <span class="o">=</span> <span class="n">raw_grid</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span>
@@ -1097,65 +1202,92 @@
                 <span class="n">t_steps</span><span class="p">,</span> <span class="n">snap_indices</span> <span class="o">=</span> <span class="n">_subdivide_time_grid</span><span class="p">(</span>
                     <span class="n">raw_grid_dev</span><span class="p">,</span> <span class="n">grid_cpu</span><span class="p">,</span> <span class="n">step_size_f</span><span class="p">,</span> <span class="n">acc_dtype</span>
                 <span class="p">)</span>
-                <span class="n">snap_set</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">snap_indices</span><span class="p">)</span>
 
-            <span class="c1"># Fail fast BEFORE any model evaluations or RNG draws when g &gt; 0 hits a singular point!</span>
-            <span class="k">if</span> <span class="p">(</span>
-                <span class="ow">not</span> <span class="n">compiling</span>
-                <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_zero_diffusion</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span> <span class="ow">is</span> <span class="kc">None</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="p">):</span>
-                <span class="n">eval_times</span> <span class="o">=</span> <span class="n">t_steps</span> <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"heun"</span> <span class="k">else</span> <span class="n">t_steps</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-                <span class="n">sing_mask</span> <span class="o">=</span> <span class="n">_singular_times_mask_eager</span><span class="p">(</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">eval_times</span><span class="p">,</span> <span class="n">acc_dtype</span>
-                <span class="p">)</span>
-                <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">sing_mask</span><span class="o">.</span><span class="n">any</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
-                    <span class="k">if</span> <span class="ow">not</span> <span class="nb">callable</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">):</span>
+            <span class="c1"># Eager pre-evaluation for callable diffusion_coeff: evaluates g(t) EXACTLY ONCE</span>
+            <span class="c1"># per unique grid point, validates non-negativity/finiteness and singular endpoints</span>
+            <span class="c1"># at 0 model evaluations, and precomputes a single batched has_g plan (0 per-step syncs!).</span>
+            <span class="n">eval_count</span> <span class="o">=</span> <span class="n">t_steps</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"heun"</span> <span class="k">else</span> <span class="n">t_steps</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span>
+            <span class="n">precomputed_g</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="n">skip_score_steps</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">List</span><span class="p">[</span><span class="nb">bool</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_zero_diffusion</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">callable</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">):</span>
+                    <span class="n">g_list</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">[</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">t_steps</span><span class="p">[</span><span class="n">k</span><span class="p">],</span> <span class="n">acc_dtype</span><span class="p">)</span>
+                        <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">eval_count</span><span class="p">)</span>
+                    <span class="p">]</span>
+                    <span class="n">bad_any</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span>
+                        <span class="p">[(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">g</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="n">g</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">g_list</span><span class="p">]</span>
+                    <span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">bad_any</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
                         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                            <span class="s2">"Score cannot be inferred from velocity at a singular schedule endpoint "</span>
-                            <span class="s2">"(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "</span>
-                            <span class="s2">"use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."</span>
+                            <span class="s2">"diffusion_coeff(t) must return finite non-negative values."</span>
                         <span class="p">)</span>
-                    <span class="k">for</span> <span class="n">idx</span> <span class="ow">in</span> <span class="n">sing_mask</span><span class="o">.</span><span class="n">nonzero</span><span class="p">(</span><span class="n">as_tuple</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span><span class="o">.</span><span class="n">flatten</span><span class="p">()</span><span class="o">.</span><span class="n">tolist</span><span class="p">():</span>
-                        <span class="n">g_sing</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span>
-                            <span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">eval_times</span><span class="p">[</span><span class="nb">int</span><span class="p">(</span><span class="n">idx</span><span class="p">)],</span> <span class="n">acc_dtype</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">sing_mask</span> <span class="o">=</span> <span class="n">_singular_times_mask_eager</span><span class="p">(</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">t_steps</span><span class="p">[:</span><span class="n">eval_count</span><span class="p">],</span> <span class="n">acc_dtype</span>
                         <span class="p">)</span>
-                        <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span>
-                            <span class="p">(</span>
-                                <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">g_sing</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="n">g_sing</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
-                            <span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-                        <span class="p">):</span>
-                            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                                <span class="s2">"diffusion_coeff(t) must return finite non-negative values."</span>
-                            <span class="p">)</span>
-                        <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">g_sing</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
+                        <span class="n">has_g_vec</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([(</span><span class="n">g</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">g_list</span><span class="p">])</span>
+                        <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">sing_mask</span> <span class="o">&amp;</span> <span class="n">has_g_vec</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
                             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                                 <span class="s2">"Score cannot be inferred from velocity at a singular schedule endpoint "</span>
                                 <span class="s2">"(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "</span>
                                 <span class="s2">"use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."</span>
                             <span class="p">)</span>
+                    <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">():</span>
+                        <span class="n">has_g_list</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([(</span><span class="n">g</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">g_list</span><span class="p">])</span>
+                            <span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
+                            <span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
+                        <span class="p">)</span>
+                        <span class="n">skip_score_steps</span> <span class="o">=</span> <span class="p">[</span><span class="ow">not</span> <span class="n">flag</span> <span class="k">for</span> <span class="n">flag</span> <span class="ow">in</span> <span class="n">has_g_list</span><span class="p">]</span>
+                    <span class="n">precomputed_g</span> <span class="o">=</span> <span class="n">g_list</span>
+                <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">score_model</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">sing_mask</span> <span class="o">=</span> <span class="n">_singular_times_mask_eager</span><span class="p">(</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">t_steps</span><span class="p">[:</span><span class="n">eval_count</span><span class="p">],</span> <span class="n">acc_dtype</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">sing_mask</span><span class="o">.</span><span class="n">any</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
+                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                            <span class="s2">"Score cannot be inferred from velocity at a singular schedule endpoint "</span>
+                            <span class="s2">"(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "</span>
+                            <span class="s2">"use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."</span>
+                        <span class="p">)</span>
 
             <span class="n">x</span> <span class="o">=</span> <span class="n">x_init</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">snapshots</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
-            <span class="k">if</span> <span class="n">return_intermediates</span> <span class="ow">and</span> <span class="mi">0</span> <span class="ow">in</span> <span class="n">snap_set</span><span class="p">:</span>
+            <span class="n">snap_pos</span> <span class="o">=</span> <span class="mi">0</span>
+            <span class="n">n_snaps</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">snap_indices</span><span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="n">return_intermediates</span>
+                <span class="ow">and</span> <span class="n">snap_pos</span> <span class="o">&lt;</span> <span class="n">n_snaps</span>
+                <span class="ow">and</span> <span class="n">snap_indices</span><span class="p">[</span><span class="n">snap_pos</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span>
+            <span class="p">):</span>
                 <span class="n">snapshots</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">))</span>
+                <span class="n">snap_pos</span> <span class="o">+=</span> <span class="mi">1</span>
 
-            <span class="n">track_g_valid</span> <span class="o">=</span> <span class="nb">callable</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">compiling</span>
-            <span class="n">bad_g</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="n">singular_hit</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="n">inv_sqrt2</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="mf">2.0</span><span class="p">)</span>
             <span class="n">n_intervals</span> <span class="o">=</span> <span class="n">t_steps</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span>
             <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_intervals</span><span class="p">):</span>
                 <span class="n">t0</span> <span class="o">=</span> <span class="n">t_steps</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
                 <span class="n">t1</span> <span class="o">=</span> <span class="n">t_steps</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
                 <span class="n">dt</span> <span class="o">=</span> <span class="n">t1</span> <span class="o">-</span> <span class="n">t0</span>
-                <span class="n">g0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">track_g_valid</span><span class="p">:</span>
-                    <span class="n">step_bad</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">g0</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="n">g0</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
-                    <span class="n">bad_g</span> <span class="o">=</span> <span class="n">step_bad</span> <span class="k">if</span> <span class="n">bad_g</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">(</span><span class="n">bad_g</span> <span class="o">|</span> <span class="n">step_bad</span><span class="p">)</span>
+                <span class="n">g0</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">precomputed_g</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="n">precomputed_g</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
+                <span class="p">)</span>
                 <span class="n">g0_a</span> <span class="o">=</span> <span class="n">_align_time_to_state</span><span class="p">(</span><span class="n">g0</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
+                <span class="n">skip0</span> <span class="o">=</span> <span class="n">skip_score_steps</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">if</span> <span class="n">skip_score_steps</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">False</span>
                 <span class="n">b0</span><span class="p">,</span> <span class="n">sing0</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_drift</span><span class="p">(</span>
-                    <span class="n">x</span><span class="p">,</span> <span class="n">t0</span><span class="p">,</span> <span class="n">g0_a</span><span class="p">,</span> <span class="n">is_zero_diffusion</span><span class="p">,</span> <span class="n">state_dtype</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">,</span> <span class="n">model_extras</span>
+                    <span class="n">x</span><span class="p">,</span>
+                    <span class="n">t0</span><span class="p">,</span>
+                    <span class="n">g0_a</span><span class="p">,</span>
+                    <span class="n">is_zero_diffusion</span><span class="p">,</span>
+                    <span class="n">state_dtype</span><span class="p">,</span>
+                    <span class="n">acc_dtype</span><span class="p">,</span>
+                    <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                    <span class="n">skip0</span><span class="p">,</span>
+                    <span class="n">model_extras</span><span class="p">,</span>
                 <span class="p">)</span>
                 <span class="k">if</span> <span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="n">sing0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="n">singular_hit</span> <span class="o">=</span> <span class="p">(</span>
@@ -1174,6 +1306,8 @@
                             <span class="kc">True</span><span class="p">,</span>
                             <span class="n">state_dtype</span><span class="p">,</span>
                             <span class="n">acc_dtype</span><span class="p">,</span>
+                            <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                            <span class="kc">True</span><span class="p">,</span>
                             <span class="n">model_extras</span><span class="p">,</span>
                         <span class="p">)</span>
                         <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">dt</span> <span class="o">*</span> <span class="p">(</span><span class="n">b0</span> <span class="o">+</span> <span class="n">b1</span><span class="p">)</span>
@@ -1188,14 +1322,20 @@
                     <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"euler_maruyama"</span><span class="p">:</span>
                         <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">dt</span> <span class="o">*</span> <span class="n">b0</span> <span class="o">+</span> <span class="n">g0_a</span> <span class="o">*</span> <span class="n">sqrt_dt</span> <span class="o">*</span> <span class="n">eps</span>
                     <span class="k">else</span><span class="p">:</span>
-                        <span class="n">g1</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span><span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">t1</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
-                        <span class="k">if</span> <span class="n">track_g_valid</span><span class="p">:</span>
-                            <span class="n">step_bad_1</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">g1</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="n">g1</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
-                            <span class="n">bad_g</span> <span class="o">=</span> <span class="p">(</span>
-                                <span class="n">step_bad_1</span> <span class="k">if</span> <span class="n">bad_g</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">(</span><span class="n">bad_g</span> <span class="o">|</span> <span class="n">step_bad_1</span><span class="p">)</span>
+                        <span class="n">g1</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">precomputed_g</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
+                            <span class="k">if</span> <span class="n">precomputed_g</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                            <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_eval_diffusion_coeff</span><span class="p">(</span>
+                                <span class="n">diffusion_arg</span><span class="p">,</span> <span class="n">t1</span><span class="p">,</span> <span class="n">acc_dtype</span>
                             <span class="p">)</span>
+                        <span class="p">)</span>
                         <span class="n">g1_a</span> <span class="o">=</span> <span class="n">_align_time_to_state</span><span class="p">(</span><span class="n">g1</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span>
                         <span class="n">x_pred</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">dt</span> <span class="o">*</span> <span class="n">b0</span> <span class="o">+</span> <span class="n">g0_a</span> <span class="o">*</span> <span class="n">sqrt_dt</span> <span class="o">*</span> <span class="n">eps</span>
+                        <span class="n">skip1</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">skip_score_steps</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
+                            <span class="k">if</span> <span class="n">skip_score_steps</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                            <span class="k">else</span> <span class="kc">False</span>
+                        <span class="p">)</span>
                         <span class="n">b1</span><span class="p">,</span> <span class="n">sing1</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_drift</span><span class="p">(</span>
                             <span class="n">x_pred</span><span class="p">,</span>
                             <span class="n">t1</span><span class="p">,</span>
@@ -1203,6 +1343,8 @@
                             <span class="kc">False</span><span class="p">,</span>
                             <span class="n">state_dtype</span><span class="p">,</span>
                             <span class="n">acc_dtype</span><span class="p">,</span>
+                            <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                            <span class="n">skip1</span><span class="p">,</span>
                             <span class="n">model_extras</span><span class="p">,</span>
                         <span class="p">)</span>
                         <span class="k">if</span> <span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="n">sing1</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -1211,24 +1353,27 @@
                                 <span class="k">if</span> <span class="n">singular_hit</span> <span class="ow">is</span> <span class="kc">None</span>
                                 <span class="k">else</span> <span class="p">(</span><span class="n">singular_hit</span> <span class="o">|</span> <span class="n">sing1</span><span class="p">)</span>
                             <span class="p">)</span>
-                        <span class="n">g_sq_avg</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">g0_a</span><span class="o">.</span><span class="n">square</span><span class="p">()</span> <span class="o">+</span> <span class="n">g1_a</span><span class="o">.</span><span class="n">square</span><span class="p">())</span>
-                        <span class="n">pos_g</span> <span class="o">=</span> <span class="n">g_sq_avg</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
+                        <span class="c1"># Scale-safe RMS via hypot(g0 / sqrt(2), g1 / sqrt(2)) avoids both g^2</span>
+                        <span class="c1"># underflow at 1e-24 and hypot overflow near finfo.max, with dead-zero</span>
+                        <span class="c1"># masking for exact 0 gradient at g = 0.</span>
+                        <span class="n">pos_g</span> <span class="o">=</span> <span class="p">(</span><span class="n">g0_a</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">|</span> <span class="p">(</span><span class="n">g1_a</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span>
+                        <span class="n">safe_g0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pos_g</span><span class="p">,</span> <span class="n">g0_a</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">g0_a</span><span class="p">))</span>
+                        <span class="n">safe_g1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pos_g</span><span class="p">,</span> <span class="n">g1_a</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">g1_a</span><span class="p">))</span>
                         <span class="n">g_rms</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                             <span class="n">pos_g</span><span class="p">,</span>
-                            <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span>
-                                <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pos_g</span><span class="p">,</span> <span class="n">g_sq_avg</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">g_sq_avg</span><span class="p">))</span>
-                            <span class="p">),</span>
-                            <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">g_sq_avg</span><span class="p">),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">hypot</span><span class="p">(</span><span class="n">safe_g0</span> <span class="o">*</span> <span class="n">inv_sqrt2</span><span class="p">,</span> <span class="n">safe_g1</span> <span class="o">*</span> <span class="n">inv_sqrt2</span><span class="p">),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">g0_a</span><span class="p">),</span>
                         <span class="p">)</span>
                         <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">dt</span> <span class="o">*</span> <span class="p">(</span><span class="n">b0</span> <span class="o">+</span> <span class="n">b1</span><span class="p">)</span> <span class="o">+</span> <span class="n">g_rms</span> <span class="o">*</span> <span class="n">sqrt_dt</span> <span class="o">*</span> <span class="n">eps</span>
 
-                <span class="k">if</span> <span class="n">return_intermediates</span> <span class="ow">and</span> <span class="p">(</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="ow">in</span> <span class="n">snap_set</span><span class="p">:</span>
+                <span class="k">if</span> <span class="p">(</span>
+                    <span class="n">return_intermediates</span>
+                    <span class="ow">and</span> <span class="n">snap_pos</span> <span class="o">&lt;</span> <span class="n">n_snaps</span>
+                    <span class="ow">and</span> <span class="n">snap_indices</span><span class="p">[</span><span class="n">snap_pos</span><span class="p">]</span> <span class="o">==</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span>
+                <span class="p">):</span>
                     <span class="n">snapshots</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">))</span>
+                    <span class="n">snap_pos</span> <span class="o">+=</span> <span class="mi">1</span>
 
-            <span class="k">if</span> <span class="n">bad_g</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">bad_g</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
-                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                    <span class="s2">"diffusion_coeff(t) must return finite non-negative values."</span>
-                <span class="p">)</span>
             <span class="k">if</span> <span class="n">singular_hit</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">singular_hit</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"Score cannot be inferred from velocity at a singular schedule endpoint "</span>

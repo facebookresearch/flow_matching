@@ -615,17 +615,22 @@ Train on many batches of real data before you use the model to generate samples.
 <td><p>Velocity tensor matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">sample(...,</span> <span class="pre">log_p0=...)</span></code> computes forward likelihoods; <code class="docutils literal notranslate"><span class="pre">compute_likelihood</span></code> integrates from <code class="docutils literal notranslate"><span class="pre">1.0</span></code> to <code class="docutils literal notranslate"><span class="pre">0.0</span></code> on batched states <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">D,</span> <span class="pre">...)</span></code>. Pass <code class="docutils literal notranslate"><span class="pre">exact_divergence=True</span></code> and <code class="docutils literal notranslate"><span class="pre">batched_divergence=True</span></code> together to batch exact VJPs on compatible multi-dimensional dense models, or <code class="docutils literal notranslate"><span class="pre">allow_unused_x=True</span></code> when the velocity does not depend on <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">SDESolver</span></code></p></td>
+<td><p>0-D scalar <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
+<td><p>Velocity tensor matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code> (plus optional score tensor)</p></td>
+<td><p>Integrates continuous-time SDEs over <code class="docutils literal notranslate"><span class="pre">[0.0,</span> <span class="pre">1.0]</span></code> by default (or any strictly increasing finite <code class="docutils literal notranslate"><span class="pre">time_grid</span></code>), using either an explicit <code class="docutils literal notranslate"><span class="pre">score_model</span></code> or affine standard-Gaussian <code class="docutils literal notranslate"><span class="pre">velocity_to_score</span></code> via <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> (zero diffusion needs no score).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RiemannianODESolver</span></code></p></td>
 <td><p>0-D scalar <code class="docutils literal notranslate"><span class="pre">()</span></code></p></td>
 <td><p>Tangent velocity matching <code class="docutils literal notranslate"><span class="pre">x.shape</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">projx=True</span></code> / <code class="docutils literal notranslate"><span class="pre">proju=True</span></code> project states and velocities onto the manifold and tangent space.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code></p></td>
 <td><p>1-D vector <code class="docutils literal notranslate"><span class="pre">(B,)</span></code></p></td>
 <td><p><strong>Probabilities</strong> (post-softmax), shape <code class="docutils literal notranslate"><span class="pre">(*x.shape,</span> <span class="pre">V)</span></code></p></td>
-<td><p>Supply <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> whenever <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">!=</span> <span class="pre">0</span></code>.</p></td>
+<td><p>Supply <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> whenever <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> (negative <code class="docutils literal notranslate"><span class="pre">div_free</span></code> raises <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code></p></td>
 <td><p>1-D vector <code class="docutils literal notranslate"><span class="pre">(B,)</span></code></p></td>
 <td><p><strong>Raw logits</strong>, shape <code class="docutils literal notranslate"><span class="pre">(*x.shape,</span> <span class="pre">V)</span></code></p></td>
 <td><p>Under <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> autocast, cast logits to <code class="docutils literal notranslate"><span class="pre">float32</span></code> before the loss to reduce rounding near <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></td>

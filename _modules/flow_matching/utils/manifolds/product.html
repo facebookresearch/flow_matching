@@ -372,7 +372,6 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
-<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">cast</span><span class="p">,</span> <span class="n">Iterator</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Tuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -380,6 +379,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_is_compiling</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
     <span class="n">_safe_l2_norm</span><span class="p">,</span>
     <span class="n">Euclidean</span><span class="p">,</span>
@@ -389,17 +389,6 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.so3</span><span class="w"> </span><span class="kn">import</span> <span class="n">_mark_dynamo_constant</span><span class="p">,</span> <span class="n">SO3</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.sphere</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sphere</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.torus</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlatTorus</span>
-
-<span class="n">_COMPILER_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
-
-
-<span class="k">def</span><span class="w"> </span><span class="nf">_is_compiling</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-    <span class="k">if</span> <span class="n">_COMPILER_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">_COMPILER_IS_COMPILING</span><span class="p">())</span>
-    <span class="k">if</span> <span class="s2">"torch._dynamo"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span><span class="p">:</span>
-        <span class="k">return</span> <span class="kc">False</span>
-    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">())</span>
-
 
 <span class="n">_BATCHABLE_BUILTINS</span> <span class="o">=</span> <span class="p">(</span><span class="n">Euclidean</span><span class="p">,</span> <span class="n">FlatTorus</span><span class="p">,</span> <span class="n">Sphere</span><span class="p">)</span>
 <span class="n">_MAX_SPHERE_RUN_COUNT</span> <span class="o">=</span> <span class="mi">8</span>

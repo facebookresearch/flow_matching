@@ -53,7 +53,7 @@
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
     <link rel="next" title="ScheduleTransformedModel" href="flow_matching.path.scheduler.ScheduleTransformedModel.html" />
-    <link rel="prev" title="LinearVPScheduler" href="flow_matching.path.scheduler.LinearVPScheduler.html" />
+    <link rel="prev" title="CondOTScheduler" href="flow_matching.path.scheduler.CondOTScheduler.html" />
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="" />
@@ -346,10 +346,10 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
-<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2 current active"><a class="current reference internal" href="#">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
@@ -504,6 +504,23 @@ reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vm
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.scheduler.PolynomialConvexScheduler.snr_inverse">
+<span class="sig-name descname"><span class="pre">snr_inverse</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">snr</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.snr_inverse" title="Link to this definition">#</a></dt>
+<dd><p>Computes <span class="math">\(t\)</span> from the signal-to-noise ratio <span class="math">\(\frac{\alpha_t}{\sigma_t}\)</span>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>snr</strong> (<em>Tensor</em>) – The signal-to-noise, shape (…)</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>t, shape (…)</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
 </dd></dl>
 
 </section>
@@ -519,12 +536,12 @@ reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vm
                   
 <div class="prev-next-area">
     <a class="left-prev"
-       href="flow_matching.path.scheduler.LinearVPScheduler.html"
+       href="flow_matching.path.scheduler.CondOTScheduler.html"
        title="previous page">
       <i class="fa-solid fa-angle-left"></i>
       <div class="prev-next-info">
         <p class="prev-next-subtitle">previous</p>
-        <p class="prev-next-title">LinearVPScheduler</p>
+        <p class="prev-next-title">CondOTScheduler</p>
       </div>
     </a>
     <a class="right-next"
@@ -558,6 +575,7 @@ reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vm
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.__call__"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler.__call__()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.kappa_inverse"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler.kappa_inverse()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.scheduler.PolynomialConvexScheduler.snr_inverse"><code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler.snr_inverse()</span></code></a></li>
 </ul>
 </li>
 </ul>

@@ -346,10 +346,10 @@
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
-<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 <li class="toctree-l2"><a class="reference internal" href="generated/flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
@@ -468,17 +468,22 @@
 <tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.SchedulerOutput.html#flow_matching.path.scheduler.SchedulerOutput" title="flow_matching.path.scheduler.SchedulerOutput"><code class="xref py py-obj docutils literal notranslate"><span class="pre">SchedulerOutput</span></code></a></p></td>
 <td><p>Schedule coefficients and time derivatives evaluated at time <span class="math">\(t\)</span>.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler" title="flow_matching.path.scheduler.CondOTScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CondOTScheduler</span></code></a></p></td>
-<td><p>CondOT Scheduler.</p></td>
-</tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.CosineScheduler.html#flow_matching.path.scheduler.CosineScheduler" title="flow_matching.path.scheduler.CosineScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CosineScheduler</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.CosineScheduler.html#flow_matching.path.scheduler.CosineScheduler" title="flow_matching.path.scheduler.CosineScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CosineScheduler</span></code></a></p></td>
 <td><p>Cosine Scheduler.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler" title="flow_matching.path.scheduler.VPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">VPScheduler</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler" title="flow_matching.path.scheduler.VPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">VPScheduler</span></code></a></p></td>
 <td><p>Variance Preserving Scheduler.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler" title="flow_matching.path.scheduler.LinearVPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.LinearVPScheduler.html#flow_matching.path.scheduler.LinearVPScheduler" title="flow_matching.path.scheduler.LinearVPScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code></a></p></td>
 <td><p>Linear Variance Preserving Scheduler.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<div class="pst-scrollable-table-container"><table class="autosummary longtable table autosummary">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler" title="flow_matching.path.scheduler.CondOTScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">CondOTScheduler</span></code></a></p></td>
+<td><p>CondOT Scheduler.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler" title="flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="xref py py-obj docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a></p></td>
 <td><p>Polynomial convex scheduler with <span class="math">\(\alpha_t = t^n\)</span> and <span class="math">\(\sigma_t = 1 - t^n\)</span> for finite positive <code class="docutils literal notranslate"><span class="pre">n</span></code>.</p></td>
@@ -569,7 +574,9 @@
   </div>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#schedulers">Schedulers</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#schedulers">Schedulers</a><ul class="nav section-nav flex-column">
+</ul>
+</li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scheduletransformedmodel">ScheduleTransformedModel</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#time-samplers-grids">Time Samplers &amp; Grids</a></li>
 </ul>

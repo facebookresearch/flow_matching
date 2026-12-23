@@ -346,10 +346,10 @@
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html">Scheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html">ConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.SchedulerOutput.html">SchedulerOutput</a></li>
-<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html">CosineScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html">VPScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.LinearVPScheduler.html">LinearVPScheduler</a></li>
+<li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html">CondOTScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html">PolynomialConvexScheduler</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.ScheduleTransformedModel.html">ScheduleTransformedModel</a></li>
 <li class="toctree-l2"><a class="reference internal" href="flow_matching.path.scheduler.sample_logit_normal.html">sample_logit_normal</a></li>
@@ -466,10 +466,11 @@
 with constant negative sectional curvature <span class="math">\(-c &lt; 0\)</span> and Riemannian
 metric <span class="math">\(g_x = (\lambda_x^c)^2 I\)</span> where
 <span class="math">\(\lambda_x^c = \frac{2}{1 - c \|x\|_2^2}\)</span>.</p>
-<p>Uses the cancellation-free Lorentz hyperboloid isometry and arcsinh
-distance formula so distances, geodesics, and exponential/logarithmic maps
-stay accurate and strictly inside <span class="math">\(\mathbb{B}_c^d\)</span> even for
-near-boundary antipodal points and large tangent vectors.</p>
+<p>Uses rescaled unit-ball coordinates <span class="math">\(\tilde{x} = \sqrt{c}\,x\)</span> and the
+cancellation-free Lorentz hyperboloid isometry and arcsinh distance formula
+so distances, geodesics, and exponential/logarithmic maps stay accurate and
+strictly inside <span class="math">\(\mathbb{B}_c^d\)</span> even for near-boundary antipodal
+points, extreme curvatures, and large tangent vectors.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>c</strong> (<em>float</em>) – Positive curvature magnitude (sectional curvature is <code class="docutils literal notranslate"><span class="pre">-c</span></code>).
@@ -478,10 +479,16 @@ Defaults to <code class="docutils literal notranslate"><span class="pre">1.0</sp
 </dl>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>On PyTorch 2.1–2.4, construct <code class="docutils literal notranslate"><span class="pre">PoincareBall(...)</span></code> outside functions
+<p>On PyTorch 2.1–2.3, construct <code class="docutils literal notranslate"><span class="pre">PoincareBall(...)</span></code> outside functions
 traced by <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> (preconstructed instances trace cleanly with
 <code class="docutils literal notranslate"><span class="pre">fullgraph=True</span></code> across PyTorch 2.1+).</p>
 </div>
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.PoincareBall.extra_repr">
+<span class="sig-name descname"><span class="pre">extra_repr</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">str</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/poincare.html#PoincareBall.extra_repr"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.PoincareBall.extra_repr" title="Link to this definition">#</a></dt>
+<dd><p>Display curvature <code class="docutils literal notranslate"><span class="pre">c</span></code> in <code class="docutils literal notranslate"><span class="pre">repr(PoincareBall(c=...))</span></code>.</p>
+</dd></dl>
+
 <dl class="py property">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.PoincareBall.c">
 <em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">c</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">float</span></em><a class="headerlink" href="#flow_matching.utils.manifolds.PoincareBall.c" title="Link to this definition">#</a></dt>
@@ -502,8 +509,8 @@ non-positive or non-finite value raises <code class="docutils literal notranslat
 <dd class="field-even"><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">x.ndim</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>.</p>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Point strictly inside <span class="math">\(\mathbb{B}_c^d\)</span> with
-<span class="math">\(\sqrt{c} \|x\|_2 \le 1 - \epsilon\)</span> and promoted float dtype.</p>
+<dd class="field-odd"><p>Projected tensor inside <span class="math">\(\mathbb{B}_c^d\)</span> with
+promoted float dtype.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>Tensor</p>
@@ -514,19 +521,19 @@ non-positive or non-finite value raises <code class="docutils literal notranslat
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.PoincareBall.proju">
 <span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/poincare.html#PoincareBall.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.PoincareBall.proju" title="Link to this definition">#</a></dt>
-<dd><p>Tangent projection on <span class="math">\(T_x \mathbb{B}_c^d = \mathbb{R}^d\)</span> (identity).</p>
+<dd><p>Project tangent vectors onto <span class="math">\(T_x \mathbb{B}_c^d = \mathbb{R}^d\)</span>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>x</strong> (<em>Tensor</em>) – Base point in <span class="math">\(\mathbb{B}_c^d\)</span>, shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>, shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector, shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><p><strong>ValueError</strong> – If broadcast inputs have <code class="docutils literal notranslate"><span class="pre">ndim</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>.</p>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Broadcast tangent vector <code class="docutils literal notranslate"><span class="pre">u</span></code>.</p>
+<dd class="field-odd"><p>Tangent vector broadcast to the common shape of <code class="docutils literal notranslate"><span class="pre">x</span></code> and <code class="docutils literal notranslate"><span class="pre">u</span></code>.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>Tensor</p>
@@ -538,9 +545,10 @@ non-positive or non-finite value raises <code class="docutils literal notranslat
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.PoincareBall.expmap">
 <span class="sig-name descname"><span class="pre">expmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/poincare.html#PoincareBall.expmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.PoincareBall.expmap" title="Link to this definition">#</a></dt>
 <dd><p>Exponential map <span class="math">\(\exp_x^c(u)\)</span> on the Poincaré ball.</p>
-<p>Uses the overflow- and cancellation-free Lorentz hyperboloid formula so
-arbitrary tangent magnitudes (including <code class="docutils literal notranslate"><span class="pre">||u||</span> <span class="pre">=</span> <span class="pre">1e20</span></code>) and
-near-boundary base points map smoothly to the correct boundary point.</p>
+<p>Uses the exact normalized hyperboloid exponential map so large tangent
+vectors never overflow <code class="docutils literal notranslate"><span class="pre">tanh</span></code> or divide by zero, while keeping a smooth
+polynomial branch at small steps for exact 1st, 2nd, and 3rd derivatives
+at <code class="docutils literal notranslate"><span class="pre">u</span> <span class="pre">=</span> <span class="pre">0</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -577,8 +585,7 @@ near-boundary antipodal pairs stay accurate without clamping <code class="docuti
 <dd class="field-even"><p><strong>ValueError</strong> – If broadcast inputs have <code class="docutils literal notranslate"><span class="pre">ndim</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>.</p>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Tangent vector in <span class="math">\(T_x \mathbb{B}_c^d\)</span> satisfying
-<span class="math">\(\exp_x^c(\log_x^c(y)) = y\)</span>.</p>
+<dd class="field-odd"><p>Tangent vector <span class="math">\(\log_x^c(y) \in T_x \mathbb{B}_c^d\)</span>.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>Tensor</p>
@@ -623,10 +630,11 @@ Defaults to <code class="docutils literal notranslate"><span class="pre">False</
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.PoincareBall.geodesic_and_velocity">
 <span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/poincare.html#PoincareBall.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.PoincareBall.geodesic_and_velocity" title="Link to this definition">#</a></dt>
 <dd><p>Compute closed-form hyperbolic geodesic <span class="math">\(x_t\)</span> and velocity <span class="math">\(\dot{x}_t\)</span>.</p>
-<p>Uses normalized symmetric hyperboloid SLERP so near-boundary antipodal
-pairs and large <code class="docutils literal notranslate"><span class="pre">|alpha_t|</span></code> stay overflow-free, cancellation-free,
-strictly inside <span class="math">\(\mathbb{B}_c^d\)</span>, and satisfy exact constant
-Riemannian speed <span class="math">\(\lambda_{x_t}^c \|\dot{x}_t\|_2 = |\dot{\alpha}_t| d_c(x_0, x_1)\)</span>.</p>
+<p>Uses normalized symmetric hyperboloid SLERP with algebraically
+cancelled cross-terms so near-boundary antipodal pairs, neighboring
+floating-point endpoints, coincident points <code class="docutils literal notranslate"><span class="pre">x_0</span> <span class="pre">==</span> <span class="pre">x_1</span></code>, and large
+<code class="docutils literal notranslate"><span class="pre">|alpha_t|</span></code> stay overflow-free, cancellation-free, and exact to
+second-order derivatives.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -700,6 +708,7 @@ Riemannian speed <span class="math">\(\lambda_{x_t}^c \|\dot{x}_t\|_2 = |\dot{\a
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.PoincareBall"><code class="docutils literal notranslate"><span class="pre">PoincareBall</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.PoincareBall.extra_repr"><code class="docutils literal notranslate"><span class="pre">PoincareBall.extra_repr()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.PoincareBall.c"><code class="docutils literal notranslate"><span class="pre">PoincareBall.c</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.PoincareBall.projx"><code class="docutils literal notranslate"><span class="pre">PoincareBall.projx()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.PoincareBall.proju"><code class="docutils literal notranslate"><span class="pre">PoincareBall.proju()</span></code></a></li>
