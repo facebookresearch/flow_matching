@@ -43,7 +43,9 @@ jobs:
 
       - name: Verify zero CPU, Python, and NumPy RNG state leaks (suite + per-test)
         run: |
-          cat <<'EOF' > /tmp/run_rng_audit_cpu.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_rng_audit_cpu.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import random
           import unittest
           import numpy as np
@@ -143,7 +145,7 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_rng_audit_cpu.py
+          python "$AUDIT_SCRIPT"
 
   rng-isolation-gpu:
     runs-on: 4-core-ubuntu-gpu-t4
@@ -168,7 +170,9 @@ jobs:
 
       - name: Verify zero CPU, CUDA, Python, and NumPy RNG state leaks (suite + per-test, 0 skips)
         run: |
-          cat <<'EOF' > /tmp/run_rng_audit_gpu.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_rng_audit_gpu.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import random
           import unittest
           import numpy as np
@@ -278,4 +282,4 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_rng_audit_gpu.py
+          python "$AUDIT_SCRIPT"
