@@ -12,13 +12,13 @@ tests/
 ├── test_compile_and_device.py  # CPU/CUDA parity, CUDA solvers, torch.compile
 ├── test_no_runtime_asserts.py  # python -O runtime validation checks
 ├── test_typing_and_package.py  # PEP 561 py.typed & ABC typing checks
-├── test_*.py                   # Regression suites (affine batch, discrete checkpoints, generalized KL, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
+├── test_*.py                   # Regression suites (affine batch, discrete checkpoints, generalized KL, manifolds & schedulers hardening, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
 ├── examples/                   # Example smoke, security, text/image, Rotary & time-factor tests
-├── loss/                       # test_generalized_loss.py
-├── path/                       # Path, scheduler, schedule_transform, geodesic fast path, mixture dtypes/posterior_to_velocity
-├── repo/                       # Repo hygiene, setup/docs security, workflow security
-├── solver/                     # ODE (incl. batched_divergence), discrete (incl. fast paths), Riemannian (incl. CPU checkpoints)
-└── utils/                      # Manifolds (incl. ProductManifold & dist), utils, categorical
+├── loss/                       # test_generalized_loss.py, test_generalized_kl_expm1_validation.py
+├── path/                       # Path, scheduler, schedule_transform, time_samplers, geodesic fast path, mixture broadcast/dtypes/posterior_to_velocity
+├── repo/                       # Repo hygiene, packaging/sdist, setup/docs security, workflow security
+├── solver/                     # ODE (incl. batched_divergence & validation), SDE, discrete (incl. fast paths), Riemannian, get_nearest_times
+└── utils/                      # Manifolds (incl. SO3, PoincareBall, ProductManifold, dist & numerics), CFGModelWrapper, utils, categorical
 ```
 
 Place new tests in the matching subdirectory. Keep example smoke tests independent of optional training dependencies.

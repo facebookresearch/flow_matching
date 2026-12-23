@@ -229,6 +229,10 @@ Keep these contracts in mind when writing custom models:
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape``
      - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
+   * - ``SDESolver``
+     - 0-D scalar ``()``
+     - Velocity tensor matching ``x.shape`` (plus optional score tensor)
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``), using either an explicit ``score_model`` or affine standard-Gaussian ``velocity_to_score`` via ``scheduler`` (zero diffusion needs no score).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
@@ -236,7 +240,7 @@ Keep these contracts in mind when writing custom models:
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``
-     - Supply ``source_distribution_p`` whenever ``div_free != 0``.
+     - Supply ``source_distribution_p`` whenever ``div_free > 0`` (negative ``div_free`` raises ``ValueError``).
    * - ``MixturePathGeneralizedKL``
      - 1-D vector ``(B,)``
      - **Raw logits**, shape ``(*x.shape, V)``

@@ -49,7 +49,7 @@ mypy --follow-imports=silent tests/
 python -m build && twine check dist/*
 
 # Build Sphinx docs after installing the dependencies in docs/deps.yml
-cd docs && PYTHONPATH=../:. make html
+cd docs && SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 ```
 
 ## Non-Negotiable Architecture & PR Rules
@@ -62,8 +62,8 @@ cd docs && PYTHONPATH=../:. make html
 
 ## Known Pitfalls to Watch For
 
-- **`t` tensor shape differs across solvers:** `ODESolver` and `RiemannianODESolver` pass a 0-D scalar tensor `t` to `velocity_model(x=x, t=t, **extras)`, whereas `MixtureDiscreteEulerSolver` passes a 1-D tensor `t` of shape `(batch_size,)`.
-- **Mutable default `time_grid` arguments:** Existing solvers use `time_grid: Tensor = torch.tensor([0.0, 1.0])` (or `[1.0, 0.0]`). Never mutate `time_grid` in place; prefer `Optional[Tensor] = None` in new APIs.
+- **`t` tensor shape differs across solvers:** `ODESolver`, `SDESolver`, and `RiemannianODESolver` pass a 0-D scalar tensor `t` to `velocity_model(x=x, t=t, **extras)`, whereas `MixtureDiscreteEulerSolver` passes a 1-D tensor `t` of shape `(batch_size,)`.
+- **Mutable default `time_grid` arguments:** Existing `ODESolver`, `MixtureDiscreteEulerSolver`, and `RiemannianODESolver` APIs use `time_grid: Tensor = torch.tensor([0.0, 1.0])` (or `[1.0, 0.0]`), whereas `SDESolver` uses `Optional[Tensor] = None`. Never mutate `time_grid` in place; prefer `Optional[Tensor] = None` in new APIs.
 - **Keep `torch.manual_seed` out of CPU-only `fork_rng(devices=[])`:** `torch.manual_seed` resets CUDA RNG too; use `torch.default_generator.manual_seed(seed)` inside `fork_rng(devices=[])`.
-- **Zero-initialized heads in image UNets:** `examples/image/models/nn.py:zero_module` zeros residual and output projections, so gradients do not reach input convolutions or embeddings on step 1 of training.
+- **Zero-initialized heads in image UNets:** `examples/image/models/nn.py:zero_module` zeros residual, attention, and output projections, so gradients do not reach input convolutions or embeddings on step 1 of training.
 - **Example optional dependencies:** The CI test jobs install dependencies directly with `pip`, not from `environment.yml`. Tests discovered by `unittest discover tests` must run without `datasets`, `transformers`, `einops`, `omegaconf`, `torchvision`, or `torchmetrics`.
