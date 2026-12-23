@@ -430,7 +430,10 @@
 <span class="sd">            if its leading dimension does not match ``expand_to.shape[0]``.</span>
 
 <span class="sd">    Returns:</span>
-<span class="sd">        Tensor: Broadcast view with shape matching ``expand_to``.</span>
+<span class="sd">        Tensor: Broadcast tensor with shape matching ``expand_to`` (a zero-copy</span>
+<span class="sd">            view when autograd is disabled, or a cloned-base broadcast view when</span>
+<span class="sd">            autograd is enabled so downstream backward passes stay isolated from</span>
+<span class="sd">            in-place caller mutations and inference-mode inputs).</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span><span class="s2">"Input tensor must be a 1d vector."</span><span class="p">)</span>
@@ -444,11 +447,17 @@
         <span class="p">)</span>
 
     <span class="n">dim_diff</span> <span class="o">=</span> <span class="n">expand_to</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">ndim</span>
-
-    <span class="n">t_expanded</span> <span class="o">=</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
-    <span class="n">t_expanded</span> <span class="o">=</span> <span class="n">t_expanded</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">dim_diff</span><span class="p">))</span>
-
-    <span class="k">return</span> <span class="n">t_expanded</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span><span class="n">expand_to</span><span class="p">)</span></div>
+    <span class="c1"># Keep a compact O(B) snapshot when autograd is enabled or under</span>
+    <span class="c1"># torch.jit.trace (whose check pass re-runs under no_grad) so downstream</span>
+    <span class="c1"># differentiable callers (e.g. CondOTProbPath.sample) stay isolated from</span>
+    <span class="c1"># subsequent in-place mutations to input_tensor and can save inference-mode</span>
+    <span class="c1"># time grids for backward. Under no_grad / inference_mode, return a true</span>
+    <span class="c1"># zero-copy broadcast view.</span>
+    <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span> <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">():</span>
+        <span class="n">input_tensor</span> <span class="o">=</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+    <span class="k">return</span> <span class="n">input_tensor</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">input_tensor</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="n">dim_diff</span><span class="p">))</span><span class="o">.</span><span class="n">expand_as</span><span class="p">(</span>
+        <span class="n">expand_to</span>
+    <span class="p">)</span></div>
 
 
 

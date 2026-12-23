@@ -626,11 +626,21 @@
 <li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
 </ul>
 </dd>
-<dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>noise in the path sample.</p>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>For custom <a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler" title="flow_matching.path.scheduler.Scheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">Scheduler</span></code></a>
+subclasses overriding <code class="docutils literal notranslate"><span class="pre">__call__</span></code>, removable endpoint limits where
+<code class="docutils literal notranslate"><span class="pre">alpha_t</span> <span class="pre">==</span> <span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">|d_alpha_t|</span> <span class="pre">==</span> <span class="pre">inf</span></code> return the finite limit
+value <code class="docutils literal notranslate"><span class="pre">x_t</span> <span class="pre">/</span> <span class="pre">sigma_t</span></code> (time gradients at that endpoint may remain
+non-finite).</p>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>noise in the path sample.</p>
 </dd>
-<dt class="field-odd">Return type<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Tensor</p>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>
@@ -651,11 +661,21 @@
 <li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
 </ul>
 </dd>
-<dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>target data point.</p>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>For custom <a class="reference internal" href="flow_matching.path.scheduler.Scheduler.html#flow_matching.path.scheduler.Scheduler" title="flow_matching.path.scheduler.Scheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">Scheduler</span></code></a>
+subclasses overriding <code class="docutils literal notranslate"><span class="pre">__call__</span></code>, removable endpoint limits where
+<code class="docutils literal notranslate"><span class="pre">sigma_t</span> <span class="pre">==</span> <span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">|d_sigma_t|</span> <span class="pre">==</span> <span class="pre">inf</span></code> return the finite limit
+value <code class="docutils literal notranslate"><span class="pre">x_t</span> <span class="pre">/</span> <span class="pre">alpha_t</span></code> (time gradients at that endpoint may remain
+non-finite).</p>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>target data point.</p>
 </dd>
-<dt class="field-odd">Return type<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Tensor</p>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>

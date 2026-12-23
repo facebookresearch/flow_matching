@@ -479,6 +479,13 @@ negative KL values near <span class="math">\(p_{1|t} \to 1\)</span> and gradient
 <span class="math">\(p_{1|t} \to 0\)</span>). Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, functorch transforms, or
 forward-mode AD, evaluates the equivalent <code class="docutils literal notranslate"><span class="pre">arange</span></code>-masked pure tensor
 formulation.</p>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Unselected singular-endpoint and all-<code class="docutils literal notranslate"><span class="pre">-inf</span></code> rows are isolated from
+shared parameter and time gradients in eager mode on all supported
+PyTorch versions and under <code class="docutils literal notranslate"><span class="pre">torch.compile(...,</span> <span class="pre">fullgraph=True)</span></code> on
+PyTorch <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">2.2</span></code>.</p>
+</div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

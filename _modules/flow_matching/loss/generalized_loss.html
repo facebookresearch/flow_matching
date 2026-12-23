@@ -523,10 +523,26 @@
     <span class="n">un_val</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">xt_is_max</span><span class="p">,</span> <span class="n">un_xt_max</span><span class="p">,</span> <span class="n">un_xt_nonmax</span><span class="p">)</span>
     <span class="n">bracket</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">aligned</span><span class="p">,</span> <span class="n">al_val</span><span class="p">,</span> <span class="n">un_val</span><span class="p">)</span>
 
+    <span class="n">out</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">an_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">),</span> <span class="n">bracket</span><span class="p">)</span>
+    <span class="n">in_ft_or_dual</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
+    <span class="p">)</span> <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span>
+        <span class="ow">and</span> <span class="n">logits</span><span class="o">.</span><span class="n">requires_grad</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">in_ft_or_dual</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+        <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">compiling</span> <span class="ow">and</span> <span class="n">_TORCH_MM</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">))</span>
+    <span class="p">):</span>
+        <span class="n">fn_nan</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">_ZeroSafeNanPropagateLegacyFn</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">compiling</span> <span class="ow">and</span> <span class="n">_TORCH_MM</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">))</span>
+            <span class="k">else</span> <span class="n">_ZeroSafeNanPropagateFn</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">cast</span><span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">fn_nan</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">,</span> <span class="n">an_s</span><span class="p">))</span>
     <span class="n">nan_scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
         <span class="n">an_s</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">bracket</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">bracket</span><span class="p">)</span>
     <span class="p">)</span>
-    <span class="n">out</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">an_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">),</span> <span class="n">bracket</span><span class="p">)</span>
     <span class="c1"># Gate the reduced scalar (not the full vocabulary) so JVP, native forward_ad</span>
     <span class="c1"># dual tensors, and torch.func.grad with requires_grad=False all propagate NaN</span>
     <span class="c1"># to every logit on invalid rows without allocating a full-vocab buffer.</span>
@@ -686,8 +702,132 @@
 
         <span class="c1"># Propagate NaN to every logit on non-finite rows in-place on private scratch p</span>
         <span class="c1"># (avoids allocating two extra full-vocabulary buffers for full_like + where).</span>
-        <span class="n">p</span><span class="o">.</span><span class="n">masked_fill_</span><span class="p">(</span><span class="n">an_s</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">))</span>
+        <span class="n">p</span><span class="o">.</span><span class="n">masked_fill_</span><span class="p">((</span><span class="n">an_s</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">g</span> <span class="o">==</span> <span class="mi">0</span><span class="p">))</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="mf">0.0</span><span class="p">)</span>
+        <span class="n">p</span><span class="o">.</span><span class="n">masked_fill_</span><span class="p">((</span><span class="n">an_s</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">g</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">))</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">))</span>
         <span class="k">return</span> <span class="n">p</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">logits</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="kc">None</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_ZeroSafeNanPropagateFn</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">Function</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Propagate NaN to logits on invalid rows only when upstream grad_out != 0."""</span>
+
+    <span class="n">generate_vmap_rule</span> <span class="o">=</span> <span class="kc">True</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">out</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">an_s</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">out</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">setup_context</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">inputs</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">output</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">_</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">,</span> <span class="n">an_s</span> <span class="o">=</span> <span class="n">inputs</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">an_s</span><span class="p">)</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">logits_acc</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">logits_dtype</span> <span class="o">=</span> <span class="n">logits_acc</span><span class="o">.</span><span class="n">dtype</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="n">grad_outputs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span>
+        <span class="k">return</span> <span class="n">_zero_safe_nan_propagate_backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">grad_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_zero_safe_nan_propagate_backward</span><span class="p">(</span>
+    <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span>
+    <span class="p">(</span><span class="n">an_s</span><span class="p">,)</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
+    <span class="n">bad_active</span> <span class="o">=</span> <span class="p">(</span><span class="n">an_s</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">grad_out</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">))</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">base</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">grad_out</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+        <span class="o">.</span><span class="n">expand</span><span class="p">((</span><span class="o">*</span><span class="n">grad_out</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">ctx</span><span class="o">.</span><span class="n">vocab_size</span><span class="p">))</span>
+        <span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">ctx</span><span class="o">.</span><span class="n">logits_dtype</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="n">grad_logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">bad_active</span><span class="p">,</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">base</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">base</span><span class="p">),</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="n">grad_out</span><span class="p">,</span> <span class="n">grad_logits</span><span class="p">,</span> <span class="kc">None</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_ZeroSafeNanPropagateLegacyFn</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">Function</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Ctx-style variant of _ZeroSafeNanPropagateFn for PyTorch 2.2-2.3 torch.compile."""</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">out</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">logits_acc</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">an_s</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">an_s</span><span class="p">)</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">vocab_size</span> <span class="o">=</span> <span class="n">logits_acc</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">logits_dtype</span> <span class="o">=</span> <span class="n">logits_acc</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="k">return</span> <span class="n">out</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="n">grad_outputs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="kc">None</span><span class="p">]:</span>
+        <span class="k">return</span> <span class="n">_zero_safe_nan_propagate_backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">grad_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_ZeroSafeRateMulFn</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">Function</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Evaluate (-d_kappa / denom) * bracket without 0 * NaN/inf leaks on unselected rows.</span>
+
+<span class="sd">    Selected rows (``grad_out != 0``) propagate exact analytic derivatives</span>
+<span class="sd">    (including ``NaN`` / ``+-inf`` on singular or invalid rows), and finite</span>
+<span class="sd">    operands preserve exact higher-order derivatives at ``grad_out == 0``.</span>
+<span class="sd">    """</span>
+
+    <span class="n">generate_vmap_rule</span> <span class="o">=</span> <span class="kc">True</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">d_kappa</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">denom</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">bracket</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">(</span><span class="o">-</span><span class="n">d_kappa</span> <span class="o">/</span> <span class="n">denom</span><span class="p">)</span> <span class="o">*</span> <span class="n">bracket</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">setup_context</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">inputs</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">output</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">d_kappa</span><span class="p">,</span> <span class="n">denom</span><span class="p">,</span> <span class="n">bracket</span> <span class="o">=</span> <span class="n">inputs</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">d_kappa</span><span class="p">,</span> <span class="n">denom</span><span class="p">,</span> <span class="n">bracket</span><span class="p">)</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="n">grad_outputs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+        <span class="k">return</span> <span class="n">_zero_safe_rate_mul_backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">grad_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_zero_safe_rate_mul_backward</span><span class="p">(</span>
+    <span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">grad_out</span><span class="p">:</span> <span class="n">Tensor</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+    <span class="n">d_kappa</span><span class="p">,</span> <span class="n">denom</span><span class="p">,</span> <span class="n">bracket</span> <span class="o">=</span> <span class="n">ctx</span><span class="o">.</span><span class="n">saved_tensors</span>
+    <span class="n">z_out</span> <span class="o">=</span> <span class="n">grad_out</span> <span class="o">==</span> <span class="mi">0</span>
+    <span class="n">dk_s</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">d_kappa</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_kappa</span><span class="p">),</span> <span class="n">d_kappa</span>
+    <span class="p">)</span>
+    <span class="n">den_s</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">((</span><span class="n">denom</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">|</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">denom</span><span class="p">))),</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">denom</span><span class="p">),</span>
+        <span class="n">denom</span><span class="p">,</span>
+    <span class="p">)</span>
+    <span class="n">br_s</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">bracket</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">bracket</span><span class="p">),</span> <span class="n">bracket</span>
+    <span class="p">)</span>
+    <span class="n">inv_den</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="n">den_s</span>
+    <span class="n">term_dk</span> <span class="o">=</span> <span class="o">-</span><span class="n">br_s</span> <span class="o">*</span> <span class="n">inv_den</span>
+    <span class="n">term_den</span> <span class="o">=</span> <span class="p">(</span><span class="n">dk_s</span> <span class="o">*</span> <span class="n">inv_den</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">br_s</span> <span class="o">*</span> <span class="n">inv_den</span><span class="p">)</span>
+    <span class="n">term_br</span> <span class="o">=</span> <span class="o">-</span><span class="n">dk_s</span> <span class="o">*</span> <span class="n">inv_den</span>
+    <span class="n">safe_dk</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">term_dk</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">term_dk</span><span class="p">),</span> <span class="n">term_dk</span>
+    <span class="p">)</span>
+    <span class="n">safe_den</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">term_den</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">term_den</span><span class="p">),</span> <span class="n">term_den</span>
+    <span class="p">)</span>
+    <span class="n">safe_br</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">z_out</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">term_br</span><span class="p">)),</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">term_br</span><span class="p">),</span> <span class="n">term_br</span>
+    <span class="p">)</span>
+    <span class="k">return</span> <span class="n">grad_out</span> <span class="o">*</span> <span class="n">safe_dk</span><span class="p">,</span> <span class="n">grad_out</span> <span class="o">*</span> <span class="n">safe_den</span><span class="p">,</span> <span class="n">grad_out</span> <span class="o">*</span> <span class="n">safe_br</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_ZeroSafeRateMulLegacyFn</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">Function</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Ctx-style variant of _ZeroSafeRateMulFn for PyTorch 2.2-2.3 torch.compile."""</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">d_kappa</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">denom</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">bracket</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">ctx</span><span class="o">.</span><span class="n">save_for_backward</span><span class="p">(</span><span class="n">d_kappa</span><span class="p">,</span> <span class="n">denom</span><span class="p">,</span> <span class="n">bracket</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span><span class="o">-</span><span class="n">d_kappa</span> <span class="o">/</span> <span class="n">denom</span><span class="p">)</span> <span class="o">*</span> <span class="n">bracket</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="n">grad_outputs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+        <span class="k">return</span> <span class="n">_zero_safe_rate_mul_backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">grad_outputs</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_jump_rate_parts</span><span class="p">(</span>
@@ -714,7 +854,8 @@
         <span class="n">log_k</span> <span class="o">=</span> <span class="n">n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">safe_t</span><span class="p">)</span>
         <span class="n">near_one</span> <span class="o">=</span> <span class="n">t_pos</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">log_k</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">0.7</span><span class="p">)</span>
         <span class="n">safe_expm1_arg</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">log_k</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">log_k</span><span class="p">))</span>
-        <span class="n">safe_pow_base</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">t_w</span><span class="p">),</span> <span class="n">t_w</span><span class="p">)</span>
+        <span class="n">t_zero</span> <span class="o">=</span> <span class="n">t_w</span> <span class="o">==</span> <span class="mf">0.0</span>
+        <span class="n">safe_pow_base</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span> <span class="o">|</span> <span class="n">t_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_w</span><span class="p">),</span> <span class="n">t_w</span><span class="p">)</span>
         <span class="c1"># Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0</span>
         <span class="c1"># from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under</span>
         <span class="c1"># both eager execution and Inductor.</span>
@@ -723,17 +864,18 @@
             <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">safe_expm1_arg</span><span class="p">),</span>
             <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">safe_expm1_arg</span><span class="p">),</span>
         <span class="p">)</span>
-        <span class="n">one_minus_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-            <span class="n">near_one</span><span class="p">,</span>
-            <span class="n">expm1_one_minus</span><span class="p">,</span>
+        <span class="n">pow_one_minus</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">t_zero</span><span class="p">,</span>
+            <span class="mf">1.0</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">t_w</span><span class="p">,</span>
             <span class="mf">1.0</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_pow_base</span><span class="p">,</span> <span class="n">n</span><span class="p">),</span>
         <span class="p">)</span>
+        <span class="n">one_minus_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">expm1_one_minus</span><span class="p">,</span> <span class="n">pow_one_minus</span><span class="p">)</span>
         <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span><span class="o">.</span><span class="n">d_alpha_t</span>
         <span class="k">return</span> <span class="n">d_kappa</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">),</span> <span class="n">one_minus_k</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
 
     <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">))</span>
     <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-    <span class="n">one_minus_k</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+    <span class="n">one_minus_k</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">sigma_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">d_kappa</span><span class="p">,</span> <span class="n">one_minus_k</span>
 
 
@@ -759,6 +901,12 @@
 <span class="sd">    :math:`p_{1|t} \to 0`). Under ``torch.compile``, functorch transforms, or</span>
 <span class="sd">    forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor</span>
 <span class="sd">    formulation.</span>
+
+<span class="sd">    Note:</span>
+<span class="sd">        Unselected singular-endpoint and all-``-inf`` rows are isolated from</span>
+<span class="sd">        shared parameter and time gradients in eager mode on all supported</span>
+<span class="sd">        PyTorch versions and under ``torch.compile(..., fullgraph=True)`` on</span>
+<span class="sd">        PyTorch ``&gt;= 2.2``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        path (MixtureDiscreteProbPath): Probability path (x-prediction training).</span>
@@ -871,12 +1019,41 @@
         <span class="c1"># rate with -inf target logit) before arithmetic so values and gradients</span>
         <span class="c1"># stay finite while preserving NaN propagation on NaN logits.</span>
         <span class="n">zero_over_zero</span> <span class="o">=</span> <span class="p">(</span><span class="n">denom_exp</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">bracket</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+        <span class="n">inf_rate_zero</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">d_kappa_exp</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">bracket</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
         <span class="n">zero_rate_inf</span> <span class="o">=</span> <span class="p">(</span><span class="n">d_kappa_exp</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">denom_exp</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">bracket</span><span class="p">)</span>
-        <span class="n">zero_out</span> <span class="o">=</span> <span class="n">zero_over_zero</span> <span class="o">|</span> <span class="n">zero_rate_inf</span>
+        <span class="n">zero_out</span> <span class="o">=</span> <span class="n">zero_over_zero</span> <span class="o">|</span> <span class="n">inf_rate_zero</span> <span class="o">|</span> <span class="n">zero_rate_inf</span>
         <span class="n">safe_denom</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero_over_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">denom_exp</span><span class="p">),</span> <span class="n">denom_exp</span><span class="p">)</span>
+        <span class="n">safe_d_kappa</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">inf_rate_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_kappa_exp</span><span class="p">),</span> <span class="n">d_kappa_exp</span>
+        <span class="p">)</span>
         <span class="n">safe_bracket</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">zero_out</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">bracket</span><span class="p">),</span> <span class="n">bracket</span><span class="p">)</span>
-        <span class="n">coeff</span> <span class="o">=</span> <span class="o">-</span><span class="n">d_kappa_exp</span> <span class="o">/</span> <span class="n">safe_denom</span>
-        <span class="n">loss</span> <span class="o">=</span> <span class="p">(</span><span class="n">coeff</span> <span class="o">*</span> <span class="n">safe_bracket</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+        <span class="n">in_ft_or_dual</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="p">(</span><span class="ow">not</span> <span class="n">compiling</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">())</span>
+            <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">logits</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">t</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span>
+            <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span>
+                <span class="n">safe_d_kappa</span><span class="o">.</span><span class="n">requires_grad</span>
+                <span class="ow">or</span> <span class="n">safe_denom</span><span class="o">.</span><span class="n">requires_grad</span>
+                <span class="ow">or</span> <span class="n">safe_bracket</span><span class="o">.</span><span class="n">requires_grad</span>
+            <span class="p">)</span>
+            <span class="ow">or</span> <span class="n">in_ft_or_dual</span>
+            <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+            <span class="ow">or</span> <span class="p">(</span><span class="n">compiling</span> <span class="ow">and</span> <span class="n">_TORCH_MM</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">))</span>
+        <span class="p">):</span>
+            <span class="n">loss</span> <span class="o">=</span> <span class="p">((</span><span class="o">-</span><span class="n">safe_d_kappa</span> <span class="o">/</span> <span class="n">safe_denom</span><span class="p">)</span> <span class="o">*</span> <span class="n">safe_bracket</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">d_k_b</span><span class="p">,</span> <span class="n">den_b</span><span class="p">,</span> <span class="n">br_b</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span>
+                <span class="n">safe_d_kappa</span><span class="p">,</span> <span class="n">safe_denom</span><span class="p">,</span> <span class="n">safe_bracket</span>
+            <span class="p">)</span>
+            <span class="n">fn_rate</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_ZeroSafeRateMulLegacyFn</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">compiling</span> <span class="ow">and</span> <span class="n">_TORCH_MM</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">))</span>
+                <span class="k">else</span> <span class="n">_ZeroSafeRateMulFn</span>
+            <span class="p">)</span>
+            <span class="n">loss</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">fn_rate</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">d_k_b</span><span class="p">,</span> <span class="n">den_b</span><span class="p">,</span> <span class="n">br_b</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">reduction</span> <span class="o">==</span> <span class="s2">"mean"</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">loss</span><span class="p">)</span>

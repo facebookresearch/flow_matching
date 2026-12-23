@@ -546,20 +546,23 @@
         <span class="n">d</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
 
     <span class="c1"># O((N + M) log M) nearest-neighbor lookup via stable sort + searchsorted.</span>
-    <span class="c1"># Adding a 1-element zero tensor from d_sorted ensures q stays contiguous</span>
-    <span class="c1"># when vmapped over d_sorted with in_dims=(None, 0) (avoiding PyTorch's</span>
-    <span class="c1"># non-contiguous searchsorted UserWarning). Resolve v_lo to the leftmost</span>
-    <span class="c1"># index of its equal run so stable=True order[] yields the exact first</span>
-    <span class="c1"># original index; pos is already the leftmost index for v_hi (and when pos</span>
-    <span class="c1"># clamps to M - 1, v_lo == v_hi so orig_lo wins the tie).</span>
+    <span class="c1"># Materializing contiguous tensors for d_sorted, q + 0, and v_lo eliminates</span>
+    <span class="c1"># PyTorch's non-contiguous searchsorted UserWarning across all vmap in_dims</span>
+    <span class="c1"># (including (None, 1) and (1, 1)) and strided/transposed views; each</span>
+    <span class="c1"># .contiguous() call is zero-copy when its operand is already contiguous.</span>
+    <span class="c1"># Resolve v_lo to the leftmost index of its equal run so stable=True order[]</span>
+    <span class="c1"># yields the exact first original index; pos is already the leftmost index</span>
+    <span class="c1"># for v_hi (and when pos clamps to M - 1, v_lo == v_hi so orig_lo wins).</span>
     <span class="n">d_sorted</span><span class="p">,</span> <span class="n">order</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sort</span><span class="p">(</span><span class="n">d</span><span class="p">,</span> <span class="n">stable</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">d_sorted</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
     <span class="n">m_len</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-    <span class="n">pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">q</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">[:</span><span class="mi">1</span><span class="p">]),</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+    <span class="n">q_search</span> <span class="o">=</span> <span class="p">(</span><span class="n">q</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">[:</span><span class="mi">1</span><span class="p">]))</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
+    <span class="n">pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">q_search</span><span class="p">,</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
     <span class="n">lo_pos</span> <span class="o">=</span> <span class="p">(</span><span class="n">pos</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
     <span class="n">hi_pos</span> <span class="o">=</span> <span class="n">pos</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="n">m_len</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
     <span class="n">v_lo</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="p">[</span><span class="n">lo_pos</span><span class="p">]</span>
     <span class="n">v_hi</span> <span class="o">=</span> <span class="n">d_sorted</span><span class="p">[</span><span class="n">hi_pos</span><span class="p">]</span>
-    <span class="n">orig_lo</span> <span class="o">=</span> <span class="n">order</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">v_lo</span><span class="p">,</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)]</span>
+    <span class="n">orig_lo</span> <span class="o">=</span> <span class="n">order</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">d_sorted</span><span class="p">,</span> <span class="n">v_lo</span><span class="o">.</span><span class="n">contiguous</span><span class="p">(),</span> <span class="n">right</span><span class="o">=</span><span class="kc">False</span><span class="p">)]</span>
     <span class="n">orig_hi</span> <span class="o">=</span> <span class="n">order</span><span class="p">[</span><span class="n">hi_pos</span><span class="p">]</span>
 
     <span class="k">if</span> <span class="ow">not</span> <span class="n">q_float</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_float</span><span class="p">:</span>

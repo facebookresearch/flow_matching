@@ -535,7 +535,10 @@ selection probabilities (a coordinate with <span class="math">\(X_0^i = X_1^i\)<
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is not an integer tensor.</p>
+<dd class="field-even"><ul class="simple">
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is not an integer tensor.</p></li>
+<li><p><strong>ValueError</strong> – If operand shapes are ambiguous or <code class="docutils literal notranslate"><span class="pre">t.ndim</span></code> exceeds the batch rank with a non-singleton last axis.</p></li>
+</ul>
 </dd>
 </dl>
 <div class="admonition note">
