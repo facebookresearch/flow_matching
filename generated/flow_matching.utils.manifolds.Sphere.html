@@ -467,116 +467,80 @@
 <p>On PyTorch 2.1–2.3, instantiate <code class="docutils literal notranslate"><span class="pre">Sphere()</span></code> outside a <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>
 region rather than constructing it inside the compiled function.</p>
 </div>
+<dl class="py attribute">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.EPS">
+<span class="sig-name descname"><span class="pre">EPS</span></span><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">{torch.bfloat16:</span> <span class="pre">0.01,</span> <span class="pre">torch.float16:</span> <span class="pre">0.01,</span> <span class="pre">torch.float32:</span> <span class="pre">0.0001,</span> <span class="pre">torch.float64:</span> <span class="pre">1e-07}</span></em><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.EPS" title="Link to this definition">#</a></dt>
+<dd><p>Per-dtype small-angle threshold mapping used by <code class="docutils literal notranslate"><span class="pre">expmap</span></code>, <code class="docutils literal notranslate"><span class="pre">logmap</span></code>, and <code class="docutils literal notranslate"><span class="pre">geodesic_and_velocity</span></code>.</p>
+</dd></dl>
+
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.expmap">
 <span class="sig-name descname"><span class="pre">expmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.expmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.expmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes exponential map <span class="math">\(\exp_x(u)\)</span>.</p>
+<dd><p>Compute the spherical exponential map <span class="math">\(\exp_x(u)\)</span>.</p>
+<p>Uses normalized retraction for <span class="math">\(\|u\| \le \varepsilon\)</span>, an even
+Taylor series for <span class="math">\(\varepsilon &lt; \|u\| \le 0.02\)</span>, and
+<span class="math">\(\cos(\|u\|) x + \operatorname{sinc}(\|u\| / \pi) u\)</span> for larger
+norms, keeping 1st- and 2nd-order derivatives finite at <span class="math">\(u = 0\)</span>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – tangent vector at point <span class="math">\(x\)</span></p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Resulting point on <span class="math">\(\mathbb{S}^{D-1}\)</span> (<code class="docutils literal notranslate"><span class="pre">NaN</span></code> on rows
+where <code class="docutils literal notranslate"><span class="pre">u</span></code> is non-finite or <span class="math">\(\|u\|^2\)</span> overflows; non-finite
+<code class="docutils literal notranslate"><span class="pre">x</span></code> entries propagate element-wise).</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>transported point</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> if <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">u</span></code> has a complex dtype.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.logmap">
 <span class="sig-name descname"><span class="pre">logmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.logmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.logmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes logarithmic map <span class="math">\(\log_x(y)\)</span>.</p>
+<dd><p>Compute the spherical logarithmic map <span class="math">\(\log_x(y) \in T_x \mathbb{S}^{D-1}\)</span>.</p>
+<p>Returns exact zero at antipodes and <code class="docutils literal notranslate"><span class="pre">NaN</span></code> on non-finite or
+intermediate-overflowing rows without poisoning valid broadcast sibling
+gradients.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>y</strong> (<em>Tensor</em>) – point on the manifold</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Target point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code> pointing toward <code class="docutils literal notranslate"><span class="pre">y</span></code>.</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>tangent vector at point <span class="math">\(x\)</span></p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> if <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> has a complex dtype.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.projx">
 <span class="sig-name descname"><span class="pre">projx</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.projx"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.projx" title="Link to this definition">#</a></dt>
-<dd><p>Project point <span class="math">\(x\)</span> on the manifold.</p>
+<dd><p>Project <code class="docutils literal notranslate"><span class="pre">x</span></code> onto the unit hypersphere <span class="math">\(\mathbb{S}^{D-1}\)</span> by L2 normalization.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – point to be projected</p>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected point on the manifold</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.proju">
-<span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.proju" title="Link to this definition">#</a></dt>
-<dd><p>Project vector <span class="math">\(u\)</span> on a tangent space for <span class="math">\(x\)</span>.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – vector to be projected</p></li>
-</ul>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected tangent vector</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.dist">
-<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.dist" title="Link to this definition">#</a></dt>
-<dd><p>Compute geodesic distance <span class="math">\(d(x, y)\)</span> on the manifold.</p>
-<p>The default implementation computes the ambient L2 norm
-<span class="math">\(\|\log_x(y)\|_2\)</span> (exact for manifolds equipped with the metric
-induced by the ambient inner product) in at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> precision
-with finite gradients at <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">==</span> <span class="pre">y</span></code>. Subclasses with a non-ambient metric
-or a non-unique logarithmic map on a cut locus (such as <a class="reference internal" href="#flow_matching.utils.manifolds.Sphere" title="flow_matching.utils.manifolds.Sphere"><code class="xref py py-class docutils literal notranslate"><span class="pre">Sphere</span></code></a>
-or <a class="reference internal" href="flow_matching.utils.manifolds.ProductManifold.html#flow_matching.utils.manifolds.ProductManifold" title="flow_matching.utils.manifolds.ProductManifold"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProductManifold</span></code></a>) should override this method.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
-<li><p><strong>y</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
-<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to keep the reduced last dimension of size 1.
-Defaults to False.</p></li>
-</ul>
+<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – Ambient point tensor.</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>Geodesic distances with promoted floating-point dtype.</p>
+<dd class="field-even"><p>Unit-norm projection along the last dimension for inputs with
+finite nonzero representable L2 norms.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tensor</p>
@@ -585,34 +549,87 @@ Defaults to False.</p></li>
 </dd></dl>
 
 <dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.geodesic_and_velocity">
-<span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.geodesic_and_velocity" title="Link to this definition">#</a></dt>
-<dd><p>Compute the scheduled geodesic point and its time derivative.</p>
-<p>Evaluates <span class="math">\(x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))\)</span> and
-<span class="math">\(\dot{x}_t = \frac{d}{dt} x_t\)</span> using <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.jvp()</span></code>
-(mapped per example with <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.vmap()</span></code> for batched inputs)
-by default. Subclasses may override this method with closed-form formulas.</p>
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.proju">
+<span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.proju" title="Link to this definition">#</a></dt>
+<dd><p>Project ambient vector <code class="docutils literal notranslate"><span class="pre">u</span></code> onto the tangent space <span class="math">\(T_x \mathbb{S}^{D-1}\)</span>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on the manifold.</p></li>
-<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on the manifold.</p></li>
-<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value (0-D or trailing
-dimension 1, broadcastable to the common endpoint <code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code>
-shape without expanding point axes).</p></li>
-<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative (0-D or
-trailing dimension 1, broadcastable to the common endpoint
-<code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code> shape without expanding point axes).</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Ambient vector to project.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> with shapes matching the
-common broadcast shape of <code class="docutils literal notranslate"><span class="pre">x_0</span></code> and <code class="docutils literal notranslate"><span class="pre">x_1</span></code>.</p>
+<dd class="field-even"><p>Orthogonal projection <span class="math">\(u - \langle x, u \rangle x\)</span>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.dist">
+<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.dist" title="Link to this definition">#</a></dt>
+<dd><p>Compute the geodesic arc-length distance <span class="math">\(2 \operatorname{atan2}(\|x - y\|, \|x + y\|)\)</span>.</p>
+<p>Handles coincident points and antipodes (<span class="math">\(d = \pi\)</span>) without NaN
+gradients (returning finite zero subgradients at those cusps), rescales
+large finite inputs to prevent overflow, and returns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> for
+non-finite rows.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>Tensor</em>) – First point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Second point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to retain the reduced last dimension of size 1.
+Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Non-negative geodesic distances in <span class="math">\([0, \pi]\)</span>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> if <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> has a complex dtype.</p>
+</div>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Sphere.geodesic_and_velocity">
+<span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/sphere.html#Sphere.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Sphere.geodesic_and_velocity" title="Link to this definition">#</a></dt>
+<dd><p>Compute the closed-form great-circle geodesic point and velocity on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p>
+<p>Evaluates <span class="math">\(x_t = \cos(\theta) x_0 + \alpha_t \operatorname{sinc}(\theta / \pi) u\)</span>
+and its time derivative <span class="math">\(\dot{x}_t\)</span> where <span class="math">\(u = \log_{x_0}(x_1)\)</span>
+and <span class="math">\(\theta = \alpha_t \|u\|\)</span> (delegating to
+<code class="docutils literal notranslate"><span class="pre">super().geodesic_and_velocity</span></code> for subclasses or instance <code class="docutils literal notranslate"><span class="pre">EPS</span></code> overrides).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on <span class="math">\(\mathbb{S}^{D-1}\)</span>.</p></li>
+<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value.</p></li>
+<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> on <span class="math">\(\mathbb{S}^{D-1}\)</span>
+and its tangent space.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tuple[Tensor, Tensor]</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> for complex <code class="docutils literal notranslate"><span class="pre">x_0</span></code> or <code class="docutils literal notranslate"><span class="pre">x_1</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> if <code class="docutils literal notranslate"><span class="pre">alpha_t</span></code> or <code class="docutils literal notranslate"><span class="pre">d_alpha_t</span></code> is not a scalar per
+manifold point or does not broadcast cleanly to the point batch
+shape.</p>
+</div>
 </dd></dl>
 
 </dd></dl>
@@ -667,6 +684,7 @@ common broadcast shape of <code class="docutils literal notranslate"><span class
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Sphere"><code class="docutils literal notranslate"><span class="pre">Sphere</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Sphere.EPS"><code class="docutils literal notranslate"><span class="pre">Sphere.EPS</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Sphere.expmap"><code class="docutils literal notranslate"><span class="pre">Sphere.expmap()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Sphere.logmap"><code class="docutils literal notranslate"><span class="pre">Sphere.logmap()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.utils.manifolds.Sphere.projx"><code class="docutils literal notranslate"><span class="pre">Sphere.projx()</span></code></a></li>

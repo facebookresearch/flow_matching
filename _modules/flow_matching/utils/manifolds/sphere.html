@@ -402,6 +402,7 @@
         <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">:</span> <span class="mf">1e-4</span><span class="p">,</span>
         <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">:</span> <span class="mf">1e-7</span><span class="p">,</span>
     <span class="p">}</span>
+<span class="w">    </span><span class="sd">"""Per-dtype small-angle threshold mapping used by ``expmap``, ``logmap``, and ``geodesic_and_velocity``."""</span>
     <span class="c1"># Dynamo before PyTorch 2.5 cannot index a dtype-keyed class dict on an nn.Module,</span>
     <span class="c1"># while instance-level m.EPS overrides trace cleanly on all versions.</span>
     <span class="n">_DYNAMO_CANNOT_INDEX_EPS</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
@@ -429,6 +430,25 @@
 <div class="viewcode-block" id="Sphere.expmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere.expmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">expmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the spherical exponential map :math:`\exp_x(u)`.</span>
+
+<span class="sd">        Uses normalized retraction for :math:`\|u\| \le \varepsilon`, an even</span>
+<span class="sd">        Taylor series for :math:`\varepsilon &lt; \|u\| \le 0.02`, and</span>
+<span class="sd">        :math:`\cos(\|u\|) x + \operatorname{sinc}(\|u\| / \pi) u` for larger</span>
+<span class="sd">        norms, keeping 1st- and 2nd-order derivatives finite at :math:`u = 0`.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            u (Tensor): Tangent vector at ``x``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Resulting point on :math:`\mathbb{S}^{D-1}` (``NaN`` on rows</span>
+<span class="sd">            where ``u`` is non-finite or :math:`\|u\|^2` overflows; non-finite</span>
+<span class="sd">            ``x`` entries propagate element-wise).</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` if ``x`` or ``u`` has a complex dtype.</span>
+<span class="sd">        """</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">u</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">u</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">return</span> <span class="p">(</span><span class="n">x</span> <span class="o">+</span> <span class="n">u</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
@@ -482,6 +502,22 @@
 <div class="viewcode-block" id="Sphere.logmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere.logmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the spherical logarithmic map :math:`\log_x(y) \in T_x \mathbb{S}^{D-1}`.</span>
+
+<span class="sd">        Returns exact zero at antipodes and ``NaN`` on non-finite or</span>
+<span class="sd">        intermediate-overflowing rows without poisoning valid broadcast sibling</span>
+<span class="sd">        gradients.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            y (Tensor): Target point on :math:`\mathbb{S}^{D-1}`.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Tangent vector at ``x`` pointing toward ``y``.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.</span>
+<span class="sd">        """</span>
         <span class="n">orig_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">return</span> <span class="p">(</span><span class="n">x</span> <span class="o">+</span> <span class="n">y</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">orig_dtype</span><span class="p">)</span>
@@ -539,6 +575,15 @@
 <div class="viewcode-block" id="Sphere.projx">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere.projx">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">projx</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Project ``x`` onto the unit hypersphere :math:`\mathbb{S}^{D-1}` by L2 normalization.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Ambient point tensor.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Unit-norm projection along the last dimension for inputs with</span>
+<span class="sd">            finite nonzero representable L2 norms.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">x</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
         <span class="c1"># Promote float16 (5-bit exponent, max 65504) to float32 so large</span>
@@ -553,6 +598,15 @@
 <div class="viewcode-block" id="Sphere.proju">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere.proju">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">proju</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Project ambient vector ``u`` onto the tangent space :math:`T_x \mathbb{S}^{D-1}`.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            u (Tensor): Ambient vector to project.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Orthogonal projection :math:`u - \langle x, u \rangle x`.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">u</span> <span class="o">-</span> <span class="p">(</span><span class="n">x</span> <span class="o">*</span> <span class="n">u</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span> <span class="o">*</span> <span class="n">x</span></div>
 
 
@@ -636,6 +690,25 @@
 <div class="viewcode-block" id="Sphere.dist">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere.dist">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">dist</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">keepdim</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the geodesic arc-length distance :math:`2 \operatorname{atan2}(\|x - y\|, \|x + y\|)`.</span>
+
+<span class="sd">        Handles coincident points and antipodes (:math:`d = \pi`) without NaN</span>
+<span class="sd">        gradients (returning finite zero subgradients at those cusps), rescales</span>
+<span class="sd">        large finite inputs to prevent overflow, and returns ``NaN`` for</span>
+<span class="sd">        non-finite rows.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): First point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            y (Tensor): Second point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            keepdim (bool): Whether to retain the reduced last dimension of size 1.</span>
+<span class="sd">                Defaults to ``False``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Non-negative geodesic distances in :math:`[0, \pi]`.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.</span>
+<span class="sd">        """</span>
         <span class="n">orig_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
         <span class="n">acc_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">orig_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
         <span class="n">x_acc</span><span class="p">,</span> <span class="n">y_acc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span>
@@ -676,6 +749,29 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the closed-form great-circle geodesic point and velocity on :math:`\mathbb{S}^{D-1}`.</span>
+
+<span class="sd">        Evaluates :math:`x_t = \cos(\theta) x_0 + \alpha_t \operatorname{sinc}(\theta / \pi) u`</span>
+<span class="sd">        and its time derivative :math:`\dot{x}_t` where :math:`u = \log_{x_0}(x_1)`</span>
+<span class="sd">        and :math:`\theta = \alpha_t \|u\|` (delegating to</span>
+<span class="sd">        ``super().geodesic_and_velocity`` for subclasses or instance ``EPS`` overrides).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_0 (Tensor): Source point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            x_1 (Tensor): Target point on :math:`\mathbb{S}^{D-1}`.</span>
+<span class="sd">            alpha_t (Tensor): Scalar-per-point schedule value.</span>
+<span class="sd">            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on :math:`\mathbb{S}^{D-1}`</span>
+<span class="sd">            and its tangent space.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` for complex ``x_0`` or ``x_1`` and</span>
+<span class="sd">            ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a scalar per</span>
+<span class="sd">            manifold point or does not broadcast cleanly to the point batch</span>
+<span class="sd">            shape.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Sphere</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_instance_eps</span><span class="p">:</span>
             <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>

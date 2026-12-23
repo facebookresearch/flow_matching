@@ -383,10 +383,27 @@
 <span class="k">class</span><span class="w"> </span><span class="nc">Solver</span><span class="p">(</span><span class="n">ABC</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Abstract base class for solvers."""</span>
 
+<div class="viewcode-block" id="Solver.sample">
+<a class="viewcode-back" href="../../../generated/flow_matching.solver.Solver.html#flow_matching.solver.Solver.sample">[docs]</a>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span> <span class="o">*</span><span class="n">args</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">:</span> <span class="n">Any</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span> <span class="o">...</span></div>
+    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span>
+<span class="w">        </span><span class="sd">"""Sample from the learned flow or stochastic process starting at ``x_init``.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_init (Tensor): Initial state at the start of the time grid.</span>
+<span class="sd">            step_size (Optional[float]): Discretization step size, or ``None``</span>
+<span class="sd">                to step directly along ``time_grid`` or use an adaptive solver.</span>
+<span class="sd">            *args (Any): Solver-specific positional arguments.</span>
+<span class="sd">            **kwargs (Any): Solver-specific keyword arguments and model extras.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Union[Tensor, Tuple[Tensor, Tensor]]: Sampled states (or trajectory),</span>
+<span class="sd">            optionally paired with log-likelihoods.</span>
+<span class="sd">        """</span>
+        <span class="o">...</span></div>
+</div>
 
 </pre></div>
 

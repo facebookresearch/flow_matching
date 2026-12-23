@@ -715,8 +715,8 @@
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the scheduled geodesic point and its time derivative.</span>
 
 <span class="sd">        Evaluates :math:`x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))` and</span>
-<span class="sd">        :math:`\dot{x}_t = \frac{d}{dt} x_t` using :func:`torch.func.jvp`</span>
-<span class="sd">        (mapped per example with :func:`torch.func.vmap` for batched inputs)</span>
+<span class="sd">        :math:`\dot{x}_t = \frac{d}{dt} x_t` using ``torch.func.jvp``</span>
+<span class="sd">        (mapped per example with ``torch.func.vmap`` for batched inputs)</span>
 <span class="sd">        by default. Subclasses may override this method with closed-form formulas.</span>
 
 <span class="sd">        Args:</span>
@@ -732,6 +732,11 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the</span>
 <span class="sd">            common broadcast shape of ``x_0`` and ``x_1``.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a</span>
+<span class="sd">            scalar per manifold point or does not broadcast cleanly to the</span>
+<span class="sd">            point batch shape.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_inference_mode_enabled</span><span class="p">():</span>
@@ -835,12 +840,35 @@
 <div class="viewcode-block" id="Euclidean.expmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.expmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">expmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Compute the Euclidean exponential map ``x + u``.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point.</span>
+<span class="sd">            u (Tensor): Tangent displacement vector at ``x``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Resulting point ``x + u``.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">x</span> <span class="o">+</span> <span class="n">u</span></div>
 
 
 <div class="viewcode-block" id="Euclidean.logmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.logmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Compute the Euclidean displacement vector ``y - x``.</span>
+
+<span class="sd">        Preserves exact integer differences for narrow signed/unsigned integer</span>
+<span class="sd">        pairs (returning ``int64``), avoids wrap-around for 64-bit integer pairs</span>
+<span class="sd">        (returning ``float64`` with small differences preserved before ``float64``</span>
+<span class="sd">        rounding), and rejects complex tensors with ``TypeError``.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point.</span>
+<span class="sd">            y (Tensor): Target point.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Displacement vector from ``x`` to ``y``.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
             <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
@@ -862,12 +890,29 @@
 <div class="viewcode-block" id="Euclidean.projx">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.projx">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">projx</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Project ``x`` onto Euclidean space (identity map).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Input tensor.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Unchanged tensor ``x``.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">x</span></div>
 
 
 <div class="viewcode-block" id="Euclidean.proju">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.proju">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">proju</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Project tangent vector ``u`` onto the Euclidean tangent space (identity map).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point.</span>
+<span class="sd">            u (Tensor): Tangent vector at ``x``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Unchanged tangent vector ``u``.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">u</span></div>
 
 
@@ -883,6 +928,20 @@
 <div class="viewcode-block" id="Euclidean.dist">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.Euclidean.html#flow_matching.utils.manifolds.Euclidean.dist">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">dist</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">keepdim</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the Euclidean L2 distance :math:`\|y - x\|_2`.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): First point.</span>
+<span class="sd">            y (Tensor): Second point.</span>
+<span class="sd">            keepdim (bool): Whether to retain the reduced last dimension of size 1.</span>
+<span class="sd">                Defaults to ``False``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Non-negative L2 distances.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.</span>
+<span class="sd">        """</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">()</span> <span class="ow">and</span> <span class="p">(</span>
             <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
@@ -897,6 +956,28 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the closed-form Euclidean linear interpolation point and velocity.</span>
+
+<span class="sd">        Evaluates :math:`x_t = x_0 + \alpha_t (x_1 - x_0)` and</span>
+<span class="sd">        :math:`\dot{x}_t = \dot{\alpha}_t (x_1 - x_0)` (delegating to</span>
+<span class="sd">        ``super().geodesic_and_velocity`` for subclasses or instance ``logmap``</span>
+<span class="sd">        overrides).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_0 (Tensor): Source point.</span>
+<span class="sd">            x_1 (Tensor): Target point.</span>
+<span class="sd">            alpha_t (Tensor): Scalar-per-point schedule value.</span>
+<span class="sd">            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` interpolated point and velocity.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` for complex ``x_0`` or ``x_1`` and</span>
+<span class="sd">            ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a scalar per</span>
+<span class="sd">            manifold point or does not broadcast cleanly to the point batch</span>
+<span class="sd">            shape.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">Euclidean</span> <span class="ow">or</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">():</span>
             <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>

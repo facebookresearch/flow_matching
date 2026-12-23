@@ -436,13 +436,12 @@
 <div class="viewcode-block" id="RiemannianODESolver">
 <a class="viewcode-back" href="../../../generated/flow_matching.solver.RiemannianODESolver.html#flow_matching.solver.RiemannianODESolver">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">RiemannianODESolver</span><span class="p">(</span><span class="n">Solver</span><span class="p">):</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">"""Riemannian ODE solver</span>
-<span class="sd">    Initialize the ``RiemannianODESolver``.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Riemannian ODE solver on a manifold.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        manifold (Manifold): the manifold to solve on.</span>
 <span class="sd">        velocity_model (ModelWrapper): a velocity field model receiving :math:`(x,t)`</span>
-<span class="sd">            and returning :math:`u_t(x)` which is assumed to lie on the tangent plane at `x`.</span>
+<span class="sd">            and returning :math:`u_t(x)` which is assumed to lie on the tangent plane at ``x``.</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">manifold</span><span class="p">:</span> <span class="n">Manifold</span><span class="p">,</span> <span class="n">velocity_model</span><span class="p">:</span> <span class="n">ModelWrapper</span><span class="p">):</span>
@@ -465,7 +464,7 @@
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sa">r</span><span class="sd">"""Solve the ODE with the `velocity_field` on the manifold.</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Solve the ODE with ``velocity_model`` on the manifold.</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).</span>
@@ -473,7 +472,7 @@
 <span class="sd">            projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.</span>
 <span class="sd">            proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.</span>
 <span class="sd">            method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".</span>
-<span class="sd">            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).</span>
+<span class="sd">            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            verbose (bool, optional): Whether to print progress bars. Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>

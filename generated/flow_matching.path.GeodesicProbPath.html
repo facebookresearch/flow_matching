@@ -466,7 +466,7 @@ Mathematically, a geodesic path can be represented as:</p>
 <div class="math">
 \[X_t = \psi_t(X_0 | X_1) = \exp_{X_0}(\alpha_t \log_{X_0}(X_1)),\]</div>
 <p>where <span class="math">\(X_t\)</span> is the transformed data point at time <cite>t</cite>, <span class="math">\(X_0\)</span> and <span class="math">\(X_1\)</span> are the source and target data points, respectively, and <span class="math">\(\alpha_t = \kappa_t\)</span> is provided by a convex scheduler.</p>
-<p>The scheduler is responsible for providing the time-dependent <span class="math">\(\alpha_t\)</span> and must be differentiable.</p>
+<p>The scheduler provides the time-dependent coefficient <span class="math">\(\alpha_t\)</span> and its time derivative <span class="math">\(\dot{\alpha}_t\)</span> via <code class="docutils literal notranslate"><span class="pre">SchedulerOutput</span></code>.</p>
 <p>Using <code class="docutils literal notranslate"><span class="pre">GeodesicProbPath</span></code> in the flow matching framework:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiates a manifold</span>
 <span class="n">manifold</span> <span class="o">=</span> <span class="n">FlatTorus</span><span class="p">()</span>

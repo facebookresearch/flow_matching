@@ -437,7 +437,7 @@
 <span class="sd">            \end{cases}</span>
 <span class="sd">        \end{align*}</span>
 
-<span class="sd">    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity is of the mixture probability path is:</span>
+<span class="sd">    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity of the mixture probability path is:</span>
 
 <span class="sd">    .. math::</span>
 
@@ -454,13 +454,13 @@
 
 <span class="sd">        \check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].</span>
 
-<span class="sd">    The source distribution :math:`p(x^i)` is given by ``p``.</span>
+<span class="sd">    The source distribution :math:`p(x^i)` is given by ``source_distribution_p``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        model (ModelWrapper): trained with x-prediction, outputting posterior probabilities (in the range :math:`[0,1]`), output must be [..., vocabulary_size].</span>
 <span class="sd">        path (MixtureDiscreteProbPath): Probability path used for x-prediction training.</span>
 <span class="sd">        vocabulary_size (int): size of the discrete vocabulary.</span>
-<span class="sd">        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.</span>
+<span class="sd">        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when ``div_free &gt; 0``. Defaults to None.</span>
 
 <span class="sd">    Raises:</span>
 <span class="sd">        AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.</span>
@@ -558,20 +558,27 @@
 <span class="sd">        .. code-block:: python</span>
 
 <span class="sd">            import torch</span>
-<span class="sd">            from flow_matching.utils import ModelWrapper</span>
+<span class="sd">            from flow_matching.path import MixtureDiscreteProbPath</span>
+<span class="sd">            from flow_matching.path.scheduler import PolynomialConvexScheduler</span>
 <span class="sd">            from flow_matching.solver import MixtureDiscreteEulerSolver</span>
+<span class="sd">            from flow_matching.utils import ModelWrapper</span>
+
+<span class="sd">            vocab_size = 1024</span>
 
 <span class="sd">            class DummyModel(ModelWrapper):</span>
 <span class="sd">                def __init__(self):</span>
-<span class="sd">                    super().__init__(None)</span>
+<span class="sd">                    super().__init__(torch.nn.Identity())</span>
 <span class="sd">                def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -&gt; torch.Tensor:</span>
-<span class="sd">                    return ...</span>
+<span class="sd">                    return torch.full((*x.shape, vocab_size), 1.0 / vocab_size, device=x.device)</span>
 
 <span class="sd">            model = DummyModel()</span>
-<span class="sd">            solver = MixtureDiscreteEulerSolver(model=model)</span>
+<span class="sd">            path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))</span>
+<span class="sd">            solver = MixtureDiscreteEulerSolver(</span>
+<span class="sd">                model=model, path=path, vocabulary_size=vocab_size</span>
+<span class="sd">            )</span>
 
-<span class="sd">            x_init = torch.LongTensor([122, 725])</span>
-<span class="sd">            step_size = 0.001</span>
+<span class="sd">            x_init = torch.tensor([[122, 725]], dtype=torch.long)</span>
+<span class="sd">            step_size = 0.1</span>
 <span class="sd">            time_grid = torch.tensor([0.0, 1.0])</span>
 
 <span class="sd">            result = solver.sample(x_init=x_init, step_size=step_size, time_grid=time_grid)</span>
@@ -597,7 +604,7 @@
 <span class="sd">            non-final step before sampling starts (before any model calls), so</span>
 <span class="sd">            stateful callbacks see zero prior model evaluations and random</span>
 <span class="sd">            callbacks draw before the sampling loop.</span>
-<span class="sd">            Custom :class:`ConvexScheduler` subclasses use their own</span>
+<span class="sd">            Custom :class:`~flow_matching.path.scheduler.ConvexScheduler` subclasses use their own</span>
 <span class="sd">            ``scheduler_output.sigma_t`` directly in the jump rate</span>
 <span class="sd">            ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when</span>
 <span class="sd">            ``sigma_t`` is not bitwise equal to ``1 - alpha_t``. Fixed-seed</span>

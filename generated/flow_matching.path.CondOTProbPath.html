@@ -467,6 +467,25 @@
 <div class="math">
 \[\alpha_t = t \quad \text{and} \quad \sigma_t = 1 - t.\]</div>
 <dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.assert_sample_shape">
+<span class="sig-name descname"><span class="pre">assert_sample_shape</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.assert_sample_shape" title="Link to this definition">#</a></dt>
+<dd><p>Validate batch dimensions of <code class="docutils literal notranslate"><span class="pre">x_0</span></code>, <code class="docutils literal notranslate"><span class="pre">x_1</span></code>, and <code class="docutils literal notranslate"><span class="pre">t</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source data tensor with shape <code class="docutils literal notranslate"><span class="pre">(batch_size,</span> <span class="pre">...)</span></code>.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target data tensor with shape <code class="docutils literal notranslate"><span class="pre">(batch_size,</span> <span class="pre">...)</span></code>.</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – 1-D time tensor with shape <code class="docutils literal notranslate"><span class="pre">(batch_size,)</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Raises<span class="colon">:</span></dt>
+<dd class="field-even"><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">t</span></code> is not 1-D, either endpoint is 0-D, or
+    the leading batch sizes do not match.</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.path.CondOTProbPath.epsilon_to_target">
 <span class="sig-name descname"><span class="pre">epsilon_to_target</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">epsilon</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#flow_matching.path.CondOTProbPath.epsilon_to_target" title="Link to this definition">#</a></dt>
 <dd><p>Convert from epsilon representation to x_1 representation.</p>
@@ -693,6 +712,7 @@
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath</span></code></a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.assert_sample_shape"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.assert_sample_shape()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.epsilon_to_target"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.epsilon_to_target()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.epsilon_to_velocity"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.epsilon_to_velocity()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flow_matching.path.CondOTProbPath.sample"><code class="docutils literal notranslate"><span class="pre">CondOTProbPath.sample()</span></code></a></li>

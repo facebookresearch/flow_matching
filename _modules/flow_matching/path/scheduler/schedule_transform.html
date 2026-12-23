@@ -459,12 +459,23 @@
 <span class="sd">    .. code-block:: python</span>
 
 <span class="sd">        import torch</span>
-<span class="sd">        from flow_matching.path.scheduler import CondOTScheduler, CosineScheduler, ScheduleTransformedModel</span>
+<span class="sd">        from flow_matching.path.scheduler import (</span>
+<span class="sd">            CondOTScheduler,</span>
+<span class="sd">            CosineScheduler,</span>
+<span class="sd">            ScheduleTransformedModel,</span>
+<span class="sd">        )</span>
 <span class="sd">        from flow_matching.solver import ODESolver</span>
+<span class="sd">        from flow_matching.utils import ModelWrapper</span>
+
+<span class="sd">        class ZeroVelocity(ModelWrapper):</span>
+<span class="sd">            def __init__(self):</span>
+<span class="sd">                super().__init__(torch.nn.Identity())</span>
+
+<span class="sd">            def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -&gt; torch.Tensor:</span>
+<span class="sd">                return torch.zeros_like(x)</span>
 
 <span class="sd">        # Initialize the model and schedulers</span>
-<span class="sd">        model = ...</span>
-
+<span class="sd">        model = ZeroVelocity()</span>
 <span class="sd">        original_scheduler = CondOTScheduler()</span>
 <span class="sd">        new_scheduler = CosineScheduler()</span>
 
@@ -472,7 +483,7 @@
 <span class="sd">        transformed_model = ScheduleTransformedModel(</span>
 <span class="sd">            velocity_model=model,</span>
 <span class="sd">            original_scheduler=original_scheduler,</span>
-<span class="sd">            new_scheduler=new_scheduler</span>
+<span class="sd">            new_scheduler=new_scheduler,</span>
 <span class="sd">        )</span>
 
 <span class="sd">        # Set up the solver</span>
@@ -483,7 +494,7 @@
 <span class="sd">        x_1 = solver.sample(</span>
 <span class="sd">            time_grid=torch.tensor([0.0, 1.0]),</span>
 <span class="sd">            x_init=x_0,</span>
-<span class="sd">            step_size=1 / 1000,</span>
+<span class="sd">            step_size=0.1,</span>
 <span class="sd">        )</span>
 
 <span class="sd">    Args:</span>

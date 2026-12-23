@@ -507,7 +507,7 @@
 <li><p><strong>method</strong> (<em>str</em>) – A method supported by torchdiffeq. Defaults to “euler”. Other commonly used solvers are “dopri5”, “midpoint” and “heun3”. For a complete list, see torchdiffeq.</p></li>
 <li><p><strong>atol</strong> (<em>float</em>) – Absolute tolerance, used for adaptive step solvers.</p></li>
 <li><p><strong>rtol</strong> (<em>float</em>) – Relative tolerance, used for adaptive step solvers.</p></li>
-<li><p><strong>time_grid</strong> (<em>Tensor</em>) – The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. May specify a descending time_grid to solve in the reverse direction (when <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> is None). When <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).</p></li>
+<li><p><strong>time_grid</strong> (<em>Tensor</em>) – The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> is None). When <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).</p></li>
 <li><p><strong>return_intermediates</strong> (<em>bool</em><em>, </em><em>optional</em>) – If True then return intermediate time steps according to time_grid. Defaults to False.</p></li>
 <li><p><strong>enable_grad</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to compute gradients during sampling. Defaults to False.</p></li>
 <li><p><strong>log_p0</strong> (<em>Optional</em><em>[</em><em>Callable</em><em>[</em><em>[</em><em>Tensor</em><em>]</em><em>, </em><em>Tensor</em><em>]</em><em>]</em>) – Optional log probability function of the source distribution at <span class="math">\(t=0\)</span>. When provided, returns <code class="docutils literal notranslate"><span class="pre">(samples,</span> <span class="pre">log_likelihood)</span></code>. Defaults to None.</p></li>
@@ -524,9 +524,10 @@
     is not a <code class="docutils literal notranslate"><span class="pre">bool</span></code>, <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is a <code class="docutils literal notranslate"><span class="pre">bool</span></code>, non-real value, or
     empty/multi-element tensor or array, or <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> does not have
     a floating-point dtype.</p></li>
-<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is non-positive or non-finite, or
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is non-positive or non-finite,
     <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is empty, non-1D, non-finite, or not strictly
-    monotonic (when length &gt; 1).</p></li>
+    monotonic (when length &gt; 1), or <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> returns a shape that
+    does not match the batch size.</p></li>
 <li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> is provided and <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> does not start
     at 0.0 and end at 1.0.</p></li>
 </ul>
@@ -555,10 +556,10 @@ The function assumes log_p0 is the log probability of the source distribution at
 <li><p><strong>method</strong> (<em>str</em>) – A method supported by torchdiffeq. Defaults to “euler”. Other commonly used solvers are “dopri5”, “midpoint” and “heun3”. For a complete list, see torchdiffeq.</p></li>
 <li><p><strong>atol</strong> (<em>float</em>) – Absolute tolerance, used for adaptive step solvers.</p></li>
 <li><p><strong>rtol</strong> (<em>float</em>) – Relative tolerance, used for adaptive step solvers.</p></li>
-<li><p><strong>time_grid</strong> (<em>Tensor</em>) – If step_size is None then time discretization is set by the time grid. Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).</p></li>
+<li><p><strong>time_grid</strong> (<em>Tensor</em>) – If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).</p></li>
 <li><p><strong>return_intermediates</strong> (<em>bool</em><em>, </em><em>optional</em>) – If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.</p></li>
-<li><p><strong>exact_divergence</strong> (<em>bool</em>) – Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode).</p></li>
-<li><p><strong>enable_grad</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to compute gradients during sampling. Defaults to False.</p></li>
+<li><p><strong>exact_divergence</strong> (<em>bool</em>) – Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</p></li>
+<li><p><strong>enable_grad</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to retain gradients through likelihood evaluation. Defaults to False.</p></li>
 <li><p><strong>allow_unused_x</strong> (<em>bool</em>) – If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising <code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code>. Defaults to False.</p></li>
 <li><p><strong>batched_divergence</strong> (<em>bool</em>) – If True and <code class="docutils literal notranslate"><span class="pre">exact_divergence=True</span></code>, computes coordinate VJPs in chunks using <code class="docutils literal notranslate"><span class="pre">torch.autograd.grad(...,</span> <span class="pre">is_grads_batched=True)</span></code>. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</p></li>
 <li><p><strong>**model_extras</strong> – Additional input for the model.</p></li>
@@ -571,9 +572,10 @@ The function assumes log_p0 is the log probability of the source distribution at
     is not a <code class="docutils literal notranslate"><span class="pre">bool</span></code>, <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is a <code class="docutils literal notranslate"><span class="pre">bool</span></code>, non-real value, or
     empty/multi-element tensor or array, or <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> does not have
     a floating-point dtype.</p></li>
-<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is non-positive or non-finite, or
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">step_size</span></code> is non-positive or non-finite,
     <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is empty, non-1D, non-finite, or not strictly
-    monotonic (when length &gt; 1).</p></li>
+    monotonic (when length &gt; 1), or <code class="docutils literal notranslate"><span class="pre">log_p0</span></code> returns a shape that
+    does not match the batch size.</p></li>
 <li><p><strong>AssertionError</strong> – If <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> does not start at 1.0 and end at 0.0.</p></li>
 </ul>
 </dd>

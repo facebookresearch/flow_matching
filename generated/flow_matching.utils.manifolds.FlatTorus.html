@@ -461,26 +461,23 @@
 <dl class="py class">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.utils.manifolds.</span></span><span class="sig-name descname"><span class="pre">FlatTorus</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span><span class="n"><span class="pre">args</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus" title="Link to this definition">#</a></dt>
-<dd><p>Represents a flat torus on the <span class="math">\([0, 2\pi]^D\)</span> subspace. Isometric to the product of 1-D spheres.</p>
+<dd><p>Represents a flat torus on the half-open <span class="math">\([0, 2\pi)^D\)</span> subspace. Isometric to the product of 1-D spheres.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.expmap">
 <span class="sig-name descname"><span class="pre">expmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.expmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.expmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes exponential map <span class="math">\(\exp_x(u)\)</span>.</p>
+<dd><p>Compute the exponential map <span class="math">\((x + u) \bmod 2\pi\)</span> in <span class="math">\([0, 2\pi)^D\)</span>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – tangent vector at point <span class="math">\(x\)</span></p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on the flat torus.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Resulting point wrapped into half-open <span class="math">\([0, 2\pi)^D\)</span>.</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>transported point</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>
@@ -488,42 +485,40 @@
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.logmap">
 <span class="sig-name descname"><span class="pre">logmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.logmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.logmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes logarithmic map <span class="math">\(\log_x(y)\)</span>.</p>
+<dd><p>Compute the shortest signed displacement from <code class="docutils literal notranslate"><span class="pre">x</span></code> to <code class="docutils literal notranslate"><span class="pre">y</span></code> across the <span class="math">\(0 / 2\pi\)</span> seam.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>y</strong> (<em>Tensor</em>) – point on the manifold</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on the flat torus.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Target point on the flat torus.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Tangent vector in <span class="math">\([-\pi, \pi]^D\)</span> pointing from <code class="docutils literal notranslate"><span class="pre">x</span></code> to <code class="docutils literal notranslate"><span class="pre">y</span></code>.</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>tangent vector at point <span class="math">\(x\)</span></p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> if <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> has a complex dtype.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.projx">
 <span class="sig-name descname"><span class="pre">projx</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.projx"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.projx" title="Link to this definition">#</a></dt>
-<dd><p>Project point <span class="math">\(x\)</span> on the manifold.</p>
+<dd><p>Wrap <code class="docutils literal notranslate"><span class="pre">x</span></code> modulo <span class="math">\(2\pi\)</span> into half-open <span class="math">\([0, 2\pi)^D\)</span>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – point to be projected</p>
+<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – Ambient coordinate tensor.</p>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Coordinates wrapped into <span class="math">\([0, 2\pi)^D\)</span>.</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected point on the manifold</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>
@@ -531,22 +526,19 @@
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.proju">
 <span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.proju" title="Link to this definition">#</a></dt>
-<dd><p>Project vector <span class="math">\(u\)</span> on a tangent space for <span class="math">\(x\)</span>.</p>
+<dd><p>Project tangent vector <code class="docutils literal notranslate"><span class="pre">u</span></code> onto the flat torus tangent space (identity map).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – vector to be projected</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point on the flat torus.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Unchanged tangent vector <code class="docutils literal notranslate"><span class="pre">u</span></code>.</p>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected tangent vector</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>
@@ -554,32 +546,33 @@
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.FlatTorus.geodesic_and_velocity">
 <span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/torus.html#FlatTorus.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.FlatTorus.geodesic_and_velocity" title="Link to this definition">#</a></dt>
-<dd><p>Compute the scheduled geodesic point and its time derivative.</p>
-<p>Evaluates <span class="math">\(x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))\)</span> and
-<span class="math">\(\dot{x}_t = \frac{d}{dt} x_t\)</span> using <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.jvp()</span></code>
-(mapped per example with <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.vmap()</span></code> for batched inputs)
-by default. Subclasses may override this method with closed-form formulas.</p>
+<dd><p>Compute the closed-form flat-torus geodesic point and velocity.</p>
+<p>Evaluates <span class="math">\(x_t = (x_0 + \alpha_t u) \bmod 2\pi\)</span> and
+<span class="math">\(\dot{x}_t = \dot{\alpha}_t u\)</span> where <span class="math">\(u = \log_{x_0}(x_1)\)</span>
+(falling back to <code class="docutils literal notranslate"><span class="pre">super().geodesic_and_velocity</span></code> for subclasses).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on the manifold.</p></li>
-<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on the manifold.</p></li>
-<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value (0-D or trailing
-dimension 1, broadcastable to the common endpoint <code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code>
-shape without expanding point axes).</p></li>
-<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative (0-D or
-trailing dimension 1, broadcastable to the common endpoint
-<code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code> shape without expanding point axes).</p></li>
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on the flat torus.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on the flat torus.</p></li>
+<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value.</p></li>
+<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> with shapes matching the
-common broadcast shape of <code class="docutils literal notranslate"><span class="pre">x_0</span></code> and <code class="docutils literal notranslate"><span class="pre">x_1</span></code>.</p>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> on the flat torus and its tangent space.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tuple[Tensor, Tensor]</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> for complex <code class="docutils literal notranslate"><span class="pre">x_0</span></code> or <code class="docutils literal notranslate"><span class="pre">x_1</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> if <code class="docutils literal notranslate"><span class="pre">alpha_t</span></code> or <code class="docutils literal notranslate"><span class="pre">d_alpha_t</span></code> is not a scalar per
+manifold point or does not broadcast cleanly to the point batch
+shape.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">

@@ -462,33 +462,27 @@
 <dt class="sig sig-object py" id="flow_matching.path.MixtureDiscreteProbPath">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">flow_matching.path.</span></span><span class="sig-name descname"><span class="pre">MixtureDiscreteProbPath</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">scheduler</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="flow_matching.path.scheduler.ConvexScheduler.html#flow_matching.path.scheduler.ConvexScheduler" title="flow_matching.path.scheduler.scheduler.ConvexScheduler"><span class="pre">ConvexScheduler</span></a></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/flow_matching/path/mixture.html#MixtureDiscreteProbPath"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.path.MixtureDiscreteProbPath" title="Link to this definition">#</a></dt>
 <dd><p>The <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code> class defines a factorized discrete probability path.</p>
-<p>This path remains constant at the source data point <span class="math">\(X_0\)</span> until a random time, determined by the scheduler, when it flips to the target data point <span class="math">\(X_1\)</span>.
-The scheduler determines the flip probability using the parameter <span class="math">\(\sigma_t\)</span>, which is a function of time <cite>t</cite>. Specifically, <span class="math">\(\sigma_t\)</span> represents the probability of remaining at <span class="math">\(X_0\)</span>, while <span class="math">\(1 - \sigma_t\)</span> is the probability of flipping to <span class="math">\(X_1\)</span>:</p>
+<p>Given endpoints <span class="math">\((X_0, X_1)\)</span> and time <span class="math">\(t \in [0, 1]\)</span>, each coordinate
+independently selects the source token <span class="math">\(X_0^i\)</span> with probability
+<span class="math">\(\sigma_t\)</span> and the target token <span class="math">\(X_1^i\)</span> with probability
+<span class="math">\(1 - \sigma_t = \kappa_t\)</span> (arXiv:2412.06264 §7.5.4 Eqs. 7.21–7.23):</p>
 <div class="math">
-\[P(X_t = X_0) = \sigma_t \quad \text{and} \quad  P(X_t = X_1) = 1 - \sigma_t,\]</div>
-<p>where <span class="math">\(\sigma_t\)</span> is provided by the scheduler.</p>
+\[p_t(x^i \mid X_0, X_1) = \sigma_t \delta_{X_0^i}(x^i) + (1 - \sigma_t) \delta_{X_1^i}(x^i),\]</div>
+<p>where <span class="math">\(\sigma_t\)</span> is provided by the scheduler. These are per-coordinate
+selection probabilities (a coordinate with <span class="math">\(X_0^i = X_1^i\)</span> always equals both).</p>
 <p>Example:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">))</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">x_1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">))</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path</span><span class="w"> </span><span class="kn">import</span> <span class="n">MixtureDiscreteProbPath</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.path.scheduler</span><span class="w"> </span><span class="kn">import</span> <span class="n">PolynomialConvexScheduler</span>
 
-<span class="gp">&gt;&gt;&gt; </span><span class="n">path</span> <span class="o">=</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">n</span><span class="o">=</span><span class="mf">1.0</span><span class="p">))</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.1</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span>
-<span class="go">tensor([[[0.0, 0.0, 0.0],</span>
-<span class="go">         [0.0, 0.0, 1.0],</span>
-<span class="go">         [0.0, 0.0, 0.0]]])</span>
+<span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+<span class="n">x_0</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
+<span class="n">x_1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">((</span><span class="mi">1</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">3</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
 
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.5</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span>
-<span class="go">tensor([[[1.0, 0.0, 1.0],</span>
-<span class="go">         [0.0, 1.0, 0.0],</span>
-<span class="go">         [0.0, 1.0, 0.0]]])</span>
-
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">1.0</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>
-<span class="gp">&gt;&gt;&gt; </span><span class="n">result</span>
-<span class="go">tensor([[[1.0, 1.0, 1.0],</span>
-<span class="go">         [1.0, 1.0, 1.0],</span>
-<span class="go">         [1.0, 1.0, 1.0]]])</span>
+<span class="n">path</span> <span class="o">=</span> <span class="n">MixtureDiscreteProbPath</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">n</span><span class="o">=</span><span class="mf">1.0</span><span class="p">))</span>
+<span class="n">sample_early</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.1</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>
+<span class="n">sample_mid</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">0.5</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>
+<span class="n">sample_end</span> <span class="o">=</span> <span class="n">path</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mf">1.0</span><span class="p">]))</span><span class="o">.</span><span class="n">x_t</span>  <span class="c1"># all ones</span>
 </pre></div>
 </div>
 <dl class="field-list simple">

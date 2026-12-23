@@ -608,7 +608,7 @@
 <div class="viewcode-block" id="PolynomialConvexScheduler">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">PolynomialConvexScheduler</span><span class="p">(</span><span class="n">ConvexScheduler</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Polynomial Scheduler.</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Polynomial convex scheduler with :math:`\alpha_t = t^n` and :math:`\sigma_t = 1 - t^n` for finite positive ``n``.</span>
 
 <span class="sd">    Note:</span>
 <span class="sd">        At the non-differentiable cusp ``t = 0`` (when ``n &lt; 1`` for ``alpha_t``/</span>

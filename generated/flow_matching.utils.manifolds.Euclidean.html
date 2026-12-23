@@ -470,113 +470,16 @@ region rather than constructing it inside the compiled function.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.expmap">
 <span class="sig-name descname"><span class="pre">expmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.expmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.expmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes exponential map <span class="math">\(\exp_x(u)\)</span>.</p>
+<dd><p>Compute the Euclidean exponential map <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">+</span> <span class="pre">u</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – tangent vector at point <span class="math">\(x\)</span></p></li>
-</ul>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>transported point</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.logmap">
-<span class="sig-name descname"><span class="pre">logmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.logmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.logmap" title="Link to this definition">#</a></dt>
-<dd><p>Computes logarithmic map <span class="math">\(\log_x(y)\)</span>.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>y</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-</ul>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>tangent vector at point <span class="math">\(x\)</span></p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.projx">
-<span class="sig-name descname"><span class="pre">projx</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.projx"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.projx" title="Link to this definition">#</a></dt>
-<dd><p>Project point <span class="math">\(x\)</span> on the manifold.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – point to be projected</p>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected point on the manifold</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.proju">
-<span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.proju" title="Link to this definition">#</a></dt>
-<dd><p>Project vector <span class="math">\(u\)</span> on a tangent space for <span class="math">\(x\)</span>.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – point on the manifold</p></li>
-<li><p><strong>u</strong> (<em>Tensor</em>) – vector to be projected</p></li>
-</ul>
-</dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><p><strong>NotImplementedError</strong> – if not implemented</p>
-</dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>projected tangent vector</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.dist">
-<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.dist" title="Link to this definition">#</a></dt>
-<dd><p>Compute geodesic distance <span class="math">\(d(x, y)\)</span> on the manifold.</p>
-<p>The default implementation computes the ambient L2 norm
-<span class="math">\(\|\log_x(y)\|_2\)</span> (exact for manifolds equipped with the metric
-induced by the ambient inner product) in at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> precision
-with finite gradients at <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">==</span> <span class="pre">y</span></code>. Subclasses with a non-ambient metric
-or a non-unique logarithmic map on a cut locus (such as <a class="reference internal" href="flow_matching.utils.manifolds.Sphere.html#flow_matching.utils.manifolds.Sphere" title="flow_matching.utils.manifolds.Sphere"><code class="xref py py-class docutils literal notranslate"><span class="pre">Sphere</span></code></a>
-or <a class="reference internal" href="flow_matching.utils.manifolds.ProductManifold.html#flow_matching.utils.manifolds.ProductManifold" title="flow_matching.utils.manifolds.ProductManifold"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProductManifold</span></code></a>) should override this method.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
-<li><p><strong>y</strong> (<em>Tensor</em>) – Point on the manifold with shape <code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">D)</span></code>.</p></li>
-<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to keep the reduced last dimension of size 1.
-Defaults to False.</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent displacement vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>Geodesic distances with promoted floating-point dtype.</p>
+<dd class="field-even"><p>Resulting point <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">+</span> <span class="pre">u</span></code>.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tensor</p>
@@ -585,34 +488,123 @@ Defaults to False.</p></li>
 </dd></dl>
 
 <dl class="py method">
-<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.geodesic_and_velocity">
-<span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.geodesic_and_velocity" title="Link to this definition">#</a></dt>
-<dd><p>Compute the scheduled geodesic point and its time derivative.</p>
-<p>Evaluates <span class="math">\(x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))\)</span> and
-<span class="math">\(\dot{x}_t = \frac{d}{dt} x_t\)</span> using <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.jvp()</span></code>
-(mapped per example with <code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.vmap()</span></code> for batched inputs)
-by default. Subclasses may override this method with closed-form formulas.</p>
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.logmap">
+<span class="sig-name descname"><span class="pre">logmap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.logmap"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.logmap" title="Link to this definition">#</a></dt>
+<dd><p>Compute the Euclidean displacement vector <code class="docutils literal notranslate"><span class="pre">y</span> <span class="pre">-</span> <span class="pre">x</span></code>.</p>
+<p>Preserves exact integer differences for narrow signed/unsigned integer
+pairs (returning <code class="docutils literal notranslate"><span class="pre">int64</span></code>), avoids wrap-around for 64-bit integer pairs
+(returning <code class="docutils literal notranslate"><span class="pre">float64</span></code> with small differences preserved before <code class="docutils literal notranslate"><span class="pre">float64</span></code>
+rounding), and rejects complex tensors with <code class="docutils literal notranslate"><span class="pre">TypeError</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point on the manifold.</p></li>
-<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point on the manifold.</p></li>
-<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value (0-D or trailing
-dimension 1, broadcastable to the common endpoint <code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code>
-shape without expanding point axes).</p></li>
-<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative (0-D or
-trailing dimension 1, broadcastable to the common endpoint
-<code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">:1]</span></code> shape without expanding point axes).</p></li>
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Target point.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> with shapes matching the
-common broadcast shape of <code class="docutils literal notranslate"><span class="pre">x_0</span></code> and <code class="docutils literal notranslate"><span class="pre">x_1</span></code>.</p>
+<dd class="field-even"><p>Displacement vector from <code class="docutils literal notranslate"><span class="pre">x</span></code> to <code class="docutils literal notranslate"><span class="pre">y</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.projx">
+<span class="sig-name descname"><span class="pre">projx</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.projx"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.projx" title="Link to this definition">#</a></dt>
+<dd><p>Project <code class="docutils literal notranslate"><span class="pre">x</span></code> onto Euclidean space (identity map).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – Input tensor.</p>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Unchanged tensor <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.proju">
+<span class="sig-name descname"><span class="pre">proju</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">u</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.proju"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.proju" title="Link to this definition">#</a></dt>
+<dd><p>Project tangent vector <code class="docutils literal notranslate"><span class="pre">u</span></code> onto the Euclidean tangent space (identity map).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>Tensor</em>) – Base point.</p></li>
+<li><p><strong>u</strong> (<em>Tensor</em>) – Tangent vector at <code class="docutils literal notranslate"><span class="pre">x</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Unchanged tangent vector <code class="docutils literal notranslate"><span class="pre">u</span></code>.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.dist">
+<span class="sig-name descname"><span class="pre">dist</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keepdim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.dist"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.dist" title="Link to this definition">#</a></dt>
+<dd><p>Compute the Euclidean L2 distance <span class="math">\(\|y - x\|_2\)</span>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x</strong> (<em>Tensor</em>) – First point.</p></li>
+<li><p><strong>y</strong> (<em>Tensor</em>) – Second point.</p></li>
+<li><p><strong>keepdim</strong> (<em>bool</em>) – Whether to retain the reduced last dimension of size 1.
+Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Non-negative L2 distances.</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> if <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">y</span></code> has a complex dtype.</p>
+</div>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="flow_matching.utils.manifolds.Euclidean.geodesic_and_velocity">
+<span class="sig-name descname"><span class="pre">geodesic_and_velocity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x_0</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x_1</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">d_alpha_t</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tuple</span><span class="p"><span class="pre">[</span></span><span class="pre">Tensor</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">Tensor</span><span class="p"><span class="pre">]</span></span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/manifolds/manifold.html#Euclidean.geodesic_and_velocity"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.manifolds.Euclidean.geodesic_and_velocity" title="Link to this definition">#</a></dt>
+<dd><p>Compute the closed-form Euclidean linear interpolation point and velocity.</p>
+<p>Evaluates <span class="math">\(x_t = x_0 + \alpha_t (x_1 - x_0)\)</span> and
+<span class="math">\(\dot{x}_t = \dot{\alpha}_t (x_1 - x_0)\)</span> (delegating to
+<code class="docutils literal notranslate"><span class="pre">super().geodesic_and_velocity</span></code> for subclasses or instance <code class="docutils literal notranslate"><span class="pre">logmap</span></code>
+overrides).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>x_0</strong> (<em>Tensor</em>) – Source point.</p></li>
+<li><p><strong>x_1</strong> (<em>Tensor</em>) – Target point.</p></li>
+<li><p><strong>alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule value.</p></li>
+<li><p><strong>d_alpha_t</strong> (<em>Tensor</em>) – Scalar-per-point schedule time derivative.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><code class="docutils literal notranslate"><span class="pre">(x_t,</span> <span class="pre">dx_t)</span></code> interpolated point and velocity.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tuple[Tensor, Tensor]</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Raises <code class="docutils literal notranslate"><span class="pre">TypeError</span></code> for complex <code class="docutils literal notranslate"><span class="pre">x_0</span></code> or <code class="docutils literal notranslate"><span class="pre">x_1</span></code> and
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> if <code class="docutils literal notranslate"><span class="pre">alpha_t</span></code> or <code class="docutils literal notranslate"><span class="pre">d_alpha_t</span></code> is not a scalar per
+manifold point or does not broadcast cleanly to the point batch
+shape.</p>
+</div>
 </dd></dl>
 
 </dd></dl>

@@ -388,7 +388,7 @@
 <div class="viewcode-block" id="FlatTorus">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">FlatTorus</span><span class="p">(</span><span class="n">Manifold</span><span class="p">):</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a flat torus on the :math:`[0, 2\pi]^D` subspace. Isometric to the product of 1-D spheres."""</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres."""</span>
 
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_wrap_to_half_open</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -408,12 +408,33 @@
 <div class="viewcode-block" id="FlatTorus.expmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus.expmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">expmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the exponential map :math:`(x + u) \bmod 2\pi` in :math:`[0, 2\pi)^D`.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on the flat torus.</span>
+<span class="sd">            u (Tensor): Tangent vector at ``x``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Resulting point wrapped into half-open :math:`[0, 2\pi)^D`.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">x</span> <span class="o">+</span> <span class="n">u</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="FlatTorus.logmap">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus.logmap">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">logmap</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the shortest signed displacement from ``x`` to ``y`` across the :math:`0 / 2\pi` seam.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on the flat torus.</span>
+<span class="sd">            y (Tensor): Target point on the flat torus.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Tangent vector in :math:`[-\pi, \pi]^D` pointing from ``x`` to ``y``.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">y</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
             <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="n">diff</span> <span class="o">=</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
@@ -424,12 +445,29 @@
 <div class="viewcode-block" id="FlatTorus.projx">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus.projx">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">projx</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Wrap ``x`` modulo :math:`2\pi` into half-open :math:`[0, 2\pi)^D`.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Ambient coordinate tensor.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Coordinates wrapped into :math:`[0, 2\pi)^D`.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">x</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="FlatTorus.proju">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus.proju">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">proju</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">u</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Project tangent vector ``u`` onto the flat torus tangent space (identity map).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x (Tensor): Base point on the flat torus.</span>
+<span class="sd">            u (Tensor): Tangent vector at ``x``.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tensor: Unchanged tangent vector ``u``.</span>
+<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">u</span></div>
 
 
@@ -485,6 +523,27 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">geodesic_and_velocity</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">:</span> <span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sa">r</span><span class="sd">"""Compute the closed-form flat-torus geodesic point and velocity.</span>
+
+<span class="sd">        Evaluates :math:`x_t = (x_0 + \alpha_t u) \bmod 2\pi` and</span>
+<span class="sd">        :math:`\dot{x}_t = \dot{\alpha}_t u` where :math:`u = \log_{x_0}(x_1)`</span>
+<span class="sd">        (falling back to ``super().geodesic_and_velocity`` for subclasses).</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_0 (Tensor): Source point on the flat torus.</span>
+<span class="sd">            x_1 (Tensor): Target point on the flat torus.</span>
+<span class="sd">            alpha_t (Tensor): Scalar-per-point schedule value.</span>
+<span class="sd">            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.</span>
+
+<span class="sd">        Returns:</span>
+<span class="sd">            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on the flat torus and its tangent space.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Raises ``TypeError`` for complex ``x_0`` or ``x_1`` and</span>
+<span class="sd">            ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a scalar per</span>
+<span class="sd">            manifold point or does not broadcast cleanly to the point batch</span>
+<span class="sd">            shape.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">FlatTorus</span><span class="p">:</span>
             <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>

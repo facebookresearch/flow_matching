@@ -428,7 +428,20 @@
 <span class="sd">        """</span></div>
 
 
+<div class="viewcode-block" id="ProbPath.assert_sample_shape">
+<a class="viewcode-back" href="../../../generated/flow_matching.path.ProbPath.html#flow_matching.path.ProbPath.assert_sample_shape">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">assert_sample_shape</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">x_0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">x_1</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Validate batch dimensions of ``x_0``, ``x_1``, and ``t``.</span>
+
+<span class="sd">        Args:</span>
+<span class="sd">            x_0 (Tensor): Source data tensor with shape ``(batch_size, ...)``.</span>
+<span class="sd">            x_1 (Tensor): Target data tensor with shape ``(batch_size, ...)``.</span>
+<span class="sd">            t (Tensor): 1-D time tensor with shape ``(batch_size,)``.</span>
+
+<span class="sd">        Raises:</span>
+<span class="sd">            AssertionError: If ``t`` is not 1-D, either endpoint is 0-D, or</span>
+<span class="sd">                the leading batch sizes do not match.</span>
+<span class="sd">        """</span>
         <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"The time vector t must have shape [batch_size]. Got </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">."</span>
@@ -441,6 +454,7 @@
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Time t dimension must match the batch size [</span><span class="si">{</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">]. Got </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span>
             <span class="p">)</span></div>
+</div>
 
 </pre></div>
 
