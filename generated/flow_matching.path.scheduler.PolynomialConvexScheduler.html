@@ -519,6 +519,15 @@ reverse AD, JVP, <code class="docutils literal notranslate"><span class="pre">vm
 <dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Concrete built-in subclasses (<code class="docutils literal notranslate"><span class="pre">CondOTScheduler</span></code>,
+<code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code>) promote <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>
+inputs to higher precision unless <code class="docutils literal notranslate"><span class="pre">kappa_inverse</span></code> is overridden.
+Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> on PyTorch &lt; 2.9, instance-level
+monkey-patching of <code class="docutils literal notranslate"><span class="pre">kappa_inverse</span></code> on a concrete built-in is not
+inspected; use a subclass or mixin for compiled custom inverses.</p>
+</div>
 </dd></dl>
 
 </dd></dl>
