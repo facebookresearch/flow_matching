@@ -741,6 +741,464 @@ class TestManifoldNumerics(unittest.TestCase):
                     finally:
                         torch._dynamo.reset()
 
+    def test_sphere_expmap_fast_path_broadcast_inference_mode_and_cuda_peak_memory(
+        self,
+    ) -> None:
+        sp = Sphere()
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Mixed geodesic (r > eps), retraction (r <= eps), and non-finite rows
+                #    against independent closed-form float64 oracle.
+                x = torch.tensor(
+                    [
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                    ],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                u = torch.tensor(
+                    [
+                        [0.0, 0.7, 0.0],  # geodesic branch
+                        [0.0, 1e-6, 0.0],  # retraction branch (<= eps=1e-4)
+                        [0.0, 0.0, 0.0],  # exact zero tangent
+                        [0.0, float("inf"), 0.0],  # non-finite tangent -> NaN
+                        [0.0, 1e20, 0.0],  # norm overflow -> NaN
+                    ],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                with torch.no_grad():
+                    out_ng = sp.expmap(x, u)
+                out_g = sp.expmap(
+                    x.clone().requires_grad_(True), u.clone().requires_grad_(True)
+                ).detach()
+                torch.testing.assert_close(
+                    out_ng[:3],
+                    torch.tensor(
+                        [
+                            [math.cos(0.7), math.sin(0.7), 0.0],
+                            [1.0, 1e-6, 0.0],
+                            [1.0, 0.0, 0.0],
+                        ],
+                        device=dev,
+                        dtype=torch.float32,
+                    ),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(out_ng[:3], out_g[:3], rtol=1e-6, atol=1e-6)
+                self.assertTrue(torch.isnan(out_ng[3:]).all())
+                self.assertTrue(torch.isnan(out_g[3:]).all())
+
+                # 2. Asymmetric broadcasting: (4, 1) + (4, 3), (4, 3) + (3,), (3,) + (4, 3),
+                #    0-D scalar u broadcast against (3,) and (4, 3), and (0, 3).
+                with torch.no_grad():
+                    out_a = sp.expmap(
+                        torch.ones(4, 1, device=dev),
+                        torch.tensor([[0.0, 0.5, 0.0]], device=dev).expand(4, 3),
+                    )
+                    self.assertEqual(out_a.shape, (4, 3))
+                    out_b = sp.expmap(
+                        torch.tensor([[1.0, 0.0, 0.0]], device=dev).expand(4, 3),
+                        torch.tensor([0.0, 0.5, 0.0], device=dev),
+                    )
+                    self.assertEqual(out_b.shape, (4, 3))
+                    out_c = sp.expmap(
+                        torch.tensor([1.0, 0.0, 0.0], device=dev),
+                        torch.tensor([[0.0, 0.5, 0.0]], device=dev).expand(4, 3),
+                    )
+                    self.assertEqual(out_c.shape, (4, 3))
+                    torch.testing.assert_close(out_b, out_c, rtol=1e-6, atol=1e-6)
+                    self.assertEqual(
+                        sp.expmap(
+                            torch.empty(0, 3, device=dev),
+                            torch.empty(0, 3, device=dev),
+                        ).shape,
+                        (0, 3),
+                    )
+
+                # Event-axis broadcast parity (0-D scalar u and singleton-event u=(1, 1))
+                # between no_grad and grad-enabled execution (must stay on unit sphere).
+                for x_sc, u_sc, dt_sc in (
+                    (
+                        torch.tensor([1.0, 0.0, 0.0], device=dev),
+                        torch.tensor(0.25, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, 0.0, 0.0]], device=dev).expand(4, 3),
+                        torch.tensor(0.25, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, -1.0, 0.0]], device=dev) / math.sqrt(2.0),
+                        torch.ones(1, 1, device=dev),
+                        torch.float32,
+                    ),
+                    (
+                        torch.tensor([[1.0, -1.0]], device=dev, dtype=torch.float64)
+                        / math.sqrt(2.0),
+                        torch.tensor([[0.5]], device=dev, dtype=torch.float64),
+                        torch.float64,
+                    ),
+                ):
+                    with torch.no_grad():
+                        out_sc_ng = sp.expmap(x_sc, u_sc)
+                    out_sc_g = sp.expmap(
+                        x_sc.clone().requires_grad_(True),
+                        u_sc.clone().requires_grad_(True),
+                    ).detach()
+                    self.assertEqual(out_sc_ng.shape, x_sc.shape)
+                    tol_sc = 1e-12 if dt_sc == torch.float64 else 1e-6
+                    torch.testing.assert_close(
+                        out_sc_ng, out_sc_g, rtol=tol_sc, atol=tol_sc
+                    )
+                    # For orthogonal broadcast tangents (<x, u_b> == 0), ||expmap|| == 1.
+                    if (
+                        x_sc.shape[-1] in (2, 3)
+                        and abs(float(x_sc.sum().item())) < 1e-6
+                    ):
+                        torch.testing.assert_close(
+                            out_sc_g.norm(dim=-1),
+                            torch.ones(out_sc_g.shape[:-1], device=dev, dtype=dt_sc),
+                            rtol=tol_sc,
+                            atol=tol_sc,
+                        )
+
+                # 2b. Large finite norm_u phase alignment (sin(r)/r vs cos(r) keeps
+                #     ||expmap|| == 1.0 even at norm_u = 1e3, 1e7 in fp32 and 1e15 in fp64).
+                for dt_lg, r_lg, norm_tol in (
+                    (torch.float32, 1e3, 1e-6),
+                    (torch.float32, 10_000_001.0, 1e-6),
+                    (torch.float64, 1e15, 1e-13),
+                ):
+                    x_lg = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=dt_lg)
+                    u_lg = torch.tensor([[0.0, r_lg, 0.0]], device=dev, dtype=dt_lg)
+                    with torch.no_grad():
+                        y_lg_ng = sp.expmap(x_lg, u_lg)
+                    y_lg_g = sp.expmap(
+                        x_lg.clone().requires_grad_(True),
+                        u_lg.clone().requires_grad_(True),
+                    ).detach()
+                    for y_lg in (y_lg_ng, y_lg_g):
+                        self.assertAlmostEqual(
+                            float(y_lg.double().norm(dim=-1).item()),
+                            1.0,
+                            delta=norm_tol,
+                        )
+                    torch.testing.assert_close(
+                        y_lg_ng, y_lg_g, rtol=norm_tol, atol=norm_tol
+                    )
+
+                # Multi-component large FP32 tangent (||u|| ~ 2e7): no_grad and grad
+                # must compute identical norm_u (zero phase divergence).
+                x_mc = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=torch.float32)
+                u_mc = torch.tensor(
+                    [[0.0, -1975236.5, -19378622.0]], device=dev, dtype=torch.float32
+                )
+                with torch.no_grad():
+                    y_mc_ng = sp.expmap(x_mc, u_mc)
+                y_mc_g = sp.expmap(
+                    x_mc.clone().requires_grad_(True),
+                    u_mc.clone().requires_grad_(True),
+                ).detach()
+                torch.testing.assert_close(y_mc_ng, y_mc_g, rtol=1e-6, atol=1e-6)
+
+                # 2c. Degenerate & extreme retraction (u == 0) matches grad path bitwise.
+                for dt_deg, x_vals in (
+                    (torch.float32, [0.0, 0.0, 0.0]),
+                    (torch.float32, [1e-25, 0.0, 0.0]),
+                    (torch.float32, [1e38, 0.0, 0.0]),
+                    (torch.float32, [float("inf"), 0.0, 0.0]),
+                    (torch.float32, [float("nan"), 0.0, 0.0]),
+                    (torch.float64, [1e-200, 0.0, 0.0]),
+                    (torch.float64, [1e300, 0.0, 0.0]),
+                ):
+                    x_d = torch.tensor([x_vals], device=dev, dtype=dt_deg)
+                    u_d = torch.zeros_like(x_d)
+                    with torch.no_grad():
+                        y_d_ng = sp.expmap(x_d, u_d)
+                    y_d_g = sp.expmap(
+                        x_d.clone().requires_grad_(True),
+                        u_d.clone().requires_grad_(True),
+                    ).detach()
+                    torch.testing.assert_close(
+                        y_d_ng, y_d_g, rtol=0.0, atol=0.0, equal_nan=True
+                    )
+
+                # 2d. Tiny non-zero u (1e-20 fp32, 1e-155 fp64) 2nd-order AD stays finite
+                #     (norm_u is already masked to 1.0 outside use_trig before sin(r)/r),
+                #     and asymmetric D == 0 broadcast (4, 0) + () / (4, 1) returns (4, 0).
+                for dt_t2, u_val_t2 in (
+                    (torch.float32, 1e-20),
+                    (torch.float64, 1e-155),
+                ):
+                    x_t2 = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=dt_t2)
+                    u_t2 = torch.tensor(
+                        [[0.0, u_val_t2, 0.0]],
+                        device=dev,
+                        dtype=dt_t2,
+                        requires_grad=True,
+                    )
+                    (g1_t2,) = torch.autograd.grad(
+                        sp.expmap(x_t2, u_t2)[0, 1], (u_t2,), create_graph=True
+                    )
+                    (g2_t2,) = torch.autograd.grad(g1_t2.sum(), (u_t2,))
+                    self.assertTrue(torch.isfinite(g1_t2).all())
+                    self.assertTrue(torch.isfinite(g2_t2).all())
+
+                # 2e. Second-order HVP accuracy just above the 0.02 Taylor switch
+                #     (0.02 < ||u|| < 1.0 uses sinc(r/pi) to avoid sin(r)/r double-
+                #     backward cancellation; verified vs exact float64 Taylor oracle).
+                for dt_h, radii, h_tol in (
+                    (torch.float32, (0.025, 0.05), 1.5e-6),
+                    (torch.float64, (0.0201, 0.025), 1e-14),
+                ):
+                    for r_val in radii:
+                        x_h = torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=dt_h)
+                        u_h = torch.tensor(
+                            [[0.0, 0.6 * r_val, 0.8 * r_val]],
+                            device=dev,
+                            dtype=dt_h,
+                            requires_grad=True,
+                        )
+                        (g_h,) = torch.autograd.grad(
+                            sp.expmap(x_h, u_h).sum(), (u_h,), create_graph=True
+                        )
+                        (h_h,) = torch.autograd.grad(g_h.sum(), (u_h,))
+                        # Independent closed-form Taylor oracle (exact to <1e-16 for
+                        # r <= 0.05) for H @ ones of f(u) = sum(expmap(e1, u)).
+                        u0_f = [float(v) for v in u_h[0].detach().cpu()]
+                        r2_f = sum(v * v for v in u0_f)
+                        su = sum(u0_f)
+                        g1 = (
+                            -1.0
+                            + r2_f / 6.0
+                            - r2_f**2 / 120.0
+                            + r2_f**3 / 5040.0
+                            - r2_f**4 / 362880.0
+                        )
+                        g2 = (
+                            1.0 / 3.0
+                            - r2_f / 30.0
+                            + r2_f**2 / 840.0
+                            - r2_f**3 / 45360.0
+                            + r2_f**4 / 3991680.0
+                        )
+                        s1 = -g2
+                        s2 = (
+                            1.0 / 15.0
+                            - r2_f / 210.0
+                            + r2_f**2 / 7560.0
+                            - r2_f**3 / 498960.0
+                            + r2_f**4 / 51891840.0
+                        )
+                        h_ref = torch.tensor(
+                            [
+                                [
+                                    (g1 + su * s1)
+                                    + (g2 + su * s2) * su * ui
+                                    + s1 * (3.0 * ui + su)
+                                    for ui in u0_f
+                                ]
+                            ],
+                            device=dev,
+                            dtype=torch.float64,
+                        )
+                        torch.testing.assert_close(
+                            h_h.double(), h_ref, rtol=0.0, atol=h_tol
+                        )
+                self.assertEqual(
+                    sp.expmap(
+                        torch.empty(4, 0, device=dev), torch.tensor(0.0, device=dev)
+                    ).shape,
+                    (4, 0),
+                )
+                self.assertEqual(
+                    sp.expmap(
+                        torch.empty(4, 0, device=dev), torch.zeros(4, 1, device=dev)
+                    ).shape,
+                    (4, 0),
+                )
+
+                # 2f. Mixed-rank broadcast in Sphere.logmap ((2, 3) with (3,) and
+                #     reverse (3,) with (2, 3) containing an inf row): each operand
+                #     must reduce on its own event axis without poisoning valid rows.
+                x_lr1 = torch.tensor(
+                    [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device=dev, dtype=torch.float64
+                )
+                y_lr1 = torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64)
+                expected_pi2 = torch.tensor(
+                    [0.0, math.pi / 2.0, 0.0], device=dev, dtype=torch.float64
+                )
+                out_lr1 = sp.logmap(x_lr1, y_lr1)
+                torch.testing.assert_close(
+                    out_lr1,
+                    expected_pi2.unsqueeze(0).expand(2, 3),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                x_lr2 = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_lr2 = torch.tensor(
+                    [[0.0, 1.0, 0.0], [0.0, float("inf"), 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                out_lr2 = sp.logmap(x_lr2, y_lr2)
+                torch.testing.assert_close(
+                    out_lr2[0], expected_pi2, rtol=1e-12, atol=1e-12
+                )
+                self.assertTrue(torch.isnan(out_lr2[1]).all())
+                (gx_lr2,) = torch.autograd.grad(out_lr2[0].sum(), (x_lr2,))
+                self.assertTrue(torch.isfinite(gx_lr2).all())
+
+                # 3. Inference mode inside AND inference tensor passed outside inference_mode().
+                with torch.inference_mode():
+                    x_inf = torch.tensor([[1.0, 0.0, 0.0]], device=dev)
+                    u_inf = torch.tensor([[0.0, 0.5, 0.0]], device=dev)
+                    out_in = sp.expmap(x_inf, u_inf)
+                out_out = sp.expmap(x_inf, u_inf)
+                exp_05 = torch.tensor([[math.cos(0.5), math.sin(0.5), 0.0]], device=dev)
+                torch.testing.assert_close(out_in, exp_05, rtol=1e-6, atol=1e-6)
+                torch.testing.assert_close(out_out, exp_05, rtol=1e-6, atol=1e-6)
+
+                # 4. Eager (and torch.jit.trace when available) shared-broadcast
+                #    isolation: an inf/NaN/overflowing row in u must NOT poison
+                #    1st/2nd-order gradients into shared broadcast inputs x or w.
+                x_sh = torch.tensor(
+                    [1.0, 0.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                w_sh = torch.zeros(
+                    3, device=dev, dtype=torch.float64, requires_grad=True
+                )
+                u_sh = (
+                    torch.tensor(
+                        [[0.0, 0.0, 0.0], [0.0, float("inf"), 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    + w_sh
+                )
+                y_sh = sp.expmap(x_sh, u_sh)
+                self.assertTrue(torch.isnan(y_sh[1]).all())
+                gx_sh1, gw_sh1 = torch.autograd.grad(
+                    y_sh[0, 1], (x_sh, w_sh), create_graph=True
+                )
+                torch.testing.assert_close(
+                    gw_sh1,
+                    torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                self.assertTrue(torch.isfinite(gx_sh1).all())
+                gx_sh2, gw_sh2 = torch.autograd.grad(
+                    gx_sh1.sum() + gw_sh1.sum(), (x_sh, w_sh)
+                )
+                self.assertTrue(torch.isfinite(gx_sh2).all())
+                self.assertTrue(torch.isfinite(gw_sh2).all())
+
+                jit_trace = getattr(torch.jit, "trace", None)
+                if jit_trace is not None:
+                    with torch.no_grad():
+                        traced = jit_trace(
+                            lambda a, b: sp.expmap(a, b),
+                            (x[:2].double(), u[:2].double()),
+                        )
+                    x_tr = torch.tensor(
+                        [1.0, 0.0, 0.0],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    u_tr = torch.tensor(
+                        [[0.0, 0.0, 0.0], [0.0, float("inf"), 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                        requires_grad=True,
+                    )
+                    y_tr = traced(x_tr, u_tr)
+                    gx1, gu1 = torch.autograd.grad(
+                        y_tr[0, 1], (x_tr, u_tr), create_graph=True
+                    )
+                    self.assertTrue(torch.isfinite(gx1).all())
+                    self.assertTrue(torch.isfinite(gu1).all())
+                    gx2, gu2 = torch.autograd.grad(gx1.sum() + gu1.sum(), (x_tr, u_tr))
+                    self.assertTrue(torch.isfinite(gx2).all())
+                    self.assertTrue(torch.isfinite(gu2).all())
+
+                # 5. Forward AD (jvp & dual_level) and vmap parity.
+                xf = torch.tensor(
+                    [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                uf = torch.tensor(
+                    [[0.0, 0.5, 0.0], [0.0, 0.0, 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                tu = torch.tensor(
+                    [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                jvp_res = torch.func.jvp(
+                    lambda a, b: sp.expmap(a, b), (xf, uf), (torch.zeros_like(xf), tu)
+                )
+                self.assertTrue(torch.isfinite(jvp_res[0]).all())
+                self.assertTrue(torch.isfinite(jvp_res[1]).all())
+                with torch.autograd.forward_ad.dual_level():
+                    du = torch.autograd.forward_ad.make_dual(uf, tu)
+                    pr_d, tan_d = torch.autograd.forward_ad.unpack_dual(
+                        sp.expmap(xf, du)
+                    )
+                    assert tan_d is not None
+                    torch.testing.assert_close(pr_d, jvp_res[0], rtol=1e-12, atol=1e-12)
+                    torch.testing.assert_close(
+                        tan_d, jvp_res[1], rtol=1e-12, atol=1e-12
+                    )
+                vm_exp = torch.vmap(lambda a, b: sp.expmap(a, b))(xf, uf)
+                torch.testing.assert_close(vm_exp, jvp_res[0], rtol=1e-12, atol=1e-12)
+
+        if torch.cuda.is_available():
+            dev_idx = torch.cuda.current_device()
+            bsz, dim = 4096, 1024
+            single_buf_bytes = bsz * dim * 4  # 16 MiB
+            with torch.random.fork_rng(devices=[dev_idx]):
+                torch.cuda.manual_seed(812)
+                xc = sp.projx(torch.randn(bsz, dim, device="cuda"))
+                uc = sp.proju(xc, torch.randn(bsz, dim, device="cuda") * 0.5)
+                # Independent float64 great-circle oracle.
+                xd, ud = xc.double(), uc.double()
+                rd = ud.norm(dim=-1, keepdim=True)
+                oracle = (xd * torch.cos(rd) + ud * (torch.sin(rd) / rd)).float()
+                with torch.no_grad():
+                    _ = sp.expmap(xc, uc)
+                    torch.cuda.synchronize()
+                    base_ng = torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    out_ng = sp.expmap(xc, uc)
+                    torch.cuda.synchronize()
+                    peak_ng = torch.cuda.max_memory_allocated() - base_ng
+                torch.testing.assert_close(out_ng, oracle, rtol=1e-5, atol=1e-6)
+                # Baseline allocated ~3.0x single_buf_bytes (48 MiB); fused vector_norm
+                # + in-place retraction/selection allocates ~2.0x single_buf_bytes (32 MiB).
+                self.assertLess(peak_ng, int(2.5 * single_buf_bytes))
+
 
 if __name__ == "__main__":
     unittest.main()
