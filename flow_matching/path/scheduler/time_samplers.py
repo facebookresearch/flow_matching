@@ -100,10 +100,49 @@ def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     return math.copysign(rounded, value)
 
 
+def _round_up_to_dtype(value: float, dtype: torch.dtype) -> float:
+    """Return the smallest representable ``dtype`` value ``>= value``."""
+    v = _round_py_float_to_dtype(value, dtype)
+    if v >= value or dtype == torch.float64 or not math.isfinite(v):
+        return v
+    if dtype == torch.float16:
+        prec, emin = 11, -14
+    elif dtype == torch.bfloat16:
+        prec, emin = 8, -126
+    elif dtype == torch.float32:
+        prec, emin = 24, -126
+    else:
+        return v
+    _, exp = math.frexp(abs(v)) if v != 0.0 else (0.0, emin)
+    ulp = math.ldexp(1.0, max(exp - prec, emin - prec + 1))
+    return _round_py_float_to_dtype(v + ulp, dtype)
+
+
+def _round_down_to_dtype(value: float, dtype: torch.dtype) -> float:
+    """Return the largest representable ``dtype`` value ``<= value``."""
+    v = _round_py_float_to_dtype(value, dtype)
+    if v <= value or dtype == torch.float64 or not math.isfinite(v):
+        return v
+    if dtype == torch.float16:
+        prec, emin = 11, -14
+    elif dtype == torch.bfloat16:
+        prec, emin = 8, -126
+    elif dtype == torch.float32:
+        prec, emin = 24, -126
+    else:
+        return v
+    _, exp = math.frexp(abs(v)) if v != 0.0 else (0.0, emin)
+    ulp = math.ldexp(1.0, max(exp - prec - 1, emin - prec + 1))
+    cand = _round_py_float_to_dtype(v - ulp, dtype)
+    if cand == v:
+        cand = _round_py_float_to_dtype(v - 2.0 * ulp, dtype)
+    return cand
+
+
 def _representable_open_unit_bounds(
     eps: float, out_dtype: torch.dtype
 ) -> Tuple[float, float]:
-    """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)``."""
+    """Return exact representable ``out_dtype`` clamp bounds strictly inside ``(0, 1)`` and within ``[eps, 1 - eps]``."""
     if out_dtype == torch.float16:
         min_pos, max_lt_one = 2.0**-24, 1.0 - 2.0**-11
     elif out_dtype == torch.bfloat16:
@@ -115,7 +154,9 @@ def _representable_open_unit_bounds(
     else:
         min_pos = float(torch.finfo(out_dtype).tiny)
         max_lt_one = 1.0 - float(torch.finfo(out_dtype).eps)
-    return max(eps, min_pos), min(1.0 - eps, max_lt_one)
+    lo = max(_round_up_to_dtype(eps, out_dtype), min_pos)
+    hi = min(_round_down_to_dtype(1.0 - eps, out_dtype), max_lt_one)
+    return lo, hi
 
 
 def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> Tensor:
@@ -127,51 +168,88 @@ def _clamp_open_unit_interval(t: Tensor, eps: float, out_dtype: torch.dtype) -> 
 
 
 def _validate_strictly_increasing_py(
-    values: Sequence[float], out_dtype: torch.dtype, name: str
+    values: Sequence[float],
+    out_dtype: torch.dtype,
+    name: str,
+    *,
+    require_positive_start: bool = False,
+    ulp_margin: float = 16.0,
 ) -> None:
-    prev: Optional[float] = None
-    for raw in values:
+    prev_hi: Optional[float] = None
+    eps64 = float(torch.finfo(torch.float64).eps)
+    for idx, raw in enumerate(values):
         v = _round_py_float_to_dtype(raw, out_dtype)
         if not math.isfinite(v):
             raise ValueError(f"{name} produced non-finite grid point in {out_dtype}.")
-        if prev is not None and not (v > prev):
+        tol = ulp_margin * eps64 * max(abs(raw), 2.0**-1074)
+        v_lo = _round_py_float_to_dtype(raw - tol, out_dtype)
+        v_hi = _round_py_float_to_dtype(raw + tol, out_dtype)
+        if require_positive_start and idx == 0 and not (v_lo > 0.0):
+            raise ValueError(
+                f"{name} first grid point underflowed to 0.0 in {out_dtype} "
+                "(must stay strictly positive on (0, 1]). "
+                "Use higher precision (e.g. float32/float64) or smaller sigma_max."
+            )
+        if prev_hi is not None and not (v_lo > prev_hi):
             raise ValueError(
                 f"{name} is not strictly increasing in {out_dtype} "
                 f"(duplicate or collapsed grid points at num_steps={len(values) - 1}). "
-                "Use higher precision (e.g. float32/float64) or fewer steps."
+                "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
             )
-        prev = v
+        prev_hi = v_hi
 
 
-def _validate_strictly_increasing_tensor(
-    grid: Tensor, out_dtype: torch.dtype, name: str
+def _validate_grid_single_sync(
+    grid: Tensor,
+    out_dtype: torch.dtype,
+    name: str,
+    context: str,
+    *,
+    require_positive_start: bool = False,
+    t_raw: Optional[Tensor] = None,
+    expected_raw_shape: Optional[Tuple[int, ...]] = None,
 ) -> None:
+    """Validate finiteness, range, positivity, and strict increase with ONE device sync."""
+    if t_raw is not None and expected_raw_shape is not None:
+        if tuple(t_raw.shape) != expected_raw_shape:
+            raise ValueError(
+                f"scheduler.snr_inverse must return shape {expected_raw_shape}, got {tuple(t_raw.shape)}."
+            )
     if _is_compiling():
         return
-    if not (grid[1:] > grid[:-1]).all():
-        raise ValueError(
-            f"{name} is not strictly increasing in {out_dtype} "
-            f"(duplicate or collapsed grid points at num_steps={grid.shape[0] - 1}). "
-            "Use higher precision (e.g. float32/float64) or fewer steps."
+    raw_ref = grid if t_raw is None else t_raw
+    checks = torch.stack(
+        (
+            torch.isfinite(raw_ref).all(),
+            ((raw_ref >= 0.0) & (raw_ref <= 1.0)).all(),
+            (
+                (grid[0] > 0.0)
+                if require_positive_start
+                else torch.ones((), dtype=torch.bool, device=grid.device)
+            ),
+            (grid[1:] > grid[:-1]).all(),
         )
-
-
-def _validate_finite_unit_times(
-    t_vals: Tensor, expected_shape: Tuple[int, ...], context: str
-) -> None:
-    if tuple(t_vals.shape) != expected_shape:
-        raise ValueError(
-            f"scheduler.snr_inverse must return shape {expected_shape}, got {tuple(t_vals.shape)}."
-        )
-    if _is_compiling():
-        return
-    if not torch.isfinite(t_vals).all():
+    )
+    finite_ok, range_ok, pos_ok, inc_ok = checks.cpu().tolist()
+    if not finite_ok:
         raise ValueError(
             f"scheduler.snr_inverse produced non-finite times for {context}."
         )
-    if (t_vals < 0.0).any() or (t_vals > 1.0).any():
+    if not range_ok:
         raise ValueError(
             f"scheduler.snr_inverse produced times outside [0, 1] for {context}."
+        )
+    if not pos_ok:
+        raise ValueError(
+            f"{name} first grid point underflowed to 0.0 in {out_dtype} "
+            "(must stay strictly positive on (0, 1]). "
+            "Use higher precision (e.g. float32/float64) or smaller sigma_max."
+        )
+    if not inc_ok:
+        raise ValueError(
+            f"{name} is not strictly increasing in {out_dtype} "
+            f"(duplicate or collapsed grid points at num_steps={grid.shape[0] - 1}). "
+            "Use higher precision (e.g. float32/float64), wider bounds, or fewer steps."
         )
 
 
@@ -199,11 +277,7 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
     ):
         return math.exp(-_py_softplus(-0.5 * logsnr) / sched.n)
     if cls is CosineScheduler:
-        half = 0.5 * logsnr
-        if half > 700.0:
-            return 1.0
-        if half < -700.0:
-            return 0.0
+        half = max(-700.0, min(700.0, 0.5 * logsnr))
         return (2.0 / math.pi) * math.atan(math.exp(half))
     if cls is LinearVPScheduler:
         return math.exp(-0.5 * _py_softplus(-logsnr))
@@ -228,7 +302,11 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     cls = sched.__class__
     zeros = torch.zeros_like(logsnrs)
     if cls is CondOTScheduler:
-        return torch.exp(-torch.logaddexp(zeros, -0.5 * logsnrs))
+        return torch.where(
+            logsnrs > -700.0,
+            torch.sigmoid(0.5 * logsnrs),
+            torch.exp(-torch.logaddexp(zeros, -0.5 * logsnrs)),
+        )
     if (
         isinstance(sched, PolynomialConvexScheduler)
         and cls is PolynomialConvexScheduler
@@ -469,8 +547,19 @@ def _edm_logsnrs_tensor(
             (1,), -2.0 * math.log(s_max), device=device, dtype=torch.float64
         )
     inv_rho = 1.0 / rho_f
-    s_max_inv = s_max**inv_rho
-    s_min_inv = s_min**inv_rho
+    try:
+        s_max_inv = s_max**inv_rho
+        s_min_inv = s_min**inv_rho
+    except OverflowError as exc:
+        raise ValueError(
+            f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
+            "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
+        ) from exc
+    if not (math.isfinite(s_max_inv) and math.isfinite(s_min_inv)):
+        raise ValueError(
+            f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
+            "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
+        )
     ramp = torch.arange(n_steps, device=device, dtype=torch.float64) / float(
         n_steps - 1
     )
@@ -557,9 +646,21 @@ def edm_time_grid(
     context = f"EDM noise range ({s_min}, {s_max}) with rho={rho_f}"
 
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
+        ulp_m = (
+            16.0 * max(1.0, 1.0 / float(sched.n))
+            if isinstance(sched, PolynomialConvexScheduler)
+            and sched.__class__ is PolynomialConvexScheduler
+            else 16.0
+        )
         py_logsnrs = _edm_logsnrs_py(n_steps, s_min, s_max, rho_f)
         py_t = [*_eval_builtin_logsnrs_py(sched, py_logsnrs, context), 1.0]
-        _validate_strictly_increasing_py(py_t, out_dtype, "edm_time_grid")
+        _validate_strictly_increasing_py(
+            py_t,
+            out_dtype,
+            "edm_time_grid",
+            require_positive_start=True,
+            ulp_margin=ulp_m,
+        )
         logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
         t_prefix = _eval_logsnr_tensor(sched, logsnrs_t)
         return torch.cat(
@@ -573,14 +674,25 @@ def edm_time_grid(
         )
     logsnrs_t = _edm_logsnrs_tensor(n_steps, s_min, s_max, rho_f, device)
     t_prefix = sched.snr_inverse(torch.exp(0.5 * logsnrs_t))
-    _validate_finite_unit_times(t_prefix, tuple(logsnrs_t.shape), context)
+    if tuple(t_prefix.shape) != tuple(logsnrs_t.shape):
+        raise ValueError(
+            f"scheduler.snr_inverse must return shape {tuple(logsnrs_t.shape)}, got {tuple(t_prefix.shape)}."
+        )
     grid = torch.cat(
         (
             t_prefix.to(dtype=torch.float64),
             torch.ones((1,), device=t_prefix.device, dtype=torch.float64),
         )
     ).to(dtype=out_dtype)
-    _validate_strictly_increasing_tensor(grid, out_dtype, "edm_time_grid")
+    _validate_grid_single_sync(
+        grid,
+        out_dtype,
+        "edm_time_grid",
+        context,
+        require_positive_start=True,
+        t_raw=t_prefix,
+        expected_raw_shape=tuple(logsnrs_t.shape),
+    )
     return grid
 
 
@@ -613,8 +725,10 @@ def _logsnr_grid_on_device(
                 lo, hi, n_interior, device=device, dtype=torch.float64
             )
         t_interior = _eval_logsnr_tensor(sched, logsnrs)
-        if validate:
-            _validate_finite_unit_times(t_interior, tuple(logsnrs.shape), context)
+        if validate and tuple(t_interior.shape) != tuple(logsnrs.shape):
+            raise ValueError(
+                f"scheduler.snr_inverse must return shape {tuple(logsnrs.shape)}, got {tuple(t_interior.shape)}."
+            )
         t_grid = torch.cat(
             (
                 torch.zeros((1,), device=t_interior.device, dtype=torch.float64),
@@ -623,16 +737,28 @@ def _logsnr_grid_on_device(
             )
         ).to(dtype=out_dtype)
         if validate:
-            _validate_strictly_increasing_tensor(t_grid, out_dtype, "logsnr_time_grid")
+            _validate_grid_single_sync(
+                t_grid,
+                out_dtype,
+                "logsnr_time_grid",
+                context,
+                t_raw=t_interior,
+                expected_raw_shape=tuple(logsnrs.shape),
+            )
         return t_grid
 
     logsnrs = torch.linspace(lo, hi, n_steps + 1, device=device, dtype=torch.float64)
     t_grid = _eval_logsnr_tensor(sched, logsnrs)
-    if validate:
-        _validate_finite_unit_times(t_grid, tuple(logsnrs.shape), context)
     out = t_grid.to(dtype=out_dtype)
     if validate:
-        _validate_strictly_increasing_tensor(out, out_dtype, "logsnr_time_grid")
+        _validate_grid_single_sync(
+            out,
+            out_dtype,
+            "logsnr_time_grid",
+            context,
+            t_raw=t_grid,
+            expected_raw_shape=tuple(logsnrs.shape),
+        )
     return out
 
 
@@ -712,6 +838,12 @@ def logsnr_time_grid(
     context = f"logsnr range {(lo, hi)}"
 
     if _builtin_logsnr_inverse_py(sched, 0.0) is not None:
+        ulp_m = (
+            16.0 * max(1.0, 1.0 / float(sched.n))
+            if isinstance(sched, PolynomialConvexScheduler)
+            and sched.__class__ is PolynomialConvexScheduler
+            else 16.0
+        )
         if include_endpoints:
             if n_steps == 1:
                 py_t = [0.0, 1.0]
@@ -726,9 +858,18 @@ def logsnr_time_grid(
         else:
             py_l = [lo + (hi - lo) * i / float(n_steps) for i in range(n_steps + 1)]
             py_t = _eval_builtin_logsnrs_py(sched, py_l, context)
-        _validate_strictly_increasing_py(py_t, out_dtype, "logsnr_time_grid")
+        _validate_strictly_increasing_py(
+            py_t, out_dtype, "logsnr_time_grid", ulp_margin=ulp_m
+        )
         return _logsnr_grid_on_device(
-            n_steps, sched, lo, hi, include_endpoints, device, out_dtype, validate=False
+            n_steps,
+            sched,
+            lo,
+            hi,
+            include_endpoints,
+            device,
+            out_dtype,
+            validate=False,
         )
 
     if _is_compiling():

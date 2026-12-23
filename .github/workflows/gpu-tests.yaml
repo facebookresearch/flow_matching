@@ -16,11 +16,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test-gpu:
+    # Note: 4-core-ubuntu-gpu-t4 is sm_75 (Turing), which lacks native BF16
+    # Inductor Triton support on PyTorch >= 2.16. Gate CUDA bfloat16 Inductor
+    # subtests on torch.cuda.get_device_capability()[0] >= 8 instead of skipping
+    # so this job's zero-skips contract stays strict.
     runs-on: 4-core-ubuntu-gpu-t4
     timeout-minutes: 25
     steps:
@@ -60,7 +64,9 @@ jobs:
 
       - name: Run full test suite on CUDA with zero skips allowed (unittest)
         run: |
-          cat <<'EOF' > /tmp/run_gpu_zero_skip.py
+          AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_gpu_zero_skip.XXXXXX")
+          trap 'rm -f "$AUDIT_SCRIPT"' EXIT
+          cat <<'EOF' > "$AUDIT_SCRIPT"
           import unittest
 
 
@@ -83,7 +89,7 @@ jobs:
           if __name__ == "__main__":
               main()
           EOF
-          python /tmp/run_gpu_zero_skip.py
+          python "$AUDIT_SCRIPT"
 
       - name: Run randomized test suite on CUDA with strict warnings (pytest)
         run: |
@@ -92,6 +98,8 @@ jobs:
           pytest -q -p randomly --randomly-seed="$SEED" \
             -W error::SyntaxWarning \
             -W error::RuntimeWarning \
+            -W error::ResourceWarning \
+            -W error::pytest.PytestUnraisableExceptionWarning \
             -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
 
@@ -108,6 +116,14 @@ jobs:
               "tests.utils.test_product_manifold.TestProductManifold.test_cuda_parity",
               "tests.path.test_mixture_posterior_to_velocity.TestMixturePosteriorToVelocityFastPath."
               "test_torch_compile_dynamic_unbacked_broadcast_cuda",
+              "tests.solver.test_sde_solver.TestSDESolverAndScoreConversions."
+              "test_enable_grad_inside_no_grad_compile_fp16_and_zero_cuda_syncs",
+              "tests.utils.test_so3_and_poincare_manifolds.TestSO3AndPoincareManifolds."
+              "test_compile_fullgraph_nonfinite_backward_isolation_empty_and_validation",
+              "tests.utils.test_cfg_wrapper.TestCFGModelWrapper."
+              "test_compile_fullgraph_and_zero_cuda_syncs",
+              "tests.path.test_time_samplers.TestTimeSamplersAndGrids."
+              "test_compile_fullgraph_and_zero_cuda_syncs",
               "tests.examples.test_examples_smoke.TestImageExampleComponents."
               "test_image_train_and_eval_loops_end_to_end",
           ]

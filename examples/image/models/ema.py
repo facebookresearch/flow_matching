@@ -49,6 +49,331 @@ def _ema_state_dict_hook(
                         destination[key] = cloned
 
 
+_BUILTIN_PRE_HOOK_NAMES = {
+    "_validate_time_factor_pre_hook",
+    "_ema_pre_load_state_dict",
+}
+
+
+def _is_builtin_pre_hook(hook: Any) -> bool:
+    for candidate in (
+        hook,
+        getattr(hook, "hook", None),
+        getattr(hook, "func", None),
+    ):
+        if getattr(candidate, "__name__", None) in _BUILTIN_PRE_HOOK_NAMES:
+            return True
+    return False
+
+
+def _module_has_user_pre_hooks(mod: torch.nn.Module) -> bool:
+    hooks = getattr(mod, "_load_state_dict_pre_hooks", None)
+    return bool(hooks and any(not _is_builtin_pre_hook(h) for h in hooks.values()))
+
+
+def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
+    for _, sub_mod in root.named_modules(remove_duplicate=False):
+        if _module_has_user_pre_hooks(sub_mod):
+            return True
+    return False
+
+
+def _clone_snapshot_cpu(tensor: torch.Tensor) -> torch.Tensor:
+    # Keep rollback snapshots on CPU so a model with user/spectral_norm load
+    # pre-hooks never doubles peak GPU memory during load_state_dict.
+    with torch.inference_mode(False), torch.no_grad():
+        return tensor.detach().to(device="cpu", copy=True)
+
+
+def _restore_tensor_state(
+    orig: torch.Tensor,
+    saved_cpu: torch.Tensor,
+    orig_device: torch.device,
+    orig_dtype: torch.dtype,
+    orig_shape: torch.Size,
+    orig_is_inference: bool,
+    use_swap: bool,
+    orig_requires_grad: Optional[bool] = None,
+) -> None:
+    # Always restore from a private replacement built from saved_cpu (never by
+    # scanning caller state_dict entries by data_ptr, which can alias unrelated
+    # views and fails on non-strided layouts like sparse COO tensors).
+    swap_fn = getattr(torch.utils, "swap_tensors", None)
+    metadata_diverged = (
+        orig.dtype != orig_dtype
+        or orig.device != orig_device
+        or orig.shape != orig_shape
+        or orig.layout != saved_cpu.layout
+        or orig.is_inference() != orig_is_inference
+    )
+    if (use_swap or metadata_diverged) and callable(swap_fn):
+        with torch.inference_mode(orig_is_inference), torch.no_grad():
+            restored = saved_cpu.to(device=orig_device, dtype=orig_dtype, copy=True)
+        replacement = (
+            Parameter(
+                restored,
+                requires_grad=(
+                    orig_requires_grad
+                    if orig_requires_grad is not None
+                    else orig.requires_grad
+                ),
+            )
+            if isinstance(orig, Parameter)
+            else restored
+        )
+        swap_fn(orig, replacement)
+        return
+    with torch.inference_mode(orig.is_inference()), torch.no_grad():
+        orig.copy_(saved_cpu.to(device=orig_device, dtype=orig_dtype))
+
+
+def _snapshot_ema_state(module: "EMA"):
+    saved_params: List[
+        Tuple[
+            str,
+            Parameter,
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+            bool,
+        ]
+    ] = []
+    seen_ids: Set[int] = set()
+    for name, param in module.named_parameters(remove_duplicate=False):
+        clone_val = (
+            None
+            if (id(param) in seen_ids or param.is_meta)
+            else _clone_snapshot_cpu(param)
+        )
+        seen_ids.add(id(param))
+        saved_params.append(
+            (
+                name,
+                param,
+                clone_val,
+                param.device,
+                param.dtype,
+                param.shape,
+                param.is_inference(),
+                param.requires_grad,
+            )
+        )
+    saved_buffers: List[
+        Tuple[
+            str,
+            Optional[torch.Tensor],
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+        ]
+    ] = []
+    for name, buf in module.named_buffers(remove_duplicate=False):
+        if buf is None:
+            saved_buffers.append(
+                (
+                    name,
+                    None,
+                    None,
+                    torch.device("cpu"),
+                    torch.float32,
+                    torch.Size(),
+                    False,
+                )
+            )
+            continue
+        clone_val = (
+            None if (id(buf) in seen_ids or buf.is_meta) else _clone_snapshot_cpu(buf)
+        )
+        seen_ids.add(id(buf))
+        saved_buffers.append(
+            (
+                name,
+                buf,
+                clone_val,
+                buf.device,
+                buf.dtype,
+                buf.shape,
+                buf.is_inference(),
+            )
+        )
+    saved_backups: List[
+        Tuple[
+            torch.Tensor,
+            Optional[torch.Tensor],
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+        ]
+    ] = [
+        (
+            b,
+            None if b.is_meta else _clone_snapshot_cpu(b),
+            b.device,
+            b.dtype,
+            b.shape,
+            b.is_inference(),
+        )
+        for b in module.backup_params
+    ]
+    return saved_params, saved_buffers, saved_backups
+
+
+def _snapshot_state_dict_cpu(state_dict: Dict[str, Any]):
+    saved: List[
+        Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.device,
+            torch.dtype,
+            torch.Size,
+            bool,
+            bool,
+        ]
+    ] = []
+    seen_ids: Set[int] = set()
+    for val in state_dict.values():
+        if (
+            isinstance(val, torch.Tensor)
+            and not val.is_meta
+            and id(val) not in seen_ids
+        ):
+            seen_ids.add(id(val))
+            saved.append(
+                (
+                    val,
+                    _clone_snapshot_cpu(val),
+                    val.device,
+                    val.dtype,
+                    val.shape,
+                    val.is_inference(),
+                    val.requires_grad,
+                )
+            )
+    return saved
+
+
+def _restore_ema_state(
+    module: "EMA",
+    snapshot,
+    use_swap: bool = False,
+    sd_snapshot=None,
+) -> None:
+    saved_params, saved_buffers, saved_backups = snapshot
+    for (
+        name,
+        orig_param,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+        orig_rg,
+    ) in saved_params:
+        _set_submodule_param(module, name, orig_param)
+        if saved_cpu is not None:
+            _restore_tensor_state(
+                orig_param,
+                saved_cpu,
+                orig_dev,
+                orig_dt,
+                orig_sh,
+                orig_inf,
+                use_swap=use_swap,
+                orig_requires_grad=orig_rg,
+            )
+    for (
+        name,
+        orig_buf,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+    ) in saved_buffers:
+        if orig_buf is not None:
+            _set_submodule_buffer(module, name, orig_buf)
+            if saved_cpu is not None:
+                _restore_tensor_state(
+                    orig_buf,
+                    saved_cpu,
+                    orig_dev,
+                    orig_dt,
+                    orig_sh,
+                    orig_inf,
+                    use_swap=use_swap,
+                )
+    for (
+        orig_backup,
+        saved_cpu,
+        orig_dev,
+        orig_dt,
+        orig_sh,
+        orig_inf,
+    ) in saved_backups:
+        if saved_cpu is not None:
+            _restore_tensor_state(
+                orig_backup,
+                saved_cpu,
+                orig_dev,
+                orig_dt,
+                orig_sh,
+                orig_inf,
+                use_swap=use_swap,
+            )
+    module.backup_params = [entry[0] for entry in saved_backups]
+    if sd_snapshot is not None:
+        for (
+            sd_tensor,
+            saved_cpu,
+            orig_dev,
+            orig_dt,
+            orig_sh,
+            orig_inf,
+            orig_rg,
+        ) in sd_snapshot:
+            _restore_tensor_state(
+                sd_tensor,
+                saved_cpu,
+                orig_dev,
+                orig_dt,
+                orig_sh,
+                orig_inf,
+                use_swap=True,
+                orig_requires_grad=orig_rg,
+            )
+
+
+def _preflight_time_factor_submodules(
+    root: torch.nn.Module,
+    state_dict,
+    base_prefix: str,
+    strict: bool,
+    check_root: Optional[torch.nn.Module] = None,
+) -> bool:
+    """Validate _time_factor on root and every nested submodule (incl. aliases).
+
+    Returns True if check_root (default: root) or any descendant carries
+    user-registered load pre-hooks (e.g. key-migration hooks), in which case
+    explicit mismatched/malformed metadata is still rejected early while
+    pre-migration absence of a key is deferred until after user pre-hooks run.
+    """
+    has_user_hooks = _has_user_load_pre_hooks(
+        check_root if check_root is not None else root
+    )
+    effective_strict = strict and not has_user_hooks
+    for sub_name, sub_mod in root.named_modules(remove_duplicate=False):
+        check_tf = getattr(sub_mod, "_check_time_factor_state_dict", None)
+        if callable(check_tf):
+            sub_prefix = f"{base_prefix}{sub_name}." if sub_name else base_prefix
+            check_tf(state_dict, sub_prefix, strict=effective_strict)
+    return has_user_hooks
+
+
 def _ema_pre_load_state_dict(
     module: "EMA",
     state_dict,
@@ -59,10 +384,13 @@ def _ema_pre_load_state_dict(
     unexpected_keys,
     error_msgs,
 ) -> None:
+    # Clear any stale pending state from an earlier aborted parent-mediated load.
+    if hasattr(module, "_pending_load_info"):
+        delattr(module, "_pending_load_info")
     module._check_tracked_aliases()
-    check_tf = getattr(module.model, "_check_time_factor_state_dict", None)
-    if callable(check_tf):
-        check_tf(state_dict, f"{prefix}model.", strict=False)
+    _preflight_time_factor_submodules(
+        module.model, state_dict, f"{prefix}model.", strict=False, check_root=module
+    )
     tracked = module._tracked_params()
     prev_requires_grad = [param.requires_grad for param in tracked]
     param_id_to_idx = {id(param): idx for idx, param in enumerate(tracked)}
@@ -511,7 +839,7 @@ class EMA(Module):
                     else:
                         assert weight_t is not None
                         w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
-                    shadow.sub_(w_local * (shadow - param_val))
+                    shadow.sub_(w_local * (shadow - param_val.to(device=shadow.device)))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)
@@ -522,11 +850,43 @@ class EMA(Module):
                 param.copy_(shadow)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        check_tf = getattr(self.model, "_check_time_factor_state_dict", None)
-        if callable(check_tf):
-            check_tf(state_dict, "model.", strict=strict)
+        has_user_hooks = _preflight_time_factor_submodules(
+            self.model, state_dict, "model.", strict=strict, check_root=self
+        )
+        # For direct EMA.load_state_dict calls when user migration pre-hooks exist
+        # on self or its descendants, snapshot EMA + model bindings and tensor
+        # values so any post-migration failure rolls back cleanly under assign=False,
+        # assign=True, and swap_module_params_on_conversion(True) without registering
+        # dynamic hooks. (Parent containers like nn.Sequential(ema).load_state_dict
+        # bypass EMA.load_state_dict via PyTorch's child recursion, so atomic
+        # rollback for post-migration hook exceptions is scoped to direct loads.)
+        swap_active = bool(
+            assign
+            and hasattr(torch, "__future__")
+            and torch.__future__.get_swap_module_params_on_conversion()
+        )
+        rollback_state = _snapshot_ema_state(self) if has_user_hooks else None
+        sd_rollback_state = (
+            _snapshot_state_dict_cpu(state_dict)
+            if (has_user_hooks and swap_active)
+            else None
+        )
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        except BaseException:
+            load_info = getattr(self, "_pending_load_info", None)
+            if load_info is not None:
+                orig_sd, orig_entries = load_info[6], load_info[7]
+                for key, orig_val in orig_entries.items():
+                    orig_sd[key] = orig_val
+            if rollback_state is not None:
+                _restore_ema_state(
+                    self,
+                    rollback_state,
+                    use_swap=swap_active,
+                    sd_snapshot=sd_rollback_state,
+                )
+            raise
         finally:
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")

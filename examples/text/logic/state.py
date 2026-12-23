@@ -6,7 +6,9 @@
 
 import logging
 import os
+import re
 import secrets
+import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -218,12 +220,19 @@ class TrainState:
 
         ckpt_path.parent.mkdir(exist_ok=True, parents=True)
         # Reclaim stale temp files older than 1 hour from prior SIGKILLed saves
-        # without ever unlinking an active concurrent writer's fresh temp file.
+        # without ever unlinking an active concurrent writer's fresh temp file,
+        # unrelated .tmp files, or failing when ckpt_path.name has glob characters.
         stale_cutoff = time.time() - 3600.0
-        for stale in ckpt_path.parent.glob(f".{ckpt_path.name}.*.tmp"):
+        stale_pattern = re.compile(
+            rf"\.{re.escape(ckpt_path.name)}\.[0-9]+\.[0-9a-f]{{8,}}\.tmp"
+        )
+        for entry in ckpt_path.parent.iterdir():
+            if not stale_pattern.fullmatch(entry.name):
+                continue
             try:
-                if stale.stat().st_mtime < stale_cutoff:
-                    stale.unlink()
+                st = entry.lstat()
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < stale_cutoff:
+                    entry.unlink()
             except OSError:
                 pass
         tmp_path = (

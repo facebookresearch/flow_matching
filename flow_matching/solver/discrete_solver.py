@@ -9,6 +9,7 @@ import numbers
 from contextlib import nullcontext
 from typing import Any, Callable, cast, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -51,6 +52,48 @@ def _validate_div_free_value(val: Any) -> float:
     return scalar_f
 
 
+def _safe_hazard_coef(
+    h_r: Tensor, factor: Union[float, Tensor], num: Tensor, den: Tensor
+) -> Tensor:
+    """Compute non-negative dimensionless hazard ``h_r * factor * num / den`` safely.
+
+    Falls back to log-space arithmetic when all operands are positive and finite
+    yet direct multiplication overflows to ``+inf`` or underflows to ``0`` (for
+    example ``h = 0.5, factor = 2^-1025, den = 2^-1025`` or ``h = 2^-1040,
+    den = 2^-1040``).
+    """
+    direct = (h_r * factor) * (num / den)
+    if isinstance(factor, Tensor):
+        pos_f: Optional[Tensor] = (factor > 0) & torch.isfinite(factor)
+    else:
+        if factor <= 0.0 or not math.isfinite(factor):
+            return direct
+        pos_f = None
+    pos_all = (
+        (h_r > 0)
+        & (num > 0)
+        & (den > 0)
+        & torch.isfinite(h_r)
+        & torch.isfinite(num)
+        & torch.isfinite(den)
+    )
+    if pos_f is not None:
+        pos_all = pos_all & pos_f
+    need_log = pos_all & ((~torch.isfinite(direct)) | (direct == 0))
+    safe_h = torch.where(need_log, h_r, torch.ones_like(h_r))
+    safe_n = torch.where(need_log, num, torch.ones_like(num))
+    safe_d = torch.where(need_log, den, torch.ones_like(den))
+    if isinstance(factor, Tensor):
+        safe_f = torch.where(need_log, factor, torch.ones_like(factor))
+        log_f: Union[float, Tensor] = torch.log(safe_f)
+    else:
+        log_f = math.log(factor)
+    log_val = torch.exp(
+        torch.log(safe_h) + log_f + torch.log(safe_n) - torch.log(safe_d)
+    )
+    return torch.where(need_log, log_val, direct)
+
+
 class MixtureDiscreteEulerSolver(Solver):
     r"""Solver that simulates the CTMC process :math:`(X_t)_{t_{\text{init}}\leq t\leq t_{\text{final}}}` defined by :math:`p_t` the marginal probability path of ``path``.
     Given :math:`X_t \sim p_t`, the algorithm of solver step from :math:`t` to :math:`t+h` for the i-th coordinate is:
@@ -67,7 +110,7 @@ class MixtureDiscreteEulerSolver(Solver):
             \end{cases}
         \end{align*}
 
-    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity is of the mixture probability path is:
+    Where :math:`p_{1|t}(\cdot|X_t)` is the output of ``model``, and the conditional probability velocity of the mixture probability path is:
 
     .. math::
 
@@ -84,16 +127,18 @@ class MixtureDiscreteEulerSolver(Solver):
 
         \check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].
 
-    The source distribution :math:`p(x^i)` is given by ``p``.
+    The source distribution :math:`p(x^i)` is given by ``source_distribution_p``.
 
     Args:
         model (ModelWrapper): trained with x-prediction, outputting posterior probabilities (in the range :math:`[0,1]`), output must be [..., vocabulary_size].
         path (MixtureDiscreteProbPath): Probability path used for x-prediction training.
         vocabulary_size (int): size of the discrete vocabulary.
-        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when divergence-free term for the probability velocity is non-zero. Defaults to None.
+        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when ``div_free > 0``. Defaults to None.
 
     Raises:
         AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
+        TypeError: If ``vocabulary_size`` is not an ``int`` (booleans are rejected).
+        ValueError: If ``vocabulary_size`` is not positive.
     """
 
     def __init__(
@@ -104,6 +149,14 @@ class MixtureDiscreteEulerSolver(Solver):
         source_distribution_p: Optional[Tensor] = None,
     ):
         super().__init__()
+        if type(vocabulary_size) is not int:
+            raise TypeError(
+                f"vocabulary_size must be an int, got {type(vocabulary_size).__name__}."
+            )
+        if vocabulary_size <= 0:
+            raise ValueError(
+                f"vocabulary_size must be positive, got {vocabulary_size}."
+            )
         self.model = model
         self.path = path
         self.vocabulary_size = vocabulary_size
@@ -118,15 +171,16 @@ class MixtureDiscreteEulerSolver(Solver):
 
     def _scheduler_rate_components(
         self, t: Tensor
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-        """Return ``(k_t, d_k_t, base_rate, rev_num, rev_den)`` in working precision.
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Return ``(k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds)`` in working precision.
 
-        ``base_rate = d_k_t / sigma_t`` and ``rev_num / rev_den = d_k_t / k_t``
-        are returned in ``float64`` (``float32`` on MPS) without dividing
-        ``rev_num / rev_den`` upfront, so downstream code can form the
-        dimensionless jump hazard ``(h / rev_den) * rev_num`` without
-        overflowing subnormal reciprocals (e.g. ``t = 2^-1025``) or narrowing
-        extreme polynomial forward rates to ``float32``.
+        ``fwd_num / fwd_den = d_k_t / sigma_t``, ``rev_num / rev_den = d_k_t / k_t``,
+        and scale-free ``odds = sigma_t / k_t`` (evaluated via ``expm1(-n * log(t))``
+        for exact ``PolynomialConvexScheduler`` instances) are returned in
+        ``float64`` (``float32`` on MPS) without dividing by ``t`` or ``sigma_t``
+        upfront, so downstream code can form overflow-safe dimensionless jump
+        hazards ``h * factor * num / den`` even at subnormal ``t`` (e.g.
+        ``t = 2^-1025`` or ``t = 2^-1040``).
         """
         scheduler = self.path.scheduler
         scheduler_output = scheduler(t=t)
@@ -134,15 +188,15 @@ class MixtureDiscreteEulerSolver(Solver):
         d_k_t = scheduler_output.d_alpha_t
         calc_device = torch.device("cpu") if t.device.type == "mps" else t.device
         rate_dtype = torch.float32 if t.device.type == "mps" else torch.float64
-        # For exact PolynomialConvexScheduler instances, compute:
-        # - base_rate = d_k_t / (1 - k_t) via -expm1(n * log(t)) in float64 so
-        #   both small complements near t=1 and extreme powers n*t^(n-1) near t=0
-        #   stay accurate without float32 overflow/underflow;
+        # For exact PolynomialConvexScheduler instances:
+        # - odds = (1 - t^n) / t^n = expm1(-n * log(t)) in float64;
+        # - fwd_num / fwd_den = (n / odds) / t = n * t^(n - 1) / (1 - t^n)
+        #   without overflowing t^(n - 1) at tiny t (e.g. n=0.01, t=2^-1040);
         # - rev_num / rev_den = n / t directly so high-degree polynomials at
         #   small t (e.g. n=16 at t=2^-10) never underflow k_t to 0.
         if type(scheduler) is PolynomialConvexScheduler:
             t_f64 = t.to(device=calc_device, dtype=torch.float64)
-            n = scheduler.n
+            n = float(scheduler.n)
             in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
             safe_t = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
             one_minus_kt = torch.where(
@@ -150,29 +204,42 @@ class MixtureDiscreteEulerSolver(Solver):
                 -torch.expm1(n * torch.log(safe_t)),
                 1.0 - k_t.to(device=calc_device, dtype=torch.float64),
             )
+            odds_f64 = torch.where(
+                in_unit,
+                torch.expm1(-n * torch.log(safe_t)),
+                one_minus_kt / k_t.to(device=calc_device, dtype=torch.float64),
+            )
+            # Use (n / odds) / t only when odds is finite and well below float64
+            # overflow (so n / odds never flushes to 0, e.g. Poly(1) at t=2^-1025);
+            # whenever odds >= 1e290 on t in (0, 1), n > 0.89 so n * t^(n - 1) is
+            # guaranteed finite in float64 and matches CondOT directly.
+            use_odds = in_unit & torch.isfinite(odds_f64) & (odds_f64 < 1e290)
+            safe_odds = torch.where(use_odds, odds_f64, torch.ones_like(odds_f64))
             d_k_t_f64 = torch.where(
                 in_unit,
-                n * torch.pow(safe_t, n - 1),
+                n * torch.pow(safe_t, n - 1.0),
                 d_k_t.to(device=calc_device, dtype=torch.float64),
             )
-            base_rate = (d_k_t_f64 / one_minus_kt).to(
+            fwd_num = torch.where(use_odds, n / safe_odds, d_k_t_f64).to(
                 device=k_t.device, dtype=rate_dtype
             )
-            rev_num = torch.full_like(t_f64, float(n)).to(
+            fwd_den = torch.where(use_odds, t_f64, one_minus_kt).to(
                 device=k_t.device, dtype=rate_dtype
             )
+            rev_num = torch.full_like(t_f64, n).to(device=k_t.device, dtype=rate_dtype)
             rev_den = t_f64.to(device=k_t.device, dtype=rate_dtype)
-            return k_t, d_k_t, base_rate, rev_num, rev_den
+            odds = odds_f64.to(device=k_t.device, dtype=rate_dtype)
+            return k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds
         d_k_r = d_k_t.to(dtype=rate_dtype)
         sigma_r = scheduler_output.sigma_t.to(dtype=rate_dtype)
         k_r = k_t.to(dtype=rate_dtype)
-        return k_t, d_k_t, d_k_r / sigma_r, d_k_r, k_r
+        return k_t, d_k_t, d_k_r, sigma_r, d_k_r, k_r, sigma_r / k_r
 
     @torch.no_grad()
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         div_free: Union[float, Callable[[Tensor], Union[float, Tensor]]] = 0.0,
         dtype_categorical: torch.dtype = torch.float32,
         time_grid: Tensor = torch.tensor([0.0, 1.0]),
@@ -186,27 +253,34 @@ class MixtureDiscreteEulerSolver(Solver):
         .. code-block:: python
 
             import torch
-            from flow_matching.utils import ModelWrapper
+            from flow_matching.path import MixtureDiscreteProbPath
+            from flow_matching.path.scheduler import PolynomialConvexScheduler
             from flow_matching.solver import MixtureDiscreteEulerSolver
+            from flow_matching.utils import ModelWrapper
+
+            vocab_size = 1024
 
             class DummyModel(ModelWrapper):
                 def __init__(self):
-                    super().__init__(None)
+                    super().__init__(torch.nn.Identity())
                 def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
-                    return ...
+                    return torch.full((*x.shape, vocab_size), 1.0 / vocab_size, device=x.device)
 
             model = DummyModel()
-            solver = MixtureDiscreteEulerSolver(model=model)
+            path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n=1.0))
+            solver = MixtureDiscreteEulerSolver(
+                model=model, path=path, vocabulary_size=vocab_size
+            )
 
-            x_init = torch.LongTensor([122, 725])
-            step_size = 0.001
+            x_init = torch.tensor([[122, 725]], dtype=torch.long)
+            step_size = 0.1
             time_grid = torch.tensor([0.0, 1.0])
 
             result = solver.sample(x_init=x_init, step_size=step_size, time_grid=time_grid)
 
         Args:
             x_init (Tensor): The initial state.
-            step_size (Optional[float]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
+            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
             div_free (Union[float, Callable[[Tensor], Union[float, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
             dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.
             time_grid (Tensor): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
@@ -222,10 +296,11 @@ class MixtureDiscreteEulerSolver(Solver):
             draws need not reproduce the joint law for a correlated target.
             Repeated checkpoints do not cause additional model evaluations.
             A callable ``div_free`` is evaluated and validated once for every
-            non-final step before sampling starts (before any model calls), so
+            non-final step (and once at ``t_0`` when ``n_steps == 1``) before
+            sampling starts (before any model calls), so
             stateful callbacks see zero prior model evaluations and random
             callbacks draw before the sampling loop.
-            Custom :class:`ConvexScheduler` subclasses use their own
+            Custom :class:`~flow_matching.path.scheduler.ConvexScheduler` subclasses use their own
             ``scheduler_output.sigma_t`` directly in the jump rate
             ``d_alpha_t / sigma_t``, so fixed-seed samples can differ when
             ``sigma_t`` is not bitwise equal to ``1 - alpha_t``. Fixed-seed
@@ -241,9 +316,13 @@ class MixtureDiscreteEulerSolver(Solver):
             AssertionError: If ``div_free`` is positive without ``source_distribution_p``
                 or if ``step_size`` is not smaller than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
-            TypeError: If ``step_size`` or ``div_free`` (or a value returned by
-                a ``div_free`` callable) is a boolean or non-real type.
-            ValueError: Explicit integration times are not nondecreasing,
+            TypeError: If ``return_intermediates`` or ``verbose`` is not a ``bool``,
+                ``time_grid`` is not a real numeric ``Tensor``, ``step_size`` is a
+                boolean, non-real value, or empty/multi-element tensor or array, or
+                ``div_free`` (or a value returned by a ``div_free`` callable) is a
+                boolean or non-real type.
+            ValueError: ``time_grid`` is not a finite non-empty 1-D tensor,
+                explicit integration times are not nondecreasing,
                 ``step_size`` is not a finite positive real number,
                 ``div_free`` (or a value returned by a ``div_free`` callable) is
                 non-scalar, non-finite, or negative,
@@ -251,6 +330,24 @@ class MixtureDiscreteEulerSolver(Solver):
                 model output shape does not match ``(*x_t.shape, vocabulary_size)``,
                 or ``source_distribution_p`` is invalid when ``div_free > 0``.
         """
+        if type(return_intermediates) is not bool:
+            raise TypeError(
+                f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
+            )
+        if type(verbose) is not bool:
+            raise TypeError(f"verbose must be a bool, got {type(verbose).__name__}.")
+        if not isinstance(time_grid, Tensor):
+            raise TypeError(
+                f"time_grid must be a Tensor, got {type(time_grid).__name__}."
+            )
+        if time_grid.dtype == torch.bool or time_grid.dtype.is_complex:
+            raise TypeError(
+                f"time_grid must have a real numeric dtype, got {time_grid.dtype}."
+            )
+        if time_grid.ndim != 1 or time_grid.numel() == 0:
+            raise ValueError(
+                f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
+            )
         if x_init.ndim < 1:
             raise ValueError(
                 f"x_init must have at least 1 dimension, got shape {tuple(x_init.shape)}."
@@ -290,6 +387,8 @@ class MixtureDiscreteEulerSolver(Solver):
         # Plan integration times and snapshots once, outside the sampling loop.
         t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
         time_grid = time_grid.to(device="cpu", dtype=t_dtype)
+        if not bool(torch.isfinite(time_grid).all()):
+            raise ValueError("time_grid must contain only finite values.")
         t_final = time_grid[-1].item()
         if step_size is None:
             if (time_grid[1:] < time_grid[:-1]).any():
@@ -298,9 +397,28 @@ class MixtureDiscreteEulerSolver(Solver):
         else:
             step_val: Any = step_size
             if isinstance(step_val, Tensor):
-                if step_val.ndim == 0:
-                    step_val = step_val.item()
-            elif getattr(step_val, "ndim", None) == 0 and hasattr(step_val, "item"):
+                if step_val.numel() != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element tensor, got shape {tuple(step_val.shape)}."
+                    )
+                if step_val.dtype == torch.bool or step_val.is_complex():
+                    raise TypeError(
+                        f"step_size must be a real number, got tensor dtype {step_val.dtype}."
+                    )
+                step_val = step_val.detach().item()
+            elif isinstance(step_val, np.ndarray):
+                if step_val.size != 1:
+                    raise TypeError(
+                        f"step_size must be a real scalar or 1-element array, got shape {step_val.shape}."
+                    )
+                if step_val.dtype.kind in ("b", "c") or not np.issubdtype(
+                    step_val.dtype, np.number
+                ):
+                    raise TypeError(
+                        f"step_size must be a real number, got array dtype {step_val.dtype}."
+                    )
+                step_val = step_val.item()
+            elif isinstance(step_val, np.generic) and hasattr(step_val, "item"):
                 step_val = step_val.item()
             if isinstance(step_val, bool) or not isinstance(step_val, numbers.Real):
                 raise TypeError(
@@ -353,9 +471,10 @@ class MixtureDiscreteEulerSolver(Solver):
         div_free_vals_cpu: Optional[List[float]] = None
         any_div_free_positive = div_free_const_positive
         if div_free_fn is not None:
+            n_df_evals = (n_steps - 1) if n_steps > 1 else n_steps
             div_free_vals_cpu = [
                 _validate_div_free_value(div_free_fn(t_discretization[i : i + 1]))
-                for i in range(max(n_steps - 1, 0))
+                for i in range(n_df_evals)
             ]
             any_div_free_positive = any(v > 0.0 for v in div_free_vals_cpu)
             if any_div_free_positive and self.source_distribution_p is None:
@@ -412,29 +531,42 @@ class MixtureDiscreteEulerSolver(Solver):
         # unknown custom schedulers with multi-element t.
         k_all: Optional[Tensor] = None
         d_k_all: Optional[Tensor] = None
-        base_rate_all: Optional[Tensor] = None
+        fwd_num_all: Optional[Tensor] = None
+        fwd_den_all: Optional[Tensor] = None
         rev_num_all: Optional[Tensor] = None
         rev_den_all: Optional[Tensor] = None
+        odds_all: Optional[Tensor] = None
         zero_df_jump_prob_all: Optional[Tensor] = None
         k_is_zero_cpu: Optional[List[bool]] = None
         k_is_pos_cpu: Optional[List[bool]] = None
+        h1_coef_all: Optional[Tensor] = None
+        h0_coef_all: Optional[Tensor] = None
+        need_fallback_cpu: Optional[List[bool]] = None
+        pre_rate_dtype: Optional[torch.dtype] = None
         if n_steps > 1 and type(scheduler) in (
             CondOTScheduler,
             PolynomialConvexScheduler,
         ):
             t_sched = t_discretization[:-1]
-            k_all, d_k_all, base_rate_all, rev_num_all, rev_den_all = (
-                self._scheduler_rate_components(t_sched)
-            )
+            (
+                k_all,
+                d_k_all,
+                fwd_num_all,
+                fwd_den_all,
+                rev_num_all,
+                rev_den_all,
+                odds_all,
+            ) = self._scheduler_rate_components(t_sched)
             h_all = t_discretization[1:] - t_sched
-            zero_df_jump_prob_all = -torch.expm1(
-                -(h_all.to(dtype=base_rate_all.dtype) * base_rate_all)
-            ).to(dtype=k_all.dtype)
+            h_fwd_all = _safe_hazard_coef(
+                h_all.to(dtype=fwd_num_all.dtype), 1.0, fwd_num_all, fwd_den_all
+            )
+            zero_df_jump_prob_all = (-torch.expm1(-h_fwd_all)).to(dtype=k_all.dtype)
             if need_singular_guard:
                 k_next_all = self.path.scheduler(t=t_discretization[1:]).alpha_t
                 integrated_all = ((k_next_all - k_all) / (1 - k_all)).clamp(0.0, 1.0)
                 zero_df_jump_prob_all = torch.where(
-                    torch.isinf(base_rate_all) & (k_all < 1),
+                    torch.isinf(h_fwd_all) & (k_all < 1),
                     integrated_all,
                     zero_df_jump_prob_all,
                 )
@@ -447,6 +579,45 @@ class MixtureDiscreteEulerSolver(Solver):
                 else:
                     k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
                     k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
+                # Vectorized once-per-call precomputation of div_free > 0 jump
+                # hazards across all n_steps - 1 steps (eliminating per-step
+                # log/exp/where hazard and fallback dispatch overhead).
+                p0_left_excl_pre = cast(Tensor, p0_left_excl)
+                pre_rate_dtype = torch.promote_types(
+                    fwd_num_all.dtype, p0_left_excl_pre.dtype
+                )
+                h_all_r = h_all[:-1].to(dtype=pre_rate_dtype)
+                if div_free_vals_cpu is not None:
+                    df_t = torch.tensor(
+                        div_free_vals_cpu,
+                        device=x_init.device,
+                        dtype=pre_rate_dtype,
+                    )
+                    sc_t = torch.clamp(df_t, min=1.0)
+                    f1_all: Union[float, Tensor] = (1.0 / sc_t) + (df_t / sc_t)
+                    f0_all: Union[float, Tensor] = df_t / sc_t
+                else:
+                    df_s = cast(float, div_free_const)
+                    sc_s = max(1.0, df_s)
+                    f1_all = (1.0 / sc_s) + (df_s / sc_s)
+                    f0_all = df_s / sc_s
+                h1_coef_all = _safe_hazard_coef(
+                    h_all_r,
+                    f1_all,
+                    fwd_num_all[:-1].to(dtype=pre_rate_dtype),
+                    fwd_den_all[:-1].to(dtype=pre_rate_dtype),
+                ).to(dtype=pre_rate_dtype)
+                h0_coef_all = _safe_hazard_coef(
+                    h_all_r,
+                    f0_all,
+                    rev_num_all[:-1].to(dtype=pre_rate_dtype),
+                    rev_den_all[:-1].to(dtype=pre_rate_dtype),
+                ).to(dtype=pre_rate_dtype)
+                need_fallback_cpu = (
+                    (torch.isinf(h1_coef_all) | torch.isinf(h0_coef_all))
+                    .to(device="cpu")
+                    .tolist()
+                )
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -483,17 +654,21 @@ class MixtureDiscreteEulerSolver(Solver):
                     if (
                         k_all is not None
                         and d_k_all is not None
-                        and base_rate_all is not None
+                        and fwd_num_all is not None
+                        and fwd_den_all is not None
                         and rev_num_all is not None
                         and rev_den_all is not None
+                        and odds_all is not None
                     ):
                         k_t = k_all[i : i + 1]
                         d_k_t = d_k_all[i : i + 1]
-                        base_rate = base_rate_all[i : i + 1]
+                        fwd_num = fwd_num_all[i : i + 1]
+                        fwd_den = fwd_den_all[i : i + 1]
                         rev_num = rev_num_all[i : i + 1]
                         rev_den = rev_den_all[i : i + 1]
+                        odds_t = odds_all[i : i + 1]
                     else:
-                        k_t, d_k_t, base_rate, rev_num, rev_den = (
+                        k_t, d_k_t, fwd_num, fwd_den, rev_num, rev_den, odds_t = (
                             self._scheduler_rate_components(t)
                         )
                     if div_free_vals_cpu is not None:
@@ -515,15 +690,20 @@ class MixtureDiscreteEulerSolver(Solver):
                         if zero_df_jump_prob_all is not None:
                             jump_prob = zero_df_jump_prob_all[i : i + 1]
                         else:
-                            jump_prob = -torch.expm1(
-                                -(h.to(dtype=base_rate.dtype) * base_rate)
-                            ).to(dtype=k_t.dtype)
+                            h_r = h.to(dtype=fwd_num.dtype)
+                            rate = fwd_num / fwd_den
+                            h_fwd = torch.where(
+                                torch.isinf(rate),
+                                (h_r * fwd_num) / fwd_den,
+                                h_r * rate,
+                            )
+                            jump_prob = (-torch.expm1(-h_fwd)).to(dtype=k_t.dtype)
                             if need_singular_guard:
-                                # At singular initial points where base_rate == +inf
-                                # while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
+                                # At singular initial points where the forward hazard
+                                # diverges while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
                                 # at t=0), use the exact integrated conditional jump
                                 # probability (k_next - k_t) / (1 - k_t).
-                                is_singular = torch.isinf(base_rate) & (k_t < 1)
+                                is_singular = torch.isinf(h_fwd) & (k_t < 1)
                                 k_next = self.path.scheduler(t=t_next).alpha_t
                                 integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
                                     0.0, 1.0
@@ -538,139 +718,233 @@ class MixtureDiscreteEulerSolver(Solver):
                             < jump_prob
                         )
                         x_t = torch.where(mask_jump, x_1, x_t)
-                    elif (
-                        k_is_zero_cpu[i]
-                        if k_is_zero_cpu is not None
-                        else bool(torch.all(k_t == 0))
-                    ):
-                        # At k_t == 0 the integrated refresh rate diverges. Draw the
-                        # entrance marginal from the validated float64 source CDF so
-                        # extreme weights never underflow/overflow dtype_categorical.
-                        k_next = (
-                            k_all[i + 1 : i + 2]
-                            if k_all is not None
-                            else self.path.scheduler(t_next).alpha_t
-                        )
-                        k_next_positive = (
-                            k_is_pos_cpu[i + 1]
-                            if k_is_pos_cpu is not None
-                            else bool(torch.any(k_next > 0))
-                        )
-                        if x_t.numel() > 0 and k_next_positive:
-                            p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
-                            total = p0_prefix_inc_t[-1]
-                            u_ent = torch.minimum(
-                                torch.rand(
-                                    size=x_t.shape,
-                                    device=x_t.device,
-                                    dtype=p0_prefix_inc_t.dtype,
-                                )
-                                * total,
-                                torch.nextafter(total, torch.zeros_like(total)),
-                            )
-                            source_token = torch.searchsorted(
-                                p0_prefix_inc_t, u_ent, right=True
-                            )
-                            gate = torch.rand(
-                                size=x_t.shape,
-                                device=x_t.device,
-                                dtype=p0_prefix_inc_t.dtype,
-                            ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
-                            x_t = torch.where(gate, x_1, source_token)
                     else:
                         p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
                         p0_suffix_rev_t = cast(Tensor, p0_suffix_rev)
                         p0_left_excl_t = cast(Tensor, p0_left_excl)
                         p0_right_excl_t = cast(Tensor, p0_right_excl)
-                        # Exact O(B * L + V) transition for div_free > 0:
-                        #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
-                        # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
-                        # b = div_free_t * d_k_t / k_t.
-                        rate_dtype = torch.promote_types(
-                            base_rate.dtype, p0_left_excl_t.dtype
-                        )
                         div_free_scalar: float = div_free_t
-                        # Form dimensionless jump hazards (H_1_norm, H_0_norm)
-                        # directly with h paired against base_rate and rev_den
-                        # (avoiding overflowing reciprocals such as 1 / 2^-1025
-                        # and keeping extreme polynomial forward rates in float64)
-                        # while factoring out scale_c = max(1, div_free) so large
-                        # finite div_free (e.g. 9e307) never overflows ratios.
-                        h_r = h.to(dtype=rate_dtype).reshape(())
                         scale_c: float = max(1.0, div_free_scalar)
-                        h1_coef = (
-                            (h_r * base_rate.to(dtype=rate_dtype).reshape(()))
-                            * ((1.0 / scale_c) + (div_free_scalar / scale_c))
-                        ).to(dtype=rate_dtype)
-                        h0_coef = (
-                            (h_r / rev_den.to(dtype=rate_dtype).reshape(()))
-                            * (
-                                (div_free_scalar / scale_c)
-                                * rev_num.to(dtype=rate_dtype).reshape(())
+                        h1_direct_custom: Optional[Tensor] = None
+                        h0_direct_custom: Optional[Tensor] = None
+                        custom_direct_ok = False
+                        custom_rate_dtype: Optional[torch.dtype] = None
+                        if k_is_zero_cpu is not None:
+                            k_is_zero_step = k_is_zero_cpu[i]
+                        else:
+                            # Combine the k_t == 0 check and the finite positive
+                            # direct-hazard check into one 2-bool host transfer
+                            # so custom schedulers skip log-space & fallback ops
+                            # on regular steps without adding a per-step sync.
+                            custom_rate_dtype = torch.promote_types(
+                                fwd_num.dtype, p0_left_excl_t.dtype
                             )
-                        ).to(dtype=rate_dtype)
-                        left_mass = p0_left_excl_t[x_t]
-                        right_mass = p0_right_excl_t[x_t]
-                        other_mass = left_mass + right_mass
-                        zero_rate = torch.zeros((), device=x_t.device, dtype=rate_dtype)
-                        h1_norm = torch.where(x_1 != x_t, h1_coef, zero_rate)
-                        h0_norm = torch.where(
-                            other_mass > 0,
-                            h0_coef * other_mass.to(dtype=rate_dtype),
-                            zero_rate,
-                        )
-                        total_hazard = (h1_norm + h0_norm) * scale_c
-                        jump_prob = -torch.expm1(-total_hazard)
-                        mask_jump = (
-                            torch.rand(
-                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                            h_r_c = h.to(dtype=custom_rate_dtype).reshape(())
+                            f1_c = (1.0 / scale_c) + (div_free_scalar / scale_c)
+                            f0_c = div_free_scalar / scale_c
+                            h1_direct_custom = (h_r_c * f1_c) * (
+                                fwd_num.to(dtype=custom_rate_dtype).reshape(())
+                                / fwd_den.to(dtype=custom_rate_dtype).reshape(())
                             )
-                            < jump_prob
-                        )
+                            h0_direct_custom = (h_r_c * f0_c) * (
+                                rev_num.to(dtype=custom_rate_dtype).reshape(())
+                                / rev_den.to(dtype=custom_rate_dtype).reshape(())
+                            )
+                            flags_cpu = (
+                                torch.stack(
+                                    [
+                                        torch.all(k_t == 0),
+                                        torch.isfinite(h1_direct_custom)
+                                        & (h1_direct_custom > 0)
+                                        & torch.isfinite(h0_direct_custom)
+                                        & (h0_direct_custom > 0),
+                                    ]
+                                )
+                                .to(device="cpu")
+                                .tolist()
+                            )
+                            k_is_zero_step = bool(flags_cpu[0])
+                            custom_direct_ok = bool(flags_cpu[1])
+                        if k_is_zero_step:
+                            # At k_t == 0 the integrated refresh rate diverges. Draw the
+                            # entrance marginal from the validated float64 source CDF so
+                            # extreme weights never underflow/overflow dtype_categorical.
+                            k_next = (
+                                k_all[i + 1 : i + 2]
+                                if k_all is not None
+                                else self.path.scheduler(t_next).alpha_t
+                            )
+                            k_next_positive = (
+                                k_is_pos_cpu[i + 1]
+                                if k_is_pos_cpu is not None
+                                else bool(torch.any(k_next > 0))
+                            )
+                            if x_t.numel() > 0 and k_next_positive:
+                                total = p0_prefix_inc_t[-1]
+                                u_ent = torch.minimum(
+                                    torch.rand(
+                                        size=x_t.shape,
+                                        device=x_t.device,
+                                        dtype=p0_prefix_inc_t.dtype,
+                                    )
+                                    * total,
+                                    torch.nextafter(total, torch.zeros_like(total)),
+                                )
+                                source_token = torch.searchsorted(
+                                    p0_prefix_inc_t, u_ent, right=True
+                                )
+                                gate = torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_prefix_inc_t.dtype,
+                                ) < k_next.to(dtype=p0_prefix_inc_t.dtype)
+                                x_t = torch.where(gate, x_1, source_token)
+                        else:
+                            # Exact O(B * L + V) transition for div_free > 0:
+                            #   u_t(x | x_t, x_1) = a * delta_{x_1}(x) + b * p_0(x)  for x != x_t
+                            # where a = (d_k_t / (1 - k_t)) * (1 + div_free_t) and
+                            # b = div_free_t * d_k_t / k_t.
+                            if (
+                                h1_coef_all is not None
+                                and h0_coef_all is not None
+                                and pre_rate_dtype is not None
+                                and need_fallback_cpu is not None
+                            ):
+                                rate_dtype = pre_rate_dtype
+                                h1_coef = h1_coef_all[i]
+                                h0_coef = h0_coef_all[i]
+                                check_fallback = need_fallback_cpu[i]
+                            elif (
+                                custom_direct_ok
+                                and custom_rate_dtype is not None
+                                and h1_direct_custom is not None
+                                and h0_direct_custom is not None
+                            ):
+                                rate_dtype = custom_rate_dtype
+                                h1_coef = h1_direct_custom
+                                h0_coef = h0_direct_custom
+                                check_fallback = False
+                            else:
+                                rate_dtype = (
+                                    custom_rate_dtype
+                                    if custom_rate_dtype is not None
+                                    else torch.promote_types(
+                                        fwd_num.dtype, p0_left_excl_t.dtype
+                                    )
+                                )
+                                h_r = h.to(dtype=rate_dtype).reshape(())
+                                h1_coef = _safe_hazard_coef(
+                                    h_r,
+                                    (1.0 / scale_c) + (div_free_scalar / scale_c),
+                                    fwd_num.to(dtype=rate_dtype).reshape(()),
+                                    fwd_den.to(dtype=rate_dtype).reshape(()),
+                                ).to(dtype=rate_dtype)
+                                h0_coef = _safe_hazard_coef(
+                                    h_r,
+                                    div_free_scalar / scale_c,
+                                    rev_num.to(dtype=rate_dtype).reshape(()),
+                                    rev_den.to(dtype=rate_dtype).reshape(()),
+                                ).to(dtype=rate_dtype)
+                                check_fallback = True
+                            left_mass = p0_left_excl_t[x_t]
+                            right_mass = p0_right_excl_t[x_t]
+                            other_mass = left_mass + right_mass
+                            zero_rate = torch.zeros(
+                                (), device=x_t.device, dtype=rate_dtype
+                            )
+                            h1_norm = torch.where(x_1 != x_t, h1_coef, zero_rate)
+                            h0_norm = torch.where(
+                                other_mass > 0,
+                                h0_coef * other_mass.to(dtype=rate_dtype),
+                                zero_rate,
+                            )
+                            total_hazard = (h1_norm + h0_norm) * scale_c
+                            jump_prob = -torch.expm1(-total_hazard)
+                            mask_jump = (
+                                torch.rand(
+                                    size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                                )
+                                < jump_prob
+                            )
 
-                        # Conditional on jumping: pick x_1 with probability
-                        # h1_norm / (h1_norm + h0_norm) = 1 / (1 + h0_norm / h1_norm).
-                        ratio_x1 = 1.0 / (1.0 + h0_norm / h1_norm)
-                        choose_x1 = (
-                            torch.rand(
-                                size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                            # Conditional on jumping: pick x_1 with probability
+                            # h1_norm / (h1_norm + h0_norm) = 1 / (1 + h0_norm / h1_norm).
+                            # On finite steps (check_fallback=False), use std_ratio directly
+                            # with zero extra fallback ops; when a hazard overflows, fall back
+                            # to the cancelled scale-free ratio to avoid inf / inf = NaN.
+                            std_ratio = 1.0 / (1.0 + h0_norm / h1_norm)
+                            if check_fallback:
+                                odds_r = odds_t.to(dtype=rate_dtype).reshape(())
+                                any_inf = torch.isinf(h0_norm) | torch.isinf(h1_norm)
+                                both_inf = torch.isinf(h0_norm) & torch.isinf(h1_norm)
+                                use_fallback = both_inf | (
+                                    any_inf & torch.isfinite(odds_r)
+                                )
+                                c_frac = (div_free_scalar / scale_c) / (
+                                    (1.0 / scale_c) + (div_free_scalar / scale_c)
+                                )
+                                fallback_ratio = torch.where(
+                                    x_1 != x_t,
+                                    1.0
+                                    / (
+                                        1.0
+                                        + torch.where(
+                                            other_mass > 0,
+                                            (c_frac * odds_r)
+                                            * other_mass.to(dtype=rate_dtype),
+                                            zero_rate,
+                                        )
+                                    ),
+                                    zero_rate,
+                                )
+                                ratio_x1 = torch.where(
+                                    use_fallback, fallback_ratio, std_ratio
+                                )
+                            else:
+                                ratio_x1 = std_ratio
+                            choose_x1 = (
+                                torch.rand(
+                                    size=x_t.shape, device=x_t.device, dtype=rate_dtype
+                                )
+                                < ratio_x1
                             )
-                            < ratio_x1
-                        )
-                        safe_other = torch.where(
-                            other_mass > 0, other_mass, torch.ones_like(other_mass)
-                        )
-                        pick_left = (right_mass == 0) | (
-                            torch.rand(
+                            safe_other = torch.where(
+                                other_mass > 0, other_mass, torch.ones_like(other_mass)
+                            )
+                            pick_left = (right_mass == 0) | (
+                                torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_left_excl_t.dtype,
+                                )
+                                < left_mass / safe_other
+                            )
+                            u_side = torch.rand(
                                 size=x_t.shape,
                                 device=x_t.device,
                                 dtype=p0_left_excl_t.dtype,
                             )
-                            < left_mass / safe_other
-                        )
-                        u_side = torch.rand(
-                            size=x_t.shape,
-                            device=x_t.device,
-                            dtype=p0_left_excl_t.dtype,
-                        )
-                        u_left = torch.minimum(
-                            u_side * left_mass,
-                            torch.nextafter(left_mass, torch.zeros_like(left_mass)),
-                        )
-                        left_sample = torch.searchsorted(
-                            p0_prefix_inc_t, u_left, right=True
-                        )
-                        u_right = torch.minimum(
-                            u_side * right_mass,
-                            torch.nextafter(right_mass, torch.zeros_like(right_mass)),
-                        )
-                        right_sample = (self.vocabulary_size - 1) - torch.searchsorted(
-                            p0_suffix_rev_t, u_right, right=True
-                        )
-                        p0_sample = torch.where(pick_left, left_sample, right_sample)
-                        jump_target = torch.where(choose_x1, x_1, p0_sample)
-                        x_t = torch.where(mask_jump, jump_target, x_t)
-
+                            u_left = torch.minimum(
+                                u_side * left_mass,
+                                torch.nextafter(left_mass, torch.zeros_like(left_mass)),
+                            )
+                            left_sample = torch.searchsorted(
+                                p0_prefix_inc_t, u_left, right=True
+                            )
+                            u_right = torch.minimum(
+                                u_side * right_mass,
+                                torch.nextafter(
+                                    right_mass, torch.zeros_like(right_mass)
+                                ),
+                            )
+                            right_sample = (
+                                self.vocabulary_size - 1
+                            ) - torch.searchsorted(p0_suffix_rev_t, u_right, right=True)
+                            p0_sample = torch.where(
+                                pick_left, left_sample, right_sample
+                            )
+                            jump_target = torch.where(choose_x1, x_1, p0_sample)
+                            x_t = torch.where(mask_jump, jump_target, x_t)
                 steps_counter += 1
                 t = t_next
 

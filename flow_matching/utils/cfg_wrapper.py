@@ -6,14 +6,19 @@
 
 import math
 import numbers
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
 import torch
 from torch import nn, Tensor
 
+from flow_matching.utils.manifolds.manifold import _is_compiling
 from flow_matching.utils.model_wrapper import ModelWrapper
 
 _VALID_CFG_MODES = ("linear", "log_prob")
+_RESERVED_CFG_KEYS = frozenset(("x", "t", "guidance_scale"))
+_IS_BATCHED_TENSOR = getattr(
+    getattr(torch._C, "_functorch", None), "is_batchedtensor", None
+)
 
 
 def _validate_real_float(value: Any, name: str) -> float:
@@ -58,12 +63,40 @@ def _blend_cfg(
     uc = u_cond.to(dtype=acc_dtype)
     uu = u_uncond.to(dtype=acc_dtype)
     if mode == "log_prob":
+        both_zero = (uc == 0.0) & (uu == 0.0)
+        # Only mask mutually-zero entries to -inf on rows that have at least one positive
+        # entry; an all-zero row (e.g. a padded position) stays uniform rather than NaN.
+        row_has_pos = (~both_zero).any(dim=-1, keepdim=True)
+        mask_zero = both_zero & row_has_pos
         tiny = float(torch.finfo(acc_dtype).tiny)
         log_c = torch.log(uc.clamp_min(tiny))
         log_u = torch.log(uu.clamp_min(tiny))
         guided_logits = log_u + scale * (log_c - log_u)
+        guided_logits = torch.where(
+            mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
+        )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
-    return (uu + scale * (uc - uu)).to(dtype=out_dtype)
+    # Preserve common masked -inf / +inf entries (e.g. masked discrete logits)
+    # without creating (-inf) - (-inf) = NaN, while letting genuine NaNs propagate.
+    both_neginf = torch.isneginf(uc) & torch.isneginf(uu)
+    both_posinf = torch.isposinf(uc) & torch.isposinf(uu)
+    same_inf = both_neginf | both_posinf
+    safe_uc = torch.where(same_inf, torch.zeros_like(uc), uc)
+    safe_uu = torch.where(same_inf, torch.zeros_like(uu), uu)
+    blended = safe_uu + scale * (safe_uc - safe_uu)
+    blended = torch.where(both_neginf, torch.full_like(blended, float("-inf")), blended)
+    blended = torch.where(both_posinf, torch.full_like(blended, float("inf")), blended)
+    return blended.to(dtype=out_dtype)
+
+
+def _contains_tensor(obj: Any) -> bool:
+    if isinstance(obj, Tensor):
+        return True
+    if isinstance(obj, dict):
+        return any(_contains_tensor(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_tensor(v) for v in obj)
+    return False
 
 
 class CFGModelWrapper(ModelWrapper):
@@ -129,13 +162,22 @@ class CFGModelWrapper(ModelWrapper):
         mode (str): Guidance combination mode: ``"linear"`` (for continuous
             velocities or logits) or ``"log_prob"`` (for discrete probability
             posteriors on the simplex). Defaults to ``"linear"``.
+        batched_extras (Optional[Sequence[str]]): Optional names of unreplaced
+            non-scalar tensor extras whose leading dimension ``0`` is batch-aligned
+            and safe to concatenate along dimension ``0`` when ``batched=True``.
+            Unreplaced non-scalar tensors not listed here fall back conservatively
+            to two sequential forward passes so batch-independent shared tensors
+            whose length happens to equal ``B`` are never duplicated. Defaults to
+            ``None``.
 
     Raises:
         TypeError: If ``model`` is not an ``nn.Module``, ``guidance_scale`` or
             ``guidance_interval`` entries are not real numbers, ``batched`` is
-            not a ``bool``, ``mode`` is not a ``str``, or ``uncond_kwargs`` is
-            not a string-keyed mapping.
-        ValueError: If ``uncond_kwargs`` is empty, ``guidance_scale`` is
+            not a ``bool``, ``mode`` is not a ``str``, ``uncond_kwargs`` is not
+            a string-keyed mapping, or ``batched_extras`` is not a sequence of
+            strings.
+        ValueError: If ``uncond_kwargs`` is empty or contains reserved keys
+            (``"x"``, ``"t"``, ``"guidance_scale"``), ``guidance_scale`` is
             non-finite, ``guidance_interval`` does not satisfy
             ``0.0 <= t_min <= t_max <= 1.0``, or ``mode`` is not ``"linear"``
             or ``"log_prob"``.
@@ -149,6 +191,7 @@ class CFGModelWrapper(ModelWrapper):
         guidance_interval: Tuple[float, float] = (0.0, 1.0),
         batched: bool = True,
         mode: str = "linear",
+        batched_extras: Optional[Sequence[str]] = None,
     ) -> None:
         if not isinstance(model, nn.Module):
             raise TypeError(f"model must be an nn.Module, got {type(model).__name__}.")
@@ -161,15 +204,31 @@ class CFGModelWrapper(ModelWrapper):
                 "uncond_kwargs must be non-empty so the unconditional branch differs "
                 "from the conditional branch (for example {'y': None} or {'y': null_labels})."
             )
+        reserved = sorted(_RESERVED_CFG_KEYS.intersection(uncond_kwargs.keys()))
+        if reserved:
+            raise ValueError(
+                f"uncond_kwargs cannot contain reserved key(s) {reserved}."
+            )
         if not isinstance(mode, str):
             raise TypeError(f"mode must be a str, got {type(mode).__name__}.")
         if mode not in _VALID_CFG_MODES:
             raise ValueError(f"mode must be one of {_VALID_CFG_MODES}, got {mode!r}.")
+        if batched_extras is None:
+            batched_extra_set: FrozenSet[str] = frozenset()
+        elif (
+            isinstance(batched_extras, (str, bytes))
+            or not isinstance(batched_extras, Sequence)
+            or not all(isinstance(k, str) for k in batched_extras)
+        ):
+            raise TypeError("batched_extras must be None or a sequence of str keys.")
+        else:
+            batched_extra_set = frozenset(batched_extras)
         super().__init__(model)
         self.guidance_scale: float = _validate_real_float(
             guidance_scale, "guidance_scale"
         )
         self.mode: str = mode
+        self._batched_extras: FrozenSet[str] = batched_extra_set
 
         self._uncond_buffer_map: Dict[str, str] = {}
         self._uncond_non_tensor_kwargs: Dict[str, Any] = {}
@@ -227,6 +286,12 @@ class CFGModelWrapper(ModelWrapper):
     ) -> Optional[Tuple[Tensor, Tensor]]:
         if x.ndim == 0:
             return None
+        if (
+            not _is_compiling()
+            and _IS_BATCHED_TENSOR is not None
+            and _IS_BATCHED_TENSOR(x)
+        ):
+            return None
         if set(extras.keys()) != set(uncond_extras.keys()):
             return None
 
@@ -248,12 +313,18 @@ class CFGModelWrapper(ModelWrapper):
             )
             if not is_replaced:
                 if isinstance(cond_val, Tensor):
-                    if cond_val.ndim >= 1 and cond_val.shape[0] == batch_size:
-                        cat_extras[key] = torch.cat((cond_val, cond_val), dim=0)
-                    elif cond_val.ndim == 0:
+                    if cond_val.ndim == 0:
                         cat_extras[key] = cond_val
+                    elif (
+                        key in self._batched_extras
+                        and cond_val.ndim >= 1
+                        and cond_val.shape[0] == batch_size
+                    ):
+                        cat_extras[key] = torch.cat((cond_val, cond_val), dim=0)
                     else:
                         return None
+                elif _contains_tensor(cond_val):
+                    return None
                 else:
                     cat_extras[key] = cond_val
             elif (
@@ -290,8 +361,10 @@ class CFGModelWrapper(ModelWrapper):
                 forwarded to ``self.model``).
 
         Raises:
-            ValueError: If ``t`` has a shape that cannot broadcast cleanly to
-                the model output without expanding output dimensions.
+            ValueError: If any conditional keyword argument corresponding to
+                ``uncond_kwargs`` is missing from ``extras``, or if ``t`` has a
+                shape that cannot broadcast cleanly to the model output without
+                expanding output dimensions.
 
         Returns:
             Tensor: Guided output tensor with the same shape as ``self.model``'s
@@ -344,26 +417,33 @@ class CFGModelWrapper(ModelWrapper):
             u_cond = self.model(x=x, t=t, **call_extras)
             u_uncond = self.model(x=x, t=t, **uncond_extras)
 
-        if scale == 0.0:
-            guided = u_uncond.to(dtype=_promote_cfg_dtype(u_cond.dtype, u_uncond.dtype))
-        else:
-            guided = _blend_cfg(u_cond, u_uncond, scale, self.mode)
-
         if full_interval:
-            return guided
+            if scale == 0.0:
+                return u_uncond.to(
+                    dtype=_promote_cfg_dtype(u_cond.dtype, u_uncond.dtype)
+                )
+            return _blend_cfg(u_cond, u_uncond, scale, self.mode)
 
-        t_dev = t.to(device=guided.device) if t.device != guided.device else t
+        out_dtype = _promote_cfg_dtype(u_cond.dtype, u_uncond.dtype)
+        t_dev = t.to(device=u_cond.device) if t.device != u_cond.device else t
         mask = (t_dev >= t_min) & (t_dev <= t_max)
-        while mask.ndim > guided.ndim and mask.shape[-1] == 1:
+        while mask.ndim > u_cond.ndim and mask.shape[-1] == 1:
             mask = mask.squeeze(-1)
-        if mask.ndim > guided.ndim:
+        if mask.ndim > u_cond.ndim:
             raise ValueError(
-                f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(guided.shape)}."
+                f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
-        while mask.ndim < guided.ndim:
+        while mask.ndim < u_cond.ndim:
             mask = mask.unsqueeze(-1)
-        if any(m != 1 and m != g for m, g in zip(mask.shape, guided.shape)):
+        if any(m != 1 and m != g for m, g in zip(mask.shape, u_cond.shape)):
             raise ValueError(
-                f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(guided.shape)}."
+                f"Time tensor shape {tuple(t.shape)} cannot broadcast to output shape {tuple(u_cond.shape)}."
             )
-        return torch.where(mask, guided, u_cond.to(dtype=guided.dtype))
+        # Mask u_uncond outside guidance_interval BEFORE blending so singular
+        # unconditional predictions outside the interval never leak NaN gradients!
+        safe_uncond = torch.where(mask, u_uncond, torch.zeros_like(u_uncond))
+        if scale == 0.0:
+            guided = safe_uncond.to(dtype=out_dtype)
+        else:
+            guided = _blend_cfg(u_cond, safe_uncond, scale, self.mode)
+        return torch.where(mask, guided, u_cond.to(dtype=out_dtype))

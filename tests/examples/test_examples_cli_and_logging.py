@@ -140,7 +140,8 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
         sys.modules["submitit"] = submitit_stub
         try:
             with _scoped_sys_path(
-                _IMAGE_DIR, ("models", "train_arg_parser", "train", "submitit_train")
+                _IMAGE_DIR,
+                ("models", "training", "train_arg_parser", "train", "submitit_train"),
             ):
                 parser_mod = importlib.import_module("train_arg_parser")
                 train_stub = types.ModuleType("train")

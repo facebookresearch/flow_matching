@@ -7,7 +7,7 @@ import gc
 import logging
 from argparse import Namespace
 from pathlib import Path
-from typing import Dict, Iterable, Union
+from typing import Dict, Iterable, List, Union
 
 import PIL.Image
 import torch
@@ -149,6 +149,18 @@ def _sample_batch(
         time_grid = get_time_discretization(nfes=nfe).to(device=device)
         step_size = None
     else:
+        if isinstance(ode_opts, dict):
+            if "nfe" in ode_opts:
+                raise ValueError(
+                    "'nfe' in --ode_options is only used with --edm_schedule; "
+                    "pass --edm_schedule or specify 'step_size'."
+                )
+            unknown_keys = sorted(set(ode_opts.keys()) - {"step_size", "atol", "rtol"})
+            if unknown_keys:
+                raise ValueError(
+                    f"Unsupported key(s) in --ode_options: {unknown_keys}. "
+                    "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
+                )
         time_grid = torch.tensor([0.0, 1.0], device=device)
         step_size = ode_opts.get("step_size")
 
@@ -210,7 +222,13 @@ def eval_model(
         fid_metric = FrechetInceptionDistance(normalize=True).to(
             device=device, non_blocking=True
         )
+        # Initialize orig_dtype so ranks whose unpadded real shard is empty
+        # (2 <= len(dataset) < world_size) can still participate in compute().
+        if not hasattr(fid_metric, "orig_dtype"):
+            fid_metric.orig_dtype = torch.float32
 
+    should_save_fid = bool(args.save_fid_samples and args.output_dir)
+    need_full_generation = fid_metric is not None or should_save_fid
     num_real = 0
     num_synthetic = 0
     snapshots_saved = False
@@ -267,16 +285,12 @@ def eval_model(
                 )
                 snapshots_saved = True
 
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
 
         if fid_metric is None:
-            if (
-                not args.save_fid_samples
-                or num_synthetic >= fid_samples
-                or args.test_run
-            ):
-                return {}
+            if not should_save_fid or num_synthetic >= fid_samples or args.test_run:
+                break
             continue
 
         if data_iter_step % PRINT_FREQUENCY == 0:
@@ -292,13 +306,88 @@ def eval_model(
         if args.test_run:
             break
 
+    # If any rank received an empty real shard under multi-rank unpadded sharding,
+    # check via a single scalar all_reduce and gather only bounded last_labels
+    # when an empty rank actually exists (zero per-batch D2H syncs on normal runs).
+    global_fallback_labels = None
+    fallback_label_offset = 0
+    if (
+        need_full_generation
+        and not args.test_run
+        and distributed_mode.is_dist_avail_and_initialized()
+    ):
+        empty_flag = torch.tensor(
+            [1 if last_sample_shape is None else 0], dtype=torch.long, device=device
+        )
+        dist.all_reduce(empty_flag, op=dist.ReduceOp.SUM)
+        if int(empty_flag.item()) > 0:
+            local_meta = (
+                (
+                    tuple(int(d) for d in last_sample_shape),
+                    last_labels.detach().cpu().tolist(),
+                    int(fid_samples),
+                )
+                if last_sample_shape is not None and last_labels is not None
+                else (None, None, int(fid_samples))
+            )
+            gathered_meta = [None] * distributed_mode.get_world_size()
+            dist.all_gather_object(gathered_meta, local_meta)
+            if last_sample_shape is None:
+                my_rank = distributed_mode.get_rank()
+                all_labels: List[int] = []
+                emitted_counts: Dict[int, int] = {}
+                max_batch = 0
+                spatial_shape = None
+                empty_ranks: List[tuple] = []
+                for r_idx, item in enumerate(gathered_meta):
+                    if item is None:
+                        continue
+                    shape_tuple, lbl_list, rank_quota = item
+                    if shape_tuple is None:
+                        empty_ranks.append((r_idx, int(rank_quota)))
+                    else:
+                        if spatial_shape is None:
+                            spatial_shape = shape_tuple[1:]
+                        max_batch = max(max_batch, shape_tuple[0])
+                        all_labels.extend(lbl_list)
+                        for lbl in lbl_list:
+                            emitted_counts.setdefault(lbl, 0)
+                        for i in range(int(rank_quota)):
+                            lbl = lbl_list[i % len(lbl_list)]
+                            emitted_counts[lbl] = emitted_counts.get(lbl, 0) + 1
+                if spatial_shape is not None and all_labels:
+                    # Deterministically assign each empty rank's quota by picking the
+                    # global label with the lowest current emitted count across ranks.
+                    unique_labels = list(dict.fromkeys(all_labels))
+                    my_assigned: List[int] = []
+                    for r_idx, rank_quota in empty_ranks:
+                        assigned_for_rank: List[int] = []
+                        for _ in range(rank_quota):
+                            best = min(
+                                unique_labels, key=lambda c: emitted_counts.get(c, 0)
+                            )
+                            emitted_counts[best] = emitted_counts.get(best, 0) + 1
+                            assigned_for_rank.append(best)
+                        if r_idx == my_rank:
+                            my_assigned = assigned_for_rank
+                    # Keep empty-rank batch size bounded to observed per-rank batch size.
+                    last_sample_shape = torch.Size((max_batch, *spatial_shape))
+                    global_fallback_labels = torch.tensor(
+                        my_assigned if my_assigned else all_labels,
+                        dtype=torch.long,
+                        device=device,
+                    )
+                    fallback_label_offset = 0
+                    last_labels = global_fallback_labels
+
     # If fid_samples exceeds the dataset pass length, re-iterate data_loader for
     # synthetic generation only (keeping full batch sizes and label diversity,
     # without adding duplicate real samples). Fall back to the last seen batch
     # only if data_loader is a single-pass exhausted iterator.
     extra_step = last_step + 1
     while (
-        not args.test_run
+        need_full_generation
+        and not args.test_run
         and num_synthetic < fid_samples
         and last_sample_shape is not None
         and last_labels is not None
@@ -321,24 +410,38 @@ def eval_model(
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, extra_step)
             extra_step += 1
         if not yielded_any:
             cur_batch = min(last_sample_shape[0], fid_samples - num_synthetic)
             gen_shape = torch.Size((cur_batch, *last_sample_shape[1:]))
+            if global_fallback_labels is not None:
+                n_gl = int(global_fallback_labels.shape[0])
+                idx = (
+                    torch.arange(
+                        fallback_label_offset,
+                        fallback_label_offset + cur_batch,
+                        device=device,
+                    )
+                    % n_gl
+                )
+                fallback_label_offset = (fallback_label_offset + cur_batch) % n_gl
+                batch_labels = global_fallback_labels[idx]
+            else:
+                batch_labels = last_labels[:cur_batch]
             cfg_scaled_model.reset_nfe_counter()
             synthetic_samples = _sample_batch(
                 solver=solver,
                 sample_shape=gen_shape,
-                labels=last_labels[:cur_batch],
+                labels=batch_labels,
                 device=device,
                 args=args,
             )
             if fid_metric is not None:
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
-            if args.save_fid_samples and args.output_dir:
+            if should_save_fid:
                 _save_fid_images(synthetic_samples, args.output_dir, extra_step)
             extra_step += 1
 

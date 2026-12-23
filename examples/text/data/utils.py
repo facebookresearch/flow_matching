@@ -37,20 +37,36 @@ def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
         tracked_sampler._tracking_consumed = True
 
     def _iter_batches():
+        consecutive_empty_epochs = 0
         while True:
+            started_mid_epoch = (
+                isinstance(tracked_sampler, StatefulDistributedSampler)
+                and tracked_sampler.consumed > 0
+            )
+            yielded_any = False
             for data in dataloader:
+                yielded_any = True
+                consecutive_empty_epochs = 0
                 if isinstance(tracked_sampler, StatefulDistributedSampler):
                     tracked_sampler.mark_consumed(_batch_sample_count(data))
                 yield data
+            if not yielded_any:
+                consecutive_empty_epochs += 1
+                # Allow one wrap only when a resumed StatefulDistributedSampler
+                # started past the end of its previous epoch (consumed > 0).
+                if not started_mid_epoch or consecutive_empty_epochs > 1:
+                    raise ValueError(
+                        "DataLoader yielded zero batches; check dataset length and batch_size/drop_last."
+                    )
             if isinstance(tracked_sampler, StatefulDistributedSampler):
                 if tracked_sampler._epoch_advanced_on_consume:
                     tracked_sampler._epoch_advanced_on_consume = False
                 else:
                     tracked_sampler.consumed = 0
                     tracked_sampler.set_epoch(tracked_sampler.epoch + 1)
-            elif sampler is not None and hasattr(sampler, "set_epoch"):
-                next_epoch = getattr(sampler, "epoch", 0) + 1
-                sampler.set_epoch(next_epoch)
+            elif tracked_sampler is not None and hasattr(tracked_sampler, "set_epoch"):
+                next_epoch = getattr(tracked_sampler, "epoch", 0) + 1
+                tracked_sampler.set_epoch(next_epoch)
 
     return _iter_batches()
 
@@ -62,6 +78,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
 
     _YIELDED = "yielded"
     _EPOCH = "epoch"
+    _SEED = "seed"
 
     def __init__(
         self,
@@ -108,7 +125,11 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
 
     def state_dict(self) -> Dict[str, Any]:
         cursor = self.consumed if self._tracking_consumed else self.yielded
-        return {self._YIELDED: cursor, self._EPOCH: int(self.epoch)}
+        return {
+            self._YIELDED: cursor,
+            self._EPOCH: int(self.epoch),
+            self._SEED: int(self.seed),
+        }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         if self._YIELDED not in state_dict:
@@ -130,6 +151,16 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
                     f"Sampler epoch must be a non-negative exact int, got {raw_epoch!r}"
                 )
             self.set_epoch(raw_epoch)
+        if self._SEED in state_dict:
+            raw_seed = state_dict[self._SEED]
+            if type(raw_seed) is not int:
+                raise ValueError(
+                    f"Sampler seed must be an exact int, got {type(raw_seed).__name__}: {raw_seed!r}"
+                )
+            self.seed = raw_seed
+        else:
+            # Legacy checkpoints predating seed persistence shuffled with seed=0.
+            self.seed = 0
         self.yielded = raw
         self.next_yielded = raw
         self.consumed = raw

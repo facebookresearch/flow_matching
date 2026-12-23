@@ -34,10 +34,10 @@ class MaskedSourceDistribution(SourceDistribution):
         return True
 
     def sample(self, tensor_size: Tuple[int, ...], device: torch.device) -> Tensor:
-        return torch.zeros(tensor_size, device=device).fill_(self.mask_token).long()
+        return torch.full(tensor_size, self.mask_token, dtype=torch.long, device=device)
 
     def sample_like(self, tensor_like: Tensor) -> Tensor:
-        return torch.zeros_like(tensor_like).fill_(self.mask_token).long()
+        return torch.full_like(tensor_like, self.mask_token, dtype=torch.long)
 
 
 class UniformSourceDistribution(SourceDistribution):
@@ -49,10 +49,12 @@ class UniformSourceDistribution(SourceDistribution):
         return False
 
     def sample(self, tensor_size: Tuple[int, ...], device: torch.device) -> Tensor:
-        return torch.randint(size=tensor_size, high=self.vocab_size, device=device)
+        return torch.randint(
+            size=tensor_size, high=self.vocab_size, dtype=torch.long, device=device
+        )
 
     def sample_like(self, tensor_like: Tensor) -> Tensor:
-        return torch.randint_like(tensor_like, high=self.vocab_size)
+        return torch.randint_like(tensor_like, high=self.vocab_size, dtype=torch.long)
 
 
 def get_path(scheduler_type: str, exponent: Optional[float] = None) -> ProbPath:
@@ -79,7 +81,8 @@ def get_loss_function(loss_function: str, path: Optional[ProbPath] = None) -> _L
     if loss_function == "cross_entropy":
         return torch.nn.CrossEntropyLoss()
     elif loss_function == "generalized_kl":
-        assert path is not None
+        if path is None:
+            raise ValueError("path must be provided for generalized_kl loss.")
 
         return MixturePathGeneralizedKL(path=path)
     else:

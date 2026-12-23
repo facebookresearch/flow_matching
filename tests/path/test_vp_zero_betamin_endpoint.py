@@ -145,9 +145,10 @@ class TestVPSchedulerZeroBetaMinEndpoint(unittest.TestCase):
                 o0 = VPScheduler()(t0)
                 (g0,) = torch.autograd.grad(6000.0 * (o0.alpha_t + o0.d_alpha_t), (t0,))
                 self.assertTrue(torch.isfinite(g0).all())
+                # Exact analytic value: 6000 * 100.05 * exp(-5.025) = 3944.93 -> fp16 3944.0.
                 torch.testing.assert_close(
                     g0,
-                    torch.tensor(3934.0, device=dev, dtype=torch.float16),
+                    torch.tensor(3944.0, device=dev, dtype=torch.float16),
                     rtol=0.0,
                     atol=8.0,
                 )

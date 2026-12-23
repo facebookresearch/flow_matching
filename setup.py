@@ -13,7 +13,7 @@ DESCRIPTION = "Flow Matching for Generative Modeling"
 URL = "https://github.com/facebookresearch/flow_matching"
 EMAIL = "ylipman@meta.com"
 # Alphabetical
-AUTHOR = ",".join(
+AUTHOR = ", ".join(
     [
         "Brian Karrer",
         "David Lopez-Paz",

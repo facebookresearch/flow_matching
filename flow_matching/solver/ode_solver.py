@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Callable, Optional, overload, Tuple, Union
+from typing import Any, Callable, Optional, overload, Tuple, Union
 
 import numpy as np
 import torch
@@ -18,10 +18,13 @@ from flow_matching.solver.utils import _is_in_transform
 from flow_matching.utils import gradient, ModelWrapper
 
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
+_ToleranceScalarOrTensor = Union[float, np.floating, np.integer, np.ndarray, Tensor]
+_Tolerance = Union[_ToleranceScalarOrTensor, Tuple[_ToleranceScalarOrTensor, ...]]
 
 
 def _validate_step_size(
     step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
+    device: torch.device,
 ) -> Optional[Union[float, Tensor]]:
     if step_size is None:
         return None
@@ -38,7 +41,8 @@ def _validate_step_size(
             val = float(step_size.detach().item())
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"step_size must be positive and finite, got {val}.")
-        return step_size.reshape(()) if step_size.ndim > 1 else step_size
+        step_size = step_size.to(device=device)
+        return step_size.reshape(()) if step_size.ndim > 0 else step_size
     if isinstance(step_size, np.ndarray):
         if step_size.size != 1 or step_size.dtype.kind not in ("i", "u", "f"):
             raise TypeError(
@@ -56,6 +60,68 @@ def _validate_step_size(
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"step_size must be positive and finite, got {step_size}.")
     return val
+
+
+def _validate_one_tolerance(
+    value: object, name: str, *, allow_tuple: bool = True
+) -> Tuple[Any, bool]:
+    if isinstance(value, bool):
+        raise TypeError(
+            f"{name} must be a non-negative finite real number, tensor, array, or tuple, got bool."
+        )
+    if isinstance(value, Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            raise TypeError(
+                f"{name} tensor must have a real numeric dtype, got {value.dtype}."
+            )
+        if value.numel() == 0:
+            raise ValueError(f"{name} tensor must be non-empty.")
+        if not _is_in_transform(value):
+            if not bool(torch.isfinite(value).all()):
+                raise ValueError(f"{name} must contain only finite values.")
+            if not bool((value >= 0).all()):
+                raise ValueError(f"{name} must be non-negative.")
+            return value, bool((value == 0).all())
+        return value, False
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in ("b", "c") or not np.issubdtype(value.dtype, np.number):
+            raise TypeError(
+                f"{name} array must have a real numeric dtype, got {value.dtype}."
+            )
+        if value.size == 0:
+            raise ValueError(f"{name} array must be non-empty.")
+        if not bool(np.isfinite(value).all()):
+            raise ValueError(f"{name} must contain only finite values.")
+        if not bool((value >= 0).all()):
+            raise ValueError(f"{name} must be non-negative.")
+        is_zero = bool((value == 0).all())
+        return (float(value.item()) if value.ndim == 0 else value), is_zero
+    if allow_tuple and isinstance(value, tuple):
+        if len(value) == 0:
+            raise ValueError(f"{name} tuple must be non-empty.")
+        items = []
+        zeros = []
+        for elem in value:
+            v_i, z_i = _validate_one_tolerance(elem, name, allow_tuple=False)
+            items.append(v_i)
+            zeros.append(z_i)
+        return tuple(items), all(zeros)
+    if not isinstance(value, numbers.Real):
+        raise TypeError(
+            f"{name} must be a non-negative finite real number, tensor, array, or tuple, got {type(value).__name__}."
+        )
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be non-negative and finite, got {value}.")
+    return val, val == 0.0
+
+
+def _validate_tolerances(atol: Any, rtol: Any) -> Tuple[Any, Any]:
+    atol_v, atol_zero = _validate_one_tolerance(atol, "atol")
+    rtol_v, rtol_zero = _validate_one_tolerance(rtol, "rtol")
+    if atol_zero and rtol_zero:
+        raise ValueError("atol and rtol cannot both be zero.")
+    return atol_v, rtol_v
 
 
 def _validate_time_grid_values(time_grid: Tensor) -> None:
@@ -93,18 +159,23 @@ class ODESolver(Solver):
         x_start: Tensor,
         step_size: Optional[Union[float, Tensor]],
         method: str,
-        atol: float,
-        rtol: float,
+        atol: _Tolerance,
+        rtol: _Tolerance,
         time_grid: Tensor,
         exact_divergence: bool,
         enable_grad: bool,
         allow_unused_x: bool,
         batched_divergence: bool,
         model_extras: dict,
+        narrow_t_to_state: bool = False,
     ) -> Tuple[Tensor, Tensor, torch.dtype]:
         if type(allow_unused_x) is not bool:
             raise TypeError(
                 f"allow_unused_x must be a bool, got {type(allow_unused_x).__name__}."
+            )
+        if x_start.ndim < 2:
+            raise ValueError(
+                f"Likelihood computation requires batched states with at least 2 dimensions (B, D, ...), got shape {tuple(x_start.shape)}."
             )
         if torch.is_inference_mode_enabled():
             raise RuntimeError(
@@ -132,10 +203,13 @@ class ODESolver(Solver):
             xt = states[0]
             with torch.set_grad_enabled(True):
                 xt.requires_grad_()
-                xt_model = (
-                    xt.to(dtype=state_dtype) if state_dtype != compute_dtype else xt
-                )
-                ut = ode_func(xt_model, t)
+                if state_dtype != compute_dtype:
+                    xt_model = xt.to(dtype=state_dtype)
+                    t_model = t.to(dtype=state_dtype) if narrow_t_to_state else t
+                else:
+                    xt_model = xt
+                    t_model = t
+                ut = ode_func(xt_model, t_model)
                 if ut.dtype != compute_dtype:
                     ut = ut.to(dtype=compute_dtype)
 
@@ -250,8 +324,8 @@ class ODESolver(Solver):
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
-        atol: float = 1e-5,
-        rtol: float = 1e-5,
+        atol: _Tolerance = 1e-5,
+        rtol: _Tolerance = 1e-5,
         time_grid: Tensor = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
@@ -259,6 +333,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Tensor: ...
 
@@ -268,8 +343,8 @@ class ODESolver(Solver):
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
-        atol: float = 1e-5,
-        rtol: float = 1e-5,
+        atol: _Tolerance = 1e-5,
+        rtol: _Tolerance = 1e-5,
         time_grid: Tensor = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
@@ -278,6 +353,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Tuple[Tensor, Tensor]: ...
 
@@ -287,8 +363,8 @@ class ODESolver(Solver):
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str,
-        atol: float,
-        rtol: float,
+        atol: _Tolerance,
+        rtol: _Tolerance,
         time_grid: Tensor,
         return_intermediates: bool,
         enable_grad: bool,
@@ -296,6 +372,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Tuple[Tensor, Tensor]: ...
 
@@ -305,8 +382,8 @@ class ODESolver(Solver):
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
-        atol: float = 1e-5,
-        rtol: float = 1e-5,
+        atol: _Tolerance = 1e-5,
+        rtol: _Tolerance = 1e-5,
         time_grid: Tensor = ...,
         return_intermediates: bool = False,
         enable_grad: bool = False,
@@ -314,6 +391,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]: ...
 
@@ -322,8 +400,8 @@ class ODESolver(Solver):
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
-        atol: float = 1e-5,
-        rtol: float = 1e-5,
+        atol: _Tolerance = 1e-5,
+        rtol: _Tolerance = 1e-5,
         time_grid: Tensor = torch.tensor([0.0, 1.0]),
         return_intermediates: bool = False,
         enable_grad: bool = False,
@@ -331,6 +409,7 @@ class ODESolver(Solver):
         exact_divergence: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
         r"""Solve the ODE with the velocity field.
@@ -362,32 +441,49 @@ class ODESolver(Solver):
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
-            atol (float): Absolute tolerance, used for adaptive step solvers.
-            rtol (float): Relative tolerance, used for adaptive step solvers.
-            time_grid (Tensor): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
+            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
             log_p0 (Optional[Callable[[Tensor], Tensor]]): Optional log probability function of the source distribution at :math:`t=0`. When provided, returns ``(samples, log_likelihood)``. Defaults to None.
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` if the velocity returns a wider dtype) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``return_intermediates``, ``enable_grad``,
-                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
-                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
-                empty/multi-element tensor or array, or ``time_grid`` does not have
-                a floating-point dtype.
-            ValueError: If ``step_size`` is non-positive or non-finite, or
+            TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),
+                ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
+                ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
+                ``step_size`` is a ``bool``, non-real value, or empty/multi-element
+                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+            ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
+                or ``rtol`` is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
-                monotonic (when length > 1).
+                monotonic (when length > 1), ``log_p0`` is provided with
+                ``x_init.ndim < 2``, or ``log_p0`` returns a shape that does not
+                match the batch size.
             AssertionError: If ``log_p0`` is provided and ``time_grid`` does not start
                 at 0.0 and end at 1.0.
 
         Returns:
             Union[Tensor, Tuple[Tensor, Tensor]]: The final sample (or trajectory when ``return_intermediates=True``), paired with ``log_likelihood`` when ``log_p0`` is provided.
         """
+        if not isinstance(x_init, Tensor) or not (
+            x_init.is_floating_point() or x_init.is_complex()
+        ):
+            dtype_desc = (
+                x_init.dtype if isinstance(x_init, Tensor) else type(x_init).__name__
+            )
+            raise TypeError(
+                f"x_init must be a floating-point or complex Tensor, got {dtype_desc}."
+            )
+        if log_p0 is not None and not x_init.is_floating_point():
+            raise TypeError(
+                f"x_init must be a floating-point Tensor when log_p0 is provided, got {x_init.dtype}."
+            )
         if type(return_intermediates) is not bool:
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
@@ -408,7 +504,13 @@ class ODESolver(Solver):
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        step_size_val = _validate_step_size(step_size)
+        if preserve_time_dtype is not None and type(preserve_time_dtype) is not bool:
+            raise TypeError(
+                f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
+            )
+        atol, rtol = _validate_tolerances(atol, rtol)
+        with torch.set_grad_enabled(enable_grad):
+            step_size_val = _validate_step_size(step_size, x_init.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
@@ -420,6 +522,7 @@ class ODESolver(Solver):
                     f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
                 )
             state_dtype = x_init.dtype
+            narrow_t = preserve_time_dtype is False
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
                 step_size=step_size_val,
@@ -432,6 +535,7 @@ class ODESolver(Solver):
                 allow_unused_x=allow_unused_x,
                 batched_divergence=batched_divergence,
                 model_extras=model_extras,
+                narrow_t_to_state=narrow_t,
             )
             with torch.set_grad_enabled(enable_grad):
                 x_source = (
@@ -446,16 +550,54 @@ class ODESolver(Solver):
                     returned = returned.to(dtype=state_dtype)
             return returned, log_likelihood
 
-        def ode_func(t, x):
-            return self.velocity_model(x=x, t=t, **model_extras)
+        state_dtype = x_init.dtype
+        compute_dtype = (
+            torch.float32
+            if state_dtype in (torch.float16, torch.bfloat16)
+            else state_dtype
+        )
+
+        if state_dtype != compute_dtype:
+            saw_wider_velocity = False
+
+            def ode_func(t, x):
+                nonlocal saw_wider_velocity
+                x_model = x if saw_wider_velocity else x.to(dtype=state_dtype)
+                if preserve_time_dtype is True:
+                    t_model = t
+                elif preserve_time_dtype is False:
+                    t_model = t.to(dtype=state_dtype)
+                else:
+                    t_model = t.to(dtype=x_model.dtype)
+                ut = self.velocity_model(
+                    x=x_model,
+                    t=t_model,
+                    **model_extras,
+                )
+                if isinstance(ut, Tensor):
+                    if ut.dtype != state_dtype:
+                        saw_wider_velocity = True
+                    if ut.dtype in (torch.float16, torch.bfloat16):
+                        return ut.to(dtype=compute_dtype)
+                return ut
+
+        else:
+
+            def ode_func(t, x):
+                return self.velocity_model(x=x, t=t, **model_extras)
 
         ode_opts = {"step_size": step_size_val} if step_size_val is not None else {}
 
         with torch.set_grad_enabled(enable_grad):
+            x_start = (
+                x_init.to(dtype=compute_dtype)
+                if state_dtype != compute_dtype
+                else x_init
+            )
             # Approximate ODE solution with numerical ODE solver
             sol = odeint(
                 ode_func,
-                x_init,
+                x_start,
                 time_grid.to(x_init.device),
                 method=method,
                 options=ode_opts,
@@ -463,7 +605,10 @@ class ODESolver(Solver):
                 rtol=rtol,
             )
             # Select the final state while the requested grad mode is still active.
-            return sol if return_intermediates else sol[-1]
+            returned = sol if return_intermediates else sol[-1]
+            if state_dtype != compute_dtype:
+                returned = returned.to(dtype=state_dtype)
+            return returned
 
     def compute_likelihood(
         self,
@@ -471,14 +616,15 @@ class ODESolver(Solver):
         log_p0: Callable[[Tensor], Tensor],
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler",
-        atol: float = 1e-5,
-        rtol: float = 1e-5,
+        atol: _Tolerance = 1e-5,
+        rtol: _Tolerance = 1e-5,
         time_grid: Tensor = torch.tensor([1.0, 0.0]),
         return_intermediates: bool = False,
         exact_divergence: bool = False,
         enable_grad: bool = False,
         allow_unused_x: bool = False,
         batched_divergence: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras,
     ) -> Tuple[Tensor, Tensor]:
         r"""Solve for log likelihood given a target sample at :math:`t=1`.
@@ -491,30 +637,36 @@ class ODESolver(Solver):
             log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
-            atol (float): Absolute tolerance, used for adaptive step solvers.
-            rtol (float): Relative tolerance, used for adaptive step solvers.
-            time_grid (Tensor): If step_size is None then time discretization is set by the time grid. Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
+            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
-            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode).
-            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
+            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
+            enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default) or ``True``, keeps ``t`` in the ``float32``/``float64`` integration dtype. Pass ``False`` to cast ``t`` to ``x_1.dtype`` (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``). Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:
-            TypeError: If ``return_intermediates``, ``enable_grad``,
-                ``exact_divergence``, ``allow_unused_x``, or ``batched_divergence``
-                is not a ``bool``, ``step_size`` is a ``bool``, non-real value, or
-                empty/multi-element tensor or array, or ``time_grid`` does not have
-                a floating-point dtype.
-            ValueError: If ``step_size`` is non-positive or non-finite, or
+            TypeError: If ``x_1`` is not a floating-point ``Tensor``,
+                ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
+                ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
+                ``step_size`` is a ``bool``, non-real value, or empty/multi-element
+                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+            ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
+                or ``rtol`` is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
-                monotonic (when length > 1).
+                monotonic (when length > 1), ``x_1.ndim < 2``, or ``log_p0``
+                returns a shape that does not match the batch size.
             AssertionError: If ``time_grid`` does not start at 1.0 and end at 0.0.
 
         Returns:
             Tuple[Tensor, Tensor]: Samples at time_grid and log likelihood values of given x_1.
         """
+        if not isinstance(x_1, Tensor) or not x_1.is_floating_point():
+            dtype_desc = x_1.dtype if isinstance(x_1, Tensor) else type(x_1).__name__
+            raise TypeError(f"x_1 must be a floating-point Tensor, got {dtype_desc}.")
         if type(return_intermediates) is not bool:
             raise TypeError(
                 f"return_intermediates must be a bool, got {type(return_intermediates).__name__}."
@@ -535,7 +687,13 @@ class ODESolver(Solver):
             raise TypeError(
                 f"batched_divergence must be a bool, got {type(batched_divergence).__name__}."
             )
-        step_size_val = _validate_step_size(step_size)
+        if preserve_time_dtype is not None and type(preserve_time_dtype) is not bool:
+            raise TypeError(
+                f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
+            )
+        atol, rtol = _validate_tolerances(atol, rtol)
+        with torch.set_grad_enabled(enable_grad):
+            step_size_val = _validate_step_size(step_size, x_1.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
             raise ValueError(
                 f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
@@ -547,6 +705,7 @@ class ODESolver(Solver):
             )
 
         state_dtype = x_1.dtype
+        narrow_t = preserve_time_dtype is False
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
             step_size=step_size_val,
@@ -559,6 +718,7 @@ class ODESolver(Solver):
             allow_unused_x=allow_unused_x,
             batched_divergence=batched_divergence,
             model_extras=model_extras,
+            narrow_t_to_state=narrow_t,
         )
 
         with torch.set_grad_enabled(enable_grad):

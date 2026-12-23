@@ -24,7 +24,7 @@ class GeodesicProbPath(ProbPath[PathSample]):
 
     where :math:`X_t` is the transformed data point at time `t`, :math:`X_0` and :math:`X_1` are the source and target data points, respectively, and :math:`\alpha_t = \kappa_t` is provided by a convex scheduler.
 
-    The scheduler is responsible for providing the time-dependent :math:`\alpha_t` and must be differentiable.
+    The scheduler provides the time-dependent coefficient :math:`\alpha_t` and its time derivative :math:`\dot{\alpha}_t` via ``SchedulerOutput``.
 
     Using ``GeodesicProbPath`` in the flow matching framework:
 

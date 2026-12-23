@@ -79,9 +79,9 @@ The repository is organized as follows:
 ├── flow_matching                  # Core PyTorch library
 │   ├── loss                       # Discrete generalized KL loss
 │   ├── path                       # Affine, discrete mixture, and Riemannian geodesic paths
-│   │   └── scheduler              # Schedulers and schedule transformations
-│   ├── solver                     # ODE, discrete Euler CTMC, and Riemannian ODE solvers
-│   └── utils                      # ModelWrapper, manifolds, and tensor utilities
+│   │   └── scheduler              # Schedulers, schedule transformations, and time samplers/grids
+│   ├── solver                     # ODE, SDE, discrete Euler CTMC, and Riemannian ODE solvers
+│   └── utils                      # ModelWrapper, CFGModelWrapper, manifolds (incl. SO3 & PoincareBall), and tensor utilities
 ├── examples                       # 2D notebooks, image trainer, and text trainer
 │   ├── *.ipynb                    # Standalone, 2D continuous/discrete/Riemannian/CNF-MLE/MeanFlows notebooks
 │   ├── image                      # CIFAR-10 and face-blurred ImageNet training (continuous & discrete)

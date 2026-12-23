@@ -57,7 +57,10 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
             if its leading dimension does not match ``expand_to.shape[0]``.
 
     Returns:
-        Tensor: Broadcast view with shape matching ``expand_to``.
+        Tensor: Broadcast tensor with shape matching ``expand_to`` (a zero-copy
+            view when autograd is disabled, or a cloned-base broadcast view when
+            autograd is enabled so downstream backward passes stay isolated from
+            in-place caller mutations and inference-mode inputs).
     """
     if input_tensor.ndim != 1:
         raise AssertionError("Input tensor must be a 1d vector.")
@@ -71,11 +74,17 @@ def expand_tensor_like(input_tensor: Tensor, expand_to: Tensor) -> Tensor:
         )
 
     dim_diff = expand_to.ndim - input_tensor.ndim
-
-    t_expanded = input_tensor.clone()
-    t_expanded = t_expanded.reshape(-1, *([1] * dim_diff))
-
-    return t_expanded.expand_as(expand_to)
+    # Keep a compact O(B) snapshot when autograd is enabled or under
+    # torch.jit.trace (whose check pass re-runs under no_grad) so downstream
+    # differentiable callers (e.g. CondOTProbPath.sample) stay isolated from
+    # subsequent in-place mutations to input_tensor and can save inference-mode
+    # time grids for backward. Under no_grad / inference_mode, return a true
+    # zero-copy broadcast view.
+    if torch.is_grad_enabled() or torch.jit.is_tracing():
+        input_tensor = input_tensor.clone()
+    return input_tensor.reshape(input_tensor.shape[0], *([1] * dim_diff)).expand_as(
+        expand_to
+    )
 
 
 def gradient(

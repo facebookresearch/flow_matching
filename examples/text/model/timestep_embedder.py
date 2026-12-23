@@ -68,12 +68,13 @@ def _timestep_embedding_unchecked(
             f"Expected 1-D time tensor of shape (N,), got shape {tuple(time.shape)}."
         )
     half = dim // 2
+    compute_dtype = torch.float64 if time.dtype == torch.float64 else torch.float32
     freqs = torch.exp(
         -math.log(max_period)
-        * torch.arange(start=0, end=half, dtype=torch.float32)
+        * torch.arange(start=0, end=half, dtype=compute_dtype, device=time.device)
         / half
-    ).to(device=time.device)
-    args = (time[:, None].float() * time_factor) * freqs[None]
+    )
+    args = (time[:, None].to(dtype=compute_dtype) * time_factor) * freqs[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
     if dim % 2:
         embedding = torch.cat(
@@ -120,7 +121,11 @@ class TimestepEmbedder(nn.Module):
             nn.Linear(hidden_size, hidden_size, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
-        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+        # Register unbound function with with_module=True so the hook dict never
+        # captures a bound reference cycle to self (allowing immediate `del model` free).
+        self._register_load_state_dict_pre_hook(
+            type(self)._validate_time_factor_pre_hook, with_module=True
+        )
 
     def _check_time_factor_state_dict(
         self, state_dict, prefix: str, strict: bool
@@ -132,6 +137,7 @@ class TimestepEmbedder(nn.Module):
                 not isinstance(loaded_val, Tensor)
                 or loaded_val.numel() != 1
                 or loaded_val.dtype == torch.bool
+                or loaded_val.dtype.is_complex
             ):
                 raise RuntimeError(
                     f"Invalid {key} in state_dict: expected numeric scalar tensor."
@@ -174,8 +180,9 @@ class TimestepEmbedder(nn.Module):
         self._check_time_factor_state_dict(state_dict, "", strict=strict)
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
+    @staticmethod
     def _validate_time_factor_pre_hook(
-        self,
+        module,
         state_dict,
         prefix,
         local_metadata,
@@ -184,7 +191,7 @@ class TimestepEmbedder(nn.Module):
         unexpected_keys,
         error_msgs,
     ) -> None:
-        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
+        module._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
@@ -219,41 +226,13 @@ class TimestepEmbedder(nn.Module):
             unexpected_keys,
             error_msgs,
         )
+        # Validate effective _time_factor AFTER super()._load_from_state_dict runs
+        # any user-registered migration pre-hooks on self and BEFORE PyTorch
+        # recurses into child submodules (TimestepEmbedder owns no direct parameters).
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
         if key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
-            loaded_val = state_dict[key]
-            if (
-                not isinstance(loaded_val, Tensor)
-                or loaded_val.numel() != 1
-                or loaded_val.dtype == torch.bool
-            ):
-                error_msgs.append(
-                    f"Invalid {key} in state_dict: expected numeric scalar tensor."
-                )
-                return
-            if loaded_val.is_meta:
-                has_real_weights = any(
-                    isinstance(state_dict.get(prefix + k), Tensor)
-                    and not state_dict[prefix + k].is_meta
-                    for k in self._LEGACY_MLP_KEYS
-                )
-                if has_real_weights:
-                    error_msgs.append(
-                        f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
-                    )
-                return
-            loaded_tf = float(loaded_val.item())
-            _, validated_tf = _validate_embedding_params(
-                dim=self.frequency_embedding_size,
-                max_period=self.max_period,
-                time_factor=loaded_tf,
-            )
-            if validated_tf != self.time_factor:
-                raise ValueError(
-                    f"Checkpoint time_factor ({validated_tf}) does not match "
-                    f"configured TimestepEmbedder time_factor ({self.time_factor})."
-                )
             return
 
         # Legacy checkpoint without _time_factor: compatible with time_factor=1.0;

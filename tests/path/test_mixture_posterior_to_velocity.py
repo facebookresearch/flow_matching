@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import os
 import shutil
 import unittest
@@ -493,6 +494,367 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
         # Baseline allocated ~5x single_buf_bytes (2x int64 one_hot + softmax + diff + scaled);
         # out-of-place scatter_add eliminates the 2x int64 one_hot buffer (<= 3.2x).
         self.assertLess(delta_peak, int(3.5 * single_buf_bytes))
+        for dt_m, elem_m, rg_m in (
+            (torch.bfloat16, 2, False),
+            (torch.bfloat16, 2, True),
+            (torch.float32, 4, True),
+        ):
+            buf_m = bsz * seq_len * vocab * elem_m
+            with torch.random.fork_rng(devices=[dev_idx]):
+                torch.cuda.manual_seed(743)
+                lg_m = torch.randn(
+                    bsz, seq_len, vocab, device=device, dtype=dt_m, requires_grad=rg_m
+                )
+                xt_m = torch.randint(0, vocab, (bsz, seq_len), device=device)
+                t_m = torch.linspace(0.1, 0.9, bsz, device=device, dtype=dt_m)
+                _ = path.posterior_to_velocity(lg_m, xt_m, t_m)
+                torch.cuda.synchronize()
+                base_m = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                out_m = path.posterior_to_velocity(lg_m, xt_m, t_m)
+                torch.cuda.synchronize()
+                peak_m = torch.cuda.max_memory_allocated() - base_m
+                del out_m
+            self.assertLess(peak_m, int(3.5 * buf_m))
+
+    def test_r3_rate_conservation_poly_jump_rate_t_rank_and_sampling(self) -> None:
+        """Verify CTMC rate conservation near p[x_t]->1, stable Poly jump rate near t=1, t rank check, and sample precision."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Exact CTMC rate conservation sum_j u_t = 0 and nonzero diagonal grad near p[x_t] -> 1
+            torch_mm = tuple(
+                int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+            )
+            for dt, hi in (
+                (torch.float32, 20.0),
+                (torch.bfloat16, 10.0),
+                (torch.float16, 10.0),
+                (torch.float64, 40.0),
+            ):
+                if dev == "cpu" and dt == torch.float16 and torch_mm < (2, 2):
+                    continue
+                for compiled in (False, True):
+                    with self.subTest(
+                        device=dev,
+                        case="rate_conservation",
+                        dtype=dt,
+                        compiled=compiled,
+                    ):
+                        path = MixtureDiscreteProbPath(CondOTScheduler())
+                        logits = torch.tensor(
+                            [[hi, 0.0, 0.0]],
+                            device=dev,
+                            dtype=dt,
+                            requires_grad=True,
+                        )
+                        x_t = torch.zeros(1, device=dev, dtype=torch.long)
+                        t = torch.tensor([0.5], device=dev, dtype=dt)
+                        fn = (
+                            torch.compile(
+                                path.posterior_to_velocity,
+                                backend="aot_eager",
+                                fullgraph=True,
+                            )
+                            if compiled
+                            else path.posterior_to_velocity
+                        )
+                        try:
+                            u = fn(logits, x_t, t)
+                            self.assertLess(u[0, 0].item(), 0.0)
+                            torch.testing.assert_close(
+                                u.float().sum(dim=-1),
+                                torch.zeros(1, device=dev),
+                                rtol=0.0,
+                                atol=(
+                                    1e-6
+                                    if dt in (torch.float32, torch.float64)
+                                    else 1e-4
+                                ),
+                            )
+                            (gl,) = torch.autograd.grad(u[0, 0], (logits,))
+                            self.assertGreater(gl[0, 0].float().abs().item(), 0.0)
+                        finally:
+                            if compiled:
+                                torch._dynamo.reset()
+
+            # 2. Poly(0.25) at t = [0.5, 1 - 2^-24] has finite accurate values AND finite grads,
+            #    and tiny-n Poly(1e-10) at t = 0.4 stays finite instead of +-inf.
+            with self.subTest(device=dev, case="poly_near_one_and_tiny_n_jump_rate"):
+                path_p = MixtureDiscreteProbPath(PolynomialConvexScheduler(0.25))
+                t32 = torch.tensor(
+                    [0.5, 1.0 - 2.0**-24],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                logits = torch.zeros((2, 2), device=dev, dtype=torch.float32)
+                x_t = torch.zeros(2, device=dev, dtype=torch.long)
+                u = path_p.posterior_to_velocity(logits, x_t, t32)
+                self.assertTrue(torch.isfinite(u).all())
+                expected_rate = (
+                    0.25
+                    * ((1.0 - 2.0**-24) ** -0.75)
+                    / (-math.expm1(0.25 * math.log1p(-(2.0**-24))))
+                )
+                torch.testing.assert_close(
+                    u[1, 1].item(), 0.5 * expected_rate, rtol=1e-4, atol=0.0
+                )
+                (gt0,) = torch.autograd.grad(u[0, 1], (t32,), retain_graph=True)
+                self.assertTrue(torch.isfinite(gt0).all())
+                self.assertEqual(gt0[1].item(), 0.0)
+                (gt1,) = torch.autograd.grad(u[1, 1], (t32,))
+                self.assertTrue(torch.isfinite(gt1).all())
+                self.assertEqual(gt1[0].item(), 0.0)
+
+                for n_tiny in (1e-10, 4e-8, 1e-7):
+                    path_tiny = MixtureDiscreteProbPath(
+                        PolynomialConvexScheduler(n_tiny)
+                    )
+                    u_tiny = path_tiny.posterior_to_velocity(
+                        torch.zeros((1, 2), device=dev, dtype=torch.float32),
+                        torch.zeros(1, device=dev, dtype=torch.long),
+                        torch.tensor([0.4], device=dev, dtype=torch.float32),
+                    )
+                    self.assertTrue(torch.isfinite(u_tiny).all())
+                    expected_tiny = 0.5 * (
+                        n_tiny
+                        * (0.4 ** (n_tiny - 1.0))
+                        / (-math.expm1(n_tiny * math.log(0.4)))
+                    )
+                    torch.testing.assert_close(
+                        u_tiny[0, 1].item(), expected_tiny, rtol=1e-4, atol=0.0
+                    )
+
+            # 3. 1-D logits + 0-D x_t + 1-D t must raise ValueError instead of scaling vocab axis
+            with self.subTest(device=dev, case="t_rank_exceeds_batch_rank"):
+                path = MixtureDiscreteProbPath(CondOTScheduler())
+                with self.assertRaises(ValueError):
+                    path.posterior_to_velocity(
+                        torch.zeros(2, device=dev),
+                        torch.tensor(0, device=dev),
+                        torch.tensor([0.25, 0.75], device=dev),
+                    )
+
+            # 4. sample() supports mixed int32/int64 endpoints and bf16 small-t flips
+            with self.subTest(device=dev, case="sample_mixed_int_and_bf16_small_t"):
+                path = MixtureDiscreteProbPath(CondOTScheduler())
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    x0_i32 = torch.zeros((2, 4), device=dev, dtype=torch.int32)
+                    x1_i64 = torch.ones((2, 4), device=dev, dtype=torch.int64)
+                    s_mix = path.sample(
+                        x0_i32, x1_i64, torch.tensor([0.0, 1.0], device=dev)
+                    )
+                    self.assertEqual(s_mix.x_t.dtype, torch.int64)
+                    c_sample = torch.compile(
+                        path.sample, backend="aot_eager", fullgraph=True
+                    )
+                    try:
+                        s_mix_c = c_sample(
+                            x0_i32,
+                            x1_i64,
+                            torch.tensor([0.0, 1.0], device=dev, dtype=torch.bfloat16),
+                        )
+                        self.assertEqual(s_mix_c.x_t.dtype, torch.int64)
+                        self.assertTrue((s_mix_c.x_t[0] == 0).all())
+                        self.assertTrue((s_mix_c.x_t[1] == 1).all())
+                    finally:
+                        torch._dynamo.reset()
+                    self.assertTrue((s_mix.x_t[0] == 0).all())
+                    self.assertTrue((s_mix.x_t[1] == 1).all())
+
+                    n_el = 200000
+                    x0_b = torch.zeros((1, n_el), device=dev, dtype=torch.long)
+                    x1_b = torch.ones((1, n_el), device=dev, dtype=torch.long)
+                    t_bf = torch.tensor([2.0**-9], device=dev, dtype=torch.bfloat16)
+                    s_bf = path.sample(x0_b, x1_b, t_bf)
+                    flips = int((s_bf.x_t == 1).sum().item())
+                    # Expected ~390 flips (SE ~20); old 1 - alpha_t == 1.0 gave 0 flips.
+                    self.assertGreater(flips, 250)
+
+    def test_r3_fp16_small_t_poly_rate_and_jit_trace_broadcast_replay(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for n_val in (0.25, 0.3, 0.5):
+                with self.subTest(device=dev, n=n_val, case="fp16_small_t_poly_rate"):
+                    path = MixtureDiscreteProbPath(PolynomialConvexScheduler(n_val))
+                    t = torch.tensor(
+                        [2.0**-24, 0.5],
+                        device=dev,
+                        dtype=torch.float16,
+                        requires_grad=True,
+                    )
+                    logits = torch.zeros((2, 2), device=dev, dtype=torch.float32)
+                    x_t = torch.zeros((2,), device=dev, dtype=torch.long)
+                    u = path.posterior_to_velocity(logits, x_t, t)
+                    t0 = 2.0**-24
+                    exp_u0 = 0.5 * (n_val * (t0 ** (n_val - 1.0))) / (1.0 - (t0**n_val))
+                    torch.testing.assert_close(
+                        u[0, 1].item(), exp_u0, rtol=1e-4, atol=1e-3
+                    )
+                    torch.testing.assert_close(
+                        u[0, 0].item(), -exp_u0, rtol=1e-4, atol=1e-3
+                    )
+                    (gt,) = torch.autograd.grad(u[1, 1], (t,))
+                    self.assertEqual(gt[0].item(), 0.0)
+
+                    try:
+                        c_fn = torch.compile(
+                            lambda lg, xt, tm: path.posterior_to_velocity(lg, xt, tm),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        t_c = torch.tensor(
+                            [2.0**-24, 0.5],
+                            device=dev,
+                            dtype=torch.float16,
+                            requires_grad=True,
+                        )
+                        u_c = c_fn(logits, x_t, t_c)
+                        torch.testing.assert_close(
+                            u_c[0, 1].item(), exp_u0, rtol=1e-4, atol=1e-3
+                        )
+                        (gt_c,) = torch.autograd.grad(u_c[1, 1], (t_c,))
+                        self.assertEqual(gt_c[0].item(), 0.0)
+                    finally:
+                        torch._dynamo.reset()
+
+                    if dev == "cuda" or tuple(
+                        int(p) for p in torch.__version__.split(".")[:2]
+                    ) >= (2, 2):
+                        logits_h = torch.zeros(
+                            (2, 2), device=dev, dtype=torch.float16, requires_grad=True
+                        )
+                        u_h = path.posterior_to_velocity(logits_h, x_t, t.detach())
+                        self.assertEqual(u_h.dtype, torch.float16)
+                        if exp_u0 < 65504.0:
+                            torch.testing.assert_close(
+                                u_h[0, 1].float().item(), exp_u0, rtol=2e-2, atol=1.0
+                            )
+                            (gl_h,) = torch.autograd.grad(u_h[0, 1], (logits_h,))
+                            self.assertTrue(torch.isfinite(gl_h).all())
+                            torch.testing.assert_close(
+                                gl_h[0, 1].float().item(),
+                                0.5 * exp_u0,
+                                rtol=2e-2,
+                                atol=1.0,
+                            )
+                            torch.testing.assert_close(
+                                gl_h[0, 0].float().item(),
+                                -0.5 * exp_u0,
+                                rtol=2e-2,
+                                atol=1.0,
+                            )
+                            # Compiled fullgraph preserves FP16 output dtype & finite grads
+                            try:
+                                c_h = torch.compile(
+                                    lambda lg, xt, tm: path.posterior_to_velocity(
+                                        lg, xt, tm
+                                    ),
+                                    backend="aot_eager",
+                                    fullgraph=True,
+                                )
+                                lg_ch = torch.zeros(
+                                    (2, 2),
+                                    device=dev,
+                                    dtype=torch.float16,
+                                    requires_grad=True,
+                                )
+                                u_ch = c_h(lg_ch, x_t, t.detach())
+                                self.assertEqual(u_ch.dtype, torch.float16)
+                                (gl_ch,) = torch.autograd.grad(u_ch[0, 1], (lg_ch,))
+                                self.assertTrue(torch.isfinite(gl_ch).all())
+                            finally:
+                                torch._dynamo.reset()
+                            # Under torch.no_grad(), leaf requires_grad=True still returns FP16 eager & compiled
+                            with torch.no_grad():
+                                u_ng = path.posterior_to_velocity(
+                                    logits_h, x_t, t.detach()
+                                )
+                                self.assertEqual(u_ng.dtype, torch.float16)
+                            # FP32 t + FP16 logits also avoids overflow in softmax backward
+                            lg_f = torch.zeros(
+                                (2, 2),
+                                device=dev,
+                                dtype=torch.float16,
+                                requires_grad=True,
+                            )
+                            t_f32 = torch.tensor(
+                                [2.0**-24, 0.5], device=dev, dtype=torch.float32
+                            )
+                            u_hf = path.posterior_to_velocity(lg_f, x_t, t_f32)
+                            self.assertEqual(u_hf.dtype, torch.float32)
+                            (gl_hf,) = torch.autograd.grad(u_hf[0, 1], (lg_f,))
+                            self.assertTrue(torch.isfinite(gl_hf).all())
+                            torch.testing.assert_close(
+                                gl_hf[0, 1].float().item(),
+                                0.5 * exp_u0,
+                                rtol=2e-2,
+                                atol=1.0,
+                            )
+
+            # Custom subclass returning float64 from float16 t preserves float64 output (r5019554156)
+            if dev == "cuda" or tuple(
+                int(p) for p in torch.__version__.split(".")[:2]
+            ) >= (2, 2):
+                with self.subTest(device=dev, case="custom_wide_poly_preserves_fp64"):
+
+                    class _WidePoly(PolynomialConvexScheduler):
+                        def __call__(self, t: torch.Tensor):
+                            return super().__call__(t.double())
+
+                    p_w = MixtureDiscreteProbPath(_WidePoly(0.1))
+                    u_w = p_w.posterior_to_velocity(
+                        torch.zeros((1, 2), device=dev, dtype=torch.float16),
+                        torch.zeros((1,), device=dev, dtype=torch.long),
+                        torch.tensor([2.0**-24], device=dev, dtype=torch.float16),
+                    )
+                    self.assertEqual(u_w.dtype, torch.float64)
+                    self.assertTrue(torch.isfinite(u_w).all())
+                    t0 = 2.0**-24
+                    exp_w = 0.5 * (0.1 * (t0**-0.9)) / (1.0 - (t0**0.1))
+                    torch.testing.assert_close(
+                        u_w[0, 1].item(), exp_w, rtol=1e-6, atol=1e-3
+                    )
+
+            # Trailing singleton axes on t (e.g. t[:, None] or single-example t[:1]) remain valid
+            with self.subTest(device=dev, case="trailing_singleton_t_axes_allowed"):
+                lg_b = (
+                    torch.arange(15, device=dev, dtype=torch.float32).reshape(3, 5)
+                    * 0.1
+                )
+                xt_b = torch.tensor([0, 1, 2], device=dev, dtype=torch.long)
+                t_b = torch.tensor([0.2, 0.5, 0.8], device=dev)
+                path_sing = MixtureDiscreteProbPath(CondOTScheduler())
+                u_ref = path_sing.posterior_to_velocity(lg_b, xt_b, t_b)
+                u_col = path_sing.posterior_to_velocity(lg_b, xt_b, t_b[:, None])
+                self.assertTrue(torch.equal(u_col, u_ref))
+                u_single = path_sing.posterior_to_velocity(lg_b[0], xt_b[0], t_b[:1])
+                self.assertTrue(torch.equal(u_single, u_ref[0]))
+
+            if hasattr(torch.jit, "trace"):
+                with self.subTest(
+                    device=dev, case="jit_trace_singleton_broadcast_replay"
+                ):
+                    path_ot = MixtureDiscreteProbPath(CondOTScheduler())
+                    lg = torch.zeros((2, 3), device=dev)
+                    x = torch.zeros((2,), device=dev, dtype=torch.long)
+                    tm = torch.tensor([0.25, 0.5], device=dev)
+                    try:
+                        traced = torch.jit.trace(
+                            path_ot.posterior_to_velocity, (lg, x, tm)
+                        )
+                    except (RuntimeError, AttributeError):
+                        continue
+                    rep = traced(lg[:1], x[:1], tm)
+                    exp_rep = path_ot.posterior_to_velocity(lg[:1], x[:1], tm)
+                    self.assertEqual(tuple(rep.shape), (2, 3))
+                    torch.testing.assert_close(rep, exp_rep, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

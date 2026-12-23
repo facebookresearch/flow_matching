@@ -7,6 +7,7 @@
 from .affine import AffineProbPath, CondOTProbPath
 from .geodesic import GeodesicProbPath
 from .mixture import MixtureDiscreteProbPath
+from .ot_coupling import sample_ot_coupling, sinkhorn_plan
 from .path import ProbPath
 from .path_sample import DiscretePathSample, PathSample
 
@@ -18,4 +19,6 @@ __all__ = [
     "GeodesicProbPath",
     "PathSample",
     "DiscretePathSample",
+    "sinkhorn_plan",
+    "sample_ot_coupling",
 ]

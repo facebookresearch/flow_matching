@@ -711,3 +711,319 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     t=torch.tensor([0.5], dtype=torch.float16, device=dev),
                 )
                 self.assertTrue(torch.isposinf(out_ov).all())
+
+    def test_r3_all_builtin_pairs_unselected_endpoints_custom_id_and_bf16_linear(
+        self,
+    ) -> None:
+        """Verify zero unselected-endpoint grad leaks across all 64 built-in pairs, same-instance custom identity, and BF16 Linear + FP32 t."""
+        from flow_matching.path.scheduler import ConvexScheduler, SchedulerOutput
+
+        class _SimpleVel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return 0.5 * x + 0.1 * t.reshape(-1, 1)
+
+        class _QuadCustom(ConvexScheduler):
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    alpha_t=t * t,
+                    sigma_t=1.0 - t * t,
+                    d_alpha_t=2.0 * t,
+                    d_sigma_t=-2.0 * t,
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return torch.sqrt(kappa)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            scheds = [
+                ("CondOT", CondOTScheduler()),
+                ("Poly05", PolynomialConvexScheduler(0.5)),
+                ("Poly2", PolynomialConvexScheduler(2.0)),
+                ("Cosine", CosineScheduler()),
+                ("LinearVP", LinearVPScheduler()),
+                ("VP_def", VPScheduler(0.1, 20.0)),
+                ("VP_0", VPScheduler(0.0, 20.0)),
+                ("VP_dec", VPScheduler(20.0, 0.1)),
+            ]
+            for n1, s1 in scheds:
+                for n2, s2 in scheds:
+                    with self.subTest(device=dev, pair=f"{n1}->{n2}"):
+                        stm = ScheduleTransformedModel(_SimpleVel(), s1, s2)
+                        t = torch.tensor(
+                            [0.0, 0.5, 1.0],
+                            device=dev,
+                            dtype=torch.float64,
+                            requires_grad=True,
+                        )
+                        x = torch.ones(
+                            (3, 2),
+                            device=dev,
+                            dtype=torch.float64,
+                            requires_grad=True,
+                        )
+                        out = stm(x=x, t=t)
+                        self.assertTrue(torch.isfinite(out[1]).all())
+                        gx, gt = torch.autograd.grad(out[1].sum(), (x, t))
+                        self.assertTrue(torch.isfinite(gx).all())
+                        self.assertTrue(torch.isfinite(gt).all())
+                        self.assertEqual(gt[0].item(), 0.0)
+                        self.assertEqual(gt[2].item(), 0.0)
+
+            with self.subTest(device=dev, case="same_instance_custom_identity"):
+                q = _QuadCustom()
+                stm_q = ScheduleTransformedModel(_SimpleVel(), q, q)
+                t_q = torch.tensor(
+                    [0.0, 0.5, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                x_q = torch.ones(
+                    (3, 2), device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_q = stm_q(x=x_q, t=t_q)
+                self.assertTrue(torch.isfinite(out_q).all())
+                torch.testing.assert_close(
+                    out_q, _SimpleVel()(x=x_q, t=t_q), rtol=1e-12, atol=1e-12
+                )
+                (gt_q,) = torch.autograd.grad(out_q[1].sum(), (t_q,))
+                self.assertTrue(torch.isfinite(gt_q).all())
+
+            with self.subTest(
+                device=dev, case="uniform_dtype_and_identity_passthrough"
+            ):
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    lin32 = torch.nn.Linear(
+                        4, 4, bias=False, device=dev, dtype=torch.float32
+                    )
+
+                class _LinModel(ModelWrapper):
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return self.model(x)
+
+                xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
+                for sched_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                    stm_u = ScheduleTransformedModel(
+                        _LinModel(lin32), CondOTScheduler(), sched_new
+                    )
+                    ou = stm_u(
+                        x=xb,
+                        t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32),
+                    )
+                    self.assertEqual(ou.dtype, torch.float32)
+                    self.assertTrue(torch.isfinite(ou).all())
+
+                class _ConstNegZero(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.full_like(x, -0.0)
+
+                m_id_nz = ScheduleTransformedModel(
+                    _ConstNegZero(), CondOTScheduler(), CondOTScheduler()
+                )
+                out_inf = m_id_nz(
+                    x=torch.tensor([[float("inf"), float("-inf")]], device=dev),
+                    t=torch.tensor([0.5], device=dev),
+                )
+                self.assertTrue(torch.isfinite(out_inf).all())
+                self.assertTrue(
+                    torch.equal(
+                        out_inf.signbit(),
+                        torch.ones_like(out_inf, dtype=torch.bool),
+                    )
+                )
+
+                # Constant model under identity keeps zero x-grad for ODESolver exact_divergence
+                from flow_matching.solver import ODESolver
+
+                class _ConstOnes(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x)
+
+                sol_id = ODESolver(
+                    ScheduleTransformedModel(
+                        _ConstOnes(), CondOTScheduler(), CondOTScheduler()
+                    )
+                )
+                x_c = torch.ones((2, 1), device=dev, dtype=torch.float64)
+                lp_fn = lambda z: -0.5 * z.square().sum(dim=1)
+                yf, lpf = sol_id.sample(
+                    x_c,
+                    step_size=0.5,
+                    method="euler",
+                    log_p0=lp_fn,
+                    exact_divergence=True,
+                )
+                xb_o, lpb = sol_id.compute_likelihood(
+                    x_c,
+                    log_p0=lp_fn,
+                    step_size=0.5,
+                    method="euler",
+                    exact_divergence=True,
+                )
+                torch.testing.assert_close(
+                    yf, torch.full_like(x_c, 2.0), rtol=0.0, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    lpf,
+                    torch.full((2,), -0.5, device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    xb_o, torch.zeros_like(x_c), rtol=0.0, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    lpb,
+                    torch.zeros((2,), device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # Trainable constant (param-dependent, x-independent) also keeps zero x-grad
+                # AND exact parameter gradients in ODESolver exact_divergence!
+                class _ParamConst(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.bias = torch.nn.Parameter(
+                            torch.tensor(1.0, device=dev, dtype=torch.float64)
+                        )
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return self.bias.expand_as(x)
+
+                pm = _ParamConst()
+                sol_p = ODESolver(
+                    ScheduleTransformedModel(pm, CondOTScheduler(), CondOTScheduler())
+                )
+                yf_p, lpf_p = sol_p.sample(
+                    x_c,
+                    step_size=0.5,
+                    method="euler",
+                    enable_grad=True,
+                    log_p0=lp_fn,
+                    exact_divergence=True,
+                )
+                (gb_f,) = torch.autograd.grad(yf_p.sum(), (pm.bias,))
+                torch.testing.assert_close(gb_f.item(), 2.0, rtol=0.0, atol=1e-12)
+                xb_p, lpb_p = sol_p.compute_likelihood(
+                    x_c,
+                    log_p0=lp_fn,
+                    step_size=0.5,
+                    method="euler",
+                    enable_grad=True,
+                    exact_divergence=True,
+                )
+                (gb_b,) = torch.autograd.grad(xb_p.sum(), (pm.bias,))
+                torch.testing.assert_close(gb_b.item(), -2.0, rtol=0.0, atol=1e-12)
+
+                # Narrow model output (B, 1) broadcasts to x shape (B, 3) regardless of x.requires_grad
+                class _NarrowModel(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x[:, :1])
+
+                stm_nar = ScheduleTransformedModel(
+                    _NarrowModel(), CondOTScheduler(), CondOTScheduler()
+                )
+                for rg in (False, True):
+                    x_n = torch.zeros((2, 3), device=dev, requires_grad=rg)
+                    out_n = stm_nar(x=x_n, t=torch.tensor([0.5, 0.5], device=dev))
+                    self.assertEqual(tuple(out_n.shape), (2, 3))
+
+            # 4. LinearVP -> VP(b>0) stays smooth and finite at r = 1.0 (value, grad, and RK4),
+            #    and declining-VP disc <= 0 guards isolate unselected out-of-domain rows
+            with self.subTest(
+                device=dev, case="linear_vp_to_vp_r1_and_declining_vp_disc_nonpos"
+            ):
+                from flow_matching.solver import ODESolver
+
+                for b_v, big_b_v in ((2.0, 2.0), (0.1, 20.0), (20.0, 0.1)):
+                    vp_s = VPScheduler(b_v, big_b_v)
+                    stm_lv = ScheduleTransformedModel(
+                        _SimpleVel(), LinearVPScheduler(), vp_s
+                    )
+                    r1 = torch.tensor(
+                        [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    x1 = torch.tensor([[0.3, 0.3]], device=dev, dtype=torch.float64)
+                    y1 = stm_lv(x=x1, t=r1)
+                    torch.testing.assert_close(
+                        y1,
+                        torch.full(
+                            (1, 2),
+                            0.25 * 0.5 * b_v,
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
+                    (gr1,) = torch.autograd.grad(y1.sum(), (r1,))
+                    self.assertTrue(torch.isfinite(gr1).all())
+
+                stm_rk4 = ScheduleTransformedModel(
+                    _SimpleVel(), LinearVPScheduler(), VPScheduler(0.1, 20.0)
+                )
+                y_rk4 = ODESolver(stm_rk4).sample(
+                    torch.tensor([[0.3, -0.4]], device=dev, dtype=torch.float64),
+                    step_size=0.25,
+                    method="rk4",
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float64),
+                )
+                self.assertTrue(torch.isfinite(y_rk4).all())
+
+                stm_d1 = ScheduleTransformedModel(
+                    _SimpleVel(), VPScheduler(20.0, 0.1), VPScheduler(0.1, 25.0)
+                )
+                t_d1 = torch.tensor(
+                    [0.0, 0.5, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                x_d1 = torch.ones((3, 2), device=dev, dtype=torch.float64)
+                out_d1 = stm_d1(x=x_d1, t=t_d1)
+                (gt_d1,) = torch.autograd.grad(out_d1[1].sum(), (t_d1,))
+                self.assertEqual(gt_d1[0].item(), 0.0)
+                self.assertTrue(torch.isfinite(gt_d1).all())
+
+                stm_d2 = ScheduleTransformedModel(
+                    _SimpleVel(), VPScheduler(20.0, 0.1), CondOTScheduler()
+                )
+                t_d2 = torch.tensor(
+                    [0.001, 0.5, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_d2 = stm_d2(x=x_d1, t=t_d2)
+                (gt_d2,) = torch.autograd.grad(out_d2[1].sum(), (t_d2,))
+                self.assertEqual(gt_d2[0].item(), 0.0)
+                self.assertTrue(torch.isfinite(gt_d2).all())

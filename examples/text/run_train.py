@@ -9,7 +9,6 @@
 import math
 import os
 import secrets
-import socket
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -22,6 +21,20 @@ from omegaconf import OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 from train import run_mp_training
 from utils import checkpointing
+
+try:
+    from utils.dist_utils import find_free_port as _find_free_port
+except ModuleNotFoundError:
+    import importlib.util as _importlib_util
+
+    _dist_spec = _importlib_util.spec_from_file_location(
+        "_fm_text_dist_utils",
+        Path(__file__).resolve().parent / "utils" / "dist_utils.py",
+    )
+    assert _dist_spec is not None and _dist_spec.loader is not None
+    _dist_mod = _importlib_util.module_from_spec(_dist_spec)
+    _dist_spec.loader.exec_module(_dist_mod)
+    _find_free_port = _dist_mod.find_free_port
 
 
 def _snapshot_struct_flags(
@@ -199,20 +212,6 @@ def _write_text_atomic(path: Path, text: str) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
-
-
-def _find_free_port() -> int:
-    env_port = os.environ.get("MASTER_PORT", "").strip()
-    if env_port:
-        if not (env_port.isascii() and env_port.isdigit()):
-            raise ValueError(f"Invalid MASTER_PORT environment variable: {env_port!r}.")
-        port = int(env_port)
-        if not (1 <= port <= 65535):
-            raise ValueError(f"MASTER_PORT must be in [1, 65535], got {port}.")
-        return port
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _snapshot_protected_sections(cfg: Any) -> Optional[Dict[str, Any]]:
@@ -480,6 +479,14 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
 
     hydra_cfg = HydraConfig.get()
     is_resume = "load_dir" in cfg
+    if is_resume:
+        raw_load_dir = cfg.get("load_dir")
+        if raw_load_dir is None or (
+            isinstance(raw_load_dir, str) and not raw_load_dir.strip()
+        ):
+            raise ValueError(
+                f"load_dir must be a non-empty path when specified, got {raw_load_dir!r}."
+            )
     cli_optim_overrides: list = []
     if is_resume:
         if hasattr(RunMode, "RUN") and hasattr(hydra_cfg, "mode"):
@@ -560,9 +567,17 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                         float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
                     )
         else:
-            # Fresh run (no checkpoint yet): validate/normalize CLI optim.* overrides
-            # BEFORE persisting checkpoints/run_config.yaml (which is independent of
-            # Hydra's own output_subdir metadata), overwriting any stale pre-checkpoint snapshot.
+            # Fresh run (no checkpoint yet): validate config structure and CLI optim.*
+            # overrides BEFORE persisting checkpoints/run_config.yaml.
+            if "optim" in cfg and not isinstance(cfg.optim, DictConfig):
+                raise ValueError(
+                    f"cfg.optim must be a mapping config, got {type(cfg.optim).__name__}."
+                )
+            ngpus = cfg.compute.ngpus
+            if type(ngpus) is not int or ngpus <= 0:
+                raise ValueError(
+                    f"compute.ngpus must be a positive integer, got {ngpus!r}."
+                )
             cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
             for opt_field in cli_optim_overrides:
                 opt_val = cfg.optim[opt_field]
@@ -579,6 +594,10 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                     saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
                 )
 
+    ngpus = cfg.compute.ngpus
+    if type(ngpus) is not int or ngpus <= 0:
+        raise ValueError(f"compute.ngpus must be a positive integer, got {ngpus!r}.")
+
     with open_dict(cfg):
         cfg.work_dir = work_dir
         if is_resume:
@@ -588,14 +607,13 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
 
     port = _find_free_port()
 
-    if cfg.compute.ngpus == 1:
+    if ngpus == 1:
         run_mp_training(rank=0, world_size=1, cfg=cfg, port=port)
     else:
-        mp.set_start_method("forkserver")
         mp.spawn(
             run_mp_training,
-            args=(cfg.compute.ngpus, cfg, port),
-            nprocs=cfg.compute.ngpus,
+            args=(ngpus, cfg, port),
+            nprocs=ngpus,
             join=True,
         )
 
@@ -630,10 +648,11 @@ def main(cfg: Any = None):
             if raw_sub is not None and not (
                 isinstance(raw_sub, str) and raw_sub.startswith(f"${{{resolver_name}:")
             ):
+                quoted_sub = checkpointing._quote_omegaconf_resolver_arg(str(raw_sub))
                 wrapped = (
-                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{raw_sub}}}"
+                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{quoted_sub}}}"
                 )
-                escaped = wrapped.replace("'", "\\'")
+                quoted_override = checkpointing._quote_hydra_single_override(wrapped)
                 with open_dict(composed):
                     composed.hydra.output_subdir = wrapped
                     raw_h_ovs = OmegaConf.to_container(
@@ -644,7 +663,7 @@ def main(cfg: Any = None):
                         for o in (raw_h_ovs if isinstance(raw_h_ovs, list) else [])
                         if not str(o).lstrip("+~").startswith("hydra.output_subdir=")
                     ]
-                    h_ovs.append(f"hydra.output_subdir='{escaped}'")
+                    h_ovs.append(f"hydra.output_subdir={quoted_override}")
                     composed.hydra.overrides.hydra = h_ovs
         return composed
 
