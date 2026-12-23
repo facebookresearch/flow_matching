@@ -57,7 +57,12 @@ docs/output
 docs/source/generated
 docs/source/notebooks
 docs/source/images
+docs/source/_images/teaser.png
+docs/gen_images/
 **/*.ipynb_checkpoints/
+.mypy_cache/
+.pytest_cache/
+.coverage
 
 projects/image_latent/cache
 projects/image_latent/vqvae_training/cache

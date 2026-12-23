@@ -1,4 +1,4 @@
-include LICENSE README.md CHANGELOG.md setup.py
+include LICENSE README.md CHANGELOG.md pyproject.toml setup.py
 recursive-include flow_matching *.py py.typed
 prune tests
 prune examples
