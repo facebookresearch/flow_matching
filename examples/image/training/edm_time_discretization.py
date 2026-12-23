@@ -40,16 +40,41 @@ def validate_edm_options(ode_options: Mapping[str, Any]) -> int:
 
 def get_time_discretization(nfes: int, rho=7):
     nfes_int = _parse_integral_nfes(nfes)
+    if (
+        isinstance(rho, bool)
+        or not isinstance(rho, (int, float))
+        or not math.isfinite(rho)
+        or float(rho) <= 0.0
+    ):
+        raise ValueError(f"rho must be a positive finite number, got {rho!r}.")
+    rho_f = float(rho)
     step_indices = torch.arange(nfes_int, dtype=torch.float64)
     sigma_min = 0.002
     sigma_max = 80.0
+    try:
+        inv_rho = 1.0 / rho_f
+        sigma_max_root = sigma_max**inv_rho
+        sigma_min_root = sigma_min**inv_rho
+    except OverflowError as exc:
+        raise ValueError(
+            f"rho={rho!r} overflows EDM discretization computation."
+        ) from exc
+    if not (math.isfinite(sigma_max_root) and math.isfinite(sigma_min_root)):
+        raise ValueError(f"rho={rho!r} overflows EDM discretization computation.")
     sigma_vec = (
-        sigma_max ** (1 / rho)
-        + step_indices
-        / (nfes_int - 1)
-        * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))
-    ) ** rho
+        sigma_max_root
+        + step_indices / (nfes_int - 1) * (sigma_min_root - sigma_max_root)
+    ) ** rho_f
+    if not bool(torch.isfinite(sigma_vec).all()):
+        raise ValueError(f"rho={rho!r} produces non-finite EDM sigmas.")
     sigma_vec = torch.cat([sigma_vec, torch.zeros_like(sigma_vec[:1])])
     time_vec = (sigma_vec / (1 + sigma_vec)).squeeze()
     t_samples = 1.0 - torch.clip(time_vec, min=0.0, max=1.0)
+    if not (
+        bool(torch.isfinite(t_samples).all())
+        and bool((t_samples[1:] > t_samples[:-1]).all())
+    ):
+        raise ValueError(
+            f"rho={rho!r} produces a degenerate non-monotonic EDM time grid for nfes={nfes_int}."
+        )
     return t_samples

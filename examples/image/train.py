@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import copy
 import datetime
 import json
 import logging
@@ -20,8 +21,7 @@ import torch.backends.cudnn as cudnn
 import torchvision.datasets as datasets
 from models.model_configs import instantiate_model
 from train_arg_parser import get_args_parser
-from training import distributed_mode
-from training.data_transform import get_train_transform
+from training import data_transform, distributed_mode
 from training.edm_time_discretization import validate_edm_options
 from training.eval_loop import eval_model
 from training.grad_scaler import NativeScalerWithGradNormCount as NativeScaler
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
-    transform_train = get_train_transform()
+    transform_train = data_transform.get_train_transform()
     if args.dataset == "imagenet":
         return datasets.ImageFolder(args.data_path, transform=transform_train)
     if args.dataset == "cifar10":
@@ -43,6 +43,26 @@ def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
             transform=transform_train,
         )
     raise ValueError(f"Unsupported dataset: {args.dataset}")
+
+
+def _build_eval_base_dataset(
+    dataset_train: torch.utils.data.Dataset,
+) -> torch.utils.data.Dataset:
+    """Return a view of dataset_train using deterministic (non-flipped) eval transforms."""
+    get_eval_tf = getattr(data_transform, "get_eval_transform", None)
+    if callable(get_eval_tf) and hasattr(dataset_train, "transform"):
+        eval_tf = get_eval_tf()
+        if eval_tf is not None:
+            eval_base = copy.copy(dataset_train)
+            eval_base.transform = eval_tf  # type: ignore[attr-defined]
+            if getattr(eval_base, "transforms", None) is not None:
+                std_tf = getattr(datasets.vision, "StandardTransform", None)
+                if callable(std_tf):
+                    eval_base.transforms = std_tf(  # type: ignore[attr-defined]
+                        eval_tf, getattr(eval_base, "target_transform", None)
+                    )
+            return eval_base
+    return dataset_train
 
 
 def _build_optimizer_and_scheduler(
@@ -111,6 +131,20 @@ def _run(args: argparse.Namespace) -> None:
         )
     if not args.discrete_flow_matching and args.edm_schedule:
         validate_edm_options(args.ode_options)
+    elif not args.discrete_flow_matching and isinstance(args.ode_options, dict):
+        if "nfe" in args.ode_options:
+            raise ValueError(
+                "'nfe' in --ode_options is only used with --edm_schedule; "
+                "pass --edm_schedule or specify 'step_size'."
+            )
+        unknown_ode_keys = sorted(
+            set(args.ode_options.keys()) - {"step_size", "atol", "rtol"}
+        )
+        if unknown_ode_keys:
+            raise ValueError(
+                f"Unsupported key(s) in --ode_options: {unknown_ode_keys}. "
+                "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
+            )
     if (
         isinstance(args.accum_iter, bool)
         or not isinstance(args.accum_iter, int)
@@ -118,6 +152,24 @@ def _run(args: argparse.Namespace) -> None:
     ):
         raise ValueError(
             f"accum_iter must be a positive integer, got {args.accum_iter!r}."
+        )
+    if isinstance(args.seed, bool) or not isinstance(args.seed, int) or args.seed < 0:
+        raise ValueError(f"seed must be a non-negative integer, got {args.seed!r}.")
+    if (
+        isinstance(args.start_epoch, bool)
+        or not isinstance(args.start_epoch, int)
+        or args.start_epoch < 0
+    ):
+        raise ValueError(
+            f"start_epoch must be a non-negative integer, got {args.start_epoch!r}."
+        )
+    if (
+        isinstance(args.num_workers, bool)
+        or not isinstance(args.num_workers, int)
+        or args.num_workers < 0
+    ):
+        raise ValueError(
+            f"num_workers must be a non-negative integer, got {args.num_workers!r}."
         )
     logger.info("job dir: %s", os.path.dirname(os.path.realpath(__file__)))
     logger.info(
@@ -128,7 +180,7 @@ def _run(args: argparse.Namespace) -> None:
 
     seed = args.seed + distributed_mode.get_rank()
     torch.manual_seed(seed)
-    np.random.seed(seed)
+    np.random.seed(seed % (2**32))
     if device.type == "cuda":
         cudnn.benchmark = True
 
@@ -148,13 +200,23 @@ def _run(args: argparse.Namespace) -> None:
         pin_memory=pin_mem,
         drop_last=True,
     )
+    if (
+        not args.eval_only
+        and args.start_epoch < args.epochs
+        and len(data_loader_train) == 0
+    ):
+        raise ValueError(
+            f"Training data_loader has 0 batches (dataset size={len(dataset_train)}, "
+            f"batch_size={args.batch_size}, world_size={world_size}, drop_last=True)."
+        )
     # Deterministically permute and shard evaluation without DistributedSampler
     # padding so every real image is counted once globally AND synthetic labels
     # cover all classes uniformly even on class-sorted datasets like ImageFolder.
     eval_gen = torch.Generator().manual_seed(args.seed)
     eval_perm = torch.randperm(len(dataset_train), generator=eval_gen).tolist()
     eval_indices = eval_perm[global_rank::world_size]
-    dataset_eval = torch.utils.data.Subset(dataset_train, eval_indices)
+    dataset_eval_base = _build_eval_base_dataset(dataset_train)
+    dataset_eval = torch.utils.data.Subset(dataset_eval_base, eval_indices)
     data_loader_eval = torch.utils.data.DataLoader(
         dataset_eval,
         batch_size=args.batch_size,
@@ -211,7 +273,7 @@ def _run(args: argparse.Namespace) -> None:
             args_filepath = Path(args.output_dir) / "args.json"
             logger.info("Saving args to %s", args_filepath)
             with open(args_filepath, "w", encoding="utf-8") as f:
-                json.dump(vars(args), f, indent=2)
+                json.dump(_serialized_args(args), f, indent=2)
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
@@ -235,6 +297,11 @@ def _run(args: argparse.Namespace) -> None:
     logger.info("Training from epoch %d to %d", args.start_epoch, args.epochs)
     start_time = time.time()
     for epoch in range(args.start_epoch, args.epochs):
+        # Seed each epoch deterministically from (seed, rank, epoch) so resuming
+        # at epoch E matches uninterrupted epoch E instead of repeating epoch 0.
+        epoch_seed = (args.seed + global_rank + epoch * 1_000_003) % (2**32)
+        torch.manual_seed(epoch_seed)
+        np.random.seed(epoch_seed)
         sampler_train.set_epoch(epoch)
         train_stats = train_one_epoch(
             model=model,

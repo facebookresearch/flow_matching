@@ -114,8 +114,12 @@ def train_one_epoch(
     optimizer.zero_grad()
     any_optimizer_step = False
     pending_microbatches = 0
+    batches_processed = 0
 
+    # Microbatches within an accumulation window are weighted equally (matching
+    # the default drop_last=True fixed-batch DataLoader in train.py).
     for data_iter_step, (samples, labels) in enumerate(data_loader):
+        batches_processed += 1
         if data_iter_step % accum_iter == 0:
             optimizer.zero_grad()
             batch_loss.reset()
@@ -183,6 +187,12 @@ def train_one_epoch(
         if not loss_scaler.last_step_skipped:
             _update_ema(model)
             any_optimizer_step = True
+
+    if batches_processed == 0:
+        raise ValueError(
+            "Training data_loader yielded 0 batches; check dataset size, "
+            "batch_size, world_size, and drop_last."
+        )
 
     if any_optimizer_step:
         lr_schedule.step()

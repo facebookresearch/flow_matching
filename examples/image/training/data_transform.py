@@ -14,3 +14,8 @@ def get_train_transform():
         ToDtype(torch.float32, scale=True),
     ]
     return Compose(transform_list)
+
+
+def get_eval_transform():
+    """Deterministic evaluation transform without random horizontal flips."""
+    return Compose([ToImage(), ToDtype(torch.float32, scale=True)])

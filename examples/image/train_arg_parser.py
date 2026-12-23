@@ -250,14 +250,14 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
     parser.add_argument(
         "--device", default="cuda", help="Device for training and evaluation."
     )
-    parser.add_argument("--seed", default=0, type=int)
+    parser.add_argument("--seed", default=0, type=_non_negative_int)
     parser.add_argument(
         "--resume", default="", help="Checkpoint path or URL to resume."
     )
     parser.add_argument(
         "--start_epoch",
         default=0,
-        type=int,
+        type=_non_negative_int,
         metavar="N",
         help="Start epoch (updated automatically when resuming training).",
     )
@@ -282,7 +282,7 @@ def get_args_parser(add_help: bool = True) -> argparse.ArgumentParser:
         action="store_true",
         help="Save all generated FID images as PNG files.",
     )
-    parser.add_argument("--num_workers", default=10, type=int)
+    parser.add_argument("--num_workers", default=10, type=_non_negative_int)
     parser.add_argument(
         "--pin_mem",
         action="store_true",
