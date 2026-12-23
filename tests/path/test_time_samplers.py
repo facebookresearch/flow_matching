@@ -540,8 +540,26 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
-            # LinearVPScheduler independent analytic oracle:
-            # For lam <= -900, 1 + exp(-lam) == exp(-lam) in float64, so t == exp(0.5 * lam)!
+            # LinearVPScheduler independent analytic oracle on [-60, -20] (separating logaddexp 3.5e-16
+            # from legacy softplus 6.9e-12) and on extreme [-1000, -900]!
+            g_lvp_mid = logsnr_time_grid(
+                4,
+                scheduler=LinearVPScheduler(),
+                logsnr_min=-60.0,
+                logsnr_max=-20.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+                device=dev,
+            )
+            lvp_mid_oracle = torch.tensor(
+                [
+                    math.exp(0.5 * lam) / math.sqrt(1.0 + math.exp(lam))
+                    for lam in (-60.0, -50.0, -40.0, -30.0, -20.0)
+                ],
+                dtype=torch.float64,
+                device=dev,
+            )
+            torch.testing.assert_close(g_lvp_mid, lvp_mid_oracle, rtol=1e-14, atol=0.0)
             g_lvp = logsnr_time_grid(
                 4,
                 scheduler=LinearVPScheduler(),
@@ -651,6 +669,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "shape"):
             logsnr_time_grid(4, scheduler=_BadShapeSched())
+        with self.assertRaisesRegex(ValueError, "shape"):
+            edm_time_grid(4, scheduler=_BadShapeSched())
 
         class _NanSched(_CustomLinear):
             def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
@@ -658,6 +678,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "non-finite"):
             logsnr_time_grid(4, scheduler=_NanSched())
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            edm_time_grid(4, scheduler=_NanSched())
 
         class _FlatSched(_CustomLinear):
             def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
@@ -665,6 +687,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
             logsnr_time_grid(4, scheduler=_FlatSched(), include_endpoints=False)
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            edm_time_grid(4, scheduler=_FlatSched())
 
         class _OutOfRangeSched(_CustomLinear):
             def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
@@ -672,6 +696,8 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, r"outside \[0, 1\]"):
             logsnr_time_grid(4, scheduler=_OutOfRangeSched())
+        with self.assertRaisesRegex(ValueError, r"outside \[0, 1\]"):
+            edm_time_grid(4, scheduler=_OutOfRangeSched())
 
     def test_validation_errors(self) -> None:
         # Shape validation
@@ -727,6 +753,134 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             edm_time_grid(32, dtype=torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
             logsnr_time_grid(32, dtype=torch.bfloat16)
+        # First EDM point underflowing to 0.0 in float16 must fail loud (violates (0, 1])!
+        with self.assertRaisesRegex(ValueError, "underflowed to 0.0"):
+            edm_time_grid(
+                6, scheduler=PolynomialConvexScheduler(n=0.25), dtype=torch.float16
+            )
+        # Tight float64 log-SNR intervals must ALWAYS return strictly increasing grids or raise ValueError
+        # under both eager AND torch.compile(fullgraph=True) across CondOT and Poly(0.25)!
+        for sched_t, n_t, lo_t, hi_t, inc_t in (
+            (CondOTScheduler(), 4, -2.0, -1.9999999999999991, True),
+            (CondOTScheduler(), 4, -7.25, -7.249999999999997, True),
+            (CondOTScheduler(), 3, -7.775, math.nextafter(-7.775, math.inf), True),
+            (CondOTScheduler(), 3, -0.1704, math.nextafter(-0.1704, math.inf), True),
+            (CondOTScheduler(), 2, -7.25, -7.249999999999997, False),
+            (
+                PolynomialConvexScheduler(n=0.25),
+                4,
+                -3.0500000000000003,
+                -3.049999999999999,
+                True,
+            ),
+        ):
+            for dev_t in self._devices():
+                try:
+                    g_tight = logsnr_time_grid(
+                        n_t,
+                        scheduler=sched_t,
+                        logsnr_min=lo_t,
+                        logsnr_max=hi_t,
+                        include_endpoints=inc_t,
+                        device=dev_t,
+                        dtype=torch.float64,
+                    )
+                except ValueError:
+                    pass
+                else:
+                    self.assertTrue(bool((g_tight[1:] > g_tight[:-1]).all().item()))
+            try:
+                f_c = torch.compile(
+                    lambda x, _s=sched_t, _n=n_t, _lo=lo_t, _hi=hi_t, _inc=inc_t: x
+                    + logsnr_time_grid(
+                        _n,
+                        scheduler=_s,
+                        logsnr_min=_lo,
+                        logsnr_max=_hi,
+                        include_endpoints=_inc,
+                        dtype=torch.float64,
+                    ),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                try:
+                    g_c = f_c(torch.zeros((), dtype=torch.float64))
+                except ValueError as exc:
+                    self.assertIn("strictly increasing", str(exc))
+                except torch._dynamo.exc.Unsupported:
+                    # PyTorch 2.1-2.4 Dynamo wraps trace-time ValueError without the message text.
+                    pass
+                else:
+                    self.assertTrue(bool((g_c[1:] > g_c[:-1]).all().item()))
+            finally:
+                torch._dynamo.reset()
+
+        # Cosine clamp alignment (-1402 .. -1400) & non-FP64 rounding-boundary intervals must
+        # reject cleanly rather than emit duplicate grid points!
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            logsnr_time_grid(
+                1,
+                scheduler=CosineScheduler(),
+                logsnr_min=-1402.0,
+                logsnr_max=-1400.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+            )
+        for dt_b, lo_b, hi_b in (
+            (torch.float32, -7.254541868331977, -7.254541868321977),
+            (torch.float16, -6.559632336166942, -6.559632336156942),
+            (torch.bfloat16, -6.690100947575655, -6.690100947565655),
+        ):
+            with self.assertRaisesRegex(ValueError, "strictly increasing"):
+                logsnr_time_grid(3, logsnr_min=lo_b, logsnr_max=hi_b, dtype=dt_b)
+
+        # Compile all 5 built-in schedulers on edm_time_grid and logsnr_time_grid (incl. include_endpoints=False)!
+        try:
+            for s_comp in (
+                CondOTScheduler(),
+                PolynomialConvexScheduler(n=2.0),
+                CosineScheduler(),
+                LinearVPScheduler(),
+                VPScheduler(beta_min=0.1, beta_max=20.0),
+            ):
+                fc_all = torch.compile(
+                    lambda x, _s=s_comp: (
+                        x
+                        + edm_time_grid(6, scheduler=_s).sum()
+                        + logsnr_time_grid(
+                            6, scheduler=_s, logsnr_min=-4.0, logsnr_max=4.0
+                        ).sum()
+                        + logsnr_time_grid(
+                            6,
+                            scheduler=_s,
+                            logsnr_min=-4.0,
+                            logsnr_max=4.0,
+                            include_endpoints=False,
+                        ).sum()
+                    ),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                self.assertTrue(torch.isfinite(fc_all(torch.zeros(()))).all())
+        finally:
+            torch._dynamo.reset()
+        # Directed open-unit clamp bounds stay strictly inside [eps, 1 - eps] in fp16/bf16!
+        t_fp16_lo = sample_logit_normal(
+            (32,),
+            mean=-1000.0,
+            eps=0.1,
+            dtype=torch.float16,
+            generator=torch.Generator().manual_seed(0),
+        )
+        self.assertGreaterEqual(float(t_fp16_lo.min().item()), 0.1)
+        t_bf16_hi = sample_logit_normal(
+            (32,),
+            mean=1000.0,
+            eps=0.2,
+            dtype=torch.bfloat16,
+            generator=torch.Generator().manual_seed(0),
+        )
+        self.assertLessEqual(float(t_bf16_hi.max().item()), 0.8)
 
         # Declining VPScheduler has bounded achievable log-SNR -> out-of-range raises ValueError.
         with self.assertRaises(ValueError):

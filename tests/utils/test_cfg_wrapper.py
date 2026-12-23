@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 from typing import Any, Optional
 
@@ -71,12 +72,13 @@ class TestCFGModelWrapper(unittest.TestCase):
                 u_c = model(x=x, t=t_vec, y=y_cond, aux=aux, scale_flag=1.5)
                 u_u = model(x=x, t=t_vec, y=y_null, aux=aux, scale_flag=1.5)
 
-                # 1. Batched guidance_scale=2.5 performs ONE forward pass of size 2*B.
+                # 1. Batched guidance_scale=2.5 performs ONE forward pass of size 2*B when aux is explicitly declared batch-aligned.
                 cfg_batched = CFGModelWrapper(
                     model=model,
                     guidance_scale=2.5,
                     uncond_kwargs={"y": y_null},
                     batched=True,
+                    batched_extras=("aux",),
                 )
                 self.assertIsInstance(cfg_batched, ModelWrapper)
                 model.calls = 0
@@ -431,6 +433,190 @@ class TestCFGModelWrapper(unittest.TestCase):
                     d_samples = d_solver.sample(x_init=x_disc, step_size=0.25, y=y_disc)
                 self.assertEqual(d_samples.shape, (4, 3))
                 self.assertTrue(((d_samples >= 0) & (d_samples < 4)).all())
+
+                # Common -inf masked logits in mode="linear" stay -inf (never (-inf)-(-inf) -> NaN),
+                # while genuine NaNs still propagate; mutually-zero probs in mode="log_prob" stay exact 0.0!
+                class _MaskedLogitsModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return torch.cat(
+                            (x + y, x - y, torch.full_like(x, float("-inf"))), dim=-1
+                        )
+
+                x_ml = torch.ones((2, 1), device=dev)
+                t_ml = torch.tensor([0.25, 0.75], device=dev)
+                y_ml = torch.full_like(x_ml, 0.25)
+                for batched_flag in (True, False):
+                    cfg_ml = CFGModelWrapper(
+                        _MaskedLogitsModel(),
+                        uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                        guidance_scale=2.0,
+                        guidance_interval=(0.5, 1.0),
+                        batched=batched_flag,
+                    )
+                    out_ml = cfg_ml(x_ml, t_ml, y=y_ml)
+                    probs_ml = torch.softmax(out_ml, dim=-1)
+                    self.assertTrue(torch.isneginf(out_ml[:, 2]).all())
+                    torch.testing.assert_close(
+                        out_ml[:, :2],
+                        torch.tensor([[1.25, 0.75], [1.5, 0.5]], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        probs_ml[1],
+                        torch.tensor(
+                            [
+                                1.0 / (1.0 + math.exp(-1.0)),
+                                1.0 / (1.0 + math.exp(1.0)),
+                                0.0,
+                            ],
+                            device=dev,
+                        ),
+                        rtol=1e-5,
+                        atol=1e-6,
+                    )
+                    # Compiled fullgraph preserves shared -inf mask identically!
+                    try:
+                        comp_ml = torch.compile(
+                            cfg_ml, backend="aot_eager", fullgraph=True
+                        )
+                        out_ml_c = comp_ml(x_ml, t_ml, y=y_ml)
+                        self.assertTrue(torch.isneginf(out_ml_c[:, 2]).all())
+                        torch.testing.assert_close(
+                            out_ml_c[:, :2], out_ml[:, :2], rtol=1e-6, atol=1e-6
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+                # Genuine NaN in conditional branch is NOT masked by -inf preservation!
+                class _NanLogitModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        third = torch.where(
+                            y > 0.0,
+                            torch.full_like(x, float("nan")),
+                            torch.full_like(x, float("-inf")),
+                        )
+                        return torch.cat((x, x, third), dim=-1)
+
+                cfg_nan = CFGModelWrapper(
+                    _NanLogitModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                )
+                self.assertTrue(torch.isnan(cfg_nan(x_ml, t_ml, y=y_ml)[:, 2]).all())
+
+                # mode="log_prob" keeps mutually-zero probability tokens at exact 0.0!
+                class _ZeroMaskPosterior(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        p = torch.softmax(torch.cat((x + y, x - y), dim=-1), dim=-1)
+                        return torch.cat((p, torch.zeros_like(x)), dim=-1)
+
+                cfg_zp = CFGModelWrapper(
+                    _ZeroMaskPosterior(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )
+                out_zp = cfg_zp(x_ml, t_ml, y=y_ml)
+                self.assertEqual(out_zp[:, 2].abs().max().item(), 0.0)
+                torch.testing.assert_close(
+                    out_zp.sum(dim=-1), torch.ones(2, device=dev), rtol=1e-6, atol=1e-6
+                )
+
+                # Nested dict AND bare unreplaced shared tensor whose length happens to equal B
+                # both fall back cleanly to sequential (no silent duplication of shared extras)!
+                class _SharedVecModel(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, y: Tensor, shared: Tensor
+                    ) -> Tensor:
+                        return x + y + shared.sum()
+
+                cfg_sh = CFGModelWrapper(
+                    _SharedVecModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    guidance_interval=(0.4, 0.7),
+                    batched=True,
+                )
+                shared_vec = torch.tensor([3.0, 7.0], device=dev)
+                out_sh = cfg_sh(
+                    torch.zeros((2, 1), device=dev),
+                    torch.tensor([0.1, 0.5], device=dev),
+                    y=torch.ones((2, 1), device=dev),
+                    shared=shared_vec,
+                )
+                torch.testing.assert_close(
+                    out_sh,
+                    torch.tensor([[11.0], [12.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # All-zero padded row in mode="log_prob" stays uniform (not NaN)!
+                class _AllZeroRowModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return torch.zeros(
+                            (x.shape[0], 3), device=x.device, dtype=x.dtype
+                        )
+
+                out_az = CFGModelWrapper(
+                    _AllZeroRowModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )(x_ml, t_ml, y=y_ml)
+                torch.testing.assert_close(
+                    out_az,
+                    torch.full((2, 3), 1.0 / 3.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Singular uncond outside guidance_interval does NOT leak NaN gradients!
+                x_gi = torch.ones((2, 1), device=dev, requires_grad=True)
+
+                class _SingUncondModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        bad = torch.where(
+                            (y == 0.0) & (t.view(-1, 1) < 0.4),
+                            torch.full_like(x, float("nan")),
+                            x + y,
+                        )
+                        return bad
+
+                out_gi = CFGModelWrapper(
+                    _SingUncondModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    guidance_interval=(0.4, 0.7),
+                    batched=False,
+                )(x_gi, torch.tensor([0.1, 0.5], device=dev), y=torch.ones_like(y_ml))
+                (gx_gi,) = torch.autograd.grad(out_gi.sum(), (x_gi,))
+                self.assertTrue(torch.isfinite(gx_gi).all())
+
+                class _DictExtraModel(nn.Module):
+                    def forward(
+                        self, x: Tensor, t: Tensor, y: Tensor, ctx: dict[str, Tensor]
+                    ) -> Tensor:
+                        return x + y + ctx["bias"]
+
+                # Reserved keys in uncond_kwargs raise ValueError!
+                with self.assertRaisesRegex(ValueError, "reserved"):
+                    CFGModelWrapper(_DictExtraModel(), uncond_kwargs={"x": None})
+
+                cfg_dict = CFGModelWrapper(
+                    _DictExtraModel(),
+                    uncond_kwargs={"y": torch.zeros_like(y_ml)},
+                    guidance_scale=2.0,
+                    batched=True,
+                )
+                ctx_b = {"bias": torch.tensor([[10.0], [20.0]], device=dev)}
+                torch.testing.assert_close(
+                    cfg_dict(x_ml, t_ml, y=y_ml, ctx=ctx_b),
+                    x_ml + 2.0 * y_ml + ctx_b["bias"],
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
     def test_compile_fullgraph_and_zero_cuda_syncs(self) -> None:
         all_cuda = (
