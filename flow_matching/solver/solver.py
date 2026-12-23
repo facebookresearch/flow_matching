@@ -16,4 +16,18 @@ class Solver(ABC, nn.Module):
     @abstractmethod
     def sample(
         self, x_init: Tensor, step_size: Optional[float], *args: Any, **kwargs: Any
-    ) -> Union[Tensor, Tuple[Tensor, Tensor]]: ...
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+        """Sample from the learned flow or stochastic process starting at ``x_init``.
+
+        Args:
+            x_init (Tensor): Initial state at the start of the time grid.
+            step_size (Optional[float]): Discretization step size, or ``None``
+                to step directly along ``time_grid`` or use an adaptive solver.
+            *args (Any): Solver-specific positional arguments.
+            **kwargs (Any): Solver-specific keyword arguments and model extras.
+
+        Returns:
+            Union[Tensor, Tuple[Tensor, Tensor]]: Sampled states (or trajectory),
+            optionally paired with log-likelihoods.
+        """
+        ...

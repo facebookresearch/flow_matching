@@ -66,13 +66,12 @@ def _is_abstract_or_proxy(tensor: Tensor) -> bool:
 
 
 class RiemannianODESolver(Solver):
-    r"""Riemannian ODE solver
-    Initialize the ``RiemannianODESolver``.
+    r"""Riemannian ODE solver on a manifold.
 
     Args:
         manifold (Manifold): the manifold to solve on.
         velocity_model (ModelWrapper): a velocity field model receiving :math:`(x,t)`
-            and returning :math:`u_t(x)` which is assumed to lie on the tangent plane at `x`.
+            and returning :math:`u_t(x)` which is assumed to lie on the tangent plane at ``x``.
     """
 
     def __init__(self, manifold: Manifold, velocity_model: ModelWrapper):
@@ -93,7 +92,7 @@ class RiemannianODESolver(Solver):
         enable_grad: bool = False,
         **model_extras,
     ) -> Tensor:
-        r"""Solve the ODE with the `velocity_field` on the manifold.
+        r"""Solve the ODE with ``velocity_model`` on the manifold.
 
         Args:
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`).
@@ -101,7 +100,7 @@ class RiemannianODESolver(Solver):
             projx (bool): Whether to project the point onto the manifold at each step. Defaults to True.
             proju (bool): Whether to project the vector field onto the tangent plane at each step. Defaults to True.
             method (str): One of ["euler", "midpoint", "rk4"]. Defaults to "euler".
-            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid, max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
+            time_grid (Tensor, optional): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.

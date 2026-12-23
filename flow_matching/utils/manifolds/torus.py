@@ -18,7 +18,7 @@ from flow_matching.utils.manifolds.manifold import (
 
 
 class FlatTorus(Manifold):
-    r"""Represents a flat torus on the :math:`[0, 2\pi]^D` subspace. Isometric to the product of 1-D spheres."""
+    r"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres."""
 
     @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
@@ -36,9 +36,30 @@ class FlatTorus(Manifold):
         return torch.where(at_limit, wrapped - wrapped.detach(), wrapped)
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
+        r"""Compute the exponential map :math:`(x + u) \bmod 2\pi` in :math:`[0, 2\pi)^D`.
+
+        Args:
+            x (Tensor): Base point on the flat torus.
+            u (Tensor): Tangent vector at ``x``.
+
+        Returns:
+            Tensor: Resulting point wrapped into half-open :math:`[0, 2\pi)^D`.
+        """
         return self._wrap_to_half_open(x + u)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        r"""Compute the shortest signed displacement from ``x`` to ``y`` across the :math:`0 / 2\pi` seam.
+
+        Args:
+            x (Tensor): Base point on the flat torus.
+            y (Tensor): Target point on the flat torus.
+
+        Returns:
+            Tensor: Tangent vector in :math:`[-\pi, \pi]^D` pointing from ``x`` to ``y``.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
+        """
         if not x.is_floating_point() or not y.is_floating_point():
             out_dtype = _promoted_float_dtype(x, y)
             diff = _exact_diff_to_float64(x, y)
@@ -46,9 +67,26 @@ class FlatTorus(Manifold):
         return torch.atan2(torch.sin(y - x), torch.cos(y - x))
 
     def projx(self, x: Tensor) -> Tensor:
+        r"""Wrap ``x`` modulo :math:`2\pi` into half-open :math:`[0, 2\pi)^D`.
+
+        Args:
+            x (Tensor): Ambient coordinate tensor.
+
+        Returns:
+            Tensor: Coordinates wrapped into :math:`[0, 2\pi)^D`.
+        """
         return self._wrap_to_half_open(x)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
+        """Project tangent vector ``u`` onto the flat torus tangent space (identity map).
+
+        Args:
+            x (Tensor): Base point on the flat torus.
+            u (Tensor): Tangent vector at ``x``.
+
+        Returns:
+            Tensor: Unchanged tangent vector ``u``.
+        """
         return u
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
@@ -101,6 +139,27 @@ class FlatTorus(Manifold):
     def geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> Tuple[Tensor, Tensor]:
+        r"""Compute the closed-form flat-torus geodesic point and velocity.
+
+        Evaluates :math:`x_t = (x_0 + \alpha_t u) \bmod 2\pi` and
+        :math:`\dot{x}_t = \dot{\alpha}_t u` where :math:`u = \log_{x_0}(x_1)`
+        (falling back to ``super().geodesic_and_velocity`` for subclasses).
+
+        Args:
+            x_0 (Tensor): Source point on the flat torus.
+            x_1 (Tensor): Target point on the flat torus.
+            alpha_t (Tensor): Scalar-per-point schedule value.
+            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.
+
+        Returns:
+            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` on the flat torus and its tangent space.
+
+        Note:
+            Raises ``TypeError`` for complex ``x_0`` or ``x_1`` and
+            ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a scalar per
+            manifold point or does not broadcast cleanly to the point batch
+            shape.
+        """
         if type(self) is not FlatTorus:
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)

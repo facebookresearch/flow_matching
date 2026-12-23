@@ -205,7 +205,7 @@ class CondOTScheduler(ConvexScheduler):
 
 
 class PolynomialConvexScheduler(ConvexScheduler):
-    """Polynomial Scheduler.
+    r"""Polynomial convex scheduler with :math:`\alpha_t = t^n` and :math:`\sigma_t = 1 - t^n` for finite positive ``n``.
 
     Note:
         At the non-differentiable cusp ``t = 0`` (when ``n < 1`` for ``alpha_t``/

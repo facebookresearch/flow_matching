@@ -328,8 +328,8 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         r"""Compute the scheduled geodesic point and its time derivative.
 
         Evaluates :math:`x_t = \exp_{x_0}(\alpha_t \log_{x_0}(x_1))` and
-        :math:`\dot{x}_t = \frac{d}{dt} x_t` using :func:`torch.func.jvp`
-        (mapped per example with :func:`torch.func.vmap` for batched inputs)
+        :math:`\dot{x}_t = \frac{d}{dt} x_t` using ``torch.func.jvp``
+        (mapped per example with ``torch.func.vmap`` for batched inputs)
         by default. Subclasses may override this method with closed-form formulas.
 
         Args:
@@ -345,6 +345,11 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         Returns:
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the
             common broadcast shape of ``x_0`` and ``x_1``.
+
+        Note:
+            Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a
+            scalar per manifold point or does not broadcast cleanly to the
+            point batch shape.
         """
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not _is_compiling() and torch.is_inference_mode_enabled():
@@ -442,9 +447,32 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         return None
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
+        """Compute the Euclidean exponential map ``x + u``.
+
+        Args:
+            x (Tensor): Base point.
+            u (Tensor): Tangent displacement vector at ``x``.
+
+        Returns:
+            Tensor: Resulting point ``x + u``.
+        """
         return x + u
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        """Compute the Euclidean displacement vector ``y - x``.
+
+        Preserves exact integer differences for narrow signed/unsigned integer
+        pairs (returning ``int64``), avoids wrap-around for 64-bit integer pairs
+        (returning ``float64`` with small differences preserved before ``float64``
+        rounding), and rejects complex tensors with ``TypeError``.
+
+        Args:
+            x (Tensor): Base point.
+            y (Tensor): Target point.
+
+        Returns:
+            Tensor: Displacement vector from ``x`` to ``y``.
+        """
         if not x.is_floating_point() or not y.is_floating_point():
             out_dtype = _promoted_float_dtype(x, y)
             if not x.is_floating_point() and not y.is_floating_point():
@@ -463,9 +491,26 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         return y - x
 
     def projx(self, x: Tensor) -> Tensor:
+        """Project ``x`` onto Euclidean space (identity map).
+
+        Args:
+            x (Tensor): Input tensor.
+
+        Returns:
+            Tensor: Unchanged tensor ``x``.
+        """
         return x
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
+        """Project tangent vector ``u`` onto the Euclidean tangent space (identity map).
+
+        Args:
+            x (Tensor): Base point.
+            u (Tensor): Tangent vector at ``x``.
+
+        Returns:
+            Tensor: Unchanged tangent vector ``u``.
+        """
         return u
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
@@ -478,6 +523,20 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         return super()._dist_components(x, y)
 
     def dist(self, x: Tensor, y: Tensor, *, keepdim: bool = False) -> Tensor:
+        r"""Compute the Euclidean L2 distance :math:`\|y - x\|_2`.
+
+        Args:
+            x (Tensor): First point.
+            y (Tensor): Second point.
+            keepdim (bool): Whether to retain the reduced last dimension of size 1.
+                Defaults to ``False``.
+
+        Returns:
+            Tensor: Non-negative L2 distances.
+
+        Note:
+            Raises ``TypeError`` if ``x`` or ``y`` has a complex dtype.
+        """
         out_dtype = _promoted_float_dtype(x, y)
         if self._has_default_logmap() and (
             not x.is_floating_point() or not y.is_floating_point()
@@ -489,6 +548,28 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
     def geodesic_and_velocity(
         self, x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
     ) -> Tuple[Tensor, Tensor]:
+        r"""Compute the closed-form Euclidean linear interpolation point and velocity.
+
+        Evaluates :math:`x_t = x_0 + \alpha_t (x_1 - x_0)` and
+        :math:`\dot{x}_t = \dot{\alpha}_t (x_1 - x_0)` (delegating to
+        ``super().geodesic_and_velocity`` for subclasses or instance ``logmap``
+        overrides).
+
+        Args:
+            x_0 (Tensor): Source point.
+            x_1 (Tensor): Target point.
+            alpha_t (Tensor): Scalar-per-point schedule value.
+            d_alpha_t (Tensor): Scalar-per-point schedule time derivative.
+
+        Returns:
+            Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` interpolated point and velocity.
+
+        Note:
+            Raises ``TypeError`` for complex ``x_0`` or ``x_1`` and
+            ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a scalar per
+            manifold point or does not broadcast cleanly to the point batch
+            shape.
+        """
         if type(self) is not Euclidean or not self._has_default_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
