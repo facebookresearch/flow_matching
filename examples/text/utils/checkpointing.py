@@ -6,6 +6,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,6 +16,22 @@ from model import Transformer
 from omegaconf import OmegaConf
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+
+def _quote_omegaconf_resolver_arg(value: str) -> str:
+    """Quote a string as a single OmegaConf double-quoted resolver argument."""
+    escaped = re.sub(r'(\\+)(?="|$)', lambda m: m.group(1) * 2, value).replace(
+        '"', r"\""
+    )
+    return f'"{escaped}"'
+
+
+def _quote_hydra_single_override(value: str) -> str:
+    """Quote a string as a single-quoted Hydra override value without corrupting backslashes."""
+    escaped = re.sub(r"(\\+)(?='|$)", lambda m: m.group(1) * 2, value).replace(
+        "'", r"\'"
+    )
+    return f"'{escaped}'"
 
 
 def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
@@ -68,6 +85,10 @@ def load_model_from_path(
         model = DDP(model, **ddp_kwargs)
 
     loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    if not isinstance(loaded_state, dict) or "model" not in loaded_state:
+        raise ValueError(
+            f"Checkpoint at {ckpt_path} must be a dict containing a 'model' key."
+        )
     target = model.module if isinstance(model, DDP) else model
     target.load_state_dict(loaded_state["model"])
 

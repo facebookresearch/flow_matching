@@ -247,7 +247,11 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                     self.timeouts.append(timeout)
                     return _FakeResp(self._data, self._final_url)
 
-            ok_url = f"https://example.com/ckpt-{good_prefix}.pth"
+            ok_url = (
+                f"https://example.com/ckpt-sha256-{good_prefix}.pth"
+                if good_prefix.isdigit()
+                else f"https://example.com/ckpt-{good_prefix}.pth"
+            )
             ok_opener = _FakeOpener(payload, ok_url)
             cached = cd_mod.download_https_checkpoint(
                 ok_url,
@@ -286,23 +290,32 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 self.fail(f"checkpoint-899.pth treated as hash-pinned: {exc}")
             self.assertTrue(epoch_path.is_file())
 
-            # Bad SHA256 prefix must fail loud and leave no cached file behind.
-            bad_hash_url = (
-                "https://example.com/ckpt-ffffffff.pth"
+            # Bad SHA256 prefix (both hex `-deadbeef.` and explicit `-sha256-00000000.`)
+            # must fail loud and leave no cached file behind.
+            bad_hex_url = (
+                "https://example.com/ckpt-cafebabe.pth"
+                if good_prefix == "deadbeef"
+                else "https://example.com/ckpt-deadbeef.pth"
+            )
+            bad_explicit_url = (
+                "https://example.com/ckpt-sha256-11111111.pth"
                 if good_prefix == "00000000"
-                else "https://example.com/ckpt-00000000.pth"
+                else "https://example.com/ckpt-sha256-00000000.pth"
             )
-            bad_opener = _FakeOpener(payload, bad_hash_url)
-            with self.assertRaises(RuntimeError):
-                cd_mod.download_https_checkpoint(
-                    bad_hash_url,
-                    url_validator=ls_mod._validate_checkpoint_url,
-                    model_dir=tmpdir,
-                    opener=bad_opener,
+            for bad_hash_url in (bad_hex_url, bad_explicit_url):
+                bad_opener = _FakeOpener(payload, bad_hash_url)
+                with self.subTest(bad_hash_url=bad_hash_url), self.assertRaises(
+                    RuntimeError
+                ):
+                    cd_mod.download_https_checkpoint(
+                        bad_hash_url,
+                        url_validator=ls_mod._validate_checkpoint_url,
+                        model_dir=tmpdir,
+                        opener=bad_opener,
+                    )
+                self.assertFalse(
+                    (pathlib.Path(tmpdir) / os.path.basename(bad_hash_url)).exists()
                 )
-            self.assertFalse(
-                (pathlib.Path(tmpdir) / os.path.basename(bad_hash_url)).exists()
-            )
 
             # Final URL downgrade or empty final URL rejected cleanly.
             for bad_final in ("http://example.com/downgrade.pth", ""):

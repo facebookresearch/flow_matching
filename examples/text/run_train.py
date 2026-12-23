@@ -630,10 +630,11 @@ def main(cfg: Any = None):
             if raw_sub is not None and not (
                 isinstance(raw_sub, str) and raw_sub.startswith(f"${{{resolver_name}:")
             ):
+                quoted_sub = checkpointing._quote_omegaconf_resolver_arg(str(raw_sub))
                 wrapped = (
-                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{raw_sub}}}"
+                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{quoted_sub}}}"
                 )
-                escaped = wrapped.replace("'", "\\'")
+                quoted_override = checkpointing._quote_hydra_single_override(wrapped)
                 with open_dict(composed):
                     composed.hydra.output_subdir = wrapped
                     raw_h_ovs = OmegaConf.to_container(
@@ -644,7 +645,7 @@ def main(cfg: Any = None):
                         for o in (raw_h_ovs if isinstance(raw_h_ovs, list) else [])
                         if not str(o).lstrip("+~").startswith("hydra.output_subdir=")
                     ]
-                    h_ovs.append(f"hydra.output_subdir='{escaped}'")
+                    h_ovs.append(f"hydra.output_subdir={quoted_override}")
                     composed.hydra.overrides.hydra = h_ovs
         return composed
 

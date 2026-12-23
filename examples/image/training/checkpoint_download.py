@@ -10,18 +10,44 @@ import ipaddress
 import os
 import re
 import socket
+import string
 import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional, Union
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
 
 import torch
 
 CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
-_HASH_REGEX = re.compile(r"-([a-f0-9]{8,})\.")
+# Verify every torch.hub-style `-<8+ hex>.` prefix and explicit `-sha256-<8+ hex>.`
+# prefix (failing closed even for all-digit SHA-256 prefixes).
+_HASH_REGEX = re.compile(r"-(?:sha256-)?([a-f0-9]{8,})\.")
+
+
+def redact_checkpoint_url(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    if "://" in value:
+        parsed = urlparse(value)
+        netloc = parsed.hostname or ""
+        if ":" in netloc:
+            netloc = f"[{netloc}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
+    if "?" in value or "#" in value:
+        parsed = urlparse(value)
+        if parsed.scheme:
+            return urlunparse(parsed._replace(query="", fragment=""))
+    return value
+
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 
@@ -102,15 +128,57 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
     def http_error_302(self, req, fp, code, msg, headers):
         # Validate (with redacted messages) before urllib's own scheme check, whose
         # HTTPError message would contain the full Location URL including query strings.
-        newurl = headers.get("location") or headers.get("uri")
-        if newurl is not None:
+        # Reject raw C0/DEL control characters BEFORE urljoin() (which strips \r, \n, \t),
+        # and percent-encode spaces / non-ASCII bytes into a header copy so super() handles
+        # both ISO-8859-1 and non-Latin-1 UTF-8 redirect targets cleanly without leaking fp.
+        header_key = (
+            "location"
+            if "location" in headers
+            else ("uri" if "uri" in headers else None)
+        )
+        newurl = headers[header_key] if header_key is not None else None
+        effective_headers = headers
+        if newurl is not None and header_key is not None:
             try:
-                self._url_validator(urljoin(req.full_url, newurl))
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
+                    # Validate raw newurl before urljoin strips CR/LF/TAB characters.
+                    self._url_validator(newurl)
+                    raise ValueError(
+                        "Checkpoint redirect Location must not contain control characters."
+                    )
+                urlparts = urlparse(newurl)
+                if not urlparts.path and urlparts.netloc:
+                    urlparts = urlparts._replace(path="/")
+                raw_target = urlunparse(urlparts)
+                try:
+                    encoded_target = quote(
+                        raw_target, encoding="iso-8859-1", safe=string.punctuation
+                    )
+                except UnicodeEncodeError:
+                    encoded_target = quote(
+                        raw_target, encoding="utf-8", safe=string.punctuation
+                    )
+                candidate = urljoin(req.full_url, encoded_target)
+                self._url_validator(candidate)
+                if encoded_target != newurl:
+                    if hasattr(headers, "copy"):
+                        effective_headers = headers.copy()
+                    else:
+                        effective_headers = dict(headers)
+                    if hasattr(effective_headers, "replace_header"):
+                        effective_headers.replace_header(header_key, encoded_target)
+                    else:
+                        effective_headers[header_key] = encoded_target
             except BaseException:
                 if fp is not None:
                     fp.close()
                 raise
-        return super().http_error_302(req, fp, code, msg, headers)
+        try:
+            return super().http_error_302(req, fp, code, msg, effective_headers)
+        except BaseException:
+            if fp is not None and not getattr(fp, "closed", False):
+                fp.close()
+            raise
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
@@ -145,14 +213,17 @@ def _sha256_file(path: Path) -> str:
 
 
 def _extract_safe_filename(url: str) -> str:
+    redacted = redact_checkpoint_url(url)
     raw_path = urlparse(url).path
     decoded_path = unquote(raw_path)
     if "\x00" in decoded_path or "\\" in decoded_path:
-        raise ValueError(f"Checkpoint URL path contains disallowed characters: {url!r}")
+        raise ValueError(
+            f"Checkpoint URL path contains disallowed characters: {redacted!r}"
+        )
     parts = [part for part in decoded_path.split("/") if part]
     if any(part in (".", "..") for part in parts):
         raise ValueError(
-            f"Checkpoint URL path must not contain traversal segments: {url!r}"
+            f"Checkpoint URL path must not contain traversal segments: {redacted!r}"
         )
     filename = os.path.basename(decoded_path)
     if (
@@ -162,7 +233,7 @@ def _extract_safe_filename(url: str) -> str:
         or "\\" in filename
         or "\x00" in filename
     ):
-        raise ValueError(f"Checkpoint URL must end with a valid filename: {url!r}")
+        raise ValueError(f"Checkpoint URL must end with a valid filename: {redacted!r}")
     return filename
 
 
@@ -200,7 +271,10 @@ def download_https_checkpoint(
         if not actual.startswith(hash_prefix):
             raise RuntimeError(
                 f"Cached checkpoint {cached_file} failed SHA256 check "
-                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
+                "File names of the form '<name>-<8+ hex digits>.<ext>' or "
+                "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
+                f"rename the file if '-{hash_prefix}' is a date or step number."
             )
         return cached_file
 
@@ -245,8 +319,11 @@ def download_https_checkpoint(
             actual = digest.hexdigest()
             if not actual.startswith(hash_prefix):
                 raise RuntimeError(
-                    f"Downloaded checkpoint from {validated!r} failed SHA256 check "
-                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r})."
+                    f"Downloaded checkpoint from {redact_checkpoint_url(validated)!r} failed SHA256 check "
+                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
+                    "File names of the form '<name>-<8+ hex digits>.<ext>' or "
+                    "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
+                    f"rename the file if '-{hash_prefix}' is a date or step number."
                 )
         if tmp_name is None:
             raise RuntimeError("Checkpoint download failed to create temporary file.")
