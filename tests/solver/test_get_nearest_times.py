@@ -546,6 +546,98 @@ class TestGetNearestTimes(unittest.TestCase):
                         rtol=0.0,
                         atol=0.0,
                     )
+                    # Non-zero batch dims with physically contiguous batch-last tensors
+                    # (in_dims=(None, 1), (1, None), (1, 1), (0, 1), (1, 0)) and strided
+                    # views must emit zero searchsorted UserWarnings. Because PyTorch
+                    # uses TORCH_WARN_ONCE per process, verify the batch-last cases in
+                    # fresh interpreters so an earlier warning cannot mask regressions.
+                    q_1d = torch.tensor(
+                        [0.1, 0.7, 0.4], device=dev, dtype=torch.float32
+                    )
+                    d_last = (
+                        torch.tensor(
+                            [[0.0, 0.5, 1.0], [0.2, 0.3, 0.9]],
+                            device=dev,
+                            dtype=torch.float32,
+                        )
+                        .t()
+                        .contiguous()
+                    )
+                    q_last = (
+                        torch.tensor(
+                            [[0.5, -1.0], [0.5, 5.0]], device=dev, dtype=torch.float32
+                        )
+                        .t()
+                        .contiguous()
+                    )
+                    db_last = db.t().contiguous()
+                    out_n1 = torch.vmap(get_nearest_times, in_dims=(None, 1))(
+                        q_1d, d_last
+                    )
+                    torch.testing.assert_close(out_n1, out_vn, rtol=0.0, atol=0.0)
+                    out_11 = torch.vmap(get_nearest_times, in_dims=(1, 1))(
+                        q_last, db_last
+                    )
+                    torch.testing.assert_close(out_11, out_v, rtol=0.0, atol=0.0)
+                    out_01 = torch.vmap(get_nearest_times, in_dims=(0, 1))(qb, db_last)
+                    torch.testing.assert_close(out_01, out_v, rtol=0.0, atol=0.0)
+                    out_10 = torch.vmap(get_nearest_times, in_dims=(1, 0))(q_last, db)
+                    torch.testing.assert_close(out_10, out_v, rtol=0.0, atol=0.0)
+                    out_1n = torch.vmap(get_nearest_times, in_dims=(1, None))(
+                        q_last, db[0]
+                    )
+                    torch.testing.assert_close(
+                        out_1n,
+                        torch.tensor(
+                            [[1.0, 0.0], [1.0, 1.0]], device=dev, dtype=torch.float32
+                        ),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    # Non-contiguous strided eager views (float64).
+                    q_strided = torch.tensor(
+                        [0.1, 9.0, 0.7, 9.0, 0.4], device=dev, dtype=torch.float64
+                    )[::2]
+                    d_strided = torch.tensor(
+                        [0.0, 9.0, 0.5, 9.0, 1.0], device=dev, dtype=torch.float64
+                    )[::2]
+                    torch.testing.assert_close(
+                        get_nearest_times(q_strided, d_strided),
+                        torch.tensor([0.0, 0.5, 0.5], device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+
+                import subprocess
+                import sys
+
+                for in_dims in ((None, 1), (1, None), (1, 1)):
+                    sub_code = (
+                        "import warnings, torch\n"
+                        "from flow_matching.solver.utils import get_nearest_times\n"
+                        f"dev = torch.device({str(dev)!r})\n"
+                        "q = torch.tensor([[0.1, 0.7, 0.4], [0.6, 0.2, 0.9]], device=dev)\n"
+                        "d = torch.tensor([[0.0, 0.5, 1.0, 0.3], [0.2, 0.3, 0.9, 0.0]], device=dev)\n"
+                        f"in_dims = {in_dims!r}\n"
+                        "qa = q.t().contiguous() if in_dims[0] == 1 else q[0]\n"
+                        "da = d.t().contiguous() if in_dims[1] == 1 else d[0]\n"
+                        "warnings.filterwarnings('error', message='.*searchsorted.*', category=UserWarning)\n"
+                        "out = torch.vmap(get_nearest_times, in_dims=in_dims)(qa, da)\n"
+                        "ref = torch.stack([get_nearest_times(q[i] if in_dims[0] == 1 else q[0], "
+                        "d[i] if in_dims[1] == 1 else d[0]) for i in range(2)])\n"
+                        "assert torch.equal(out, ref)\n"
+                    )
+                    res = subprocess.run(
+                        [sys.executable, "-c", sub_code],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        res.returncode,
+                        0,
+                        msg=f"in_dims={in_dims}, dev={dev}: {res.stderr[-400:]}",
+                    )
 
         # make_fx(..., tracing_mode="real") must trace cleanly via proxy-mode guard.
         from torch.fx.experimental.proxy_tensor import make_fx
