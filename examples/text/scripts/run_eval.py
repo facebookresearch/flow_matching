@@ -17,25 +17,45 @@ if _TEXT_ROOT not in sys.path:
     sys.path.insert(0, _TEXT_ROOT)
 
 from scripts.eval import run_mp_eval  # noqa: E402
+from utils.dist_utils import find_free_port  # noqa: E402
 
 
 def main(args: argparse.Namespace):
-    port = 12346
-
-    if args.ngpus <= 0:
+    if (
+        isinstance(args.ngpus, bool)
+        or not isinstance(args.ngpus, int)
+        or args.ngpus <= 0
+    ):
         raise ValueError(f"ngpus must be positive, got {args.ngpus}.")
-    if args.batch_size <= 0 or args.batch_size % args.ngpus != 0:
+    if (
+        isinstance(args.batch_size, bool)
+        or not isinstance(args.batch_size, int)
+        or args.batch_size <= 0
+        or args.batch_size % args.ngpus != 0
+    ):
         raise ValueError(
             f"batch_size ({args.batch_size}) must be positive and divisible by "
             f"ngpus ({args.ngpus})."
         )
+    if (
+        isinstance(args.sampling_steps, bool)
+        or not isinstance(args.sampling_steps, int)
+        or args.sampling_steps <= 0
+    ):
+        raise ValueError(
+            f"sampling_steps must be a positive integer, got {args.sampling_steps!r}."
+        )
     if args.eval_perplexity and (
-        args.perplexity_n_samples <= 0 or args.perplexity_n_samples % args.ngpus != 0
+        isinstance(args.perplexity_n_samples, bool)
+        or not isinstance(args.perplexity_n_samples, int)
+        or args.perplexity_n_samples <= 0
+        or args.perplexity_n_samples % args.ngpus != 0
     ):
         raise ValueError(
             f"perplexity_n_samples ({args.perplexity_n_samples}) must be positive "
             f"and divisible by ngpus ({args.ngpus}) when --eval_perplexity is enabled."
         )
+    port = find_free_port()
     per_gpu_perplexity_samples = (
         args.perplexity_n_samples // args.ngpus if args.eval_perplexity else 0
     )
@@ -55,8 +75,6 @@ def main(args: argparse.Namespace):
             port=port,
         )
     else:
-        mp.set_start_method("forkserver")
-
         mp.spawn(
             run_mp_eval,
             args=(

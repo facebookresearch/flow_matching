@@ -82,6 +82,11 @@ def _get_hf_dataset(
                 tokenized_dataset = tokenized_dataset.remove_columns(k)
     else:
         tokenized_dataset = tokenized_dataset.remove_columns("text")
+        extra_cols = [
+            k for k in list(tokenized_dataset.features.keys()) if k != "input_ids"
+        ]
+        if extra_cols:
+            tokenized_dataset = tokenized_dataset.remove_columns(extra_cols)
 
     def group_texts(examples: Dict):
         # Concatenate all texts.
@@ -128,6 +133,7 @@ def _get_dataset(
     num_proc: int,
     batch_size: int,
     ngpus: int,
+    seed: int = 0,
 ) -> Dataset:
     if ngpus <= 0 or batch_size <= 0 or batch_size % ngpus != 0:
         raise ValueError(
@@ -142,13 +148,19 @@ def _get_dataset(
         block_size=block_size,
         num_proc=num_proc,
     )
+    if len(dataset) == 0:
+        raise ValueError(
+            f"Preprocessed {mode} split for dataset {name!r} is empty "
+            f"(block_size={block_size})."
+        )
 
-    sampler = StatefulDistributedSampler(dataset=dataset)
+    sampler = StatefulDistributedSampler(dataset=dataset, seed=seed)
 
     return Dataset(dataset=dataset, sampler=sampler)
 
 
 def get_data_state(config: OmegaConf) -> DataState:
+    seed = int(config.training.seed)
     train = _get_dataset(
         name=config.data.train,
         mode="train",
@@ -157,6 +169,7 @@ def get_data_state(config: OmegaConf) -> DataState:
         num_proc=config.data.num_workers,
         batch_size=config.training.batch_size,
         ngpus=config.compute.ngpus,
+        seed=seed,
     )
     test = _get_dataset(
         name=config.data.valid,
@@ -166,6 +179,7 @@ def get_data_state(config: OmegaConf) -> DataState:
         num_proc=config.data.num_workers,
         batch_size=config.eval.batch_size,
         ngpus=config.compute.ngpus,
+        seed=seed,
     )
 
     return DataState(train=train, test=test)
@@ -176,21 +190,23 @@ def get_data_loaders(
     data_state: DataState,
 ) -> Tuple[Iterable, Iterable]:
     # Use dedicated local generators so creating DataLoader iterators after
-    # restore_checkpoint does not consume the global CPU RNG stream.
+    # restore_checkpoint does not consume the global CPU RNG stream. Keep the
+    # platform default worker start method so killed runs never leak forkserver workers.
     seed = int(config.training.seed)
     train_gen = torch.Generator().manual_seed(seed)
     valid_gen = torch.Generator().manual_seed(seed + 1)
 
     pin_memory = torch.cuda.is_available()
+    num_workers = config.data.num_workers
     train_loader = cycle_loader(
         DataLoader(
             data_state.train.dataset,
             batch_size=config.training.batch_size // config.compute.ngpus,
             sampler=data_state.train.sampler,
-            num_workers=config.data.num_workers,
+            num_workers=num_workers,
             pin_memory=pin_memory,
             shuffle=(data_state.train.sampler is None),
-            persistent_workers=config.data.num_workers > 0,
+            persistent_workers=num_workers > 0,
             generator=train_gen,
         )
     )
@@ -200,7 +216,7 @@ def get_data_loaders(
             data_state.test.dataset,
             batch_size=config.eval.batch_size // config.compute.ngpus,
             sampler=data_state.test.sampler,
-            num_workers=config.data.num_workers,
+            num_workers=num_workers,
             pin_memory=pin_memory,
             shuffle=(data_state.test.sampler is None),
             generator=valid_gen,

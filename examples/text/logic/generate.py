@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 from pathlib import Path
 from typing import Optional
 
@@ -57,6 +58,15 @@ def generate_samples(
         raise ValueError(
             f"sampling_steps must be a positive integer, got {sampling_steps!r}."
         )
+    if (
+        isinstance(time_epsilon, bool)
+        or not isinstance(time_epsilon, (int, float))
+        or not math.isfinite(time_epsilon)
+        or not (0.0 <= float(time_epsilon) < 1.0)
+    ):
+        raise ValueError(
+            f"time_epsilon must be a finite number in [0.0, 1.0), got {time_epsilon!r}."
+        )
     mask_token = source_distribution.mask_token if source_distribution.masked else None
     wrapped_probability_denoiser = WrappedModel(model=model, mask_token=mask_token)
 
@@ -71,11 +81,18 @@ def generate_samples(
         tensor_size=(sample_batch_size, sequence_length), device=device
     )
 
-    t_final = 1.0 - time_epsilon
+    t_final = 1.0 - float(time_epsilon)
     time_grid = torch.tensor([0.0, t_final])
+    # Compare against the actual float32 endpoint stored in time_grid so
+    # values near 1/sampling_steps do not trip solver's strict interval check.
+    t_final_grid = float(time_grid[-1].item())
+    if t_final_grid <= 0.0:
+        raise ValueError(
+            f"time_epsilon ({time_epsilon}) leaves non-positive float32 interval {t_final_grid}."
+        )
     step_size = (
         None
-        if (sampling_steps == 1 or (1.0 / sampling_steps) >= t_final)
+        if (sampling_steps == 1 or (1.0 / sampling_steps) >= t_final_grid)
         else (1.0 / sampling_steps)
     )
     sample = solver.sample(
