@@ -399,20 +399,48 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
 
 
 class _TrackedOverrideMixin:
-    """Track one instance-level attribute override via a Dynamo-guardable bool flag."""
+    """Track one instance-level attribute override via Dynamo-guardable attributes.
+
+    Subclasses set ``_TRACKED_ATTR`` to the attribute name to watch and either:
+    - ``_TRACKED_FLAG`` for a boolean override flag (e.g. ``Euclidean.logmap``), or
+    - ``_TRACKED_VALUE`` and ``_TRACKED_VERSION`` for value + version tracking
+      (e.g. ``SO3.dist`` / ``PoincareBall.dist``), which also invalidates
+      TorchDynamo guards when an instance override is replaced by a different
+      callable.
+    """
 
     _TRACKED_ATTR: str = ""
     _TRACKED_FLAG: str = ""
+    _TRACKED_VALUE: str = ""
+    _TRACKED_VERSION: str = ""
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
         if name == self._TRACKED_ATTR:
-            object.__setattr__(self, self._TRACKED_FLAG, True)
+            if self._TRACKED_FLAG:
+                object.__setattr__(self, self._TRACKED_FLAG, True)
+            if self._TRACKED_VALUE:
+                object.__setattr__(self, self._TRACKED_VALUE, value)
+            if self._TRACKED_VERSION:
+                object.__setattr__(
+                    self,
+                    self._TRACKED_VERSION,
+                    int(self.__dict__.get(self._TRACKED_VERSION, 0)) + 1,
+                )
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
-        if name == self._TRACKED_ATTR and self._TRACKED_FLAG in self.__dict__:
-            object.__delattr__(self, self._TRACKED_FLAG)
+        if name == self._TRACKED_ATTR:
+            if self._TRACKED_FLAG and self._TRACKED_FLAG in self.__dict__:
+                object.__delattr__(self, self._TRACKED_FLAG)
+            if self._TRACKED_VALUE:
+                object.__setattr__(self, self._TRACKED_VALUE, None)
+            if self._TRACKED_VERSION:
+                object.__setattr__(
+                    self,
+                    self._TRACKED_VERSION,
+                    int(self.__dict__.get(self._TRACKED_VERSION, 0)) + 1,
+                )
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
