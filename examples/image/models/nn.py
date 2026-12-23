@@ -12,6 +12,8 @@ import math
 
 import torch as th
 import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
 
 
 # PyTorch 1.7 has SiLU, but we support PyTorch 1.5.
@@ -22,7 +24,13 @@ class SiLU(nn.Module):
 
 class GroupNorm32(nn.GroupNorm):
     def forward(self, x):
-        return super().forward(x.float()).type(x.dtype)
+        return F.group_norm(
+            x.float(),
+            self.num_groups,
+            None if self.weight is None else self.weight.float(),
+            None if self.bias is None else self.bias.float(),
+            self.eps,
+        ).to(dtype=x.dtype)
 
 
 def conv_nd(dims, *args, **kwargs):
@@ -104,24 +112,98 @@ def normalization(channels):
     return GroupNorm32(32, channels)
 
 
-def timestep_embedding(timesteps, dim, max_period=10000):
+_FP32_MAX = float(th.finfo(th.float32).max)
+_FP32_MIN_NORMAL = float(th.finfo(th.float32).tiny)
+_SAFE_FP32_PHASE_MAX = _FP32_MAX * (1.0 - 1e-5)
+_LOG_SAFE_FP32_PHASE_MAX = math.log(_SAFE_FP32_PHASE_MAX)
+
+
+def validate_timestep_embedding_params(dim, max_period=10000, time_factor=1.0):
+    if type(dim) is not int:
+        raise TypeError(f"dim must be a positive int, got {type(dim).__name__}.")
+    if dim < 1:
+        raise ValueError(f"dim must be >= 1, got {dim}.")
+    if isinstance(max_period, bool) or not isinstance(max_period, (int, float)):
+        raise TypeError(
+            f"max_period must be a positive number, got {type(max_period).__name__}."
+        )
+    if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
+        raise TypeError(
+            f"time_factor must be a positive number, got {type(time_factor).__name__}."
+        )
+    if not math.isfinite(max_period) or max_period <= 0:
+        raise ValueError(f"max_period must be positive and finite, got {max_period}.")
+    if not math.isfinite(time_factor) or time_factor <= 0:
+        raise ValueError(f"time_factor must be positive and finite, got {time_factor}.")
+
+    max_period_f = float(max_period)
+    time_factor_f = float(time_factor)
+    if time_factor_f < _FP32_MIN_NORMAL or time_factor_f > _FP32_MAX:
+        raise ValueError(
+            f"time_factor must be a normal finite float32 value, got {time_factor}."
+        )
+
+    half = dim // 2
+    if half > 0:
+        max_log_freq = max(0.0, -math.log(max_period_f) * (half - 1) / half)
+        if (
+            max_log_freq > _LOG_SAFE_FP32_PHASE_MAX
+            or (math.log(time_factor_f) + max_log_freq) > _LOG_SAFE_FP32_PHASE_MAX
+        ):
+            raise ValueError(
+                f"Combination of time_factor={time_factor}, max_period={max_period}, "
+                f"and dim={dim} overflows float32 sinusoidal phase."
+            )
+    return max_period_f, time_factor_f
+
+
+def timestep_embedding_unchecked(timesteps, dim, max_period=10000.0, time_factor=1.0):
+    if timesteps.ndim != 1:
+        raise ValueError(
+            f"Expected 1-D timesteps tensor of shape (N,), got shape {tuple(timesteps.shape)}."
+        )
+    half = dim // 2
+    freqs = th.exp(
+        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
+    ).to(device=timesteps.device)
+    args = (timesteps[:, None].float() * time_factor) * freqs[None]
+    embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
+    if dim % 2:
+        embedding = th.cat(
+            [
+                embedding,
+                th.zeros(
+                    (timesteps.shape[0], 1),
+                    device=embedding.device,
+                    dtype=embedding.dtype,
+                ),
+            ],
+            dim=-1,
+        )
+    return embedding
+
+
+def timestep_embedding(timesteps, dim, max_period=10000, time_factor=1.0):
     """
     Create sinusoidal timestep embeddings.
     :param timesteps: a 1-D Tensor of N indices, one per batch element.
                       These may be fractional.
     :param dim: the dimension of the output.
     :param max_period: controls the minimum frequency of the embeddings.
+    :param time_factor: optional multiplier applied to ``timesteps`` before
+                        sinusoidal encoding. Defaults to 1.0 to preserve
+                        compatibility with released image checkpoints.
     :return: an [N x dim] Tensor of positional embeddings.
     """
-    half = dim // 2
-    freqs = th.exp(
-        -math.log(max_period) * th.arange(start=0, end=half, dtype=th.float32) / half
-    ).to(device=timesteps.device)
-    args = timesteps[:, None].float() * freqs[None]
-    embedding = th.cat([th.cos(args), th.sin(args)], dim=-1)
-    if dim % 2:
-        embedding = th.cat([embedding, th.zeros_like(embedding[:, :1])], dim=-1)
-    return embedding
+    max_period_f, time_factor_f = validate_timestep_embedding_params(
+        dim=dim, max_period=max_period, time_factor=time_factor
+    )
+    return timestep_embedding_unchecked(
+        timesteps=timesteps,
+        dim=dim,
+        max_period=max_period_f,
+        time_factor=time_factor_f,
+    )
 
 
 def checkpoint(func, inputs, params, flag):
@@ -135,10 +217,9 @@ def checkpoint(func, inputs, params, flag):
     :param flag: if False, disable gradient checkpointing.
     """
     if flag:
-        # Use pytorch's activation checkpointing.  This has support for fp16 autocast
-        return th.utils.checkpoint.checkpoint(func, *inputs)
-        # args = tuple(inputs) + tuple(params)
-        # return CheckpointFunction.apply(func, len(inputs), *args)
+        # Use non-reentrant activation checkpointing so fp16 autocast, DDP,
+        # and inputs with requires_grad=False all compute gradients reliably.
+        return th.utils.checkpoint.checkpoint(func, *inputs, use_reentrant=False)
     else:
         return func(*inputs)
 

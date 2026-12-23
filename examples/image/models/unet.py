@@ -8,9 +8,10 @@ Modified from https://github.com/openai/guided-diffusion/blob/main/guided_diffus
 """
 
 import math
+import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -22,18 +23,234 @@ from models.nn import (
     conv_nd,
     linear,
     normalization,
-    timestep_embedding,
+    timestep_embedding_unchecked,
+    validate_timestep_embedding_params,
     zero_module,
 )
+
+_TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
+    getattr(torch, "compiler", None), "is_compiling", None
+)
+_TORCH_MAJOR_MINOR = tuple(
+    int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
+def _is_compiling() -> bool:
+    if _TORCH_IS_COMPILING is not None:
+        return bool(_TORCH_IS_COMPILING())
+    return "torch._dynamo" in sys.modules and bool(torch._dynamo.is_compiling())
+
+
+def _math_sdp_context():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel"):
+        return torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=False, enable_math=True, enable_mem_efficient=False
+    )
+
+
+def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
+    # Prefer PyTorch 2.4+ device-qualified helpers (zero deprecation warnings)
+    # and fall back to PyTorch 2.1-2.3 helpers when unavailable.
+    get_dt = getattr(torch, "get_autocast_dtype", None)
+    if get_dt is not None:
+        try:
+            return (
+                device_type,
+                bool(torch.is_autocast_enabled(device_type)),
+                get_dt(device_type),
+            )
+        except TypeError:
+            pass
+    if device_type == "cpu":
+        return (
+            "cpu",
+            bool(torch.is_autocast_cpu_enabled()),
+            torch.get_autocast_cpu_dtype(),
+        )
+    if device_type == "cuda":
+        return (
+            "cuda",
+            bool(torch.is_autocast_enabled()),
+            torch.get_autocast_gpu_dtype(),
+        )
+    return (device_type, False, torch.float32)
+
+
+def _capture_sdpa_backends():
+    if hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "SDPBackend"):
+        sb = torch.nn.attention.SDPBackend
+        backends = []
+        if torch.backends.cuda.flash_sdp_enabled():
+            backends.append(sb.FLASH_ATTENTION)
+        if torch.backends.cuda.mem_efficient_sdp_enabled():
+            backends.append(sb.EFFICIENT_ATTENTION)
+        if torch.backends.cuda.math_sdp_enabled():
+            backends.append(sb.MATH)
+        if (
+            hasattr(sb, "CUDNN_ATTENTION")
+            and hasattr(torch.backends.cuda, "cudnn_sdp_enabled")
+            and torch.backends.cuda.cudnn_sdp_enabled()
+        ):
+            backends.append(sb.CUDNN_ATTENTION)
+        return ("new", backends)
+    return (
+        "old",
+        (
+            bool(torch.backends.cuda.flash_sdp_enabled()),
+            bool(torch.backends.cuda.math_sdp_enabled()),
+            bool(torch.backends.cuda.mem_efficient_sdp_enabled()),
+        ),
+    )
+
+
+def _sdpa_backends_context(captured):
+    kind, spec = captured
+    if kind == "new":
+        return torch.nn.attention.sdpa_kernel(spec)
+    enable_flash, enable_math, enable_mem_efficient = spec
+    return torch.backends.cuda.sdp_kernel(
+        enable_flash=enable_flash,
+        enable_math=enable_math,
+        enable_mem_efficient=enable_mem_efficient,
+    )
+
+
+class _DoubleBackwardSafeSDPA(torch.autograd.Function):
+    """Record fused SDPA once for 1st-order backward; route create_graph=True through MATH SDPA."""
+
+    @staticmethod
+    def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(q, k, v)
+        ctx.autocast_state = _capture_autocast_state(q.device.type)
+        ctx.sdpa_backends = _capture_sdpa_backends()
+        # Record the SDPA graph once under the caller's exact autocast and
+        # sdpa_kernel backend settings so 1st-order backward executes a single
+        # forward pass and matches native SDPA autograd bitwise.
+        with torch.enable_grad():
+            inputs = tuple(
+                t.detach().requires_grad_(need)
+                for t, need in zip((q, k, v), ctx.needs_input_grad)
+            )
+            out = F.scaled_dot_product_attention(*inputs)
+        ctx.forward_graph = (inputs, out)
+        return out.detach()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v = ctx.saved_tensors
+        dev_type, ac_enabled, ac_dtype = ctx.autocast_state
+        if torch.is_grad_enabled():
+            ctx.forward_graph = None
+            # Double backward (e.g. ODESolver.compute_likelihood(enable_grad=True)
+            # or GradScaler create_graph=True): keep q/k/v attached to the outer
+            # autograd graph and scope autocast to the recomputed MATH forward
+            # only so the backward runs outside autocast like native autograd.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _math_sdp_context(),
+                ):
+                    out = F.scaled_dot_product_attention(q, k, v)
+                grads = torch.autograd.grad(
+                    out,
+                    (q, k, v),
+                    grad_out,
+                    create_graph=True,
+                    allow_unused=True,
+                )
+            return grads
+        req = ctx.needs_input_grad
+        forward_graph, ctx.forward_graph = ctx.forward_graph, None
+        if not any(req):
+            return None, None, None
+        if forward_graph is None:
+            # Second backward through a retained graph: recompute the forward
+            # under the saved autocast state and SDPA backend selection, then
+            # run autograd.grad outside autocast.
+            with torch.enable_grad():
+                with (
+                    torch.amp.autocast(
+                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
+                    ),
+                    _sdpa_backends_context(ctx.sdpa_backends),
+                ):
+                    inputs = tuple(
+                        t.detach().requires_grad_(need)
+                        for t, need in zip((q, k, v), req)
+                    )
+                    out = F.scaled_dot_product_attention(*inputs)
+        else:
+            inputs, out = forward_graph
+        req_inputs = [t for t, need in zip(inputs, req) if need]
+        req_grads = iter(torch.autograd.grad(out, req_inputs, grad_out))
+        return tuple(next(req_grads) if need else None for need in req)
+
+
+def _has_forward_ad_or_functorch(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> bool:
+    for tensor in (q, k, v):
+        if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+            return True
+        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+            return True
+    return False
+
+
+def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Pure differentiable attention avoiding contextlib/sdpa_kernel under compiled functorch."""
+    dev_type, ac_enabled, ac_dtype = _capture_autocast_state(q.device.type)
+    eff_dtype = (
+        ac_dtype
+        if (ac_enabled and q.dtype in (torch.float16, torch.bfloat16, torch.float32))
+        else q.dtype
+    )
+    acc_dtype = torch.float64 if eff_dtype == torch.float64 else torch.float32
+    s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        q_eff = q.to(dtype=eff_dtype)
+        k_eff = k.to(dtype=eff_dtype)
+        v_eff = v.to(dtype=eff_dtype)
+        scores = torch.matmul(
+            q_eff.to(dtype=acc_dtype) * s_half,
+            k_eff.to(dtype=acc_dtype).transpose(-2, -1) * s_half,
+        )
+        weights = torch.softmax(scores, dim=-1).to(dtype=eff_dtype)
+        return torch.matmul(weights, v_eff)
+
+
+def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    if _is_compiling():
+        if _TORCH_MAJOR_MINOR >= (2, 5):
+            use_math = torch._C._are_functorch_transforms_active()
+        else:
+            # Dynamo can trace _are_functorch_transforms_active() only on
+            # PyTorch 2.5+. PyTorch 2.4 can trace torch.func transforms and
+            # _math_sdpa; 2.1-2.3 can trace neither, so they keep fused SDPA.
+            use_math = _TORCH_MAJOR_MINOR >= (2, 4)
+        if use_math:
+            return _math_sdpa(q, k, v)
+        return F.scaled_dot_product_attention(q, k, v)
+    if torch.jit.is_tracing():
+        return F.scaled_dot_product_attention(q, k, v)
+    if torch._C._are_functorch_transforms_active() or _has_forward_ad_or_functorch(
+        q, k, v
+    ):
+        return _math_sdpa(q, k, v)
+    if not torch.is_grad_enabled():
+        return F.scaled_dot_product_attention(q, k, v)
+    return _DoubleBackwardSafeSDPA.apply(q, k, v)
 
 
 class ConstantEmbedding(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.embedding_table = nn.Parameter(torch.empty((1, out_channels)))
-        nn.init.uniform_(
-            self.embedding_table, -(in_channels**0.5), in_channels**0.5
-        )
+        nn.init.uniform_(self.embedding_table, -(in_channels**0.5), in_channels**0.5)
 
     def forward(self, emb):
         return self.embedding_table.repeat(emb.shape[0], 1)
@@ -224,9 +441,11 @@ class ResBlock(TimestepBlock):
                 nn.SiLU(),
                 linear(
                     emb_channels,
-                    2 * self.out_channels
-                    if use_scale_shift_norm
-                    else self.out_channels,
+                    (
+                        2 * self.out_channels
+                        if use_scale_shift_norm
+                        else self.out_channels
+                    ),
                 ),
             )
 
@@ -374,16 +593,19 @@ class QKVAttentionLegacy(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.reshape(bs * self.n_heads, ch * 3, length).split(ch, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts", q * scale, k * scale
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum("bts,bcs->bct", weight, v)
-        return a.reshape(bs, -1, length)
+        q, k, v = (
+            qkv.reshape(bs, self.n_heads, 3, ch, length)
+            .permute(2, 0, 1, 4, 3)
+            .contiguous()
+            .unbind(0)
+        )
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
@@ -406,20 +628,19 @@ class QKVAttention(nn.Module):
         :return: an [N x (H * C) x T] tensor after attention.
         """
         bs, width, length = qkv.shape
-        assert width % (3 * self.n_heads) == 0
+        if width % (3 * self.n_heads) != 0:
+            raise ValueError(
+                f"qkv channel dimension {width} must be divisible by 3 * n_heads ({3 * self.n_heads})."
+            )
         ch = width // (3 * self.n_heads)
-        q, k, v = qkv.chunk(3, dim=1)
-        scale = 1 / math.sqrt(math.sqrt(ch))
-        weight = torch.einsum(
-            "bct,bcs->bts",
-            (q * scale).view(bs * self.n_heads, ch, length),
-            (k * scale).view(bs * self.n_heads, ch, length),
-        )  # More stable with f16 than dividing afterwards
-        weight = torch.softmax(weight.float(), dim=-1).type(weight.dtype)
-        a = torch.einsum(
-            "bts,bcs->bct", weight, v.reshape(bs * self.n_heads, ch, length)
+        q, k, v = (
+            qkv.reshape(bs, 3, self.n_heads, ch, length)
+            .permute(1, 0, 2, 4, 3)
+            .contiguous()
+            .unbind(0)
         )
-        return a.reshape(bs, -1, length)
+        a = _sdpa(q, k, v)
+        return a.transpose(-2, -1).reshape(bs, self.n_heads * ch, length)
 
     @staticmethod
     def count_flops(model, _x, y):
@@ -480,12 +701,169 @@ class UNetModel(nn.Module):
 
     image_size: int = -1  # not used...
     _target_: str = "lib.models.gd_unet.UNetModel"
+    time_factor: float = 1.0
+
+    _TIME_FACTOR_STATE_KEY = "_time_factor"
+    _LEGACY_TIME_EMBED_KEYS = (
+        "time_embed.0.weight",
+        "time_embed.0.bias",
+        "time_embed.2.weight",
+        "time_embed.2.bias",
+    )
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if not self.ignore_time:
+            destination[prefix + self._TIME_FACTOR_STATE_KEY] = torch.tensor(
+                self.time_factor, dtype=torch.float64, device="cpu"
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        has_full_legacy_time_embed = all(
+            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+        )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        if key in state_dict:
+            if key in unexpected_keys:
+                unexpected_keys.remove(key)
+            if not self.ignore_time:
+                loaded_val = state_dict[key]
+                if (
+                    not isinstance(loaded_val, torch.Tensor)
+                    or loaded_val.numel() != 1
+                    or loaded_val.dtype == torch.bool
+                ):
+                    error_msgs.append(
+                        f"Invalid {key} in state_dict: expected numeric scalar tensor."
+                    )
+                    return
+                if loaded_val.is_meta:
+                    has_real_weights = any(
+                        isinstance(state_dict.get(prefix + k), torch.Tensor)
+                        and not state_dict[prefix + k].is_meta
+                        for k in self._LEGACY_TIME_EMBED_KEYS
+                    )
+                    if has_real_weights:
+                        error_msgs.append(
+                            f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
+                        )
+                    return
+                _, validated_tf = validate_timestep_embedding_params(
+                    dim=self.model_channels,
+                    max_period=10000,
+                    time_factor=float(loaded_val.item()),
+                )
+                if validated_tf != self.time_factor:
+                    raise ValueError(
+                        f"Checkpoint time_factor ({validated_tf}) does not match "
+                        f"configured UNetModel time_factor ({self.time_factor})."
+                    )
+            return
+
+        if (
+            not self.ignore_time
+            and has_full_legacy_time_embed
+            and self.time_factor != 1.0
+        ):
+            missing_keys.append(key)
+
+    def _check_time_factor_state_dict(
+        self, state_dict, prefix: str, strict: bool
+    ) -> None:
+        if self.ignore_time:
+            return
+        key = prefix + self._TIME_FACTOR_STATE_KEY
+        if key in state_dict:
+            loaded_val = state_dict[key]
+            if (
+                not isinstance(loaded_val, torch.Tensor)
+                or loaded_val.numel() != 1
+                or loaded_val.dtype == torch.bool
+            ):
+                raise RuntimeError(
+                    f"Invalid {key} in state_dict: expected numeric scalar tensor."
+                )
+            if loaded_val.is_meta:
+                has_real_weights = any(
+                    isinstance(state_dict.get(prefix + k), torch.Tensor)
+                    and not state_dict[prefix + k].is_meta
+                    for k in self._LEGACY_TIME_EMBED_KEYS
+                )
+                if has_real_weights:
+                    raise RuntimeError(
+                        f"Invalid {key} in state_dict: meta metadata cannot accompany materialized weights."
+                    )
+                return
+            _, validated_tf = validate_timestep_embedding_params(
+                dim=self.model_channels,
+                max_period=10000,
+                time_factor=float(loaded_val.item()),
+            )
+            if validated_tf != self.time_factor:
+                raise ValueError(
+                    f"Checkpoint time_factor ({validated_tf}) does not match "
+                    f"configured UNetModel time_factor ({self.time_factor})."
+                )
+            return
+
+        if strict and self.time_factor != 1.0:
+            has_full_legacy_time_embed = all(
+                (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+            )
+            if has_full_legacy_time_embed:
+                raise RuntimeError(
+                    f"Missing key(s) in state_dict: {key!r} "
+                    f"(legacy checkpoint cannot load strictly with time_factor={self.time_factor})."
+                )
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self._check_time_factor_state_dict(state_dict, "", strict=strict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        self._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
     def __post_init__(self):
         super().__init__()
 
+        _, self.time_factor = validate_timestep_embedding_params(
+            dim=self.model_channels, max_period=10000, time_factor=self.time_factor
+        )
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+
         if self.with_fourier_features:
-            self.in_channels += 12
+            if not self.input_projection:
+                raise ValueError(
+                    "with_fourier_features=True requires input_projection=True."
+                )
+            self.in_channels += 4 * self.in_channels
 
         if self.num_heads_upsample == -1:
             self.num_heads_upsample = self.num_heads
@@ -662,33 +1040,38 @@ class UNetModel(nn.Module):
             zero_module(conv_nd(self.dims, input_ch, self.out_channels, 3, padding=1)),
         )
 
-    def forward(self, x, timesteps, extra):
+    def forward(self, x, timesteps, extra=None):
         """
         Apply the model to an input batch.
         :param x: an [N x C x ...] Tensor of inputs.
         :param timesteps: a 1-D batch of timesteps.
-        :param y: an [N] Tensor of labels, if class-conditional.
+        :param extra: optional mapping of conditioning tensors (e.g. "label", "concat_conditioning").
         :return: an [N x C x ...] Tensor of outputs.
         """
+        if extra is None:
+            extra = {}
+
         if self.with_fourier_features:
             z_f = base2_fourier_features(x, start=6, stop=8, step=1)
             x = torch.cat([x, z_f], dim=1)
 
         hs = []
-        emb = self.time_embed(timestep_embedding(timesteps, self.model_channels).to(x))
+        emb = self.time_embed(
+            timestep_embedding_unchecked(
+                timesteps, self.model_channels, time_factor=self.time_factor
+            ).to(x)
+        )
 
         if self.ignore_time:
             emb = emb * 0.0
 
-        if self.num_classes and "label" not in extra:
-            # Hack to deal with ddp find_unused_parameters not working with activation checkpointing...
-            # self.num_classes corresponds to the pad index of the embedding table
-            extra["label"] = torch.full(
-                (x.size(0),), self.num_classes, dtype=torch.long, device=x.device
-            )
-
-        if self.num_classes is not None and "label" in extra:
-            y = extra["label"]
+        if self.num_classes is not None:
+            y = extra.get("label")
+            if y is None:
+                # Pad index self.num_classes represents dropped class conditioning.
+                y = torch.full(
+                    (x.size(0),), self.num_classes, dtype=torch.long, device=x.device
+                )
             assert (
                 y.shape == x.shape[:1]
             ), f"Labels have shape {y.shape}, which does not match the batch dimension of the input {x.shape}"
@@ -722,6 +1105,6 @@ def base2_fourier_features(
 
     # Compute features
     h = torch.repeat_interleave(inputs, len(freqs), dim=1)
-    h = w[:, :, None, None] * h
+    h = w.view(1, -1, *([1] * (inputs.ndim - 2))) * h
     h = torch.cat([torch.sin(h), torch.cos(h)], dim=1)
     return h

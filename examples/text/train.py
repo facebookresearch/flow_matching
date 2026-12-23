@@ -5,7 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import datetime
+import math
 import os
+import pickle
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -13,7 +17,7 @@ from data import data
 from flow_matching.loss import MixturePathGeneralizedKL
 
 from logic import evaluate, flow, generate, training
-from logic.state import TrainState
+from logic.state import CHECKPOINT_FORMAT_VERSION, TrainState
 from model import Transformer
 from omegaconf import OmegaConf
 from torch import optim
@@ -22,11 +26,164 @@ from transformers import GPT2TokenizerFast
 from utils import checkpointing, logging
 
 
+def _is_valid_schedule_value(key: str, val: Any) -> bool:
+    if key == "fused":
+        return type(val) is bool
+    if key in ("warmup", "n_iters"):
+        return type(val) is int and val >= (1 if key == "n_iters" else 0)
+    if key in ("lr", "eta_min_ratio", "grad_clip"):
+        if type(val) not in (int, float) or not math.isfinite(val):
+            return False
+        if key == "lr":
+            return val >= 0.0
+        if key == "eta_min_ratio":
+            return 0.0 <= val <= 1.0
+        return True
+    return False
+
+
+def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
+    """Resolve persisted schedule and optimizer fields before logging and AdamW init.
+
+    Both TrainLogger metadata (including W&B config snapshots) and AdamW's AMP
+    scaling flag (`_step_supports_amp_scaling`, fixed at construction from `fused`)
+    must observe the effective resumed values rather than stale launch defaults.
+    """
+    path = Path(ckpt_path)
+    if not path.is_file():
+        return
+    try:
+        loaded = torch.load(path, map_location="cpu", weights_only=True)
+    except (RuntimeError, EOFError, OSError, pickle.UnpicklingError, ValueError):
+        return
+    if not isinstance(loaded, dict):
+        return
+    version = loaded.get("checkpoint_version")
+    if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
+        return
+    saved_schedule = loaded.get("optim_schedule")
+    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    if isinstance(saved_schedule, dict):
+        for key in ("lr", "warmup", "eta_min_ratio", "n_iters", "grad_clip", "fused"):
+            if key not in explicit_optim_overrides and key in saved_schedule:
+                val = saved_schedule[key]
+                if _is_valid_schedule_value(key, val):
+                    cfg.optim[key] = val
+
+    # Resolve persisted optimizer hyperparameters (weight_decay, eps, beta1, beta2)
+    # and, for 3-field v2 checkpoints whose optim_schedule omitted `fused`, derive
+    # effective `fused` from the saved optimizer param_groups[0].
+    saved_opt = loaded.get("optimizer")
+    if isinstance(saved_opt, dict):
+        groups = saved_opt.get("param_groups")
+        if isinstance(groups, list) and groups and isinstance(groups[0], dict):
+            g0 = groups[0]
+            if "fused" not in explicit_optim_overrides and (
+                not isinstance(saved_schedule, dict) or "fused" not in saved_schedule
+            ):
+                opt_fused = g0.get("fused")
+                if type(opt_fused) is bool:
+                    cfg.optim["fused"] = opt_fused
+            for field in ("weight_decay", "eps"):
+                if field not in explicit_optim_overrides and field in g0:
+                    val = g0[field]
+                    if type(val) in (int, float) and math.isfinite(val) and val >= 0.0:
+                        cfg.optim[field] = float(val)
+            betas = g0.get("betas")
+            if isinstance(betas, (tuple, list)) and len(betas) == 2:
+                for idx, bname in enumerate(("beta1", "beta2")):
+                    if bname not in explicit_optim_overrides:
+                        bval = betas[idx]
+                        if (
+                            type(bval) in (int, float)
+                            and math.isfinite(bval)
+                            and 0.0 <= bval < 1.0
+                        ):
+                            cfg.optim[bname] = float(bval)
+
+
+def _validate_and_normalize_optim_betas(cfg: Any) -> None:
+    """Validate beta1/beta2 types and range before logging/model setup, then normalize to float."""
+    for bname in ("beta1", "beta2"):
+        val = cfg.optim[bname]
+        if (
+            type(val) not in (int, float)
+            or not math.isfinite(val)
+            or not (0.0 <= val < 1.0)
+        ):
+            raise ValueError(
+                f"optim.{bname} must be a finite number in [0.0, 1.0), got {val!r}."
+            )
+        cfg.optim[bname] = float(val)
+
+
+def _build_optim_schedule_snapshot(cfg: Any) -> dict:
+    return {
+        "lr": float(cfg.optim.lr),
+        "warmup": int(cfg.optim.warmup),
+        "eta_min_ratio": float(cfg.optim.eta_min_ratio),
+        "n_iters": int(cfg.optim.n_iters),
+        "grad_clip": float(cfg.optim.grad_clip),
+        "fused": bool(cfg.optim.fused),
+    }
+
+
+def _apply_resume_optim_state(
+    cfg: Any,
+    state: TrainState,
+    optimizer: optim.Optimizer,
+    orig_opt_hparams: list,
+) -> None:
+    """Restore persisted schedule/control fields unless overridden, then apply explicit optim overrides."""
+    explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
+    if state.optim_schedule is not None:
+        for sched_key in (
+            "lr",
+            "warmup",
+            "eta_min_ratio",
+            "n_iters",
+            "grad_clip",
+            "fused",
+        ):
+            if (
+                sched_key not in explicit_optim_overrides
+                and sched_key in state.optim_schedule
+                and _is_valid_schedule_value(sched_key, state.optim_schedule[sched_key])
+            ):
+                cfg.optim[sched_key] = state.optim_schedule[sched_key]
+        state.optim_schedule = _build_optim_schedule_snapshot(cfg)
+    if explicit_optim_overrides:
+        for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
+            for field in ("lr", "eps", "weight_decay", "fused"):
+                if field in explicit_optim_overrides and field in hparams:
+                    g[field] = hparams[field]
+            if (
+                "beta1" in explicit_optim_overrides
+                or "beta2" in explicit_optim_overrides
+            ) and "betas" in g:
+                cur_b1, cur_b2 = g["betas"]
+                new_b1 = (
+                    hparams["betas"][0]
+                    if "beta1" in explicit_optim_overrides
+                    else cur_b1
+                )
+                new_b2 = (
+                    hparams["betas"][1]
+                    if "beta2" in explicit_optim_overrides
+                    else cur_b2
+                )
+                g["betas"] = (new_b1, new_b2)
+
+
 def run_train(rank: int, cfg: OmegaConf) -> None:
     torch.manual_seed(cfg.training.seed + rank)
 
     # Logging and configuration
     work_dirs = checkpointing.get_work_dirs(work_dir=cfg.work_dir, rank=rank)
+    # Resolve persisted schedule and optimizer settings before logger init and
+    # AdamW construction so logged metadata matches the effective resumed run.
+    _resolve_effective_optim_cfg(cfg, work_dirs.checkpoint)
+    _validate_and_normalize_optim_betas(cfg)
 
     logger = logging.TrainLogger(log_dir=work_dirs.root, rank=rank, cfg=cfg)
     logger.info(work_dirs)
@@ -51,7 +208,8 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
     num_parameters = sum(p.numel() for p in model.parameters())
     logger.info(f"Number of parameters in the model: {num_parameters}")
 
-    model = DDP(model, device_ids=[rank], static_graph=True)
+    ddp_kwargs = {"device_ids": [rank]} if device.type == "cuda" else {}
+    model = DDP(model, static_graph=True, **ddp_kwargs)
     logger.info(model)
 
     # Optimizer initialization
@@ -64,14 +222,40 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         fused=cfg.optim.fused,
     )
     logger.info(f"Optimizer: {optimizer}")
-    scaler = torch.amp.GradScaler("cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     logger.info(f"Scaler: {scaler}")
 
     data_state = data.get_data_state(config=cfg)
 
     # Train state
-    state = TrainState(model=model, optimizer=optimizer, step=1, data_state=data_state)
-    state.restore_checkpoint(ckpt_dir=work_dirs.checkpoint, device=device, rank=rank)
+    orig_opt_hparams = [
+        {k: g[k] for k in ("lr", "betas", "eps", "weight_decay", "fused") if k in g}
+        for g in optimizer.param_groups
+    ]
+    state = TrainState(
+        model=model,
+        optimizer=optimizer,
+        step=1,
+        data_state=data_state,
+        scaler=scaler,
+        optim_schedule=_build_optim_schedule_snapshot(cfg),
+    )
+    state.restore_checkpoint(
+        ckpt_dir=work_dirs.checkpoint,
+        device=device,
+        rank=rank,
+        require_exists=bool(
+            cfg.get("require_resume_checkpoint", False) or cfg.get("load_dir", False)
+        ),
+    )
+    _apply_resume_optim_state(cfg, state, optimizer, orig_opt_hparams)
+    if optimizer.param_groups:
+        g0 = optimizer.param_groups[0]
+        logger.info(
+            "Effective optimizer param_group[0]: "
+            f"lr={g0.get('lr')}, weight_decay={g0.get('weight_decay')}, "
+            f"betas={g0.get('betas')}, eps={g0.get('eps')}, fused={g0.get('fused')}"
+        )
 
     train_iter, eval_iter = data.get_data_loaders(config=cfg, data_state=data_state)
 
@@ -92,6 +276,8 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
     train_loss_values = []
 
+    last_saved_step = state.step - 1
+
     while state.step <= num_train_steps:
         loss = training.step(
             loss_fn=loss_fn,
@@ -111,21 +297,14 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
         # Train logging
         if state.step % cfg.logging.log_freq == 0:
-            agg_train_loss_values = torch.tensor(
-                train_loss_values, device=device
-            ).mean()
-            dist.all_reduce(agg_train_loss_values, dist.ReduceOp.AVG)
+            agg_train_loss_values = _all_reduce_mean(
+                torch.tensor(train_loss_values, device=device).mean()
+            )
             logger.log_metric(
                 value=agg_train_loss_values, name="Loss", stage="Train", step=state.step
             )
 
             train_loss_values = []
-
-        # Checkpoint
-        if state.step % cfg.training.snapshot == 0:
-            logger.info("Saving checkpoint...", step=state.step)
-
-            state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
 
         # Evaluation loss
         if state.step % cfg.training.eval_freq == 0:
@@ -144,7 +323,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 time_epsilon=time_epsilon,
             )
 
-            dist.all_reduce(eval_loss, dist.ReduceOp.AVG)
+            eval_loss = _all_reduce_mean(eval_loss)
             logger.log_metric(
                 value=eval_loss.item(), name="Loss", stage="Evaluation", step=state.step
             )
@@ -171,17 +350,17 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 time_epsilon=time_epsilon,
             )
 
-            perplexity = evaluate.compute_perplexity(
-                samples=samples,
-                perplexity_batch_size=cfg.eval.perplexity_batch_size,
+            perplexity = _all_reduce_mean(
+                evaluate.compute_perplexity(
+                    samples=samples,
+                    perplexity_batch_size=cfg.eval.perplexity_batch_size,
+                )
             )
-            dist.all_reduce(perplexity, dist.ReduceOp.AVG)
             logger.log_metric(
                 value=perplexity, name="Perplexity", stage="Evaluation", step=state.step
             )
 
-            entropy = evaluate.compute_entropy(samples=samples)
-            dist.all_reduce(entropy, dist.ReduceOp.AVG)
+            entropy = _all_reduce_mean(evaluate.compute_entropy(samples=samples))
 
             logger.log_metric(
                 value=entropy, name="Entropy", stage="Evaluation", step=state.step
@@ -189,33 +368,51 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
             dist.barrier()
 
-        state.step = state.step + 1
+        completed_step = state.step
+        state.step = completed_step + 1
 
-    if (state.step == num_train_steps) and (rank == 0):
-        logger.info("Saving checkpoint...", step=state.step)
+        # Save after evaluation with state.step pointing to the next step to execute.
+        if completed_step % cfg.training.snapshot == 0:
+            logger.info("Saving checkpoint...", step=completed_step)
+
+            state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+            last_saved_step = completed_step
+
+    if (last_saved_step < num_train_steps) and (rank == 0):
+        state.step = num_train_steps + 1
+        logger.info("Saving final checkpoint...", step=num_train_steps)
 
         state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
 
     logger.finish()
 
 
+def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
+    dist.all_reduce(tensor, dist.ReduceOp.SUM)
+    return tensor / dist.get_world_size()
+
+
 def setup(rank: int, world_size: int, port: int) -> None:
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
 
-    torch.cuda.set_device(rank)
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.set_device(rank)
 
     timeout = datetime.timedelta(minutes=30)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=timeout)
+    backend = "nccl" if use_cuda else "gloo"
+    dist.init_process_group(backend, rank=rank, world_size=world_size, timeout=timeout)
 
 
 def cleanup() -> None:
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def run_mp_training(rank: int, world_size: int, cfg: OmegaConf, port: int) -> None:
+    setup(rank=rank, world_size=world_size, port=port)
     try:
-        setup(rank=rank, world_size=world_size, port=port)
         run_train(rank=rank, cfg=cfg)
     finally:
         cleanup()

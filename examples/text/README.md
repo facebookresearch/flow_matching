@@ -24,7 +24,7 @@ HYDRA_RUN_DIR=...
 To train a discrete flow matching model on fine-web-edu, run:
 
 ```bash
-python run_train.py data.cache_dir=${CACHE_DIR}
+python run_train.py data.cache_dir=${CACHE_DIR} hydra_dir=${HYDRA_RUN_DIR}
 ```
 
 To use `slurm`, modify the `slurm` config according to the cluster you are working on, and run:
@@ -47,7 +47,7 @@ PYTHONPATH="." python scripts/run_eval.py --work_dir "/path/to/exp/folder" --ngp
             <th>Source distribution</th>
             <th>Loss</th>
             <th>Generative perplexity</th>
-            <th>ELBO</th>
+            <th>exp(mean KL)<sup>*</sup></th>
         </tr>
     </thead>
     <tbody>
@@ -76,6 +76,8 @@ PYTHONPATH="." python scripts/run_eval.py --work_dir "/path/to/exp/folder" --ngp
         </tr>
     </tbody>
 </table>
+
+<sub><sup>*</sup> Reported by `scripts/eval.py` as `torch.exp((elbo / num_elements).double())` (printed alongside `Generalized KL (nats/token)` as `exp(KL) (perplexity estimate)`). In expectation, the generalized KL bounds the negative log-likelihood (arXiv:2412.06264, Eq. 7.32).</sub>
 
 ## Folder structure
 

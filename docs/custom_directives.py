@@ -8,20 +8,23 @@
 # which is released under BSD license
 
 import hashlib
+import html
 import os
+import tempfile
 from pathlib import Path
 from typing import List
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 import requests
 from docutils import nodes
 from docutils.parsers.rst import Directive, directives
 from docutils.parsers.rst.directives.images import Image
-from docutils.statemachine import StringList
 from sphinx.util.docutils import SphinxDirective
 
-
 _THIS_DIR = Path(__file__).parent
+_ALLOWED_SHIELD_HOSTS = frozenset({"img.shields.io"})
+_DOWNLOAD_TIMEOUT_SECONDS = 15
+_MAX_SHIELD_BYTES = 1024 * 1024
 
 # Color palette from PyTorch Developer Day 2021 Presentation Template
 YELLOW = "F9DB78"
@@ -33,6 +36,42 @@ TEAL = "00E5D1"
 GRAY = "7F7F7F"
 
 
+def _validate_safe_url(url: str, *, field_name: str, allow_relative: bool) -> str:
+    """Allow only safe relative paths or HTTPS URLs (blocks javascript:/data:/http:)."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name} must not contain control characters.")
+    if "\\" in cleaned or cleaned.startswith("//"):
+        raise ValueError(
+            f"{field_name} must not contain backslashes or protocol-relative URLs."
+        )
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(f"{field_name} HTTPS URL must not contain credentials.")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} HTTPS URL contains an invalid port."
+            ) from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"{field_name} HTTPS URL port out of range: {port}.")
+        if not parsed.hostname:
+            raise ValueError(f"{field_name} HTTPS URL must include a valid host.")
+        return cleaned
+    if allow_relative and scheme == "" and parsed.netloc == "":
+        return cleaned
+    raise ValueError(
+        f"Unsafe URL scheme {parsed.scheme!r} for {field_name}; "
+        f"only {'relative paths or ' if allow_relative else ''}HTTPS URLs are allowed."
+    )
+
+
 def _get_cache_path(key, ext):
     filename = f"{hashlib.sha256(key).hexdigest()}{ext}"
     cache_dir = _THIS_DIR / "gen_images"
@@ -41,10 +80,64 @@ def _get_cache_path(key, ext):
 
 
 def _download(url, path):
-    response = requests.get(url)
-    response.raise_for_status()
-    with open(path, "wb") as file:
-        file.write(response.content)
+    validated_url = _validate_safe_url(url, field_name="url", allow_relative=False)
+    hostname = (urlparse(validated_url).hostname or "").lower()
+    if hostname not in _ALLOWED_SHIELD_HOSTS:
+        raise ValueError(
+            f"Host {hostname!r} is not in allowed shield hosts {sorted(_ALLOWED_SHIELD_HOSTS)}."
+        )
+
+    with requests.get(
+        validated_url,
+        timeout=_DOWNLOAD_TIMEOUT_SECONDS,
+        stream=True,
+        allow_redirects=False,
+    ) as response:
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError(
+                f"Expected HTTP 200 for shield download, got {response.status_code}."
+            )
+        content_type = (
+            response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        )
+        if content_type != "image/svg+xml":
+            raise ValueError(
+                f"Expected Content-Type 'image/svg+xml' for shield download, got {content_type!r}."
+            )
+        chunks = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > _MAX_SHIELD_BYTES:
+                raise ValueError(
+                    f"Shield download exceeded maximum allowed size ({_MAX_SHIELD_BYTES} bytes)."
+                )
+            chunks.append(chunk)
+
+    payload = b"".join(chunks)
+    payload_lower = payload.lower()
+    if (
+        b"<svg" not in payload_lower
+        or b"<script" in payload_lower
+        or b"<!doctype html" in payload_lower
+        or b"<html" in payload_lower
+    ):
+        raise ValueError("Shield download payload is not a safe SVG document.")
+
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            tmp_file.write(payload)
+        os.replace(tmp_name, dest)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _fetch_image(url):
@@ -138,63 +231,53 @@ class SupportedProperties(BaseShield):
         return super().run(params, alt, "properties")
 
 
-_CARDLIST_START = """
-.. raw:: html
+_CARDLIST_START_HTML = """\
+<div id="tutorial-cards-container">
+  <nav class="navbar navbar-expand-lg navbar-light tutorials-nav col-12">
+    <div class="tutorial-tags-container">
+      <div id="dropdown-filter-tags">
+        <div class="tutorial-filter-menu">
+          <div class="tutorial-filter filter-btn all-tag-selected" data-tag="all"></div>
+        </div>
+      </div>
+    </div>
+  </nav>
 
-   <div id="tutorial-cards-container">
-     <nav class="navbar navbar-expand-lg navbar-light tutorials-nav col-12">
-       <div class="tutorial-tags-container">
-         <div id="dropdown-filter-tags">
-           <div class="tutorial-filter-menu">
-             <div class="tutorial-filter filter-btn all-tag-selected" data-tag="all"></div>
-           </div>
-         </div>
-       </div>
-     </nav>
+  <hr class="tutorials-hr">
 
-     <hr class="tutorials-hr">
-
-     <div class="row">
-       <div id="tutorial-cards">
-         <div class="list">
+  <div class="row">
+    <div id="tutorial-cards">
+      <div class="list">
 """
 
-_CARD_TEMPLATE = """
-.. raw:: html
-
-   <div class="col-md-12 tutorials-card-container" data-tags={tags}>
-     <div class="card tutorials-card">
-       <a href="{link}">
-         <div class="card-body">
-           <div class="card-title-container">
-             <h4>{header}</h4>
-           </div>
-           <p class="card-summary">{card_description}</p>
-           <div class="tutorials-image">{image}</div>
-         </div>
-       </a>
-     </div>
-   </div>
+_CARD_HTML_TEMPLATE = """\
+<div class="col-md-12 tutorials-card-container" data-tags="{tags}">
+  <div class="card tutorials-card">
+    <a href="{link}">
+      <div class="card-body">
+        <div class="card-title-container">
+          <h4>{header}</h4>
+        </div>
+        <p class="card-summary">{card_description}</p>
+        <div class="tutorials-image">{image}</div>
+      </div>
+    </a>
+  </div>
+</div>
 """
 
-_CARDLIST_END = """
-.. raw:: html
-
-         </div>
-         <div class="pagination d-flex justify-content-center"></div>
-       </div>
-     </div>
-   </div>
+_CARDLIST_END_HTML = """\
+      </div>
+      <div class="pagination d-flex justify-content-center"></div>
+    </div>
+  </div>
+</div>
 """
 
 
 class CustomCardStart(Directive):
     def run(self):
-        para = nodes.paragraph()
-        self.state.nested_parse(
-            StringList(_CARDLIST_START.split("\n")), self.content_offset, para
-        )
-        return [para]
+        return [nodes.raw("", _CARDLIST_START_HTML, format="html")]
 
 
 class CustomCardItem(Directive):
@@ -211,33 +294,30 @@ class CustomCardItem(Directive):
             if key not in self.options:
                 raise ValueError(f"Key: `{key}` is missing")
 
-        header = self.options["header"]
-        link = self.options["link"]
-        card_description = self.options["card_description"]
-        tags = self.options.get("tags", "")
+        header = html.escape(self.options["header"], quote=True)
+        safe_link = _validate_safe_url(
+            self.options["link"], field_name="link", allow_relative=True
+        )
+        link = html.escape(safe_link, quote=True)
+        card_description = html.escape(self.options["card_description"], quote=True)
+        tags = html.escape(self.options.get("tags", ""), quote=True)
 
-        if "image" in self.options:
-            image = "<img src='" + self.options["image"] + "'>"
-        else:
-            image = "_static/img/thumbnails/default.png"
+        raw_image = self.options.get("image", "_static/img/thumbnails/default.png")
+        safe_image = _validate_safe_url(
+            raw_image, field_name="image", allow_relative=True
+        )
+        image = f'<img src="{html.escape(safe_image, quote=True)}">'
 
-        card_rst = _CARD_TEMPLATE.format(
+        card_html = _CARD_HTML_TEMPLATE.format(
             header=header,
             image=image,
             link=link,
             card_description=card_description,
             tags=tags,
         )
-        card_list = StringList(card_rst.split("\n"))
-        card = nodes.paragraph()
-        self.state.nested_parse(card_list, self.content_offset, card)
-        return [card]
+        return [nodes.raw("", card_html, format="html")]
 
 
 class CustomCardEnd(Directive):
     def run(self):
-        para = nodes.paragraph()
-        self.state.nested_parse(
-            StringList(_CARDLIST_END.split("\n")), self.content_offset, para
-        )
-        return [para]
+        return [nodes.raw("", _CARDLIST_END_HTML, format="html")]

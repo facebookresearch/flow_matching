@@ -3,79 +3,124 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
+import logging
 import os
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 
-
-def is_dist_avail_and_initialized():
-    if not dist.is_available():
-        return False
-    if not dist.is_initialized():
-        return False
-    return True
+logger = logging.getLogger(__name__)
 
 
-def get_world_size():
-    if not is_dist_avail_and_initialized():
-        return 1
-    return dist.get_world_size()
+def is_dist_avail_and_initialized() -> bool:
+    return dist.is_available() and dist.is_initialized()
 
 
-def get_rank():
-    if not is_dist_avail_and_initialized():
-        return 0
-    return dist.get_rank()
+def get_world_size() -> int:
+    return dist.get_world_size() if is_dist_avail_and_initialized() else 1
 
 
-def is_main_process():
+def get_rank() -> int:
+    return dist.get_rank() if is_dist_avail_and_initialized() else 0
+
+
+def is_main_process() -> bool:
     return get_rank() == 0
 
 
-def init_distributed_mode(args):
-    if args.dist_on_itp:
-        args.rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
-        args.world_size = int(os.environ["OMPI_COMM_WORLD_SIZE"])
-        args.gpu = int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"])
-        args.dist_url = "tcp://%s:%s" % (
-            os.environ["MASTER_ADDR"],
-            os.environ["MASTER_PORT"],
+def cleanup_distributed_mode() -> None:
+    if is_dist_avail_and_initialized():
+        dist.destroy_process_group()
+
+
+def init_distributed_mode(args) -> bool:
+    if is_dist_avail_and_initialized():
+        args.distributed = True
+        args.rank = dist.get_rank()
+        args.world_size = dist.get_world_size()
+        req_dev = torch.device(args.device)
+        if torch.cuda.is_available() and req_dev.type == "cuda":
+            if req_dev.index is not None:
+                args.gpu = req_dev.index
+            else:
+                local_rank_env = os.environ.get("LOCAL_RANK")
+                num_gpus = torch.cuda.device_count()
+                if (
+                    local_rank_env is not None
+                    and local_rank_env.isascii()
+                    and local_rank_env.isdigit()
+                ):
+                    candidate = int(local_rank_env)
+                    args.gpu = (
+                        candidate
+                        if 0 <= candidate < num_gpus
+                        else torch.cuda.current_device()
+                    )
+                else:
+                    args.gpu = torch.cuda.current_device()
+            torch.cuda.set_device(args.gpu)
+        else:
+            args.gpu = 0
+        logger.info(
+            "Using caller-initialized process group (rank %d/%d, gpu=%d)",
+            args.rank,
+            args.world_size,
+            args.gpu,
         )
-        os.environ["LOCAL_RANK"] = str(args.gpu)
-        os.environ["RANK"] = str(args.rank)
-        os.environ["WORLD_SIZE"] = str(args.world_size)
-        # ["RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "LOCAL_RANK"]
-    elif "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        return False
+
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
         args.rank = int(os.environ["RANK"])
         args.world_size = int(os.environ["WORLD_SIZE"])
-        args.gpu = int(os.environ["LOCAL_RANK"])
-    elif (
-        "SLURM_PROCID" in os.environ and os.environ["SLURM_JOB_NAME"] != "bash"
-    ):  # Exclude interactive shells
+        args.gpu = int(os.environ.get("LOCAL_RANK", 0))
+    elif "SLURM_PROCID" in os.environ and os.environ.get("SLURM_JOB_NAME") != "bash":
         args.rank = int(os.environ["SLURM_PROCID"])
-        args.gpu = args.rank % torch.cuda.device_count()
+        args.world_size = int(os.environ.get("SLURM_NTASKS", args.world_size))
+        num_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if num_gpus > 0:
+            slurm_local_id = os.environ.get("SLURM_LOCALID")
+            if (
+                slurm_local_id is not None
+                and slurm_local_id.isascii()
+                and slurm_local_id.isdigit()
+            ):
+                args.gpu = int(slurm_local_id) % num_gpus
+            else:
+                args.gpu = args.rank % num_gpus
+        else:
+            args.gpu = 0
     else:
-        print("Not using distributed mode")
+        logger.info("Not using distributed mode")
         args.distributed = False
-        return
+        return False
 
     args.distributed = True
+    use_cuda = torch.cuda.is_available() and torch.device(args.device).type == "cuda"
+    if use_cuda:
+        torch.cuda.set_device(args.gpu)
+        args.dist_backend = "nccl"
+    else:
+        args.dist_backend = "gloo"
 
-    torch.cuda.set_device(args.gpu)
-    args.dist_backend = "nccl"
-    print(
-        "| distributed init (rank {}): {}, gpu {}".format(
-            args.rank, args.dist_url, args.gpu
-        ),
-        flush=True,
+    logger.info(
+        "Distributed init (rank %d/%d, backend=%s, gpu=%d): %s",
+        args.rank,
+        args.world_size,
+        args.dist_backend,
+        args.gpu,
+        args.dist_url,
     )
-    torch.distributed.init_process_group(
+    dist.init_process_group(
         backend=args.dist_backend,
         init_method=args.dist_url,
         world_size=args.world_size,
         rank=args.rank,
         timeout=timedelta(hours=1),
     )
-    torch.distributed.barrier()
+    try:
+        dist.barrier()
+    except BaseException:
+        cleanup_distributed_mode()
+        raise
+    return True

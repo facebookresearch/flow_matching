@@ -1,6 +1,5 @@
 References
-------
-
+==========
 
 .. bibliography::
    :list: enumerated

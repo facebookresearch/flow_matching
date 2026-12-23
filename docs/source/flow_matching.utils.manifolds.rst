@@ -4,17 +4,21 @@
 .. currentmodule:: flow_matching.utils.manifolds
 
 
-Manifold
------------------
+Manifolds
+---------
 
-Manifold classes for logarithmic and exponential map projections
+Manifold classes for logarithmic and exponential map projections.
 
 .. autosummary::
    :toctree: generated
    :nosignatures:
-   :template: classtemplate.rst
+   :template: inheritedclasstemplate.rst
 
    Manifold
+   Euclidean
+   PoincareBall
+   ProductManifold
+   SO3
    Sphere
    FlatTorus
 
@@ -24,6 +28,6 @@ Utility Functions
 .. autosummary::
    :toctree: generated
    :nosignatures:
-   :template: classtemplate.rst
+   :template: functiontemplate.rst
 
    geodesic

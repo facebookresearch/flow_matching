@@ -1,33 +1,39 @@
 ## How to build docs
 
-Install `sphinx`
+Install `pandoc` and the Sphinx dependencies from `deps.yml`:
 
-```
+```bash
 conda env update --file deps.yml
 ```
 
-Build HTML
+Build HTML locally (from inside `docs/`):
 
-```
-make html
-```
-
-Start server to view the html
-
-```
-cd build/html && python3 -m http.server <port>
+```bash
+PYTHONPATH=../:. make html
 ```
 
-To run auto-update the server when files change (`pip install fastapi[standard]`):
+To fail on any Sphinx warning:
 
+```bash
+SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 ```
+
+Start a local server to preview the built HTML:
+
+```bash
+cd build/html && python3 -m http.server 8000
+```
+
+To run the auto-reloading server (`pip install "fastapi[standard]"`):
+
+```bash
 make serve
 ```
 
 ## Adding to Papers
 
-The "/papers" page lists relevant papers.  To add, insert a bibtex citation to `source/refs.bib`.  The order in which citations are listed is the order that they will appear in the page.
+The References page lists relevant papers. Add a BibTeX entry to `source/refs.bib`; entries render in the order they appear in that file.
 
 ## Deploy
 
-To deploy the docs (in the current branch) to github pages, run `make deploy`
+Documentation is automatically built and deployed to GitHub Pages (`gh-pages`) by `.github/workflows/ci.yaml` on pushes to `main` after all CI checks pass.

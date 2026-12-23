@@ -10,7 +10,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
-import math
+from contextlib import nullcontext
 from typing import Optional
 
 import torch
@@ -23,6 +23,7 @@ from omegaconf.dictconfig import DictConfig
 from torch import nn, Tensor
 
 from . import rotary
+from .timestep_embedder import TimestepEmbedder
 
 
 def bias_dropout_add_scale(
@@ -42,54 +43,18 @@ class LayerNorm(nn.Module):
         self.dim = dim
 
     def forward(self, x: Tensor) -> Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
-            x = F.layer_norm(x.float(), [self.dim])
-
-        return x * self.weight[None, None, :]
-
-
-class TimestepEmbedder(nn.Module):
-    """
-    Embeds scalar timesteps into vector representations.
-    """
-
-    def __init__(self, hidden_size: int, frequency_embedding_size: int = 256):
-        super().__init__()
-        self.mlp = nn.Sequential(
-            nn.Linear(frequency_embedding_size, hidden_size, bias=True),
-            nn.SiLU(),
-            nn.Linear(hidden_size, hidden_size, bias=True),
+        orig_dtype = x.dtype
+        norm_dtype = (
+            torch.float32
+            if orig_dtype in (torch.float16, torch.bfloat16)
+            else orig_dtype
         )
-        self.frequency_embedding_size = frequency_embedding_size
+        autocast_dev = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            x_norm = F.layer_norm(x.to(dtype=norm_dtype), [self.dim])
+            out = x_norm * self.weight.to(dtype=norm_dtype)[None, None, :]
 
-    @staticmethod
-    def timestep_embedding(time: Tensor, dim: int, max_period: int = 10000) -> Tensor:
-        """
-        Create sinusoidal timestep embeddings.
-        :param t: a 1-D Tensor of N indices, one per batch element.
-                          These may be fractional.
-        :param dim: the dimension of the output.
-        :param max_period: controls the minimum frequency of the embeddings.
-        :return: an (N, D) Tensor of positional embeddings.
-        """
-        half = dim // 2
-        freqs = torch.exp(
-            -math.log(max_period)
-            * torch.arange(start=0, end=half, dtype=torch.float32)
-            / half
-        ).to(device=time.device)
-        args = time[:, None].float() * freqs[None]
-        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-        if dim % 2:
-            embedding = torch.cat(
-                [embedding, torch.zeros_like(embedding[:, :1])], dim=-1
-            )
-        return embedding
-
-    def forward(self, time: Tensor) -> Tensor:
-        t_freq = self.timestep_embedding(time=time, dim=self.frequency_embedding_size)
-        t_emb = self.mlp(t_freq)
-        return t_emb
+        return out.to(dtype=orig_dtype)
 
 
 class DDiTBlock(nn.Module):
@@ -102,7 +67,8 @@ class DDiTBlock(nn.Module):
         dropout: float = 0.1,
     ):
         super().__init__()
-        assert dim % n_heads == 0, "dim must be devisable by n_heads"
+        if dim % n_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by n_heads ({n_heads}).")
 
         self.n_heads = n_heads
         self.dim = dim
@@ -154,7 +120,8 @@ class DDiTBlock(nn.Module):
             for item in (q, k, v)
         )
 
-        with torch.amp.autocast("cuda", enabled=False):
+        autocast_dev = q.device.type if q.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
             cos, sin = rotary_cos_sin
             original_dtype = q.dtype
 
@@ -221,7 +188,12 @@ class Transformer(nn.Module):
 
         self.vocab_embed = nn.Embedding(self.vocab_size + add_token, config.hidden_size)
 
-        self.time_embedding = TimestepEmbedder(hidden_size=config.cond_dim)
+        # Default missing time_factor to 1.0 for backward compatibility with legacy
+        # checkpoints whose saved config predates scaled [0, 1] timestep embeddings.
+        time_factor = config.get("time_factor", 1.0)
+        self.time_embedding = TimestepEmbedder(
+            hidden_size=config.cond_dim, time_factor=time_factor
+        )
         self.rotary_emb = rotary.Rotary(dim=config.hidden_size // config.n_heads)
 
         self.blocks = nn.ModuleList(
@@ -241,6 +213,30 @@ class Transformer(nn.Module):
             out_channels=vocab_size + add_token,
             cond_dim=config.cond_dim,
         )
+        self._register_load_state_dict_pre_hook(self._validate_time_factor_pre_hook)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        self.time_embedding._check_time_factor_state_dict(
+            state_dict, "time_embedding.", strict=strict
+        )
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _validate_time_factor_pre_hook(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        # PyTorch always passes strict=True into _load_from_state_dict hooks;
+        # validate malformed/mismatched metadata here and enforce strict missing
+        # legacy keys in load_state_dict() where the caller's strict flag is known.
+        self.time_embedding._check_time_factor_state_dict(
+            state_dict, prefix + "time_embedding.", strict=False
+        )
 
     def forward(self, x_t: Tensor, time: Tensor) -> Tensor:
         x = self.vocab_embed(x_t)
@@ -248,7 +244,14 @@ class Transformer(nn.Module):
 
         rotary_cos_sin = self.rotary_emb(x=x)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        # Apply default BF16 autocast only for FP32 CUDA runs; preserve explicit
+        # half/bfloat16/float64 model dtypes and any outer CPU autocast context.
+        autocast_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if x.device.type == "cuda" and x.dtype == torch.float32
+            else nullcontext()
+        )
+        with autocast_ctx:
             for i in range(len(self.blocks)):
                 x = self.blocks[i](x=x, rotary_cos_sin=rotary_cos_sin, c=c)
 

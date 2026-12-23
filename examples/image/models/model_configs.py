@@ -3,11 +3,13 @@
 #
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
-from typing import Union
+from typing import Optional, Tuple, Union
 
 from models.discrete_unet import DiscreteUNetModel
 from models.ema import EMA
 from models.unet import UNetModel
+
+SUPPORTED_DATASETS: Tuple[str, ...] = ("imagenet", "cifar10")
 
 MODEL_CONFIGS = {
     "imagenet": {
@@ -88,25 +90,38 @@ MODEL_CONFIGS = {
 
 
 def instantiate_model(
-    architechture: str, is_discrete: bool, use_ema: bool
-) -> Union[UNetModel, DiscreteUNetModel]:
-    assert (
-        architechture in MODEL_CONFIGS
-    ), f"Model architecture {architechture} is missing its config."
+    architecture: Optional[str] = None,
+    is_discrete: bool = False,
+    use_ema: bool = False,
+    *,
+    architechture: Optional[str] = None,
+    time_factor: float = 1.0,
+) -> Union[UNetModel, DiscreteUNetModel, EMA]:
+    if architecture is not None and architechture is not None:
+        raise ValueError(
+            "Pass only `architecture`, not both `architecture` and `architechture`."
+        )
+    name = architecture if architecture is not None else architechture
+    if name not in MODEL_CONFIGS:
+        raise ValueError(
+            f"Unknown model architecture {name!r}. Supported: {sorted(MODEL_CONFIGS)}."
+        )
 
     if is_discrete:
-        if architechture + "_discrete" in MODEL_CONFIGS:
-            config = MODEL_CONFIGS[architechture + "_discrete"]
-        else:
-            config = MODEL_CONFIGS[architechture]
-        model = DiscreteUNetModel(
+        if isinstance(time_factor, bool) or not isinstance(time_factor, (int, float)):
+            raise TypeError(
+                f"time_factor must be a positive number, got {type(time_factor).__name__}."
+            )
+        if float(time_factor) != 1.0:
+            raise ValueError(
+                "DiscreteUNetModel sets ignore_time=True and does not support custom time_factor."
+            )
+        config_key = f"{name}_discrete" if f"{name}_discrete" in MODEL_CONFIGS else name
+        model: Union[UNetModel, DiscreteUNetModel] = DiscreteUNetModel(
             vocab_size=257,
-            **config,
+            **MODEL_CONFIGS[config_key],
         )
     else:
-        model = UNetModel(**MODEL_CONFIGS[architechture])
+        model = UNetModel(**MODEL_CONFIGS[name], time_factor=time_factor)
 
-    if use_ema:
-        return EMA(model=model)
-    else:
-        return model
+    return EMA(model=model) if use_ema else model

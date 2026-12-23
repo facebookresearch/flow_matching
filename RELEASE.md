@@ -1,21 +1,29 @@
 # Release Instructions
 
-Build a wheel:
+1. Install build and upload tools:
 
-```
-pip wheel --no-deps . --wheel-dir dist
+```bash
+pip install build twine
 ```
 
-In your home directory, create `~/.pypirc` with the following:
+2. Build the source distribution and wheel, then validate metadata:
 
+```bash
+rm -rf dist
+python -m build
+twine check dist/*
 ```
+
+3. Configure PyPI credentials in `~/.pypirc`:
+
+```ini
 [pypi]
 username = __token__
 password = <token>
 ```
 
-Upload the wheel:
+4. Upload the distributions:
 
-```
+```bash
 twine upload dist/*
 ```

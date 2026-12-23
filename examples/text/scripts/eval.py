@@ -6,16 +6,23 @@
 
 import datetime
 import os
+import sys
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
+
+_TEXT_ROOT = str(Path(__file__).resolve().parents[1])
+if _TEXT_ROOT not in sys.path:
+    sys.path.insert(0, _TEXT_ROOT)
 
 from data import data
 from flow_matching.loss import MixturePathGeneralizedKL
 
 from logic import evaluate, flow, generate
 
-from torch.utils.data import DataLoader
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Subset
 from transformers import GPT2TokenizerFast
 from utils import checkpointing
 
@@ -31,7 +38,7 @@ def run_eval(
     eval_elbo: bool,
     elbo_data: str,
     world_size: int,
-    n_discretization: float = 1024,
+    n_discretization: int = 1024,
 ) -> None:
     torch.manual_seed(seed + rank)
 
@@ -65,48 +72,64 @@ def run_eval(
         cfg=cfg.model,
         vocab_size=vocab_size,
     )
-    model.eval()
+    # Unwrap DDP for evaluation so uneven per-rank shards cannot hang DDP collectives.
+    eval_model = model.module if isinstance(model, DDP) else model
+    eval_model.eval()
 
     if cfg.model.compile:
-        model = torch.compile(model)
+        eval_model = torch.compile(eval_model)
         torch.set_float32_matmul_precision("high")
 
     if eval_perplexity:
-        assert perplexity_n_samples // batch_size > 0
+        if perplexity_n_samples <= 0 or batch_size <= 0:
+            raise ValueError(
+                f"perplexity_n_samples ({perplexity_n_samples}) and batch_size "
+                f"({batch_size}) must be positive."
+            )
 
         samples = []
-
-        for _ in range(perplexity_n_samples // batch_size):
+        remaining = perplexity_n_samples
+        while remaining > 0:
+            cur_batch = min(batch_size, remaining)
             samples.append(
                 generate.generate_samples(
-                    model=model,
+                    model=eval_model,
                     step=0,
-                    sample_dir=work_dirs.samples,
+                    sample_dir=None,
                     vocab_size=vocab_size,
                     tokenizer=tokenizer,
                     rank=rank,
                     device=device,
                     path=path,
                     source_distribution=source_distribution,
-                    sample_batch_size=batch_size,
+                    sample_batch_size=cur_batch,
                     sequence_length=cfg.model.length,
                     sampling_steps=sampling_steps,
                     time_epsilon=time_epsilon,
                 )
             )
-
+            remaining -= cur_batch
             dist.barrier()
 
         samples = torch.cat(samples, dim=0)
+
+        # Write all generated samples for this rank once so batches do not overwrite each other.
+        file_name = work_dirs.samples / "iter_0" / f"sample_{rank}.txt"
+        file_name.parent.mkdir(exist_ok=True, parents=True)
+        with open(file_name, "w") as file:
+            for sentence in tokenizer.batch_decode(samples):
+                file.write(f"{sentence}\n{'=' * 20} New sample {'=' * 20}\n")
 
         perplexity = evaluate.compute_perplexity(
             samples=samples,
             perplexity_batch_size=cfg.eval.perplexity_batch_size,
         )
-        dist.all_reduce(perplexity, dist.ReduceOp.AVG)
+        dist.all_reduce(perplexity, dist.ReduceOp.SUM)
+        perplexity = perplexity / world_size
 
         entropy = evaluate.compute_entropy(samples=samples)
-        dist.all_reduce(entropy, dist.ReduceOp.AVG)
+        dist.all_reduce(entropy, dist.ReduceOp.SUM)
+        entropy = entropy / world_size
 
         if rank == 0:
             print(f"Perplexity: {perplexity:.2f}, Entropy: {entropy:.2f}")
@@ -118,21 +141,25 @@ def run_eval(
             cache_dir=cfg.data.cache_dir,
             block_size=cfg.model.length,
             num_proc=cfg.data.num_workers,
-            batch_size=batch_size,
+            batch_size=batch_size * world_size,
             ngpus=world_size,
         )
 
+        # Shard without DistributedSampler padding so every validation sequence
+        # is evaluated exactly once across ranks even when N % world_size != 0.
+        shard_indices = list(range(rank, len(data_state.dataset), world_size))
+        eval_dataset = Subset(data_state.dataset, shard_indices)
+
         dataloader = DataLoader(
-            data_state.dataset,
+            eval_dataset,
             batch_size=batch_size,
-            sampler=data_state.sampler,
             num_workers=cfg.data.num_workers,
-            pin_memory=True,
-            shuffle=(data_state.sampler is None),
+            pin_memory=torch.cuda.is_available(),
+            shuffle=False,
         )
 
         elbo, num_elements = evaluate.estimate_likelihood(
-            model=model,
+            model=eval_model,
             dataloader=dataloader,
             source_distribution=source_distribution,
             n_discretization=n_discretization,
@@ -146,21 +173,33 @@ def run_eval(
         dist.all_reduce(num_elements, dist.ReduceOp.SUM)
 
         if rank == 0:
-            print(f"ELBO: {torch.exp(elbo / num_elements).item():.2f}")
+            if num_elements.item() <= 0:
+                raise ValueError("Validation dataloader produced zero elements.")
+            mean_kl_tensor = elbo / num_elements
+            mean_kl = mean_kl_tensor.item()
+            ppl_estimate = torch.exp(mean_kl_tensor.double()).item()
+            print(
+                f"Generalized KL (nats/token): {mean_kl:.4f}, "
+                f"exp(KL) (perplexity estimate): {ppl_estimate:.2f}"
+            )
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = str(port)
 
-    torch.cuda.set_device(rank)
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.set_device(rank)
 
     timeout = datetime.timedelta(minutes=30)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=timeout)
+    backend = "nccl" if use_cuda else "gloo"
+    dist.init_process_group(backend, rank=rank, world_size=world_size, timeout=timeout)
 
 
 def cleanup() -> None:
-    dist.destroy_process_group()
+    if dist.is_initialized():
+        dist.destroy_process_group()
 
 
 def run_mp_eval(
@@ -176,8 +215,8 @@ def run_mp_eval(
     perplexity_n_samples: int,
     port: int,
 ) -> None:
+    setup(rank=rank, world_size=world_size, port=port)
     try:
-        setup(rank=rank, world_size=world_size, port=port)
         run_eval(
             rank=rank,
             seed=seed,

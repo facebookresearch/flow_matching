@@ -17,13 +17,37 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
+    """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
+    output_dir, requested_subdir = args[0], args[1]
+    if requested_subdir is None:
+        return None
+    if (
+        output_dir
+        and (Path(str(output_dir)) / "checkpoints" / "checkpoint.pth").is_file()
+    ):
+        return None
+    return requested_subdir
+
+
+def _resolve_root_and_checkpoint(work_dir: str) -> tuple:
+    work_path = Path(work_dir)
+    if work_path.is_file() or (not work_path.is_dir() and work_path.suffix == ".pth"):
+        root_dir = (
+            work_path.parents[1]
+            if work_path.parent.name == "checkpoints"
+            else work_path.parent
+        )
+        return root_dir, work_path
+    return work_path, work_path / "checkpoints" / "checkpoint.pth"
+
+
 def load_cfg_from_path(work_dir: str) -> OmegaConf:
-    work_dir = Path(work_dir)
-
-    root_dir = work_dir if work_dir.is_dir() else work_dir.parents[1]
-
+    root_dir, _ = _resolve_root_and_checkpoint(work_dir)
+    run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
+    if run_cfg_path.is_file():
+        return OmegaConf.load(run_cfg_path)
     cfg_path = root_dir / ".hydra/config.yaml"
-
     return OmegaConf.load(cfg_path)
 
 
@@ -34,24 +58,18 @@ def load_model_from_path(
     vocab_size: int,
     cfg: OmegaConf,
 ) -> nn.Module:
-    work_dir = Path(work_dir)
-
-    if work_dir.is_dir():
-        root_dir = work_dir
-        ckpt_dir = work_dir / "checkpoints" / "checkpoint.pth"
-    else:
-        root_dir = work_dir.parents[1]
-        ckpt_dir = work_dir
+    _, ckpt_path = _resolve_root_and_checkpoint(work_dir)
 
     model = Transformer(
         config=cfg, vocab_size=vocab_size, masked=source_distribution.masked
     ).to(device)
-    model = DDP(model, device_ids=[device])
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        ddp_kwargs = {"device_ids": [device]} if device.type == "cuda" else {}
+        model = DDP(model, **ddp_kwargs)
 
-    ckpt_dir = root_dir / "checkpoints" / "checkpoint.pth"
-    loaded_state = torch.load(ckpt_dir, map_location=device, weights_only=True)
-
-    model.module.load_state_dict(loaded_state["model"])
+    loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    target = model.module if isinstance(model, DDP) else model
+    target.load_state_dict(loaded_state["model"])
 
     return model
 
@@ -64,13 +82,11 @@ class WorkDirectory:
 
 
 def get_work_dirs(work_dir: str, rank: int) -> WorkDirectory:
-    work_dir = Path(work_dir)
-
-    sample_dir = work_dir / "samples"
-    checkpoint_dir = work_dir / "checkpoints" / "checkpoint.pth"
+    root_dir, checkpoint_path = _resolve_root_and_checkpoint(work_dir)
+    sample_dir = root_dir / "samples"
 
     if rank == 0:
-        sample_dir.mkdir(exist_ok=True)
-        checkpoint_dir.parents[0].mkdir(exist_ok=True)
+        sample_dir.mkdir(exist_ok=True, parents=True)
+        checkpoint_path.parent.mkdir(exist_ok=True, parents=True)
 
-    return WorkDirectory(root=work_dir, checkpoint=checkpoint_dir, samples=sample_dir)
+    return WorkDirectory(root=root_dir, checkpoint=checkpoint_path, samples=sample_dir)

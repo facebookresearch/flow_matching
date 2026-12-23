@@ -18,11 +18,20 @@ from .flow import SourceDistribution
 
 
 class WrappedModel(ModelWrapper):
+    def __init__(self, model: nn.Module, mask_token: Optional[int] = None):
+        super().__init__(model=model)
+        self.mask_token = mask_token
+
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
         # Note: logit's precision is important.
-        return torch.softmax(self.model(x_t=x, time=t).float(), -1)
+        logits = self.model(x_t=x, time=t).float()
+        if self.mask_token is not None:
+            logits = logits.clone()
+            logits[..., self.mask_token] = float("-inf")
+        return torch.softmax(logits, -1)
 
 
+@torch.no_grad()
 def generate_samples(
     model: nn.Module,
     step: int,
@@ -38,8 +47,18 @@ def generate_samples(
     time_epsilon: float = 0.0,
     sample_dir: Optional[Path] = None,
     dtype_categorical: torch.dtype = torch.float64,
+    verbose: bool = True,
 ) -> Tensor:
-    wrapped_probability_denoiser = WrappedModel(model=model)
+    if (
+        isinstance(sampling_steps, bool)
+        or not isinstance(sampling_steps, int)
+        or sampling_steps < 1
+    ):
+        raise ValueError(
+            f"sampling_steps must be a positive integer, got {sampling_steps!r}."
+        )
+    mask_token = source_distribution.mask_token if source_distribution.masked else None
+    wrapped_probability_denoiser = WrappedModel(model=model, mask_token=mask_token)
 
     add_token = 1 if source_distribution.masked else 0
     solver = MixtureDiscreteEulerSolver(
@@ -52,13 +71,25 @@ def generate_samples(
         tensor_size=(sample_batch_size, sequence_length), device=device
     )
 
+    t_final = 1.0 - time_epsilon
+    time_grid = torch.tensor([0.0, t_final])
+    step_size = (
+        None
+        if (sampling_steps == 1 or (1.0 / sampling_steps) >= t_final)
+        else (1.0 / sampling_steps)
+    )
     sample = solver.sample(
         x_init=x_init,
-        step_size=1 / sampling_steps,
-        verbose=True,
+        step_size=step_size,
+        verbose=verbose,
         dtype_categorical=dtype_categorical,
-        time_grid=torch.tensor([0.0, 1.0 - time_epsilon]),
+        time_grid=time_grid,
     )
+
+    if mask_token is not None and bool((sample == mask_token).any()):
+        raise RuntimeError(
+            f"Generated samples unexpectedly contain mask token {mask_token}."
+        )
 
     sentences = tokenizer.batch_decode(sample)
 

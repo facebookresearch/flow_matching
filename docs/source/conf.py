@@ -12,7 +12,7 @@
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = "Flow Matching"
-copyright = "2024 Meta Platforms, Inc"
+copyright = "2024-2026 Meta Platforms, Inc."
 author = "FAIR"
 
 # -- General configuration ---------------------------------------------------
@@ -29,7 +29,6 @@ extensions = [
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "sphinxcontrib.katex",
-    "sphinx.ext.autosectionlabel",
     "sphinxcontrib.bibtex",
 ]
 

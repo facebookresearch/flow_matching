@@ -1,61 +1,336 @@
 name: CI
+
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: [3.9]
-
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v2
-
-      - uses: mamba-org/setup-micromamba@v1.8.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          environment-file: environment.yml
-          cache-environment: true
+          persist-credentials: false
 
-      - name: Check formatting
-        shell: bash -l {0}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Install lint tools
         run: |
-          ufmt check flow_matching/ examples/
+          python -m pip install --upgrade pip
+          python -m pip install \
+            black==26.10.1 \
+            usort==1.0.4 \
+            ufmt==2.3.0 \
+            flake8==7.0.0 \
+            pydoclint==0.5.9
 
-      - name: flake8 lint
-        shell: bash -l {0}
+      - name: Check formatting (ufmt)
+        run: git ls-files -z -- '*.py' | xargs -0 ufmt check
+
+      - name: Lint code and tests (flake8)
+        run: flake8 flow_matching tests
+
+      - name: Lint docstrings (pydoclint)
+        run: pydoclint --style=google flow_matching
+
+      - name: Check Python 3.10 syntax compatibility
         run: |
-          flake8 flow_matching
+          python - <<'EOF'
+          import ast
+          import pathlib
 
-      - name: Run tests
-        shell: bash -l {0}
+          for root in ("flow_matching", "tests"):
+              for path in sorted(pathlib.Path(root).rglob("*.py")):
+                  ast.parse(path.read_text(encoding="utf-8"), filename=str(path), feature_version=(3, 10))
+          setup_py = pathlib.Path("setup.py")
+          ast.parse(setup_py.read_text(encoding="utf-8"), filename=str(setup_py), feature_version=(3, 10))
+          print("Python 3.10 AST check passed for flow_matching/, tests/, and setup.py.")
+          EOF
+
+  test-cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install CPU PyTorch and test dependencies
         run: |
-          coverage run --include='flow_matching/**/*.py' -m unittest discover tests -v
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy "torchdiffeq>=0.2.4" tqdm coverage pytest
+          python -m pip install --no-deps --no-build-isolation -e .
 
-      - name: Docstring Lint
-        shell: bash -l {0}
+      - name: Verify dev extra resolution
+        run: python -m pip install --dry-run --no-build-isolation ".[dev]"
+
+      - name: Run unittest suite with whole-package branch coverage
         run: |
-          pydoclint --style=google flow_matching
+          coverage run --source=flow_matching --branch -m unittest discover tests -v
+          coverage report -m --fail-under=95
 
-      - name: Build doc pages
-        shell: bash -l {0}
+      - name: Run pytest suite
+        run: pytest -q tests
+
+      - name: Verify compiler-free CPU torch.compile and test typing (Python 3.12)
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install mypy
+          CXX=/nonexistent CC=/nonexistent python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.test_compile_and_device.TestTorchCompileCompatibility."
+              "test_core_paths_schedulers_and_loss_compile_fullgraph_aot_eager"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 1:
+              raise SystemExit("The compiler-free CPU test must run and pass.")
+          EOF
+          mypy --ignore-missing-imports --follow-imports=silent \
+            --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            flow_matching/
+          mypy --follow-imports=silent tests/
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.test_typing_and_package"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != 3:
+              raise SystemExit("All typing and packaging tests must run without skips.")
+          EOF
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build and verify sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+          python - <<'EOF'
+          import glob
+          import tarfile
+          import zipfile
+          from email.parser import BytesParser
+          from email.policy import default
+
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = [m.name.split("/", 1)[1] for m in tf.getmembers() if "/" in m.name]
+              bad_sdist = [
+                  n for n in sdist_names
+                  if n in ("tests", "examples", "docs") or n.startswith(("tests/", "examples/", "docs/"))
+              ]
+              assert not bad_sdist, f"Unexpected non-library files in sdist: {bad_sdist}"
+              for required_entry in (
+                  "LICENSE",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "MANIFEST.in",
+                  "setup.py",
+                  "flow_matching/py.typed",
+              ):
+                  assert required_entry in sdist_names, f"Missing {required_entry} in sdist"
+          print(f"Verified sdist contents: {sdists[0]} ({len(sdist_names)} entries)")
+
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              bad = [n for n in names if n.startswith(("tests/", "examples/"))]
+              assert not bad, f"Unexpected non-library files in wheel: {bad}"
+              assert any(n.startswith("flow_matching/") for n in names)
+              assert "flow_matching/py.typed" in names, "Missing PEP 561 flow_matching/py.typed marker"
+              meta_names = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1
+              meta = BytesParser(policy=default).parsebytes(zf.read(meta_names[0]), headersonly=True)
+              assert meta["Requires-Python"] == ">=3.10.0", meta["Requires-Python"]
+              classifiers = meta.get_all("Classifier", [])
+              assert "License :: OSI Approved :: MIT License" not in classifiers
+              assert "Typing :: Typed" in classifiers, "Missing 'Typing :: Typed' classifier"
+
+              # pip warns but exits successfully when a requested extra is absent.
+              assert "dev" in meta.get_all("Provides-Extra", []), "Missing dev extra"
+              requirements = list(map(Requirement, meta.get_all("Requires-Dist", [])))
+              core_reqs = {
+                  canonicalize_name(req.name): str(req.specifier)
+                  for req in requirements
+                  if not req.marker or req.marker.evaluate({"extra": ""})
+              }
+              assert core_reqs.get("torch") == ">=2.1.2", core_reqs
+              dev_only = {
+                  canonicalize_name(req.name) for req in requirements
+                  if req.marker and req.marker.evaluate({"extra": "dev"})
+                  and not req.marker.evaluate({"extra": ""})
+              }
+              expected = {
+                  "pre-commit", "black", "usort", "ufmt", "flake8", "pydoclint",
+                  "mypy", "pytest", "coverage", "ruff", "tqdm",
+              }
+              assert expected <= dev_only, f"Missing dev-only dependencies: {expected - dev_only}"
+          print(f"Verified wheel contents and metadata: {wheels[0]} ({len(names)} entries)")
+          EOF
+
+      - name: Smoke-test installed wheel outside repository checkout
+        run: |
+          python -m venv /tmp/pkg-smoke-venv
+          /tmp/pkg-smoke-venv/bin/python -m pip install --upgrade pip
+          /tmp/pkg-smoke-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          /tmp/pkg-smoke-venv/bin/python -m pip install dist/*.whl
+          cd /tmp
+          /tmp/pkg-smoke-venv/bin/python - <<'EOF'
+          import torch
+          from flow_matching.loss import MixturePathGeneralizedKL
+          from flow_matching.path import AffineProbPath, CondOTProbPath, MixtureDiscreteProbPath
+          from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+          from flow_matching.solver import ODESolver
+          from flow_matching.utils import ModelWrapper
+
+          path = CondOTProbPath()
+          sample = path.sample(x_0=torch.zeros(2, 3), x_1=torch.ones(2, 3), t=torch.tensor([0.25, 0.75]))
+          assert sample.x_t.shape == (2, 3)
+
+          class ZeroModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.zeros_like(x)
+
+          out = ODESolver(ZeroModel(torch.nn.Identity())).sample(
+              x_init=torch.ones(2, 3), step_size=0.5, method="euler"
+          )
+          assert torch.allclose(out, torch.ones(2, 3))
+
+          disc_path = MixtureDiscreteProbPath(scheduler=PolynomialConvexScheduler(n=2.0))
+          loss_fn = MixturePathGeneralizedKL(path=disc_path)
+          loss = loss_fn(
+              logits=torch.zeros(2, 4, 5),
+              x_1=torch.zeros(2, 4, dtype=torch.long),
+              x_t=torch.ones(2, 4, dtype=torch.long),
+              t=torch.tensor([0.2, 0.8]),
+          )
+          assert torch.isfinite(loss)
+          print("Installed wheel smoke test passed.")
+          EOF
+
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+
+      - name: Install system and Python docs dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install \
+            numpy \
+            "torchdiffeq>=0.2.4" \
+            tqdm \
+            ipython \
+            sphinx \
+            sphinxcontrib-katex \
+            nbsphinx \
+            sphinxcontrib.bibtex \
+            pydata-sphinx-theme \
+            coverage \
+            coverage-badge \
+            "setuptools<81"
+
+      - name: Build Sphinx documentation (warnings as errors)
         working-directory: docs
-        run: |
-          micromamba env update --file deps.yml
-          PYTHONPATH=../:. make html
+        run: SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
-      - name: coverage
-        shell: bash -l {0}
+      - name: Run docs security tests with Sphinx (zero skips)
         run: |
-          pip install coverage-badge
-          coverage html --include='flow_matching/**/*.py' -d docs/build/html/coverage
+          python - <<'EOF'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName(
+              "tests.repo.test_setup_and_docs_security"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              raise SystemExit(
+                  f"All docs security tests must run and pass (ran={result.testsRun}, skipped={len(result.skipped)})."
+              )
+          EOF
+
+      - name: Generate HTML coverage report and badge
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          coverage run --source=flow_matching --branch -m unittest discover tests -q
+          coverage html -d docs/build/html/coverage
           coverage-badge -o docs/build/html/coverage/coverage-badge.svg
-          rm docs/build/html/coverage/.gitignore
+          rm -f docs/build/html/coverage/.gitignore
+
+      - name: Save documentation for deployment
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-html
+          path: docs/build/html/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy-docs:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test-cpu, package, docs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-html
+          path: docs/build/html/
 
       - name: Deploy docs to GitHub Pages
-        uses: peaceiris/actions-gh-pages@v3
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/coverage'
+        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./docs/build/html

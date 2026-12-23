@@ -51,9 +51,11 @@ class DiscreteUNetModel(nn.Module):
 
     def __post_init__(self):
         super().__init__()
-        assert (
-            self.model_channels * self.channel_mult[0] % self.in_channels == 0
-        ), f"Unet input dimensions must be divisible by the number of channels. Got {self.model_channels * self.channel_mult[0]} / {self.in_channels}"
+        if self.model_channels * self.channel_mult[0] % self.in_channels != 0:
+            raise ValueError(
+                "Unet input dimensions must be divisible by the number of channels. "
+                f"Got {self.model_channels * self.channel_mult[0]} / {self.in_channels}"
+            )
         self.embedding_dim = (
             self.model_channels * self.channel_mult[0] // self.in_channels
         )
@@ -88,10 +90,10 @@ class DiscreteUNetModel(nn.Module):
     def forward(
         self, x_t: torch.Tensor, t: torch.Tensor, extra: Mapping[str, torch.Tensor]
     ) -> torch.Tensor:
-        B, C, H, W = x_t.shape
+        B, _, H, W = x_t.shape
         logits = (
             self.unet(self.pixel_embedding(x_t), t, extra)
-            .reshape(B, C, self.vocab_size, H, W)
+            .reshape(B, self.out_channels, self.vocab_size, H, W)
             .permute(0, 1, 3, 4, 2)
         )
         return logits

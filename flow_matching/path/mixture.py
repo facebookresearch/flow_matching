@@ -4,6 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import sys
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
@@ -13,10 +16,67 @@ from flow_matching.path.path import ProbPath
 
 from flow_matching.path.path_sample import DiscretePathSample
 from flow_matching.path.scheduler import ConvexScheduler
-from flow_matching.utils import expand_tensor_like, unsqueeze_to_match
+
+_compiler_is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+_HAS_COMPILER_IS_COMPILING = _compiler_is_compiling is not None
 
 
-class MixtureDiscreteProbPath(ProbPath):
+def _is_compiling() -> bool:
+    if _compiler_is_compiling is not None:
+        return bool(_compiler_is_compiling())
+    if "torch._dynamo" not in sys.modules:
+        return False
+    return bool(torch._dynamo.is_compiling())
+
+
+def _guard_or_false(cond: Any) -> bool:
+    """Evaluate a boolean or backed SymBool via a branch (traceable on PyTorch 2.1+)."""
+    return True if cond else False
+
+
+def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """Align event axes of batched sample endpoints (both have verified batch axis 0)."""
+    while x.ndim < y.ndim:
+        x = x.unsqueeze(1)
+    while y.ndim < x.ndim:
+        y = y.unsqueeze(1)
+    return x, y
+
+
+def _align_logits_and_tokens(
+    posterior: Tensor, x_t: Tensor, t: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Align the lower-rank operand to batch axis 0 only when that is the one valid reading."""
+    p_batch_ndim = posterior.ndim - 1
+    if t.ndim == 0 or p_batch_ndim == x_t.ndim or p_batch_ndim == 0 or x_t.ndim == 0:
+        return posterior, x_t
+    wide = posterior.shape[:-1] if p_batch_ndim > x_t.ndim else x_t.shape
+    narrow = x_t.shape if p_batch_ndim > x_t.ndim else posterior.shape[:-1]
+    batched = _guard_or_false(wide[0] == narrow[0]) or (
+        _guard_or_false(wide[0] == 1) and _guard_or_false(narrow[0] == t.shape[0])
+    )
+    if not batched or _guard_or_false(narrow[0] == 1):
+        return posterior, x_t
+    right_aligned = all(
+        _guard_or_false(a == b) or _guard_or_false(a == 1) or _guard_or_false(b == 1)
+        for a, b in zip(wide[len(wide) - len(narrow) :], narrow)
+    )
+    if right_aligned:
+        raise ValueError(
+            f"Ambiguous shapes: posterior batch shape {tuple(posterior.shape[:-1])} and "
+            f"x_t shape {tuple(x_t.shape)}. Insert the missing axes explicitly "
+            "(x[:, None] for a batch, x[None] for a shared tensor)."
+        )
+    if p_batch_ndim > x_t.ndim:
+        while x_t.ndim < p_batch_ndim:
+            x_t = x_t.unsqueeze(1)
+    else:
+        while posterior.ndim - 1 < x_t.ndim:
+            posterior = posterior.unsqueeze(1)
+    return posterior, x_t
+
+
+class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     r"""The ``MixtureDiscreteProbPath`` class defines a factorized discrete probability path.
 
     This path remains constant at the source data point :math:`X_0` until a random time, determined by the scheduler, when it flips to the target data point :math:`X_1`.
@@ -56,37 +116,68 @@ class MixtureDiscreteProbPath(ProbPath):
 
     Args:
         scheduler (ConvexScheduler): The scheduler that provides :math:`\sigma_t`.
+
+    Raises:
+        AssertionError: If ``scheduler`` is not a :class:`~flow_matching.path.scheduler.ConvexScheduler`.
     """
 
     def __init__(self, scheduler: ConvexScheduler):
-        assert isinstance(
-            scheduler, ConvexScheduler
-        ), "Scheduler for ConvexProbPath must be a ConvexScheduler."
+        if not isinstance(scheduler, ConvexScheduler):
+            raise AssertionError(
+                "Scheduler for ConvexProbPath must be a ConvexScheduler."
+            )
 
         self.scheduler = scheduler
 
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> DiscretePathSample:
-        r"""Sample from the affine probability path:
-            | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a scheduler :math:`(\alpha_t,\sigma_t)`.
-            | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.
+        r"""Sample from the discrete mixture probability path:
+
+        | given :math:`(X_0,X_1) \sim \pi(X_0,X_1)` and a convex scheduler :math:`(\alpha_t,\sigma_t)` with :math:`\sigma_t = 1 - \alpha_t`.
+        | return :math:`X_0, X_1, t`, and :math:`X_t \sim p_t`.
+
         Args:
             x_0 (Tensor): source data point, shape (batch_size, ...).
             x_1 (Tensor): target data point, shape (batch_size, ...).
             t (Tensor): times in [0,1], shape (batch_size).
 
         Returns:
-            DiscretePathSample: a conditional sample at :math:`X_t ~ p_t`.
+            DiscretePathSample: a conditional sample at :math:`X_t \sim p_t`.
         """
         self.assert_sample_shape(x_0=x_0, x_1=x_1, t=t)
 
+        x0, x1 = _align_sample_axes(x_0, x_1)
+        sample_shape = torch.broadcast_shapes(x0.shape, x1.shape)
+
         sigma_t = self.scheduler(t).sigma_t
+        sigma_t = sigma_t.reshape(-1, *([1] * (len(sample_shape) - 1)))
 
-        sigma_t = expand_tensor_like(input_tensor=sigma_t, expand_to=x_1)
-
-        source_indices = torch.rand(size=x_1.shape, device=x_1.device) < sigma_t
-        x_t = torch.where(condition=source_indices, input=x_0, other=x_1)
+        source_indices = torch.rand(size=sample_shape, device=x_1.device) < sigma_t
+        x_t = torch.where(condition=source_indices, input=x0, other=x1)
 
         return DiscretePathSample(x_t=x_t, x_1=x_1, x_0=x_0, t=t)
+
+    def _one_hot_velocity(
+        self,
+        posterior: Tensor,
+        x_t_long: Tensor,
+        t: Tensor,
+        vocabulary_size: int,
+        target_ndim: int,
+    ) -> Tensor:
+        if _HAS_COMPILER_IS_COMPILING or not _is_compiling():
+            one_hot = F.one_hot(x_t_long, num_classes=vocabulary_size)
+        else:
+            # PyTorch 2.1-2.2 cannot trace F.one_hot under fullgraph=True.
+            one_hot = x_t_long.new_zeros((*x_t_long.shape, vocabulary_size)).scatter(
+                -1, x_t_long.unsqueeze(-1), 1
+            )
+        t_aligned = t
+        for _ in range(target_ndim - t.dim()):
+            t_aligned = t_aligned.unsqueeze(-1)
+        scheduler_output = self.scheduler(t_aligned)
+        return (scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)) * (
+            posterior - one_hot
+        )
 
     def posterior_to_velocity(
         self, posterior_logits: Tensor, x_t: Tensor, t: Tensor
@@ -101,17 +192,77 @@ class MixtureDiscreteProbPath(ProbPath):
             x_t (Tensor): path sample at time t, shape (...).
             t (Tensor): time in [0,1].
 
+        Raises:
+            TypeError: If ``x_t`` is not an integer tensor.
+
+        Note:
+            For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
+            and ``x_t``, the lower-rank operand is aligned along batch axis 0 only
+            when batched alignment is the unique valid reading (equal leading sizes,
+            or a higher-rank singleton batch axis ``1`` paired with
+            ``narrow[0] == t.shape[0]``); if both batched and right-aligned shared
+            readings are valid (for example ``B == L``), a ``ValueError`` is raised
+            asking for explicit axes. With a 0-D scalar ``t``, standard
+            right-aligned broadcasting is used.
+
         Returns:
             Tensor: velocity.
         """
+        if (
+            x_t.dtype == torch.bool
+            or x_t.dtype.is_floating_point
+            or x_t.dtype.is_complex
+        ):
+            raise TypeError(
+                f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
+            )
+
         posterior = torch.softmax(posterior_logits, dim=-1)
         vocabulary_size = posterior.shape[-1]
-        x_t = F.one_hot(x_t, num_classes=vocabulary_size)
-        t = unsqueeze_to_match(source=t, target=x_t)
+        posterior, x_t = _align_logits_and_tokens(posterior, x_t, t)
+        batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
+        t_target_ndim = len(batch_shape) + 1
 
-        scheduler_output = self.scheduler(t)
+        # Under torch.compile, F.one_hot handles symbolic/unbacked shapes without
+        # data-dependent guards and fuses into a single output buffer under Inductor.
+        if _is_compiling():
+            return self._one_hot_velocity(
+                posterior, x_t.long(), t, vocabulary_size, t_target_ndim
+            )
 
-        kappa_t = scheduler_output.alpha_t
-        d_kappa_t = scheduler_output.d_alpha_t
+        if x_t.shape != posterior.shape[:-1]:
+            if x_t.numel() > 0 and 0 in batch_shape:
+                # Rare empty-broadcast path: run both a 1-element zero gather (for
+                # vmap bounds checking) and F.one_hot to match eager/vmap bounds.
+                x_t_long = x_t.long()
+                vocab_zeros = (
+                    posterior.new_zeros(1).expand(vocabulary_size)
+                    if vocabulary_size > 0
+                    else posterior.new_zeros(0)
+                )
+                marker = vocab_zeros.gather(0, x_t_long.flatten()).sum(
+                    dim=0, keepdim=True
+                )
+                posterior = posterior.expand(*batch_shape, vocabulary_size)
+                return (
+                    self._one_hot_velocity(
+                        posterior, x_t_long, t, vocabulary_size, t_target_ndim
+                    )
+                    + marker
+                )
+            if posterior.shape[:-1] != batch_shape:
+                posterior = posterior.expand(*batch_shape, vocabulary_size)
+            if x_t.shape != batch_shape:
+                x_t = x_t.expand(*batch_shape)
 
-        return (d_kappa_t / (1 - kappa_t)) * (posterior - x_t)
+        t_aligned = t
+        for _ in range(t_target_ndim - t.dim()):
+            t_aligned = t_aligned.unsqueeze(-1)
+        scheduler_output = self.scheduler(t_aligned)
+        scale = scheduler_output.d_alpha_t / (1 - scheduler_output.alpha_t)
+
+        # Out-of-place scatter_add subtracts 1 at x_t without materializing an int64 one_hot
+        # tensor and remains safe under autograd and torch.vmap.
+        idx = x_t.long().unsqueeze(-1)
+        minus_one = torch.full_like(x_t, -1.0, dtype=posterior.dtype).unsqueeze(-1)
+        return scale * posterior.scatter_add(-1, idx, minus_one)

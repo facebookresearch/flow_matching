@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from itertools import chain
 from typing import Dict, Iterable, Tuple
 
+import torch
 from datasets import DatasetDict, load_dataset
 from omegaconf import OmegaConf
 
@@ -66,10 +67,11 @@ def _get_hf_dataset(
 
         return tokens
 
+    hf_num_proc = num_proc if num_proc and num_proc > 0 else None
     tokenized_dataset = data.map(
         preprocess_and_tokenize,
         batched=True,
-        num_proc=num_proc,
+        num_proc=hf_num_proc,
         load_from_cache_file=True,
     )
 
@@ -97,7 +99,7 @@ def _get_hf_dataset(
         return result
 
     chunked_dataset = tokenized_dataset.map(
-        group_texts, batched=True, num_proc=num_proc, load_from_cache_file=True
+        group_texts, batched=True, num_proc=hf_num_proc, load_from_cache_file=True
     )
     chunked_dataset = chunked_dataset.with_format("torch")
 
@@ -127,9 +129,11 @@ def _get_dataset(
     batch_size: int,
     ngpus: int,
 ) -> Dataset:
-    assert (
-        batch_size % ngpus == 0
-    ), f"{mode} batch size must be divisible by number of gpus."
+    if ngpus <= 0 or batch_size <= 0 or batch_size % ngpus != 0:
+        raise ValueError(
+            f"{mode} batch size ({batch_size}) must be positive and divisible by "
+            f"number of gpus ({ngpus})."
+        )
 
     dataset = _get_hf_dataset(
         name=name,
@@ -171,15 +175,23 @@ def get_data_loaders(
     config: OmegaConf,
     data_state: DataState,
 ) -> Tuple[Iterable, Iterable]:
+    # Use dedicated local generators so creating DataLoader iterators after
+    # restore_checkpoint does not consume the global CPU RNG stream.
+    seed = int(config.training.seed)
+    train_gen = torch.Generator().manual_seed(seed)
+    valid_gen = torch.Generator().manual_seed(seed + 1)
+
+    pin_memory = torch.cuda.is_available()
     train_loader = cycle_loader(
         DataLoader(
             data_state.train.dataset,
             batch_size=config.training.batch_size // config.compute.ngpus,
             sampler=data_state.train.sampler,
             num_workers=config.data.num_workers,
-            pin_memory=True,
+            pin_memory=pin_memory,
             shuffle=(data_state.train.sampler is None),
-            persistent_workers=True,
+            persistent_workers=config.data.num_workers > 0,
+            generator=train_gen,
         )
     )
 
@@ -189,8 +201,9 @@ def get_data_loaders(
             batch_size=config.eval.batch_size // config.compute.ngpus,
             sampler=data_state.test.sampler,
             num_workers=config.data.num_workers,
-            pin_memory=True,
+            pin_memory=pin_memory,
             shuffle=(data_state.test.sampler is None),
+            generator=valid_gen,
         )
     )
 

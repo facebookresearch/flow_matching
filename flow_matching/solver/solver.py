@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from abc import ABC, abstractmethod
+from typing import Any, Optional, Tuple, Union
 
 from torch import nn, Tensor
 
@@ -13,5 +14,6 @@ class Solver(ABC, nn.Module):
     """Abstract base class for solvers."""
 
     @abstractmethod
-    def sample(self, x_0: Tensor = None) -> Tensor:
-        ...
+    def sample(
+        self, x_init: Tensor, step_size: Optional[float], *args: Any, **kwargs: Any
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]: ...
