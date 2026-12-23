@@ -523,22 +523,32 @@ class VPScheduler(Scheduler):
             torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
         )
         snr_calc = snr.to(dtype=calc_dtype)
-        log_snr = torch.log(snr_calc)
+        is_zero_snr = (snr_calc == 0) if not out_dtype.is_complex else None
+        safe_snr = (
+            torch.where(is_zero_snr, torch.ones_like(snr_calc), snr_calc)
+            if is_zero_snr is not None
+            else snr_calc
+        )
+        log_snr = torch.log(safe_snr)
         T = torch.logaddexp(torch.zeros_like(log_snr), -2.0 * log_snr)
         b = self.beta_min
         B = self.beta_max
-        is_zero_T = T == 0
-        is_inf_T = torch.isinf(T)
-        is_special = is_zero_T | is_inf_T
-        safe_T = torch.where(is_special, torch.zeros_like(T), T)
-        at_vertex = None
-        t_v = 0.0
         # Normalize by scale = max(b, B) so b_s, B_s in [0, 1] never overflow b**2
         # (e.g. b=1e155) or underflow (e.g. b=B=1e-25) or blow up when b << B.
         scale = max(b, B)
         b_s = b / scale
         B_s = B / scale
-        T_s = safe_T / scale
+        is_inf_T = (
+            (torch.isinf(T) | is_zero_snr)
+            if is_zero_snr is not None
+            else torch.isinf(T)
+        )
+        T_s_raw = T / scale
+        is_zero_T = (T == 0) | (T_s_raw == 0)
+        is_special = is_zero_T | is_inf_T
+        T_s = torch.where(is_special, torch.zeros_like(T_s_raw), T_s_raw)
+        at_vertex = None
+        t_v = 0.0
         disc_s = b_s * b_s + 2.0 * (B_s - b_s) * T_s
         if B < b and not out_dtype.is_complex:
             # For declining schedules (B < b), T reaches its finite vertex
@@ -556,13 +566,26 @@ class VPScheduler(Scheduler):
                     )
                     t_v = -B / (b - B)
                     disc_s = torch.where(at_vertex, torch.ones_like(disc_s), disc_s)
-        denom_s = b_s + torch.sqrt(disc_s)
+        # Mask disc_s == 0 before sqrt so underflowed T_s == 0 or is_special rows
+        # never produce d(sqrt(0))/d(disc) = +inf and poison sibling gradients.
+        disc_zero = (disc_s == 0) if not out_dtype.is_complex else None
+        safe_disc_s = (
+            torch.where(disc_zero, torch.ones_like(disc_s), disc_s)
+            if disc_zero is not None
+            else disc_s
+        )
+        sqrt_disc_s = torch.sqrt(safe_disc_s)
+        if disc_zero is not None:
+            sqrt_disc_s = torch.where(
+                disc_zero, torch.zeros_like(sqrt_disc_s), sqrt_disc_s
+            )
+        denom_s = b_s + sqrt_disc_s
         safe_denom_s = torch.where(denom_s == 0, torch.ones_like(denom_s), denom_s)
         q_fin = 2.0 * T_s / safe_denom_s
         inf_q = (
             torch.full_like(T, float("nan"))
             if (B < b and not out_dtype.is_complex)
-            else T
+            else (torch.full_like(T, float("inf")) if not out_dtype.is_complex else T)
         )
         q = torch.where(
             is_zero_T,

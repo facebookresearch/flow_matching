@@ -836,3 +836,62 @@ class TestSchedulerRound2EndpointsAndValidation(unittest.TestCase):
                         torch.tensor([1.0], device=dev, dtype=torch.float32)
                     )
                     self.assertEqual(o_1e39.sigma_t.item(), 0.0)
+
+            # 10. VPScheduler.snr_inverse masks underflowed T/scale == 0 and disc_s == 0
+            #     before sqrt (plus 0.0/+inf endpoints) so unselected rows never poison
+            #     shared parameter gradients or t.sum() gradients.
+            with self.subTest(
+                device=dev, case="vp_snr_inverse_underflowed_disc_sqrt_isolation"
+            ):
+                for b_u, dt_u, big_snr in (
+                    (0.0, torch.float32, 1e22),
+                    (0.0, torch.float64, 3e161),
+                    (1e-30, torch.float32, 1e22),
+                ):
+                    sched_u = VPScheduler(beta_min=b_u, beta_max=20.0)
+                    # Analytic derivative of VPScheduler(0, 20).snr_inverse at snr=3.0:
+                    # T = log(1 + 1/9), q = sqrt(2*T/20), dq/dsnr = (1/(10*q)) * (-2/(3*(9+1)))
+                    # -> dt/dsnr = -dq/dsnr, dw = 3.0 * dt/dsnr = 0.0974229007
+                    T3 = math.log1p(1.0 / 9.0)
+                    q3 = math.sqrt(2.0 * T3 / 20.0)
+                    exp_dt3 = 1.0 / (100.0 * q3 * 3.0)
+                    exp_dw = 3.0 * exp_dt3
+
+                    w_u = torch.tensor(1.0, device=dev, dtype=dt_u, requires_grad=True)
+                    x_u = w_u * torch.tensor([big_snr, 3.0], device=dev, dtype=dt_u)
+                    y_u = sched_u.snr_inverse(x_u)
+                    (dw_u,) = torch.autograd.grad(y_u[1], (w_u,))
+                    self.assertTrue(torch.isfinite(dw_u))
+                    torch.testing.assert_close(
+                        dw_u.item(), exp_dw, rtol=1e-4, atol=1e-5
+                    )
+
+                    t_sum = torch.tensor(
+                        [big_snr, 3.0], device=dev, dtype=dt_u, requires_grad=True
+                    )
+                    (g_sum,) = torch.autograd.grad(
+                        sched_u.snr_inverse(t_sum).sum(), (t_sum,)
+                    )
+                    self.assertTrue(torch.isfinite(g_sum).all())
+                    self.assertEqual(g_sum[0].item(), 0.0)
+                    torch.testing.assert_close(
+                        g_sum[1].item(), exp_dt3, rtol=1e-4, atol=1e-5
+                    )
+
+                # Actual 0.0 and +inf endpoints also keep selected-row & t.sum() finite
+                sched_ep = VPScheduler(beta_min=0.0, beta_max=20.0)
+                t_ep = torch.tensor(
+                    [0.0, 3.0, float("inf")],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                y_ep = sched_ep.snr_inverse(t_ep)
+                self.assertEqual(y_ep[0].item(), float("-inf"))
+                self.assertEqual(y_ep[2].item(), 1.0)
+                (g_ep_sel,) = torch.autograd.grad(y_ep[1], (t_ep,), retain_graph=True)
+                self.assertTrue(torch.isfinite(g_ep_sel).all())
+                self.assertEqual(g_ep_sel[0].item(), 0.0)
+                self.assertEqual(g_ep_sel[2].item(), 0.0)
+                (g_ep_sum,) = torch.autograd.grad(y_ep.sum(), (t_ep,))
+                self.assertTrue(torch.isfinite(g_ep_sum).all())
