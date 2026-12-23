@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
 
 import numpy as np
@@ -21,6 +22,598 @@ class _LinearVelocity(ModelWrapper):
 
 
 class TestODESolverInputValidation(unittest.TestCase):
+    def test_tensor_step_gradient_inside_no_grad(self) -> None:
+        devices = [("cpu", "cpu")]
+        if torch.cuda.is_available():
+            devices.extend([("cuda", "cpu"), ("cpu", "cuda"), ("cuda", "cuda")])
+        for state_device, step_device in devices:
+            for shape in ((1,), (1, 1)):
+                with self.subTest(state=state_device, step=step_device, shape=shape):
+                    x = torch.ones(
+                        1,
+                        1,
+                        dtype=torch.float64,
+                        device=state_device,
+                        requires_grad=True,
+                    )
+                    h = torch.full(
+                        shape,
+                        0.3,
+                        dtype=x.dtype,
+                        device=step_device,
+                        requires_grad=True,
+                    )
+                    self._check_step_gradient(x, h)
+
+    def _check_step_gradient(self, x: torch.Tensor, h: torch.Tensor) -> None:
+        solver = ODESolver(lambda x, t: x)
+
+        def log_p0(z: torch.Tensor) -> torch.Tensor:
+            return -0.5 * z.square().sum(dim=1)
+
+        # Euler takes three full steps and one remainder. The final state is
+        # (1+h)^3 * (2-3h) forward and (1-h)^3 * 3h backward at h=0.3.
+        for mode in ("sample", "forward_density", "backward_density"):
+            with self.subTest(mode=mode):
+                grid = x.new_tensor([0.0, 1.0])
+                with torch.no_grad():
+                    if mode == "sample":
+                        y = solver.sample(
+                            x,
+                            step_size=h,
+                            method="euler",
+                            time_grid=grid,
+                            enable_grad=True,
+                        )
+                    elif mode == "forward_density":
+                        y, _ = solver.sample(
+                            x,
+                            step_size=h,
+                            method="euler",
+                            time_grid=grid,
+                            log_p0=log_p0,
+                            exact_divergence=True,
+                            enable_grad=True,
+                        )
+                    else:
+                        y, _ = solver.compute_likelihood(
+                            x,
+                            log_p0=log_p0,
+                            step_size=h,
+                            method="euler",
+                            time_grid=grid.flip(0),
+                            exact_divergence=True,
+                            enable_grad=True,
+                        )
+                (grad_h,) = torch.autograd.grad(y.sum(), h, allow_unused=True)
+                self.assertIsNotNone(grad_h)
+                expected = -0.294 if mode == "backward_density" else -1.014
+                torch.testing.assert_close(
+                    grad_h, torch.full_like(h, expected), rtol=0.0, atol=1e-12
+                )
+
+    def test_ode_solver_validates_state_dtype_and_likelihood_ndim(self) -> None:
+        solver = ODESolver(_LinearVelocity())
+
+        def log_p0(z: torch.Tensor) -> torch.Tensor:
+            return -0.5 * z.square().sum(dim=1)
+
+        for bad_state in (
+            torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+            torch.tensor([[True, False]], dtype=torch.bool),
+        ):
+            with self.subTest(kind="sample_bad_dtype", dtype=bad_state.dtype):
+                with self.assertRaises(TypeError):
+                    solver.sample(bad_state, step_size=0.5, method="euler")
+            with self.subTest(kind="likelihood_bad_dtype", dtype=bad_state.dtype):
+                with self.assertRaises(TypeError):
+                    solver.compute_likelihood(
+                        bad_state, log_p0=log_p0, step_size=0.5, method="euler"
+                    )
+
+        # Complex states are rejected on likelihood paths, but supported in plain sampling.
+        x_cplx_bad = torch.complex(torch.ones(2, 2), torch.zeros(2, 2))
+        with self.assertRaises(TypeError):
+            solver.sample(x_cplx_bad, step_size=0.5, method="euler", log_p0=log_p0)
+        with self.assertRaises(TypeError):
+            solver.compute_likelihood(
+                x_cplx_bad, log_p0=log_p0, step_size=0.5, method="euler"
+            )
+
+        rot_solver = ODESolver(lambda x, t: 1j * x)
+        for c_dt, t_dt in (
+            (torch.complex64, torch.float32),
+            (torch.complex128, torch.float64),
+        ):
+            for method, ss in (("euler", 0.01), ("rk4", 0.01), ("dopri5", None)):
+                with self.subTest(kind="complex_rotation", dtype=c_dt, method=method):
+                    x0_c = torch.tensor(
+                        [[1.0 + 2.0j, 3.0 - 1.0j]], dtype=c_dt, requires_grad=True
+                    )
+                    y_c = rot_solver.sample(
+                        x0_c,
+                        step_size=ss,
+                        method=method,
+                        time_grid=torch.tensor([0.0, 1.0], dtype=t_dt),
+                        enable_grad=True,
+                    )
+                    self.assertEqual(y_c.dtype, c_dt)
+                    expected_y = x0_c.detach() * torch.exp(torch.tensor(1j, dtype=c_dt))
+                    tol = (
+                        2e-2
+                        if method == "euler"
+                        else (
+                            1e-4
+                            if c_dt == torch.complex64 or method == "dopri5"
+                            else 1e-6
+                        )
+                    )
+                    torch.testing.assert_close(
+                        y_c.detach(), expected_y, rtol=tol, atol=tol
+                    )
+                    (gx_c,) = torch.autograd.grad(y_c.real.sum(), (x0_c,))
+                    expected_g = torch.full_like(
+                        x0_c, complex(torch.exp(torch.tensor(-1j, dtype=c_dt)).item())
+                    )
+                    torch.testing.assert_close(gx_c, expected_g, rtol=tol, atol=tol)
+
+        for bad_low_dim in (torch.tensor(1.0), torch.ones(4)):
+            with self.subTest(
+                kind="sample_log_p0_ndim", shape=tuple(bad_low_dim.shape)
+            ):
+                with self.assertRaises(ValueError):
+                    solver.sample(
+                        bad_low_dim,
+                        step_size=0.5,
+                        method="euler",
+                        log_p0=log_p0,
+                        exact_divergence=True,
+                    )
+            with self.subTest(
+                kind="compute_likelihood_ndim", shape=tuple(bad_low_dim.shape)
+            ):
+                with self.assertRaises(ValueError):
+                    solver.compute_likelihood(
+                        bad_low_dim,
+                        log_p0=log_p0,
+                        step_size=0.5,
+                        method="euler",
+                        exact_divergence=True,
+                    )
+
+    def test_ode_solver_half_precision_accumulates_in_float32(self) -> None:
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dt in (torch.bfloat16, torch.float16):
+                with self.subTest(device=dev, dtype=dt, case="1000_small_steps"):
+                    seen_dtypes: list[torch.dtype] = []
+
+                    def _const_one(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                        seen_dtypes.append(x.dtype)
+                        return torch.ones_like(x)
+
+                    x0 = torch.ones((2, 3), device=dev, dtype=dt, requires_grad=True)
+                    y = ODESolver(_const_one).sample(
+                        x0,
+                        step_size=1e-3,
+                        method="euler",
+                        time_grid=torch.tensor(
+                            [0.0, 1.0], device=dev, dtype=torch.float32
+                        ),
+                        enable_grad=True,
+                    )
+                    self.assertEqual(y.dtype, dt)
+                    self.assertTrue(all(d == dt for d in seen_dtypes))
+                    torch.testing.assert_close(
+                        y.float(),
+                        torch.full((2, 3), 2.0, device=dev),
+                        rtol=1e-3,
+                        atol=1e-3,
+                    )
+                    (gx,) = torch.autograd.grad(y.sum(), (x0,))
+                    torch.testing.assert_close(
+                        gx.float(),
+                        torch.ones((2, 3), device=dev),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+                with self.subTest(device=dev, dtype=dt, case="half_linear_cat_xt"):
+                    if dev == "cpu" and dt == torch.float16:
+                        continue
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        lin = torch.nn.Linear(3, 2, bias=False, device=dev, dtype=dt)
+                    with torch.no_grad():
+                        lin.weight.zero_()
+                        lin.weight[:, :2].copy_(
+                            torch.eye(2, device=dev, dtype=torch.float32)
+                        )
+                        lin.weight[:, 2].fill_(1.0)
+                    x0_l = torch.ones((2, 2), device=dev, dtype=dt)
+                    cat_solver = ODESolver(
+                        lambda x, t: lin(
+                            torch.cat(
+                                (x, t.reshape(-1, 1).expand(x.shape[0], 1)), dim=-1
+                            )
+                        )
+                    )
+                    # Default (omitted) time_grid keeps half-precision t compatibility
+                    y_def = cat_solver.sample(x0_l, step_size=0.5, method="euler")
+                    self.assertEqual(y_def.dtype, dt)
+                    self.assertTrue(torch.isfinite(y_def).all())
+                    y_l = cat_solver.sample(
+                        x0_l,
+                        step_size=None,
+                        method="euler",
+                        time_grid=torch.linspace(
+                            0.0, 0.125, 5, device=dev, dtype=torch.float32
+                        ),
+                    )
+                    self.assertEqual(y_l.dtype, dt)
+                    torch.testing.assert_close(
+                        y_l.float(),
+                        torch.full((2, 2), 1.125, device=dev),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+                    # Also verify _integrate_with_divergence passes t in x_init.dtype
+                    # for both sample(..., log_p0=...) and compute_likelihood(...).
+                    log_p0_h = lambda z: -0.5 * z.float().square().sum(dim=1)
+                    y_fwd, lp_fwd = cat_solver.sample(
+                        x0_l,
+                        step_size=None,
+                        method="euler",
+                        time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=dt),
+                        log_p0=log_p0_h,
+                        exact_divergence=True,
+                        preserve_time_dtype=False,
+                    )
+                    self.assertEqual(y_fwd.dtype, dt)
+                    self.assertTrue(torch.isfinite(lp_fwd).all())
+                    y_bwd, lp_bwd = cat_solver.compute_likelihood(
+                        x0_l,
+                        log_p0=log_p0_h,
+                        step_size=None,
+                        method="euler",
+                        time_grid=torch.tensor(
+                            [1.0, 0.0], device=dev, dtype=torch.float32
+                        ),
+                        exact_divergence=True,
+                        preserve_time_dtype=False,
+                    )
+                    self.assertEqual(y_bwd.dtype, dt)
+                    self.assertTrue(torch.isfinite(lp_bwd).all())
+        # FP32 time_grid preserves full-precision interior stage times on plain sample,
+        # forward likelihood, and backward compute_likelihood (no rounding to t=1 or t=0).
+        for dev in devices:
+            for dt, eps in ((torch.bfloat16, 2.0**-10), (torch.float16, 2.0**-13)):
+                with self.subTest(
+                    device=dev,
+                    dtype=dt,
+                    case="fp32_time_grid_preserves_interior_stage_time",
+                ):
+                    x0_z = torch.zeros((1, 1), device=dev, dtype=dt)
+                    grid_hi = torch.tensor(
+                        [0.0, 1.0 - eps, 1.0], device=dev, dtype=torch.float32
+                    )
+                    log_p0_fn = lambda z: -0.5 * z.float().square().sum(dim=-1)
+
+                    sol_sing = ODESolver(
+                        lambda x, t: (1.0 - x.float()) / (1.0 - t.float())
+                    )
+                    y_plain = sol_sing.sample(
+                        x0_z,
+                        step_size=None,
+                        method="euler",
+                        time_grid=grid_hi,
+                        preserve_time_dtype=True,
+                    )
+                    y_fwd_s, lp_fwd_s = sol_sing.sample(
+                        x0_z,
+                        step_size=None,
+                        method="euler",
+                        time_grid=grid_hi,
+                        log_p0=log_p0_fn,
+                        exact_divergence=True,
+                        preserve_time_dtype=True,
+                    )
+                    # Default preserve_time_dtype=None keeps fp32 stage times in likelihood paths
+                    y_def_hi, lp_def_hi = sol_sing.sample(
+                        x0_z,
+                        step_size=1.0 - eps,
+                        method="euler",
+                        log_p0=log_p0_fn,
+                        exact_divergence=True,
+                    )
+                    self.assertTrue(torch.isfinite(y_def_hi).all())
+                    self.assertTrue(torch.isfinite(lp_def_hi).all())
+                    self.assertTrue(torch.isfinite(y_plain).all())
+                    self.assertTrue(torch.isfinite(y_fwd_s).all())
+                    self.assertTrue(torch.isfinite(lp_fwd_s).all())
+                    torch.testing.assert_close(
+                        y_plain.float(),
+                        torch.ones((1, 1), device=dev),
+                        rtol=0.0,
+                        atol=1e-2,
+                    )
+                    torch.testing.assert_close(
+                        y_fwd_s.float(),
+                        torch.ones((1, 1), device=dev),
+                        rtol=0.0,
+                        atol=1e-2,
+                    )
+
+                    sol_iso = ODESolver(
+                        lambda x, t: 0.0 * x.float() + 1.0 / (1.0 - t.float())
+                    )
+                    y_iso = sol_iso.sample(
+                        x0_z,
+                        step_size=None,
+                        method="euler",
+                        time_grid=grid_hi,
+                        preserve_time_dtype=True,
+                    )
+                    y_iso_f, _ = sol_iso.sample(
+                        x0_z,
+                        step_size=None,
+                        method="euler",
+                        time_grid=grid_hi,
+                        log_p0=log_p0_fn,
+                        exact_divergence=True,
+                        allow_unused_x=True,
+                        preserve_time_dtype=True,
+                    )
+                    torch.testing.assert_close(
+                        y_iso.float(),
+                        torch.full((1, 1), 2.0, device=dev),
+                        rtol=0.0,
+                        atol=2e-2,
+                    )
+                    torch.testing.assert_close(
+                        y_iso_f.float(),
+                        torch.full((1, 1), 2.0, device=dev),
+                        rtol=0.0,
+                        atol=2e-2,
+                    )
+
+            with self.subTest(
+                device=dev, case="fp32_reverse_grid_preserves_near_zero_time"
+            ):
+                sol_rev = ODESolver(lambda x, t: 0.0 * x.float() + 1.0 / t.float())
+                x1_z = torch.zeros((1, 1), device=dev, dtype=torch.float16)
+                grid_lo = torch.tensor(
+                    [1.0, 2.0**-26, 0.0], device=dev, dtype=torch.float32
+                )
+                x0_rev, lp_rev = sol_rev.compute_likelihood(
+                    x_1=x1_z,
+                    log_p0=lambda z: -0.5 * z.square().sum(dim=1),
+                    step_size=None,
+                    method="euler",
+                    time_grid=grid_lo,
+                    exact_divergence=True,
+                    allow_unused_x=True,
+                    preserve_time_dtype=True,
+                )
+                torch.testing.assert_close(
+                    x0_rev.float(),
+                    torch.full((1, 1), -2.0, device=dev),
+                    rtol=0.0,
+                    atol=1e-2,
+                )
+                torch.testing.assert_close(
+                    lp_rev.float(),
+                    torch.full((1,), -2.0, device=dev),
+                    rtol=0.0,
+                    atol=1e-2,
+                )
+
+        # Plain sample passes fp32 accumulator to fp32-returning models after step 0
+        for dev in devices:
+            for dt, c_val, exp_val in (
+                (torch.bfloat16, 0.0016, 0.50390625),
+                (torch.float16, 0.0002, 0.50048828125),
+            ):
+                with self.subTest(
+                    device=dev, dtype=dt, case="wider_fp32_velocity_keeps_fp32_state"
+                ):
+                    y_w = ODESolver(
+                        lambda x, t, c=c_val: 2.0 * (x.float() - 0.5) + c
+                    ).sample(
+                        torch.full((1, 1), 0.5, device=dev, dtype=dt),
+                        step_size=0.5,
+                        method="euler",
+                    )
+                    self.assertEqual(y_w.dtype, dt)
+                    torch.testing.assert_close(
+                        y_w.float().item(), exp_val, rtol=0.0, atol=1e-6
+                    )
+                    other_h = torch.float16 if dt == torch.bfloat16 else torch.bfloat16
+                    d_m = 2.0**-10 if dt == torch.bfloat16 else 2.0**-13
+
+                    def _mh_ode(
+                        x: torch.Tensor,
+                        t: torch.Tensor,
+                        dv: float = d_m,
+                        od: torch.dtype = other_h,
+                    ) -> torch.Tensor:
+                        return (2.0 * (x.float() - 0.5) + 2.0 * dv).to(dtype=od)
+
+                    y_mh = ODESolver(_mh_ode).sample(
+                        torch.full((1, 1), 0.5, device=dev, dtype=dt),
+                        step_size=0.5,
+                        method="euler",
+                    )
+                    self.assertEqual(y_mh.dtype, dt)
+                    torch.testing.assert_close(
+                        y_mh.float().item(), exp_val, rtol=0.0, atol=1e-6
+                    )
+                    y_tprom = ODESolver(
+                        lambda x, t: 0.0 * x.float() + 1.0 / (1.0 - t.float())
+                    ).sample(
+                        torch.zeros((1, 1), device=dev, dtype=dt),
+                        step_size=(1.0 - d_m) / 2.0,
+                        method="euler",
+                    )
+                    self.assertTrue(torch.isfinite(y_tprom).all())
+                    torch.testing.assert_close(
+                        y_tprom.float().item(), 2.5, rtol=0.0, atol=2e-2
+                    )
+
+        # Unpromoted FP32 states preserve FP64 velocity precision and Python scalar returns.
+        y_fp64_v = ODESolver(
+            lambda x, t: torch.full_like(x, 1e39, dtype=torch.float64)
+        ).sample(
+            torch.zeros(1, 1, dtype=torch.float32),
+            step_size=None,
+            method="euler",
+            time_grid=torch.tensor([0.0, 0.01]),
+        )
+        self.assertTrue(torch.isfinite(y_fp64_v).all())
+        torch.testing.assert_close(
+            y_fp64_v, torch.tensor([[1e37]], dtype=torch.float32), rtol=1e-4, atol=0.0
+        )
+        y_scalar_v = ODESolver(lambda x, t: 3.0).sample(
+            torch.zeros(1, 1, dtype=torch.float32),
+            step_size=None,
+            method="euler",
+            time_grid=torch.tensor([0.0, 0.5]),
+        )
+        torch.testing.assert_close(
+            y_scalar_v, torch.tensor([[1.5]], dtype=torch.float32), rtol=1e-6, atol=0.0
+        )
+
+    def test_ode_solver_validates_atol_and_rtol(self) -> None:
+        solver = ODESolver(_LinearVelocity())
+        x = torch.ones(2, 2)
+        for bad_type in (True, False, "1e-5", None):
+            with self.subTest(kind="atol_type", val=bad_type):
+                with self.assertRaises(TypeError):
+                    solver.sample(x, step_size=None, method="dopri5", atol=bad_type)  # type: ignore[arg-type]
+            with self.subTest(kind="rtol_type", val=bad_type):
+                with self.assertRaises(TypeError):
+                    solver.sample(x, step_size=None, method="dopri5", rtol=bad_type)  # type: ignore[arg-type]
+        for bad_val in (-1e-5, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(kind="atol_val", val=bad_val):
+                with self.assertRaises(ValueError):
+                    solver.sample(x, step_size=None, method="dopri5", atol=bad_val)
+            with self.subTest(kind="rtol_val", val=bad_val):
+                with self.assertRaises(ValueError):
+                    solver.compute_likelihood(
+                        x,
+                        log_p0=lambda z: -0.5 * z.square().sum(dim=1),
+                        step_size=None,
+                        method="dopri5",
+                        rtol=bad_val,
+                    )
+        with self.assertRaises(ValueError):
+            solver.sample(x, step_size=None, method="dopri5", atol=0.0, rtol=0.0)
+        # Absolute-only (rtol=0, atol>0) and relative-only (atol=0, rtol>0) remain valid.
+        y_abs = ODESolver(lambda x, t: x).sample(
+            torch.ones(2, 2, dtype=torch.float64),
+            step_size=None,
+            method="dopri5",
+            time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+            atol=1e-9,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            y_abs,
+            torch.full((2, 2), math.e, dtype=torch.float64),
+            rtol=0.0,
+            atol=1e-7,
+        )
+        y_rel = ODESolver(lambda x, t: x).sample(
+            torch.ones(2, 2, dtype=torch.float64),
+            step_size=None,
+            method="dopri5",
+            time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+            atol=0.0,
+            rtol=1e-9,
+        )
+        torch.testing.assert_close(
+            y_rel,
+            torch.full((2, 2), math.e, dtype=torch.float64),
+            rtol=0.0,
+            atol=1e-7,
+        )
+        # Valid tensor, ndarray, per-element tensor, and tuple tolerances remain supported
+        for tol_pair in (
+            (torch.tensor(1e-8), torch.tensor(1e-8)),
+            (np.array(1e-8), np.array(1e-8)),
+            (torch.full((2, 2), 1e-8), 1e-8),
+        ):
+            y_t = ODESolver(lambda x, t: x).sample(
+                torch.ones(2, 2, dtype=torch.float64),
+                step_size=None,
+                method="dopri5",
+                time_grid=torch.tensor([0.0, 1.0], dtype=torch.float64),
+                atol=tol_pair[0],
+                rtol=tol_pair[1],
+            )
+            torch.testing.assert_close(
+                y_t,
+                torch.full((2, 2), math.e, dtype=torch.float64),
+                rtol=0.0,
+                atol=1e-6,
+            )
+        x0_tup, lp_tup = ODESolver(lambda x, t: x).compute_likelihood(
+            torch.ones(2, 2, dtype=torch.float64),
+            log_p0=lambda z: -0.5 * z.square().sum(dim=1),
+            step_size=None,
+            method="dopri5",
+            time_grid=torch.tensor([1.0, 0.0], dtype=torch.float64),
+            atol=(1e-8, 1e-6),
+            rtol=(1e-8, 1e-6),
+            exact_divergence=True,
+        )
+        self.assertTrue(torch.isfinite(x0_tup).all())
+        self.assertTrue(torch.isfinite(lp_tup).all())
+        for bad_t_type in (
+            torch.tensor(True),
+            torch.tensor(1e-5 + 0j),
+            np.array(True),
+            np.array(1e-5 + 0j),
+            (True, 1e-5),
+        ):
+            with self.assertRaises(TypeError):
+                solver.sample(x, step_size=None, method="dopri5", atol=bad_t_type)  # type: ignore[arg-type]
+        for bad_t_val in (
+            torch.tensor([]),
+            torch.tensor(-1e-5),
+            torch.tensor(float("nan")),
+            np.array([]),
+            np.array(-1e-5),
+            (),
+            (1e-5, -1e-5),
+        ):
+            with self.assertRaises(ValueError):
+                solver.sample(x, step_size=None, method="dopri5", atol=bad_t_val)
+        with self.assertRaises(ValueError):
+            solver.sample(
+                x,
+                step_size=None,
+                method="dopri5",
+                atol=torch.tensor(0.0),
+                rtol=torch.tensor(0.0),
+            )
+        for bad_ptd in (1, "true"):
+            with self.assertRaises(TypeError):
+                solver.sample(
+                    x, step_size=0.5, preserve_time_dtype=bad_ptd  # type: ignore[call-overload]
+                )
+            with self.assertRaises(TypeError):
+                solver.compute_likelihood(
+                    x,
+                    log_p0=lambda z: -0.5 * z.square().sum(dim=1),
+                    step_size=0.5,
+                    preserve_time_dtype=bad_ptd,  # type: ignore[arg-type]
+                )
+
     def test_ode_solver_validates_bool_flags_step_size_and_time_grid(self) -> None:
         solver = ODESolver(_LinearVelocity())
         x = torch.ones(2, 3)
