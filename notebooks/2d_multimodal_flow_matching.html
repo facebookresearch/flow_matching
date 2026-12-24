@@ -384,7 +384,8 @@
                   
   <section id="A-simple-2D-Multimodal-Flow-Matching-model">
 <h1>A simple 2D Multimodal Flow Matching model<a class="headerlink" href="#A-simple-2D-Multimodal-Flow-Matching-model" title="Link to this heading">#</a></h1>
-<p>This self-contained notebook trains and samples from a multimodal Flow Matching model that jointly handles a <strong>discrete</strong> modality (categorical 2D tokens) and a <strong>continuous</strong> modality (real-valued 2D coordinates) by directly composing <code class="docutils literal notranslate"><span class="pre">flow_matching</span></code>’s core <code class="docutils literal notranslate"><span class="pre">ProbPath</span></code> and <code class="docutils literal notranslate"><span class="pre">Loss</span></code> primitives:</p>
+<p>This self-contained notebook trains and samples from a multimodal Flow Matching model that jointly handles a <strong>discrete</strong> modality (categorical 2D tokens) and a <strong>continuous</strong> modality (real-valued 2D coordinates) by directly composing <code class="docutils literal notranslate"><span class="pre">flow_matching</span></code>’s core <code class="docutils literal notranslate"><span class="pre">ProbPath</span></code> and <code class="docutils literal notranslate"><span class="pre">Loss</span></code> primitives, following <em>Flow Matching Guide and Code</em> (<a class="reference external" href="https://arxiv.org/abs/2412.06264">Lipman et al., 2024</a>, <strong>§9.8</strong> for multimodal mixed discrete–continuous flow matching and <strong>§7.5.4</strong> (Eqs. 7.21–7.23,
+7.33–7.34) for discrete mixture paths and CTMC sampling):</p>
 <ul class="simple">
 <li><p><strong>Discrete modality</strong>: <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteProbPath</span></code> with a quadratic convex scheduler (<span class="math">\(\kappa_t = t^2\)</span>) trained with <code class="docutils literal notranslate"><span class="pre">MixturePathGeneralizedKL</span></code>.</p></li>
 <li><p><strong>Continuous modality</strong>: <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> with <code class="docutils literal notranslate"><span class="pre">CondOTScheduler</span></code> (<span class="math">\(\alpha_t = t\)</span>, <span class="math">\(\sigma_t = 1 - t\)</span>) trained with velocity MSE loss.</p></li>
@@ -402,7 +403,6 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">,</span> <span class="n">Tuple</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
 
 <span class="c1"># visualization</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">matplotlib.cm</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">cm</span>
@@ -421,8 +421,6 @@
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_nearest_times</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">categorical</span>
-
-<span class="n">warnings</span><span class="o">.</span><span class="n">filterwarnings</span><span class="p">(</span><span class="s2">"ignore"</span><span class="p">,</span> <span class="n">category</span><span class="o">=</span><span class="ne">UserWarning</span><span class="p">,</span> <span class="n">module</span><span class="o">=</span><span class="s2">"torch"</span><span class="p">)</span>
 </pre></div>
 </div>
 </div>
@@ -447,7 +445,7 @@
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Using CPU
+Using GPU
 </pre></div></div>
 </div>
 <div class="nbinput docutils container">
@@ -464,7 +462,7 @@ Using CPU
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-&lt;torch._C.Generator object at 0x10797cf10&gt;
+&lt;torch._C.Generator at 0x7f1df1dadb90&gt;
 </pre></div></div>
 </div>
 </section>
@@ -779,14 +777,14 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-| iter   1000 | 22.50 ms/step | loss   7.962 (disc  4.202, cont  3.760)
-| iter   2000 | 22.55 ms/step | loss   7.353 (disc  3.617, cont  3.736)
-| iter   3000 | 22.22 ms/step | loss   8.068 (disc  4.188, cont  3.880)
-| iter   4000 | 22.20 ms/step | loss   6.904 (disc  3.404, cont  3.500)
-| iter   5000 | 22.55 ms/step | loss   6.722 (disc  3.390, cont  3.333)
-| iter   6000 | 23.53 ms/step | loss   7.746 (disc  3.996, cont  3.749)
-| iter   7000 | 24.20 ms/step | loss   6.881 (disc  3.193, cont  3.687)
-| iter   8000 | 24.10 ms/step | loss   6.715 (disc  3.341, cont  3.374)
+| iter   1000 | 17.73 ms/step | loss   8.126 (disc  4.279, cont  3.846)
+| iter   2000 | 17.84 ms/step | loss   6.972 (disc  3.379, cont  3.594)
+| iter   3000 | 16.72 ms/step | loss   7.153 (disc  3.527, cont  3.626)
+| iter   4000 | 17.22 ms/step | loss   7.659 (disc  3.729, cont  3.930)
+| iter   5000 | 17.04 ms/step | loss   6.604 (disc  3.250, cont  3.355)
+| iter   6000 | 16.84 ms/step | loss   7.331 (disc  3.518, cont  3.813)
+| iter   7000 | 17.22 ms/step | loss   7.084 (disc  3.396, cont  3.688)
+| iter   8000 | 17.45 ms/step | loss   7.098 (disc  3.482, cont  3.616)
 </pre></div></div>
 </div>
 </section>
@@ -795,11 +793,12 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 <p>At each step from <span class="math">\(t\)</span> to <span class="math">\(t + h\)</span>, a single forward pass of the shared model predicts both outputs simultaneously:</p>
 <ul class="simple">
 <li><p><strong>Continuous modality</strong>: ODE Euler step <span class="math">\(x_{t+h} = x_t + h\, u_t(x_t)\)</span>.</p></li>
-<li><p><strong>Discrete modality</strong>: CTMC Euler step matching <code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code> (with zero divergence-free term): draw <span class="math">\(x_1 \sim p_{1|t}(\cdot \mid x_t)\)</span>.</p>
+<li><p><strong>Discrete modality</strong>: CTMC Euler step (with zero divergence-free term): draw <span class="math">\(x_1 \sim p_{1|t}(\cdot \mid x_t)\)</span>.</p>
 <ul>
-<li><p>Whenever the next time reaches the terminal endpoint (<span class="math">\(\sigma_{t+h} = 0\)</span>, e.g. <span class="math">\(t + h = 1\)</span>), the discrete state is assigned directly to the posterior draw <span class="math">\(x_1\)</span> rather than applying the jump probability formula.</p></li>
-<li><p>Otherwise (<span class="math">\(\sigma_{t+h} &gt; 0\)</span>, including partial-interval grids with <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>), each coordinate jumps to <span class="math">\(x_1\)</span> with probability <span class="math">\(1 - \exp\!\left(-h\,\dot{\kappa}_t / \sigma_t\right)\)</span> — using <code class="docutils literal notranslate"><span class="pre">scheduler(t).sigma_t</span></code> on scalar <span class="math">\(t\)</span> to avoid <code class="docutils literal notranslate"><span class="pre">float32</span></code> cancellation near <span class="math">\(t = 1\)</span> and avoid expanding <span class="math">\(t\)</span> to <code class="docutils literal notranslate"><span class="pre">(batch,</span> <span class="pre">...,</span> <span class="pre">vocab_size)</span></code> — and falls back to the exact integrated conditional jump probability
-<span class="math">\((\kappa_{t+h} - \kappa_t) / \sigma_t\)</span> at singular starts where <span class="math">\(\dot{\kappa}_t / \sigma_t = \infty\)</span> and <span class="math">\(\kappa_t &lt; 1\)</span> (such as <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler(n=0.5)</span></code> at <span class="math">\(t = 0\)</span>).</p></li>
+<li><p>Scheduler coefficients, terminal-endpoint flags, and singular-start fallbacks are precomputed once on the 1-D CPU time grid before the loop so the device loop performs zero GPU-to-CPU scalar reads.</p></li>
+<li><p>When a step reaches zero remaining source mass (<span class="math">\(\sigma_{t+h} = 0\)</span>, e.g. <span class="math">\(t + h = 1\)</span>), the discrete state is assigned directly to the posterior draw <span class="math">\(x_1\)</span>.</p></li>
+<li><p>On non-terminal steps (including partial-interval grids with <code class="docutils literal notranslate"><span class="pre">time_grid[-1]</span> <span class="pre">&lt;</span> <span class="pre">1</span></code>), each coordinate jumps to <span class="math">\(x_1\)</span> with probability <span class="math">\(1 - \exp\!\left(-h\,\dot{\kappa}_t / \sigma_t\right)\)</span>, falling back to the exact integrated conditional jump probability <span class="math">\((\kappa_{t+h} - \kappa_t) / \sigma_t\)</span> at singular starts where <span class="math">\(\dot{\kappa}_t / \sigma_t = \infty\)</span> and <span class="math">\(\kappa_t &lt; 1\)</span> (such as <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler(n=0.5)</span></code> at <span class="math">\(t = 0\)</span>). Note that unlike
+<code class="docutils literal notranslate"><span class="pre">MixtureDiscreteEulerSolver</span></code> — which unconditionally snaps to <span class="math">\(x_1\)</span> on its last step — <code class="docutils literal notranslate"><span class="pre">sample_multimodal</span></code> snaps only when <span class="math">\(\sigma_{t+h} = 0\)</span> so partial-interval trajectories remain true intermediate CTMC samples.</p></li>
 </ul>
 </li>
 </ul>
@@ -829,7 +828,7 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 <span class="sd">        discrete_path (MixtureDiscreteProbPath): Discrete probability path.</span>
 <span class="sd">        step_size (Optional[float]): Uniform step size. If ``None``, uses ``time_grid``</span>
 <span class="sd">            directly as the time discretization.</span>
-<span class="sd">        time_grid (Optional[Tensor]): Integration interval and (when</span>
+<span class="sd">        time_grid (Optional[Tensor]): Nondecreasing integration interval and (when</span>
 <span class="sd">            ``return_intermediates=True``) target times to record.</span>
 <span class="sd">        return_intermediates (bool): If ``True``, returns trajectories of shape</span>
 <span class="sd">            ``(len(time_grid), batch, ...)`` for each modality.</span>
@@ -857,13 +856,13 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 
     <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">time_grid_cpu</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must contain only finite values."</span><span class="p">)</span>
+    <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">time_grid_cpu</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">&lt;</span> <span class="n">time_grid_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"time_grid must be nondecreasing."</span><span class="p">)</span>
 
     <span class="n">t_init</span> <span class="o">=</span> <span class="n">time_grid_cpu</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
     <span class="n">t_final</span> <span class="o">=</span> <span class="n">time_grid_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
 
     <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">time_grid_cpu</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">&lt;</span> <span class="n">time_grid_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Explicit integration times must be nondecreasing."</span><span class="p">)</span>
         <span class="n">t_discretization_cpu</span> <span class="o">=</span> <span class="n">time_grid_cpu</span>
     <span class="k">else</span><span class="p">:</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">):</span>
@@ -879,26 +878,18 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Time interval [</span><span class="si">{</span><span class="n">t_init</span><span class="si">}</span><span class="s2">, </span><span class="si">{</span><span class="n">t_final</span><span class="si">}</span><span class="s2">] must be at least step_size </span><span class="si">{</span><span class="n">step_size_f</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="n">raw_steps</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">((</span><span class="n">t_final</span> <span class="o">-</span> <span class="n">t_init</span><span class="p">)</span> <span class="o">/</span> <span class="n">step_size_f</span><span class="p">)</span>
-        <span class="n">grid_pts</span> <span class="o">=</span> <span class="p">[</span><span class="n">t_init</span> <span class="o">+</span> <span class="n">step_size_f</span> <span class="o">*</span> <span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">raw_steps</span><span class="p">)]</span>
-        <span class="k">while</span> <span class="nb">len</span><span class="p">(</span><span class="n">grid_pts</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">grid_pts</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;=</span> <span class="n">t_final</span><span class="p">:</span>
-            <span class="n">grid_pts</span><span class="o">.</span><span class="n">pop</span><span class="p">()</span>
+        <span class="n">n_intervals</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ceil</span><span class="p">((</span><span class="n">t_final</span> <span class="o">-</span> <span class="n">t_init</span><span class="p">)</span> <span class="o">/</span> <span class="n">step_size_f</span><span class="p">)</span>
+        <span class="n">grid_pts</span> <span class="o">=</span> <span class="p">[</span><span class="n">t_init</span> <span class="o">+</span> <span class="n">step_size_f</span> <span class="o">*</span> <span class="n">i</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_intervals</span><span class="p">)]</span>
         <span class="n">t_discretization_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
-            <span class="n">grid_pts</span> <span class="o">+</span> <span class="p">[</span><span class="n">t_final</span><span class="p">],</span>
-            <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">,</span>
-            <span class="n">dtype</span><span class="o">=</span><span class="n">time_grid_cpu</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
+            <span class="n">grid_pts</span> <span class="o">+</span> <span class="p">[</span><span class="n">t_final</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">time_grid_cpu</span><span class="o">.</span><span class="n">dtype</span>
         <span class="p">)</span>
-        <span class="n">keep</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization_cpu</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
-        <span class="n">t_last_val</span> <span class="o">=</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-        <span class="k">while</span> <span class="n">keep</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="n">keep</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="n">t_last_val</span><span class="p">:</span>
-            <span class="n">keep</span> <span class="o">-=</span> <span class="mi">1</span>
-        <span class="k">if</span> <span class="n">keep</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization_cpu</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="n">t_discretization_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span>
-                <span class="p">[</span><span class="n">t_discretization_cpu</span><span class="p">[:</span><span class="n">keep</span><span class="p">],</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">:]]</span>
-            <span class="p">)</span>
+        <span class="n">strictly_before</span> <span class="o">=</span> <span class="n">t_discretization_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&lt;</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+        <span class="n">t_discretization_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span>
+            <span class="p">[</span><span class="n">t_discretization_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">][</span><span class="n">strictly_before</span><span class="p">],</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">:]]</span>
+        <span class="p">)</span>
 
-    <span class="c1"># Collapse consecutive duplicate times before computing n_steps and checkpoints</span>
-    <span class="c1"># so FP32 rounding or explicit repeated endpoints never trigger a zero-width step.</span>
+    <span class="c1"># Collapse consecutive duplicate times so FP32 rounding or repeated endpoints</span>
+    <span class="c1"># never trigger a zero-width step.</span>
     <span class="n">t_discretization_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">unique_consecutive</span><span class="p">(</span><span class="n">t_discretization_cpu</span><span class="p">)</span>
     <span class="n">n_steps</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">t_discretization_cpu</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span>
 
@@ -912,7 +903,30 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
         <span class="n">requested_steps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">searchsorted</span><span class="p">(</span><span class="n">t_discretization_cpu</span><span class="p">,</span> <span class="n">query_times</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
     <span class="n">needed_steps</span> <span class="o">=</span> <span class="nb">set</span><span class="p">(</span><span class="n">requested_steps</span><span class="p">)</span>
 
+    <span class="c1"># Precompute scheduler rates, terminal-endpoint flags, and singular-start jump</span>
+    <span class="c1"># probabilities once on CPU so the device loop performs zero GPU-to-CPU syncs.</span>
+    <span class="n">sched_all</span> <span class="o">=</span> <span class="n">discrete_path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t_discretization_cpu</span><span class="p">)</span>
+    <span class="n">k_curr</span> <span class="o">=</span> <span class="n">sched_all</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">k_next</span> <span class="o">=</span> <span class="n">sched_all</span><span class="o">.</span><span class="n">alpha_t</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+    <span class="n">sigma_curr</span> <span class="o">=</span> <span class="n">sched_all</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">sigma_next</span> <span class="o">=</span> <span class="n">sched_all</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>
+    <span class="n">d_k_curr</span> <span class="o">=</span> <span class="n">sched_all</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">h_cpu</span> <span class="o">=</span> <span class="n">t_discretization_cpu</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">-</span> <span class="n">t_discretization_cpu</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+
+    <span class="n">is_terminal_step</span> <span class="o">=</span> <span class="p">(</span><span class="n">sigma_next</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span>
+    <span class="n">safe_sigma</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">sigma_curr</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">sigma_curr</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">sigma_curr</span><span class="p">))</span>
+    <span class="n">base_rate</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+        <span class="n">sigma_curr</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">d_k_curr</span> <span class="o">/</span> <span class="n">safe_sigma</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_k_curr</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="n">exp_jump_prob</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">h_cpu</span> <span class="o">*</span> <span class="n">base_rate</span><span class="p">)</span>
+    <span class="n">is_singular</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">base_rate</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">k_curr</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">integrated_prob</span> <span class="o">=</span> <span class="p">((</span><span class="n">k_next</span> <span class="o">-</span> <span class="n">k_curr</span><span class="p">)</span> <span class="o">/</span> <span class="n">safe_sigma</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">)</span>
+    <span class="n">step_jump_probs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_singular</span><span class="p">,</span> <span class="n">integrated_prob</span><span class="p">,</span> <span class="n">exp_jump_prob</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span>
+        <span class="n">device</span><span class="o">=</span><span class="n">device</span>
+    <span class="p">)</span>
+
     <span class="n">t_discretization</span> <span class="o">=</span> <span class="n">t_discretization_cpu</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">h_steps</span> <span class="o">=</span> <span class="n">h_cpu</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
     <span class="n">saved_disc</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
     <span class="n">saved_cont</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
 
@@ -927,38 +941,20 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 
     <span class="k">with</span> <span class="n">ctx</span><span class="p">:</span>
         <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_steps</span><span class="p">):</span>
-            <span class="n">t_curr</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="p">[</span><span class="n">i</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>  <span class="c1"># shape (1,)</span>
-            <span class="n">t_next</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="p">[</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">2</span><span class="p">]</span>  <span class="c1"># shape (1,)</span>
-            <span class="n">h</span> <span class="o">=</span> <span class="n">t_next</span> <span class="o">-</span> <span class="n">t_curr</span>  <span class="c1"># shape (1,)</span>
-            <span class="n">t_batch</span> <span class="o">=</span> <span class="n">t_curr</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_cont</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)</span>
-
+            <span class="n">t_batch</span> <span class="o">=</span> <span class="n">t_discretization</span><span class="p">[</span><span class="n">i</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_cont</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span><span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">batch_size</span><span class="p">)</span>
             <span class="n">logits_disc</span><span class="p">,</span> <span class="n">velocity_cont</span> <span class="o">=</span> <span class="n">model</span><span class="p">([</span><span class="n">x_disc</span><span class="p">,</span> <span class="n">x_cont</span><span class="p">],</span> <span class="p">[</span><span class="n">t_batch</span><span class="p">,</span> <span class="n">t_batch</span><span class="p">])</span>
 
-            <span class="c1"># Continuous Euler update</span>
-            <span class="n">x_cont</span> <span class="o">=</span> <span class="n">x_cont</span> <span class="o">+</span> <span class="n">h</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_cont</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity_cont</span>
+            <span class="c1"># Continuous Euler update (preserve length-1 slice for dtype promotion)</span>
+            <span class="n">x_cont</span> <span class="o">=</span> <span class="n">x_cont</span> <span class="o">+</span> <span class="n">h_steps</span><span class="p">[</span><span class="n">i</span> <span class="p">:</span> <span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_cont</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">*</span> <span class="n">velocity_cont</span>
 
-            <span class="c1"># Discrete CTMC Euler update</span>
+            <span class="c1"># Discrete CTMC Euler update (zero per-step host syncs)</span>
             <span class="n">p_1t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits_disc</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
             <span class="n">x_1_disc</span> <span class="o">=</span> <span class="n">categorical</span><span class="p">(</span><span class="n">p_1t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dtype_categorical</span><span class="p">))</span>
 
-            <span class="n">next_scheduler_output</span> <span class="o">=</span> <span class="n">discrete_path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t_next</span><span class="p">)</span>
-            <span class="k">if</span> <span class="nb">bool</span><span class="p">((</span><span class="n">next_scheduler_output</span><span class="o">.</span><span class="n">sigma_t</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()):</span>
-                <span class="c1"># Terminal endpoint (sigma_{t_next} == 0): draw directly from p_{1|t}.</span>
+            <span class="k">if</span> <span class="n">is_terminal_step</span><span class="p">[</span><span class="n">i</span><span class="p">]:</span>
                 <span class="n">x_disc</span> <span class="o">=</span> <span class="n">x_1_disc</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">discrete_path</span><span class="o">.</span><span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">t_curr</span><span class="p">)</span>
-                <span class="n">k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span>
-                <span class="n">sigma_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">sigma_t</span>
-                <span class="n">d_k_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span>
-                <span class="n">base_rate</span> <span class="o">=</span> <span class="n">d_k_t</span> <span class="o">/</span> <span class="n">sigma_t</span>
-                <span class="n">jump_prob</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">h</span> <span class="o">*</span> <span class="n">base_rate</span><span class="p">)</span>
-                <span class="c1"># At singular starts (e.g., PolynomialConvexScheduler(n=0.5) at t=0),</span>
-                <span class="c1"># use the exact integrated conditional jump probability.</span>
-                <span class="n">is_singular</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">base_rate</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">k_t</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">)</span>
-                <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">is_singular</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
-                    <span class="n">k_next</span> <span class="o">=</span> <span class="n">next_scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span>
-                    <span class="n">integrated_prob</span> <span class="o">=</span> <span class="p">((</span><span class="n">k_next</span> <span class="o">-</span> <span class="n">k_t</span><span class="p">)</span> <span class="o">/</span> <span class="n">sigma_t</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">)</span>
-                    <span class="n">jump_prob</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_singular</span><span class="p">,</span> <span class="n">integrated_prob</span><span class="p">,</span> <span class="n">jump_prob</span><span class="p">)</span>
+                <span class="n">jump_prob</span> <span class="o">=</span> <span class="n">step_jump_probs</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
                 <span class="n">mask_jump</span> <span class="o">=</span> <span class="p">(</span>
                     <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">x_disc</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">jump_prob</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
                     <span class="o">&lt;</span> <span class="n">jump_prob</span>
@@ -1017,7 +1013,7 @@ cross-modal mutual information for the shared Transformer trunk to learn.</p>
 </div>
 <div class="output_area stderr docutils container">
 <div class="highlight"><pre>
-NFE: 100: 100%|##########| 100/100 [00:09&lt;00:00, 10.14it/s]
+NFE: 100: 100%|██████████| 100/100 [00:01&lt;00:00, 91.16it/s]
 </pre></div></div>
 </div>
 </section>
@@ -1105,17 +1101,42 @@ NFE: 100: 100%|##########| 100/100 [00:09&lt;00:00, 10.14it/s]
 <span class="n">cell_size</span> <span class="o">=</span> <span class="n">vocab_size</span> <span class="o">//</span> <span class="mi">4</span>
 <span class="n">disc_cells</span> <span class="o">=</span> <span class="n">discrete_samples</span> <span class="o">//</span> <span class="n">cell_size</span>
 <span class="n">cont_cells</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">floor</span><span class="p">(</span><span class="n">continuous_samples</span> <span class="o">*</span> <span class="mf">0.45</span> <span class="o">+</span> <span class="mf">2.0</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
-<span class="n">in_bounds</span> <span class="o">=</span> <span class="p">(</span><span class="n">cont_cells</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">cont_cells</span> <span class="o">&lt;</span> <span class="mi">4</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
-<span class="n">cell_match</span> <span class="o">=</span> <span class="p">(</span><span class="n">disc_cells</span> <span class="o">==</span> <span class="n">cont_cells</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">in_bounds</span>
+<span class="n">disc_in_bounds</span> <span class="o">=</span> <span class="p">(</span><span class="n">disc_cells</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">disc_cells</span> <span class="o">&lt;</span> <span class="mi">4</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">cont_in_bounds</span> <span class="o">=</span> <span class="p">(</span><span class="n">cont_cells</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">cont_cells</span> <span class="o">&lt;</span> <span class="mi">4</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">valid_cells</span> <span class="o">=</span> <span class="p">[(</span><span class="n">cx</span><span class="p">,</span> <span class="n">cy</span><span class="p">)</span> <span class="k">for</span> <span class="n">cx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">)</span> <span class="k">for</span> <span class="n">cy</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">)</span> <span class="k">if</span> <span class="p">(</span><span class="n">cx</span> <span class="o">+</span> <span class="n">cy</span><span class="p">)</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">==</span> <span class="mi">0</span><span class="p">]</span>
+<span class="n">valid_disc</span> <span class="o">=</span> <span class="n">disc_in_bounds</span> <span class="o">&amp;</span> <span class="p">(((</span><span class="n">disc_cells</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span> <span class="o">+</span> <span class="n">disc_cells</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">])</span> <span class="o">%</span> <span class="mi">2</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+<span class="n">valid_cont</span> <span class="o">=</span> <span class="n">cont_in_bounds</span> <span class="o">&amp;</span> <span class="p">(((</span><span class="n">cont_cells</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span> <span class="o">+</span> <span class="n">cont_cells</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">])</span> <span class="o">%</span> <span class="mi">2</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+
+<span class="n">all_pair_match</span> <span class="o">=</span> <span class="p">(</span><span class="n">disc_cells</span> <span class="o">==</span> <span class="n">cont_cells</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">disc_in_bounds</span> <span class="o">&amp;</span> <span class="n">cont_in_bounds</span>
+<span class="n">in_support_match</span> <span class="o">=</span> <span class="n">all_pair_match</span> <span class="o">&amp;</span> <span class="n">valid_disc</span> <span class="o">&amp;</span> <span class="n">valid_cont</span>
+
+<span class="c1"># Compare against both the uniform 8-cell independent reference (1/8 = 12.5%)</span>
+<span class="c1"># and the empirical shuffled-marginal baseline sum_c p_disc(c) * p_cont(c) over</span>
+<span class="c1"># valid checkerboard cells (which rises toward 100% under mode collapse).</span>
+<span class="n">p_disc_valid</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span>
+    <span class="p">[</span>
+        <span class="p">(</span><span class="n">disc_in_bounds</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">disc_cells</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">cx</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">disc_cells</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="n">cy</span><span class="p">))</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">cx</span><span class="p">,</span> <span class="n">cy</span> <span class="ow">in</span> <span class="n">valid_cells</span>
+    <span class="p">]</span>
+<span class="p">)</span>
+<span class="n">p_cont_valid</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span>
+    <span class="p">[</span>
+        <span class="p">(</span><span class="n">cont_in_bounds</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">cont_cells</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="n">cx</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">cont_cells</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="n">cy</span><span class="p">))</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+        <span class="k">for</span> <span class="n">cx</span><span class="p">,</span> <span class="n">cy</span> <span class="ow">in</span> <span class="n">valid_cells</span>
+    <span class="p">]</span>
+<span class="p">)</span>
+<span class="n">shuffled_baseline</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">p_disc_valid</span> <span class="o">*</span> <span class="n">p_cont_valid</span><span class="p">))</span>
+
 <span class="n">u_disc</span> <span class="o">=</span> <span class="p">(</span><span class="n">discrete_samples</span> <span class="o">+</span> <span class="mf">0.5</span><span class="p">)</span> <span class="o">/</span> <span class="n">vocab_size</span>
 <span class="n">u_cont</span> <span class="o">=</span> <span class="p">(</span><span class="n">continuous_samples</span> <span class="o">*</span> <span class="mf">0.45</span> <span class="o">+</span> <span class="mf">2.0</span><span class="p">)</span> <span class="o">/</span> <span class="mf">4.0</span>
 <span class="n">mean_l2</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">linalg</span><span class="o">.</span><span class="n">norm</span><span class="p">(</span><span class="n">u_disc</span> <span class="o">-</span> <span class="n">u_cont</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
 <span class="nb">print</span><span class="p">(</span>
-    <span class="sa">f</span><span class="s2">"Cross-modal cell agreement: </span><span class="si">{</span><span class="n">cell_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.2f</span><span class="si">}</span><span class="s2">% "</span>
-    <span class="sa">f</span><span class="s2">"(random baseline: 12.50%) | Mean normalized L2 distance: </span><span class="si">{</span><span class="n">mean_l2</span><span class="si">:</span><span class="s2">.4f</span><span class="si">}</span><span class="s2">"</span>
+    <span class="sa">f</span><span class="s2">"In-support cross-modal cell agreement: </span><span class="si">{</span><span class="n">in_support_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.2f</span><span class="si">}</span><span class="s2">% "</span>
+    <span class="sa">f</span><span class="s2">"(all-pair cell agreement: </span><span class="si">{</span><span class="n">all_pair_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.2f</span><span class="si">}</span><span class="s2">% | "</span>
+    <span class="sa">f</span><span class="s2">"uniform 1/8 reference: 12.50%, shuffled-marginal baseline: </span><span class="si">{</span><span class="n">shuffled_baseline</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.2f</span><span class="si">}</span><span class="s2">%) | "</span>
+    <span class="sa">f</span><span class="s2">"Mean normalized L2 distance: </span><span class="si">{</span><span class="n">mean_l2</span><span class="si">:</span><span class="s2">.4f</span><span class="si">}</span><span class="s2">"</span>
 <span class="p">)</span>
 
-<span class="n">valid_cells</span> <span class="o">=</span> <span class="p">[(</span><span class="n">cx</span><span class="p">,</span> <span class="n">cy</span><span class="p">)</span> <span class="k">for</span> <span class="n">cx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">)</span> <span class="k">for</span> <span class="n">cy</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">)</span> <span class="k">if</span> <span class="p">(</span><span class="n">cx</span> <span class="o">+</span> <span class="n">cy</span><span class="p">)</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">==</span> <span class="mi">0</span><span class="p">]</span>
 <span class="n">cell_to_idx</span> <span class="o">=</span> <span class="p">{</span><span class="n">cell</span><span class="p">:</span> <span class="n">idx</span> <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">cell</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">valid_cells</span><span class="p">)}</span>
 <span class="n">disc_cell_ids</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span>
     <span class="p">[</span><span class="n">cell_to_idx</span><span class="o">.</span><span class="n">get</span><span class="p">((</span><span class="nb">int</span><span class="p">(</span><span class="n">cx</span><span class="p">),</span> <span class="nb">int</span><span class="p">(</span><span class="n">cy</span><span class="p">)),</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="k">for</span> <span class="n">cx</span><span class="p">,</span> <span class="n">cy</span> <span class="ow">in</span> <span class="n">disc_cells</span><span class="p">]</span>
@@ -1168,7 +1189,8 @@ NFE: 100: 100%|##########| 100/100 [00:09&lt;00:00, 10.14it/s]
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_ylabel</span><span class="p">(</span><span class="s2">"x₂"</span><span class="p">)</span>
 <span class="n">axs</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="o">.</span><span class="n">set_title</span><span class="p">(</span>
     <span class="sa">f</span><span class="s2">"Continuous colored by paired discrete cell</span><span class="se">\n</span><span class="s2">"</span>
-    <span class="sa">f</span><span class="s2">"(cell match: </span><span class="si">{</span><span class="n">cell_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">% vs 12.5% random)"</span>
+    <span class="sa">f</span><span class="s2">"(in-support: </span><span class="si">{</span><span class="n">in_support_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">%, all-pair: </span><span class="si">{</span><span class="n">all_pair_match</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">% "</span>
+    <span class="sa">f</span><span class="s2">"vs </span><span class="si">{</span><span class="n">shuffled_baseline</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">100</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">% shuffled / 12.5% uniform)"</span>
 <span class="p">)</span>
 
 <span class="n">plt</span><span class="o">.</span><span class="n">tight_layout</span><span class="p">()</span>
@@ -1181,7 +1203,7 @@ NFE: 100: 100%|##########| 100/100 [00:09&lt;00:00, 10.14it/s]
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Cross-modal cell agreement: 90.12% (random baseline: 12.50%) | Mean normalized L2 distance: 0.0184
+In-support cross-modal cell agreement: 90.14% (all-pair cell agreement: 90.20% | uniform 1/8 reference: 12.50%, shuffled-marginal baseline: 11.39%) | Mean normalized L2 distance: 0.0225
 </pre></div></div>
 </div>
 <div class="nboutput nblast docutils container">

@@ -384,9 +384,9 @@
                   
   <section id="2D-Reflow-for-Few-Step-Generation">
 <h1>2D Reflow for Few-Step Generation<a class="headerlink" href="#2D-Reflow-for-Few-Step-Generation" title="Link to this heading">#</a></h1>
-<p>Reflow: <a class="reference external" href="https://arxiv.org/abs/2209.03003">Liu et al. (2022)</a>, Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>.</p>
+<p>Reflow: <a class="reference external" href="https://arxiv.org/abs/2209.03003">Liu et al. (2022)</a>, Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>. End-to-end execution takes roughly one minute on a GPU (and several minutes on CPU).</p>
 <div class="nbinput docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[1]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
@@ -403,13 +403,11 @@
 <span class="n">device</span> <span class="o">=</span> <span class="s2">"cuda:0"</span> <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_available</span><span class="p">()</span> <span class="k">else</span> <span class="s2">"cpu"</span>
 <span class="n">torch</span><span class="o">.</span><span class="n">manual_seed</span><span class="p">(</span><span class="mi">42</span><span class="p">)</span>
 
-<span class="k">if</span> <span class="n">device</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
-    <span class="n">torch</span><span class="o">.</span><span class="n">set_num_threads</span><span class="p">(</span><span class="nb">min</span><span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">get_num_threads</span><span class="p">()))</span>
-<span class="k">else</span><span class="p">:</span>
+<span class="k">if</span> <span class="n">device</span> <span class="o">==</span> <span class="s2">"cuda:0"</span><span class="p">:</span>
     <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">synchronize</span><span class="p">()</span>
 
 <span class="n">start_time</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">perf_counter</span><span class="p">()</span>
-<span class="nb">print</span><span class="p">(</span><span class="s2">"Device:"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">get_device_name</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="k">if</span> <span class="n">device</span> <span class="o">==</span> <span class="s2">"cuda:0"</span> <span class="k">else</span> <span class="n">device</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="s2">"Device:"</span><span class="p">,</span> <span class="n">device</span><span class="p">)</span>
 </pre></div>
 </div>
 </div>
@@ -418,13 +416,13 @@
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Device: Tesla T4
+Device: cuda:0
 </pre></div></div>
 </div>
 <section id="Dataset-(2D-Checkerboard)">
 <h2>Dataset (2D Checkerboard)<a class="headerlink" href="#Dataset-(2D-Checkerboard)" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[4]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[2]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">sample_checkerboard</span><span class="p">(</span><span class="n">batch_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">device</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -440,7 +438,7 @@ Device: Tesla T4
 <section id="Velocity-Model-and-Training">
 <h2>Velocity Model and Training<a class="headerlink" href="#Velocity-Model-and-Training" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[5]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="k">class</span><span class="w"> </span><span class="nc">MLP</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
@@ -504,7 +502,7 @@ Device: Tesla T4
 <section id="Train-Flow-Matching-(1-RF)">
 <h2>Train Flow Matching (1-RF)<a class="headerlink" href="#Train-Flow-Matching-(1-RF)" title="Link to this heading">#</a></h2>
 <div class="nbinput docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[6]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[4]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">independent_pairs</span><span class="p">(</span><span class="n">n</span><span class="p">):</span>
@@ -521,8 +519,8 @@ Device: Tesla T4
 <div class="output_area docutils container">
 <div class="highlight"><pre>
 Flow Matching | step  1500/6000 | loss 3.6781
-Flow Matching | step  3000/6000 | loss 3.8684
-Flow Matching | step  4500/6000 | loss 3.8747
+Flow Matching | step  3000/6000 | loss 3.8686
+Flow Matching | step  4500/6000 | loss 3.8746
 Flow Matching | step  6000/6000 | loss 3.6838
 </pre></div></div>
 </div>
@@ -530,7 +528,7 @@ Flow Matching | step  6000/6000 | loss 3.6838
 <section id="Generate-Coupled-Pairs">
 <h2>Generate Coupled Pairs<a class="headerlink" href="#Generate-Coupled-Pairs" title="Link to this heading">#</a></h2>
 <div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[7]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[5]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
@@ -560,7 +558,7 @@ Flow Matching | step  6000/6000 | loss 3.6838
 <section id="Train-Reflow-(2-RF)">
 <h2>Train Reflow (2-RF)<a class="headerlink" href="#Train-Reflow-(2-RF)" title="Link to this heading">#</a></h2>
 <div class="nbinput docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[8]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[6]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">coupled_pairs</span><span class="p">(</span><span class="n">n</span><span class="p">):</span>
@@ -587,13 +585,13 @@ Reflow | step  6000/6000 | loss 0.0002
 <section id="Compare-Few-Step-Sampling-and-Visualize-Generated-Distributions">
 <h2>Compare Few-Step Sampling and Visualize Generated Distributions<a class="headerlink" href="#Compare-Few-Step-Sampling-and-Visualize-Generated-Distributions" title="Link to this heading">#</a></h2>
 <div class="nbinput docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[9]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[7]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">support_accuracy</span><span class="p">(</span><span class="n">samples</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
     <span class="n">pts</span> <span class="o">=</span> <span class="n">samples</span> <span class="o">*</span> <span class="mf">0.45</span>
     <span class="n">x1</span><span class="p">,</span> <span class="n">x2</span> <span class="o">=</span> <span class="n">pts</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">pts</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span>
-    <span class="n">in_box</span> <span class="o">=</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&lt;=</span> <span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&lt;=</span> <span class="mi">2</span><span class="p">)</span>
+    <span class="n">in_box</span> <span class="o">=</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mi">2</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="p">)</span>
     <span class="n">parity</span> <span class="o">=</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">floor</span><span class="p">(</span><span class="n">x1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">floor</span><span class="p">(</span><span class="n">x2</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">())</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">==</span> <span class="mi">0</span>
     <span class="k">return</span> <span class="p">(</span><span class="n">in_box</span> <span class="o">&amp;</span> <span class="n">parity</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
 
@@ -679,16 +677,16 @@ Reflow | step  6000/6000 | loss 0.0002
 <div class="output_area docutils container">
 <div class="highlight"><pre>
 Target | support accuracy: 1.000
-Flow Matching | NFE 1 | support accuracy: 0.755 | cell TV: 0.751
-Flow Matching | NFE 2 | support accuracy: 0.664 | cell TV: 0.708
-Flow Matching | NFE 4 | support accuracy: 0.899 | cell TV: 0.345
-Flow Matching | NFE 8 | support accuracy: 0.938 | cell TV: 0.175
-Flow Matching | NFE 256 (midpoint) | support accuracy: 0.957 | cell TV: 0.046
-Reflow | NFE 1 | support accuracy: 0.908 | cell TV: 0.092
-Reflow | NFE 2 | support accuracy: 0.918 | cell TV: 0.082
-Reflow | NFE 4 | support accuracy: 0.926 | cell TV: 0.074
-Reflow | NFE 8 | support accuracy: 0.932 | cell TV: 0.068
-Reflow | NFE 256 (midpoint) | support accuracy: 0.944 | cell TV: 0.057
+Flow Matching | NFE 1 | support accuracy: 0.758 | cell TV: 0.751
+Flow Matching | NFE 2 | support accuracy: 0.666 | cell TV: 0.707
+Flow Matching | NFE 4 | support accuracy: 0.900 | cell TV: 0.344
+Flow Matching | NFE 8 | support accuracy: 0.939 | cell TV: 0.173
+Flow Matching | NFE 256 (midpoint) | support accuracy: 0.959 | cell TV: 0.043
+Reflow | NFE 1 | support accuracy: 0.912 | cell TV: 0.088
+Reflow | NFE 2 | support accuracy: 0.921 | cell TV: 0.079
+Reflow | NFE 4 | support accuracy: 0.929 | cell TV: 0.071
+Reflow | NFE 8 | support accuracy: 0.935 | cell TV: 0.065
+Reflow | NFE 256 (midpoint) | support accuracy: 0.946 | cell TV: 0.054
 </pre></div></div>
 </div>
 <div class="nboutput nblast docutils container">
@@ -702,12 +700,13 @@ Reflow | NFE 256 (midpoint) | support accuracy: 0.944 | cell TV: 0.057
 <section id="Compare-ODE-Trajectories-and-Straightness">
 <h2>Compare ODE Trajectories and Straightness<a class="headerlink" href="#Compare-ODE-Trajectories-and-Straightness" title="Link to this heading">#</a></h2>
 <div class="math">
-\[D=\mathbb E_{Z_0,t}\left[\|Z_t-((1-t)Z_0+tZ_1)\|^2\right].
+\[D = \mathbb{E}_{Z_0, t}\left[\|Z_t - ((1 - t) Z_0 + t Z_1)\|^2\right].
 
 \]</div>
-<p>Algorithm 1 in <a class="reference external" href="https://github.com/facebookresearch/flow_matching/issues/86">Issue #86</a> is written with <span class="math">\(x\)</span>-prediction, whereas this notebook predicts the velocity. The two losses are equivalent when <span class="math">\(\omega(t) = 1/(1-t)^2\)</span> in the notebook setting. (See Appendix A, p.15 in <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>.)</p>
+<p>Algorithm 1 of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a> is written with <span class="math">\(x\)</span>-prediction, whereas this notebook predicts the velocity <span class="math">\(v_\theta(x_t, t)\)</span>. By Appendix A, Eq. (9) of <a class="reference external" href="https://arxiv.org/abs/2405.20320">Lee et al. (2024)</a>, velocity MSE equals the weighted <span class="math">\(x\)</span>-prediction objective with <span class="math">\(\omega(t) = 1/(1-t)^2\)</span> under the CondOT path <span class="math">\(x_t = (1 - t)x_0 + t x_1\)</span> (after reversing Lee et al.’s data-to-noise time convention
+<span class="math">\(t \mapsto 1 - t\)</span>, where Eq. (9) writes <span class="math">\(1/t^2\)</span>).</p>
 <div class="nbinput docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[10]:
+<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[8]:
 </pre></div>
 </div>
 <div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span><span class="n">fig</span><span class="p">,</span> <span class="n">axes</span> <span class="o">=</span> <span class="n">plt</span><span class="o">.</span><span class="n">subplots</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="n">figsize</span><span class="o">=</span><span class="p">(</span><span class="mi">10</span><span class="p">,</span> <span class="mi">4</span><span class="p">),</span> <span class="n">sharex</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">sharey</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
@@ -748,7 +747,7 @@ Reflow | NFE 256 (midpoint) | support accuracy: 0.944 | cell TV: 0.057
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Flow Matching | mean squared chord deviation: 0.19782
+Flow Matching | mean squared chord deviation: 0.19781
 Reflow | mean squared chord deviation: 0.00002
 </pre></div></div>
 </div>
@@ -764,9 +763,17 @@ Reflow | mean squared chord deviation: 0.00002
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-Total runtime (including training and evaluation): 74.6s
+Total runtime (including training and evaluation): 48.2s
 </pre></div></div>
 </div>
+</section>
+<section id="Interpreting-the-Results">
+<h2>Interpreting the Results<a class="headerlink" href="#Interpreting-the-Results" title="Link to this heading">#</a></h2>
+<ul class="simple">
+<li><p><strong>Few-step generation (1–8 NFE):</strong> Training 2-RF on teacher-coupled pairs straightens ODE trajectories (lowering mean squared chord deviation from <code class="docutils literal notranslate"><span class="pre">0.19781</span></code> to <code class="docutils literal notranslate"><span class="pre">0.00002</span></code>) and substantially reduces 1-NFE and 2-NFE checkerboard cell TV relative to 1-RF (<code class="docutils literal notranslate"><span class="pre">0.751</span></code> to <code class="docutils literal notranslate"><span class="pre">0.088</span></code> at 1 NFE).</p></li>
+<li><p><strong>Cell TV vs. support accuracy:</strong> Total variation over the <span class="math">\(4 \times 4\)</span> checkerboard cells (plus an out-of-bounds bin) captures both off-support mass and mode balance across the 8 valid cells, whereas support accuracy alone ignores uneven mass across those cells.</p></li>
+<li><p><strong>High-NFE tradeoff (256 NFE):</strong> In this run at 256 NFE (128 midpoint steps), 2-RF attains slightly higher cell TV than 1-RF (<code class="docutils literal notranslate"><span class="pre">0.054</span></code> vs. <code class="docutils literal notranslate"><span class="pre">0.043</span></code>) while substantially improving 1–8 NFE generation.</p></li>
+</ul>
 </section>
 </section>
 
@@ -806,6 +813,7 @@ Total runtime (including training and evaluation): 74.6s
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Train-Reflow-(2-RF)">Train Reflow (2-RF)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Compare-Few-Step-Sampling-and-Visualize-Generated-Distributions">Compare Few-Step Sampling and Visualize Generated Distributions</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Compare-ODE-Trajectories-and-Straightness">Compare ODE Trajectories and Straightness</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#Interpreting-the-Results">Interpreting the Results</a></li>
 </ul>
   </nav></div>
 
