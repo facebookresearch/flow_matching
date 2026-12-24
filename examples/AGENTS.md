@@ -6,7 +6,7 @@ Guide for navigating and editing the notebooks, image training pipeline, and tex
 
 ```
 examples/
-├── *.ipynb                     # 2D continuous, discrete, CNF MLE, MeanFlows, Riemannian (sphere/torus/product manifold), standalone notebooks
+├── *.ipynb                     # 2D continuous, discrete, multimodal, CNF MLE, MeanFlows, Reflow, Riemannian (sphere/torus/product manifold), standalone notebooks
 ├── image/                      # CIFAR-10 & face-blurred ImageNet (32/64) continuous & discrete UNet training
 │   ├── train.py                # Main DDP training & evaluation entrypoint
 │   ├── submitit_train.py       # SLURM multi-node launcher
