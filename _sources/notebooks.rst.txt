@@ -35,6 +35,12 @@ Notebooks
    :link: notebooks/2d_discrete_flow_matching.html
 
 .. customcarditem::
+   :header: Multimodal Flow Matching
+   :card_description: Train and sample from a 2D Multimodal Flow Matching model.
+   :image: _static/multimodal.png
+   :link: notebooks/2d_multimodal_flow_matching.html
+
+.. customcarditem::
    :header: Riemannian Flow Matching (Sphere)
    :card_description: 2D sphere Riemannian Flow Matching example.
    :image: _static/riemannian_sphere.png
