@@ -22,3 +22,4 @@
 | [2d_riemannian_flow_matching_sphere.ipynb](2d_riemannian_flow_matching_sphere.ipynb) | 2D Riemannian flow matching on a sphere using `flow_matching`. |
 | [2d_riemannian_flow_matching_product_manifold.ipynb](2d_riemannian_flow_matching_product_manifold.ipynb) | Riemannian flow matching on a product manifold ($S^2 \times S^1$) using `ProductManifold`. |
 | [2d_mean_flows.ipynb](2d_mean_flows.ipynb) | 2D MeanFlows example for one-step and few-step checkerboard generation using `flow_matching`. |
+| [2d_rectified_flows.ipynb](2d_rectified_flows.ipynb) | 2D Reflow example with velocity prediction for few-step checkerboard generation using `flow_matching`. |
