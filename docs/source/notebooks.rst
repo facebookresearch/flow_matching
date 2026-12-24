@@ -64,4 +64,10 @@ Notebooks
    :image: _static/mean_flows.png
    :link: notebooks/2d_mean_flows.html
 
+.. customcarditem::
+   :header: 2D Reflow (Rectified Flows)
+   :card_description: Straighten Flow Matching trajectories with Reflow (Rectified Flows) for 1-step and few-step generation.
+   :image: _static/rectified_flows.png
+   :link: notebooks/2d_rectified_flows.html
+
 .. customcardend::

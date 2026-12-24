@@ -15,3 +15,4 @@
    notebooks/2d_riemannian_flow_matching_sphere
    notebooks/2d_riemannian_flow_matching_product_manifold
    notebooks/2d_mean_flows
+   notebooks/2d_rectified_flows
