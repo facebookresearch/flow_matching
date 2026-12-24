@@ -17,6 +17,7 @@
 | [2d_flow_matching.ipynb](2d_flow_matching.ipynb) | 2D continuous flow matching example on the checkerboard dataset using `flow_matching`. |
 | [2d_cnf_maximum_likelihood.ipynb](2d_cnf_maximum_likelihood.ipynb) | 2D continuous normalizing flow trained by maximum likelihood via `ODESolver.compute_likelihood(enable_grad=True)`. |
 | [2d_discrete_flow_matching.ipynb](2d_discrete_flow_matching.ipynb) | 2D discrete flow matching example on the checkerboard dataset using `flow_matching`. |
+| [2d_multimodal_flow_matching.ipynb](2d_multimodal_flow_matching.ipynb) | 2D multimodal (discrete-continuous) flow matching example on the checkerboard dataset using `flow_matching`. |
 | [2d_riemannian_flow_matching_flat_torus.ipynb](2d_riemannian_flow_matching_flat_torus.ipynb) | 2D Riemannian flow matching on a flat torus using `flow_matching`. |
 | [2d_riemannian_flow_matching_sphere.ipynb](2d_riemannian_flow_matching_sphere.ipynb) | 2D Riemannian flow matching on a sphere using `flow_matching`. |
 | [2d_riemannian_flow_matching_product_manifold.ipynb](2d_riemannian_flow_matching_product_manifold.ipynb) | Riemannian flow matching on a product manifold ($S^2 \times S^1$) using `ProductManifold`. |
