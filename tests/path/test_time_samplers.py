@@ -815,17 +815,77 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             finally:
                 torch._dynamo.reset()
 
-        # Cosine clamp alignment (-1402 .. -1400) & non-FP64 rounding-boundary intervals must
-        # reject cleanly rather than emit duplicate grid points!
+        # Cosine exact representable sub-(-700) tail (-1410 -> 4.229e-307, NOT clamped to 6.277e-305!),
+        # while true float64 underflow (-1500 .. -1490 -> [0.0, 0.0]) still rejects cleanly!
+        g_cos_tail = logsnr_time_grid(
+            2,
+            scheduler=CosineScheduler(),
+            logsnr_min=-1410.0,
+            logsnr_max=0.0,
+            include_endpoints=False,
+            dtype=torch.float64,
+        )
+        expected_cos0 = (2.0 / math.pi) * math.atan(math.exp(-705.0))
+        self.assertAlmostEqual(float(g_cos_tail[0].item()), expected_cos0, delta=1e-318)
+        g_cos_norm = logsnr_time_grid(
+            3,
+            scheduler=CosineScheduler(),
+            logsnr_min=-1408.0,
+            logsnr_max=-1402.0,
+            include_endpoints=False,
+            dtype=torch.float64,
+        )
+        self.assertTrue(bool((g_cos_norm[1:] > g_cos_norm[:-1]).all().item()))
         with self.assertRaisesRegex(ValueError, "strictly increasing"):
             logsnr_time_grid(
                 1,
                 scheduler=CosineScheduler(),
-                logsnr_min=-1402.0,
-                logsnr_max=-1400.0,
+                logsnr_min=-1520.0,
+                logsnr_max=-1500.0,
                 include_endpoints=False,
                 dtype=torch.float64,
             )
+        # Double-rounding BF16/FP16 boundaries (float64 -> float32 -> bf16/fp16 on PyTorch 2.1-2.5)
+        # reject cleanly rather than producing duplicate [..., 1.0, 1.0] endpoints!
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            edm_time_grid(
+                2,
+                rho=1.0,
+                sigma_min=0.001956950902311586,
+                sigma_max=1.0,
+                dtype=torch.bfloat16,
+            )
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            logsnr_time_grid(
+                3, logsnr_min=0.0, logsnr_max=12.47273535824862, dtype=torch.bfloat16
+            )
+        # Unsupported float8 dtype raises ValueError (never silent duplicate grids);
+        # VPScheduler(0, 20) default logsnr_min=-10 reports exact reachable minimum log-SNR!
+        float8_dt = getattr(torch, "float8_e4m3fn", None)
+        if float8_dt is not None:
+            with self.assertRaisesRegex(ValueError, "Unsupported floating-point dtype"):
+                edm_time_grid(4, dtype=float8_dt)
+        with self.assertRaisesRegex(ValueError, "reaches minimum log-SNR"):
+            logsnr_time_grid(8, scheduler=VPScheduler(0.0, 20.0))
+
+        # torch.compile(..., fullgraph=True, dynamic=True) works on ALL 4 functions!
+        with torch.random.fork_rng():
+            for fn_dyn in (
+                lambda x: x + sample_logit_normal(x.shape, device=x.device),
+                lambda x: x + sample_u_shaped(x.shape, device=x.device),
+                lambda x: x + edm_time_grid(4, device=x.device),
+                lambda x: x + logsnr_time_grid(4, device=x.device),
+            ):
+                try:
+                    fc_dyn = torch.compile(
+                        fn_dyn, backend="aot_eager", fullgraph=True, dynamic=True
+                    )
+                    out_dyn = fc_dyn(torch.zeros(5))
+                    self.assertEqual(out_dyn.shape, (5,))
+                    self.assertTrue(torch.isfinite(out_dyn).all())
+                finally:
+                    torch._dynamo.reset()
+
         for dt_b, lo_b, hi_b in (
             (torch.float32, -7.254541868331977, -7.254541868321977),
             (torch.float16, -6.559632336166942, -6.559632336156942),

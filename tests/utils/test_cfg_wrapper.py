@@ -773,6 +773,171 @@ class TestCFGModelWrapper(unittest.TestCase):
                     guidance_interval=bad_int_val,
                 )
 
+    def test_unilateral_masks_log_prob_support_and_compiled_vmap(self) -> None:
+        from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+        class _AddModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return x + y
+
+        class _RowMeanModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return x + y - y.mean(dim=-1, keepdim=True)
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                # 1. Unilateral -inf in uncond branch (mode="linear"): w=0.5 gives [-inf, 1.5, 1.5]
+                #    and softmax [0, 0.5, 0.5] (never NaN!), in both eager & compiled fullgraph!
+                x_u = torch.zeros((1, 3), device=dev)
+                t_u = torch.tensor(0.5, device=dev)
+                y_u = torch.tensor([[float("-inf"), 1.0, 2.0]], device=dev)
+                y_c = torch.tensor([[0.0, 2.0, 1.0]], device=dev)
+                for batched_flag in (True, False):
+                    cfg_uni = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={"y": y_u},
+                        guidance_scale=0.5,
+                        batched=batched_flag,
+                    )
+                    out_uni = cfg_uni(x_u, t_u, y=y_c)
+                    self.assertTrue(torch.isneginf(out_uni[0, 0]).item())
+                    torch.testing.assert_close(
+                        out_uni[0, 1:],
+                        torch.tensor([1.5, 1.5], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        torch.softmax(out_uni, dim=-1),
+                        torch.tensor([[0.0, 0.5, 0.5]], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    # Unilateral -inf at w=2.0 -> +inf (not NaN); cond-only -inf at w=0.5 -> -inf!
+                    out_w2 = cfg_uni(x_u, t_u, guidance_scale=2.0, y=y_c)
+                    self.assertTrue(torch.isposinf(out_w2[0, 0]).item())
+                    cfg_ci = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={
+                            "y": torch.tensor([[0.0, 2.0, 1.0]], device=dev)
+                        },
+                        guidance_scale=0.5,
+                        batched=batched_flag,
+                    )
+                    out_ci = cfg_ci(x_u, t_u, y=y_u)
+                    self.assertTrue(torch.isneginf(out_ci[0, 0]).item())
+                    # Finite large opposite-sign +/-3e38 at w=0.5 cancels cleanly to 0.0 (not +inf)!
+                    cfg_big = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={
+                            "y": torch.tensor([[-3e38, 3e38, 0.0]], device=dev)
+                        },
+                        guidance_scale=0.5,
+                        batched=batched_flag,
+                    )
+                    out_big = cfg_big(
+                        x_u, t_u, y=torch.tensor([[3e38, 3e38, 0.0]], device=dev)
+                    )
+                    torch.testing.assert_close(
+                        out_big,
+                        torch.tensor([[0.0, 3e38, 0.0]], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    try:
+                        comp_uni = torch.compile(
+                            cfg_uni, backend="aot_eager", fullgraph=True
+                        )
+                        out_uni_c = comp_uni(x_u, t_u, y=y_c)
+                        self.assertTrue(torch.isneginf(out_uni_c[0, 0]).item())
+                        torch.testing.assert_close(
+                            out_uni_c[0, 1:], out_uni[0, 1:], rtol=1e-6, atol=1e-6
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+                # 2. mode="log_prob" unilateral zero with non-empty support intersection keeps
+                #    exact 0 probability (cond=[0, 1], uncond=[0.5, 0.5], w=0.01 -> [0, 1]),
+                #    while disjoint support stays finite on the simplex!
+                x_lp = torch.zeros((1, 2), device=dev)
+                cfg_lp = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.5, 0.5]], device=dev)},
+                    guidance_scale=0.01,
+                    mode="log_prob",
+                )
+                out_lp = cfg_lp(x_lp, t_u, y=torch.tensor([[0.0, 1.0]], device=dev))
+                torch.testing.assert_close(
+                    out_lp,
+                    torch.tensor([[0.0, 1.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # Disjoint support fallback stays finite on the simplex (no NaN)
+                cfg_dj = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.0, 1.0]], device=dev)},
+                    guidance_scale=0.5,
+                    mode="log_prob",
+                )
+                out_dj = cfg_dj(x_lp, t_u, y=torch.tensor([[1.0, 0.0]], device=dev))
+                self.assertTrue(torch.isfinite(out_dj).all())
+                self.assertAlmostEqual(float(out_dj.sum().item()), 1.0, delta=1e-6)
+                # w > 1 keeps cond-zero at exact 0; w < 0 keeps uncond-zero at exact 0!
+                out_lp_gt1 = cfg_lp(
+                    x_lp,
+                    t_u,
+                    guidance_scale=2.0,
+                    y=torch.tensor([[0.0, 1.0]], device=dev),
+                )
+                torch.testing.assert_close(
+                    out_lp_gt1,
+                    torch.tensor([[0.0, 1.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                out_lp_neg = cfg_dj(
+                    x_lp,
+                    t_u,
+                    guidance_scale=-1.0,
+                    y=torch.tensor([[0.5, 0.5]], device=dev),
+                )
+                self.assertEqual(float(out_lp_neg[0, 0].item()), 0.0)
+
+                # 3. Eager & compiled torch.func.vmap(CFGModelWrapper) on PyTorch >= 2.8!
+                cfg_vm = CFGModelWrapper(
+                    _RowMeanModel(),
+                    uncond_kwargs={"y": torch.zeros(3, device=dev)},
+                    guidance_scale=2.0,
+                    batched=True,
+                )
+                x_vm = torch.ones((2, 3), device=dev)
+                t_vm = torch.tensor([0.5, 0.5], device=dev)
+                y_vm = torch.tensor([[1.0, 2.0, 3.0], [1.0, 1.0, 1.0]], device=dev)
+                e_vm = torch.func.vmap(lambda xi, ti, yi: cfg_vm(xi, ti, y=yi))(
+                    x_vm, t_vm, y_vm
+                )
+                torch.testing.assert_close(
+                    e_vm,
+                    torch.tensor([[-1.0, 1.0, 3.0], [1.0, 1.0, 1.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                if _TORCH_MAJOR_MINOR >= (2, 8):
+                    try:
+                        c_vm = torch.compile(
+                            lambda xx, tt, yy: torch.func.vmap(
+                                lambda xi, ti, yi: cfg_vm(xi, ti, y=yi)
+                            )(xx, tt, yy),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        torch.testing.assert_close(
+                            c_vm(x_vm, t_vm, y_vm), e_vm, rtol=1e-6, atol=1e-6
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
