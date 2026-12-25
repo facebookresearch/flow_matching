@@ -53,6 +53,16 @@ def _has_single_level_fwd_ad(*tensors: Tensor) -> bool:
     native ops while 1st-order ``jvp``, ``jacfwd``, and ``dual_level()`` use
     the zero-safe custom ``jvp`` functions even when ``requires_grad=False``.
     """
+    # Guard inside the helper itself so if Dynamo traces it as a standalone
+    # child frame after a SkipFrame fallback (PyTorch 2.2-2.4), it never traces
+    # torch._C._are_functorch_transforms_active().
+    compiling = (
+        _TORCH_IS_COMPILING()
+        if _TORCH_IS_COMPILING is not None
+        else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+    )
+    if compiling:
+        return False
     if torch._C._are_functorch_transforms_active():
         get_stack = getattr(torch._C._functorch, "get_interpreter_stack", None)
         t_type = getattr(torch._C._functorch, "TransformType", None)
