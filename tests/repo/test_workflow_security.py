@@ -168,20 +168,38 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
     return result
 
 
+_SHELL_WRAPPER_CMDS = frozenset(
+    {"env", "command", "time", "exec", "nohup", "nice", "sudo"}
+)
+_SHELL_WRAPPER_VALUE_FLAGS = frozenset({"-u", "--unset", "-C", "--chdir", "-n"})
+
+
 def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
     """Return True if a venv/virtualenv/uv venv command targets a positional /tmp/ path."""
     for cmd in re.split(r"[;|&()]", venv_line):
         tokens = _SHELL_TOKEN_RE.findall(cmd)
         if not tokens:
             continue
-        # Skip leading environment assignments like FOO=1 python -m venv /tmp/v.
+        # Skip leading environment assignments and ordinary shell command prefixes
+        # (e.g. `env FOO=1`, `command`, `time`, `exec`) in linear time.
         cmd_idx = 0
-        while (
-            cmd_idx < len(tokens)
-            and "=" in tokens[cmd_idx]
-            and not tokens[cmd_idx].startswith(("-", "'", '"'))
-        ):
-            cmd_idx += 1
+        while cmd_idx < len(tokens):
+            tok = tokens[cmd_idx]
+            if "=" in tok and not tok.startswith(("-", "'", '"')):
+                cmd_idx += 1
+                continue
+            tok_base = tok.strip("'\"").rsplit("/", 1)[-1]
+            if tok_base in _SHELL_WRAPPER_CMDS:
+                cmd_idx += 1
+                while cmd_idx < len(tokens) and tokens[cmd_idx].startswith("-"):
+                    opt = tokens[cmd_idx]
+                    cmd_idx += 1
+                    if opt == "--":
+                        break
+                    if "=" not in opt and opt in _SHELL_WRAPPER_VALUE_FLAGS:
+                        cmd_idx += 1
+                continue
+            break
         if cmd_idx >= len(tokens):
             continue
         prog = tokens[cmd_idx].strip("'\"")
@@ -1320,6 +1338,30 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f"      - run: /usr/bin/python3 -W ignore -X dev -m venv --prompt myenv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_env_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: env FOO=1 python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_command_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: command python3 -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_uv_venv_with_time_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: time uv venv /tmp/v\n"
             ),
             "fixed_tmp_venv_after_escaped_backslash_quote": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
