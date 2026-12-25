@@ -1948,7 +1948,63 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                         g_sing, torch.zeros_like(g_sing), rtol=0.0, atol=1e-12
                     )
 
-                # 3. Non-grad 5-sweep block-Jacobi matches SVD polar oracle to < 1e-12 in fp64.
+                # 3. Non-grad 5-sweep block-Jacobi matches SVD polar oracle to < 1e-12 in fp64,
+                #    and rotated near-reflections (eps=1e-9 fp64, 2^-18 & rank-1 fp32) match exact oracles.
+                a_h = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, device=dev)
+                v_h = 2.0 * torch.outer(a_h, a_h) / a_h.dot(a_h) - torch.eye(
+                    3, dtype=torch.float64, device=dev
+                )
+                x_rot_nr = (
+                    (torch.diag(a_h.new_tensor([1.0, 1.0, -1.0 + 1e-9])) @ v_h.T)
+                    .flatten()
+                    .clone()
+                    .requires_grad_(True)
+                )
+                d_rot = torch.zeros_like(v_h)
+                d_rot[0] = v_h[:, 2]
+                d_flat = d_rot.flatten()
+                y_rot_nr = so3.projx(x_rot_nr)
+                sens = torch.autograd.grad(y_rot_nr.dot(d_flat), x_rot_nr)[0].dot(
+                    d_flat
+                )
+                torch.testing.assert_close(
+                    sens,
+                    torch.tensor(1e9, dtype=torch.float64, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                # FP32 diag(1, 1, -1 + 2^-18) preserves 262144 derivative; exact FP32 rank-1 gives 0.
+                x_f32_nr = (
+                    torch.diag(
+                        torch.tensor(
+                            [1.0, 1.0, -1.0 + 2.0**-18], dtype=torch.float32, device=dev
+                        )
+                    )
+                    .flatten()
+                    .requires_grad_(True)
+                )
+                y_f32_nr = so3.projx(x_f32_nr)
+                g_f32_nr = torch.autograd.grad(y_f32_nr[2], x_f32_nr)[0][2]
+                torch.testing.assert_close(
+                    g_f32_nr,
+                    torch.tensor(262144.0, dtype=torch.float32, device=dev),
+                    rtol=1e-4,
+                    atol=1.0,
+                )
+                x_f32_r1 = torch.tensor(
+                    [1.0, 1.0, 3.0, 2.0, 2.0, 6.0, 1.0, 1.0, 3.0],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                with torch.no_grad():
+                    p_r1_ng = so3.projx(x_f32_r1)
+                x_f32_r1_g = x_f32_r1.clone().requires_grad_(True)
+                p_r1_rg = so3.projx(x_f32_r1_g)
+                (g_r1,) = torch.autograd.grad(p_r1_rg.sum(), (x_f32_r1_g,))
+                torch.testing.assert_close(p_r1_rg, p_r1_ng, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(
+                    g_r1, torch.zeros_like(g_r1), rtol=0.0, atol=1e-6
+                )
                 with torch.no_grad():
                     r_proj = so3.projx(mats.reshape(32, 9)).reshape(32, 3, 3)
                 torch.testing.assert_close(r_proj, r_oracle, rtol=1e-12, atol=1e-12)

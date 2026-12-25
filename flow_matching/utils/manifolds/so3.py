@@ -108,53 +108,93 @@ def _vee(skew: Tensor) -> Tensor:
 
 
 def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
-    """Solve symmetric 3x3 linear system ``m @ omega = rhs`` via scale-normalized adjugate.
+    """Solve symmetric PSD 3x3 system ``m @ omega = rhs`` via pivoted 1+2 Schur complement.
 
-    Normalizes ``m`` and ``rhs`` by ``max|m|`` before computing cofactors so
-    well-conditioned scaled matrices (e.g. ``1e-5 * I``) never trip an absolute
-    determinant cutoff, while truly singular/zero systems cleanly return 0.
+    Normalizes ``m`` and ``rhs`` by ``max|m|``, pivots on the largest diagonal
+    entry ``p_kk``, forms the 2x2 Schur complement ``S = A_sub - v v^T / p_kk``,
+    and solves ``S`` only when Sylvester's positive-definiteness criterion holds
+    with safe conditioning margin. Pivoting eliminates the O(1) cofactor
+    cancellation that corrupts Cramer's rule on rotated near-reflections
+    (e.g. ``diag(1, 1, -1 + 1e-9) @ V.T``), while singular/indefinite systems
+    cleanly return 0.
     """
     scale = m.detach().abs().flatten(-2).amax(dim=-1)
     non_zero = scale > 0.0
-    safe_scale = torch.where(non_zero, scale, torch.ones_like(scale))
+    one_s = scale.new_ones(())
+    safe_scale = torch.where(non_zero, scale, one_s)
     mn = m / safe_scale.unsqueeze(-1).unsqueeze(-1)
     rhsn = rhs / safe_scale.unsqueeze(-1)
 
-    m00, m01, m02 = mn[..., 0, 0], mn[..., 0, 1], mn[..., 0, 2]
-    m10, m11, m12 = mn[..., 1, 0], mn[..., 1, 1], mn[..., 1, 2]
-    m20, m21, m22 = mn[..., 2, 0], mn[..., 2, 1], mn[..., 2, 2]
-
-    c00 = m11 * m22 - m12 * m21
-    c01 = m12 * m20 - m10 * m22
-    c02 = m10 * m21 - m11 * m20
-    c10 = m02 * m21 - m01 * m22
-    c11 = m00 * m22 - m02 * m20
-    c12 = m01 * m20 - m00 * m21
-    c20 = m01 * m12 - m02 * m11
-    c21 = m02 * m10 - m00 * m12
-    c22 = m00 * m11 - m01 * m10
-
-    det = m00 * c00 + m01 * c01 + m02 * c02
-    # Gate on both the second characteristic invariant c_sum (rank-1 singularity)
-    # and |det| > tol * c_sum (rank-2 singularity) so rotated exact reflections
-    # and rank-1 matrices never divide O(eps_mach) cofactor noise by det, while
-    # float64 near-reflections like diag(1, 1, -1 + 1e-7) preserve exact grads.
-    c_sum = (c00 + c11 + c22).abs()
-    if m.dtype == torch.float64:
-        well_cond = non_zero & (c_sum > 1e-12) & (det.abs() > 1e-12 * c_sum)
-    else:
-        well_cond = non_zero & (c_sum > 1e-5) & (det.abs() > 1e-12)
-    safe_det = torch.where(well_cond, det, det.new_ones(()))
-
+    a00, a11, a22 = mn[..., 0, 0], mn[..., 1, 1], mn[..., 2, 2]
+    a01 = 0.5 * (mn[..., 0, 1] + mn[..., 1, 0])
+    a02 = 0.5 * (mn[..., 0, 2] + mn[..., 2, 0])
+    a12 = 0.5 * (mn[..., 1, 2] + mn[..., 2, 1])
     r0, r1, r2 = rhsn[..., 0], rhsn[..., 1], rhsn[..., 2]
-    o0 = (c00 * r0 + c10 * r1 + c20 * r2) / safe_det
-    o1 = (c01 * r0 + c11 * r1 + c21 * r2) / safe_det
-    o2 = (c02 * r0 + c12 * r1 + c22 * r2) / safe_det
+
+    # Branchless involution pivot: (0,1,2), (1,0,2), or (2,0,1) putting max diag first.
+    use_0 = (a00 >= a11) & (a00 >= a22)
+    use_1 = (~use_0) & (a11 >= a22)
+
+    p_kk = torch.where(use_0, a00, torch.where(use_1, a11, a22))
+    p_ki = torch.where(use_0, a01, torch.where(use_1, a01, a02))
+    p_kj = torch.where(use_0, a02, torch.where(use_1, a12, a12))
+    p_ii = torch.where(use_0, a11, torch.where(use_1, a00, a00))
+    p_ij = torch.where(use_0, a12, torch.where(use_1, a02, a01))
+    p_jj = torch.where(use_0, a22, torch.where(use_1, a22, a11))
+    b_k = torch.where(use_0, r0, torch.where(use_1, r1, r2))
+    b_i = torch.where(use_0, r1, torch.where(use_1, r0, r0))
+    b_j = torch.where(use_0, r2, torch.where(use_1, r2, r1))
+
+    is_f64 = m.dtype == torch.float64
+    piv_tol = 1e-12 if is_f64 else 1e-5
+    piv_ok = non_zero & (p_kk > piv_tol)
+    safe_p = torch.where(piv_ok, p_kk, one_s)
+    l_i = p_ki / safe_p
+    l_j = p_kj / safe_p
+
+    s00 = p_ii - l_i * p_ki
+    s11 = p_jj - l_j * p_kj
+    s01 = p_ij - l_i * p_kj
+    ri = b_i - l_i * b_k
+    rj = b_j - l_j * b_k
+
+    det2 = s00 * s11 - s01 * s01
+    s_max = torch.maximum(torch.maximum(s00.abs(), s11.abs()), s01.abs())
+    if is_f64:
+        # Sylvester PSD + scale-invariant Schur angle gate (det2 > 1e-12 * s00 * s11):
+        # admits rotated eps >= 1e-11 near-reflections (5-7+ digits accurate, strictly
+        # positive sensitivity) and anisotropic diagonal scales like diag(1e8, 1, 1),
+        # while gating rotated exact reflections and rank-1/2 singulars to 0.
+        well_cond = (
+            piv_ok
+            & (s00 > 0.0)
+            & (s11 > 0.0)
+            & (s_max > 1e-12)
+            & (det2 > 1e-12 * (s00 * s11))
+        )
+    else:
+        well_cond = (
+            piv_ok
+            & (s00 > 0.0)
+            & (s11 > 0.0)
+            & (s_max > 1e-6)
+            & (det2 > 1e-5 * (s00 * s11))
+        )
+    safe_det2 = torch.where(well_cond, det2, one_s)
+
+    y_i = (s11 * ri - s01 * rj) / safe_det2
+    y_j = (-s01 * ri + s00 * rj) / safe_det2
+    y_k = (b_k - p_ki * y_i - p_kj * y_j) / safe_p
+
+    # Invert the involution permutation back to (0, 1, 2).
+    o0 = torch.where(use_0, y_k, torch.where(use_1, y_i, y_i))
+    o1 = torch.where(use_0, y_i, torch.where(use_1, y_k, y_j))
+    o2 = torch.where(use_0, y_j, torch.where(use_1, y_j, y_k))
     out = torch.stack((o0, o1, o2), dim=-1)
     return torch.where(well_cond.unsqueeze(-1), out, out.new_zeros(()))
 
 
-def _davenport_jacobi_so3_r0(m: Tensor) -> Tensor:
+def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Tensor:
     """Zero-sync globally optimal SO(3) polar projection via 4x4 Davenport block-Jacobi.
 
     Maximizes :math:`\\operatorname{tr}(R^T M) = q^T K(M) q` over unit
@@ -282,7 +322,7 @@ def _davenport_jacobi_so3_r0(m: Tensor) -> Tensor:
     ).unflatten(-1, (3, 3))
     eye = torch.eye(3, device=m.device, dtype=work_dtype).expand_as(mw)
     out = torch.where(nz.unsqueeze(-1).unsqueeze(-1), r, eye)
-    return out.to(dtype=orig_dtype)
+    return out if keep_work_dtype else out.to(dtype=orig_dtype)
 
 
 def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
@@ -473,9 +513,6 @@ class SO3(_TrackedOverrideMixin, Manifold):
         safe_mat = torch.where(nf_mat, eye, mat)
 
         with _autocast_disabled(mat.device.type):
-            with torch.no_grad():
-                r0 = _davenport_jacobi_so3_r0(safe_mat.detach())
-
             # Skip Sylvester-Newton only on eager non-differentiated paths (e.g.
             # RiemannianODESolver inference sampling): 5 sweeps of float64
             # block-Jacobi achieve < 1e-12 accuracy on well-conditioned inputs
@@ -490,14 +527,24 @@ class SO3(_TrackedOverrideMixin, Manifold):
                 or torch._C._are_functorch_transforms_active()
                 or (torch.autograd.forward_ad.unpack_dual(safe_mat).tangent is not None)
             )
+            with torch.no_grad():
+                r0 = _davenport_jacobi_so3_r0(
+                    safe_mat.detach(), keep_work_dtype=needs_newton
+                )
+
             if not needs_newton:
                 r_cur = r0
             else:
-                mat_scale = safe_mat.detach().abs().flatten(-2).amax(dim=-1)
+                # Run the 2 attached Sylvester-Newton steps in float64 (float32 on MPS)
+                # directly on the float64 Davenport polar factor r0 so float32 near-
+                # reflections (gap ~ 1e-5) do not amplify 1e-7 rounding residuals into
+                # forward drift between no_grad and requires_grad.
+                sm_w = safe_mat.to(dtype=r0.dtype)
+                mat_scale = sm_w.detach().abs().flatten(-2).amax(dim=-1)
                 safe_ms = torch.where(
                     mat_scale > 0.0, mat_scale, mat_scale.new_ones(())
                 )
-                norm_mat = safe_mat / safe_ms.unsqueeze(-1).unsqueeze(-1)
+                norm_mat = sm_w / safe_ms.unsqueeze(-1).unsqueeze(-1)
                 r_cur = r0
                 for _ in range(2):
                     r_t_x = _matmul3x3(r_cur.transpose(-2, -1), norm_mat)
@@ -522,6 +569,7 @@ class SO3(_TrackedOverrideMixin, Manifold):
                     omega = _solve_sym_3x3_safe(m_cur, rhs)
                     theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
                     r_cur = _matmul3x3(r_cur, _rodrigues_exp(_hat(omega), theta_sq))
+                r_cur = r_cur.to(dtype=acc_dtype)
 
             rot = torch.where(nf_mat, r_cur.new_full((), float("nan")), r_cur)
         return rot.reshape(*rot.shape[:-2], 9).to(dtype=out_dtype)
