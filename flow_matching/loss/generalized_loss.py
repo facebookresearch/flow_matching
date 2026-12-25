@@ -56,10 +56,31 @@ def _has_single_level_fwd_ad(*tensors: Tensor) -> bool:
     if torch._C._are_functorch_transforms_active():
         get_stack = getattr(torch._C._functorch, "get_interpreter_stack", None)
         t_type = getattr(torch._C._functorch, "TransformType", None)
-        if get_stack is not None and t_type is not None:
-            jvp_key = getattr(t_type, "Jvp", None)
-            if jvp_key is not None:
-                return sum(1 for it in get_stack() if it.key() == jvp_key) == 1
+        jvp_key = getattr(t_type, "Jvp", None) if t_type is not None else None
+        if get_stack is not None and jvp_key is not None:
+            return sum(1 for it in get_stack() if it.key() == jvp_key) == 1
+        # PyTorch 2.1-2.2 fallback (get_interpreter_stack was added in 2.3):
+        # count GradTracking/Dual wrapper layers on inputs (1st-order jvp and
+        # jacfwd wrap in 1 layer; nested jacfwd(jacfwd) / jvp(jvp) wrap in >= 2).
+        is_gt = getattr(torch._C._functorch, "is_gradtrackingtensor", None)
+        is_bt = getattr(torch._C._functorch, "is_batchedtensor", None)
+        get_uw = getattr(torch._C._functorch, "get_unwrapped", None)
+        if is_gt is not None and get_uw is not None:
+            max_layers = 0
+            for t in tensors:
+                cur = t
+                layers = 0
+                for _ in range(8):
+                    if is_gt(cur):
+                        layers += 1
+                        cur = get_uw(cur)
+                    elif is_bt is not None and is_bt(cur):
+                        cur = get_uw(cur)
+                    else:
+                        break
+                if layers > max_layers:
+                    max_layers = layers
+            return max_layers == 1
         return False
     return any(
         torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in tensors
@@ -569,8 +590,8 @@ def _jump_rate_parts(
 
     Evaluates concrete built-in schedulers (``CondOTScheduler`` and
     ``PolynomialConvexScheduler``) directly in ``rate_dtype`` (``float64`` on
-    CPU/CUDA, ``float32`` on MPS), with exact factored near-1 forms for
-    ``n in (1, 2, 3)`` and ``-expm1(n * log(t))`` near ``t = 1``. Custom
+    CPU/CUDA, ``float32`` on MPS), using ``1 - t`` for ``n == 1`` and monotonic
+    ``-expm1(n * log(t))`` near ``t = 1`` for ``n != 1``. Custom
     ``ConvexScheduler`` subclasses receive ``t.to(dtype=acc_dtype)`` so
     ``float32`` layers and buffers keep their expected input dtype, and their
     outputs are promoted to ``rate_dtype`` before computing ``-d_kappa / denom``.

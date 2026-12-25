@@ -1785,8 +1785,8 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
 
             # 10. Wave-4 regressions:
             # (a) FP16 mean reduction must narrow AFTER averaging (39968, not inf);
-            # (b) torch.func.grad on reduction="none" isolates unselected singular t=1 row;
-            # (c) Custom convex sigma=(1-t)^12 at FP32 t=1-2^-10 keeps dt=6291456 finite.
+            # (b) torch.func.grad/jvp/jacfwd on reduction="none" isolate unselected singular t=1 rows;
+            # (c) Custom float32-buffer schedulers keep float32 inputs while FP64 sigma=(1-t)^12 keeps dt=6291456 finite.
             with self.subTest(device=dev, case="r4_fp16_mean_func_grad_and_pow12_dt"):
                 # (a) FP16 mean reduction after acc_dtype average.
                 kl_mean = MixturePathGeneralizedKL(
