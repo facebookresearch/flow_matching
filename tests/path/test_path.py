@@ -20,6 +20,7 @@ from flow_matching.path.scheduler import (
     LinearVPScheduler,
     PolynomialConvexScheduler,
     Scheduler,
+    SchedulerOutput,
     VPScheduler,
 )
 from flow_matching.utils.manifolds import Euclidean, FlatTorus, Sphere
@@ -1746,6 +1747,93 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         rtol=1e-5,
                         atol=1e-5,
                     )
+
+                # Minor #1: selected singular row keeps inf/NaN value with documented 0 grad
+                t_sel = torch.tensor([1.0, 0.5], device=dev, requires_grad=True)
+                y_sel = torch.tensor([[2.0], [2.0]], device=dev, requires_grad=True)
+                out_sel = CondOTProbPath().target_to_velocity(
+                    y_sel, torch.ones((2, 1), device=dev), t_sel
+                )
+                gy_sel, gt_sel = torch.autograd.grad(out_sel[0].sum(), (y_sel, t_sel))
+                self.assertTrue(torch.isinf(out_sel[0]).all())
+                self.assertEqual(gy_sel[0].item(), 0.0)
+                self.assertEqual(gt_sel[0].item(), 0.0)
+
+                # Minor #2: custom scheduler general v2t / v2e isolates unselected singular row
+                class _CustomQuad(Scheduler):
+                    def __call__(self, t_in: torch.Tensor) -> SchedulerOutput:
+                        return SchedulerOutput(
+                            alpha_t=t_in * t_in,
+                            sigma_t=1 - t_in * t_in,
+                            d_alpha_t=2 * t_in,
+                            d_sigma_t=-2 * t_in,
+                        )
+
+                    def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                        raise NotImplementedError
+
+                p_cq = AffineProbPath(_CustomQuad())
+                w_cq = torch.tensor(0.25, device=dev, requires_grad=True)
+                t_cq = torch.tensor([0.0, 0.3, 0.7], device=dev, requires_grad=True)
+                bv_cq = torch.ones((3, 2), device=dev)
+                bx_cq = torch.full((3, 2), 0.5, device=dev)
+                for fn_cq in (p_cq.velocity_to_target, p_cq.velocity_to_epsilon):
+                    out_cq = fn_cq(bv_cq + w_cq, bx_cq + w_cq, t_cq)
+                    gw_cq, gt_cq = torch.autograd.grad(out_cq[1:].sum(), (w_cq, t_cq))
+                    self.assertTrue(
+                        torch.isfinite(gw_cq).all() and torch.isfinite(gt_cq).all()
+                    )
+                    self.assertEqual(gt_cq[0].item(), 0.0)
+
+                # Minor #3: inline CondOTProbPath() passes all 7 methods on PyTorch 2.1.2-2.16
+                try:
+                    t_c7 = torch.tensor([0.25, 0.75], device=dev)
+                    x_c7 = torch.ones((2, 2), device=dev)
+                    y_c7 = torch.zeros((2, 2), device=dev)
+                    for fn7 in (
+                        lambda a, b, tm: CondOTProbPath().sample(a, b, tm).x_t,
+                        lambda a, b, tm: CondOTProbPath().target_to_epsilon(a, b, tm),
+                        lambda a, b, tm: CondOTProbPath().epsilon_to_target(a, b, tm),
+                    ):
+                        c7 = torch.compile(fn7, backend="aot_eager", fullgraph=True)
+                        torch.testing.assert_close(
+                            c7(x_c7, y_c7, t_c7), fn7(x_c7, y_c7, t_c7)
+                        )
+                finally:
+                    torch._dynamo.reset()
+
+                # Minor #5: overflow diff_div with grad, ratio form with grad, factored t2v, VP(0, 20) d/dt at t=1
+                x_ov = torch.tensor([[3e38]], device=dev, requires_grad=True)
+                y_ov = torch.tensor([[-3e38]], device=dev, requires_grad=True)
+                out_ov2 = CondOTProbPath().epsilon_to_velocity(
+                    y_ov, x_ov, torch.tensor([2.0], device=dev, requires_grad=True)
+                )
+                torch.testing.assert_close(out_ov2.item(), 3e38, rtol=1e-5, atol=0.0)
+                gx_ov, gy_ov = torch.autograd.grad(out_ov2.sum(), (x_ov, y_ov))
+                torch.testing.assert_close(gx_ov.item(), 0.5, rtol=1e-5, atol=0.0)
+                torch.testing.assert_close(gy_ov.item(), -0.5, rtol=1e-5, atol=0.0)
+                t_p30g = torch.tensor([0.5], device=dev, requires_grad=True)
+                x1_p30 = torch.tensor([1e-20], device=dev, requires_grad=True)
+                o_p30g = AffineProbPath(
+                    PolynomialConvexScheduler(1e-30)
+                ).target_to_velocity(x1_p30, torch.zeros(1, device=dev), t_p30g)
+                gx1_p30, gt_p30 = torch.autograd.grad(o_p30g.sum(), (x1_p30, t_p30g))
+                torch.testing.assert_close(
+                    gx1_p30.item(), 2.0 / math.log(2.0), rtol=1e-5, atol=0.0
+                )
+                self.assertTrue(torch.isfinite(gt_p30).all())
+                t_v0g = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                o_v0g = AffineProbPath(VPScheduler(0.0, 20.0)).velocity_to_epsilon(
+                    torch.zeros(1, device=dev, dtype=torch.float64),
+                    torch.ones(1, device=dev, dtype=torch.float64),
+                    t_v0g,
+                )
+                (gt_v0g,) = torch.autograd.grad(o_v0g.sum(), (t_v0g,))
+                torch.testing.assert_close(
+                    gt_v0g.item(), -math.sqrt(10.0), rtol=1e-12, atol=1e-12
+                )
 
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
