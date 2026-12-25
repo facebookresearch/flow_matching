@@ -91,22 +91,26 @@ def _declining_vp_disc_0_s_float(
     b_o: float, B_o: float, b_n: float, B_n: float, s_o: float
 ) -> float:
     """Compute exact ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2`` via Shewchuk expansion (Dynamo-safe)."""
-    b_os = b_o / s_o
-    B_os = B_o / s_o
-    bn_so = b_n / s_o
-    Bn_so = B_n / s_o
-    if not (math.isfinite(bn_so) and math.isfinite(Bn_so)):
+    # Normalize by exact power-of-two 2^-e (zero mantissa rounding even for
+    # non-power-of-two scales like s_o = 3.0), run the exact 5-product Shewchuk
+    # expansion, and divide by s_o_p2^2 only after cancellation.
+    s_o_p2, e = math.frexp(s_o)
+    b_o_p2 = math.ldexp(b_o, -e)
+    B_o_p2 = math.ldexp(B_o, -e)
+    try:
+        b_n_p2 = math.ldexp(b_n, -e)
+        B_n_p2 = math.ldexp(B_n, -e)
+    except OverflowError:
         return float("-inf")
-    # Expand b_os^2 + (B_os - b_os)*(bn_so + Bn_so) into 5 error-free products
-    # so tiny terms (e.g. B_os = 1e-18, bn_so = 1e-18) are never lost before
-    # multiplying, and accumulate with an exact Shewchuk expansion.
+    if not (math.isfinite(b_n_p2) and math.isfinite(B_n_p2)):
+        return float("-inf")
     terms: list[float] = []
     for x_f, y_f in (
-        (b_os, b_os),
-        (B_os, bn_so),
-        (B_os, Bn_so),
-        (-b_os, bn_so),
-        (-b_os, Bn_so),
+        (b_o_p2, b_o_p2),
+        (B_o_p2, b_n_p2),
+        (B_o_p2, B_n_p2),
+        (-b_o_p2, b_n_p2),
+        (-b_o_p2, B_n_p2),
     ):
         hi, lo = _two_prod_float(x_f, y_f)
         if not math.isfinite(hi):
@@ -126,7 +130,8 @@ def _declining_vp_disc_0_s_float(
         if q != 0.0:
             new_exp.append(q)
         exp = new_exp
-    return math.fsum(exp) if exp else 0.0
+    num = math.fsum(exp) if exp else 0.0
+    return num / (s_o_p2 * s_o_p2)
 
 
 def _declining_vp_disc_0_s(

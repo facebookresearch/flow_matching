@@ -1491,11 +1491,12 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     torch._dynamo.reset()
                 # Direct mutation with tiny beta_max = 1e-18 matches fresh construction
                 # in both eager and fullgraph compile (exact Shewchuk expansion sum).
-                for new_vp_m, exp_r0 in (
-                    (VPScheduler(0.5, 0.5), 5e8),
-                    (VPScheduler(1e-18, 1.0), 1e18),
+                for b_o_m, new_vp_m, exp_r0 in (
+                    (1.0, VPScheduler(0.5, 0.5), 5e8),
+                    (1.0, VPScheduler(1e-18, 1.0), 1e18),
+                    (3.0, VPScheduler(1.0, 2.0), 2.0 / math.sqrt(3e-18)),
                 ):
-                    vp_tiny = VPScheduler(1.0, 0.25)
+                    vp_tiny = VPScheduler(b_o_m, 0.25)
                     stm_tiny = ScheduleTransformedModel(
                         _R4ConstModel(1.0), vp_tiny, new_vp_m
                     )
