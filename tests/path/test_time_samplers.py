@@ -869,7 +869,7 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
             logsnr_time_grid(8, scheduler=VPScheduler(0.0, 20.0))
 
         # torch.compile(..., fullgraph=True, dynamic=True) works on ALL 4 functions!
-        with torch.random.fork_rng():
+        with torch.random.fork_rng(devices=[]):
             for fn_dyn in (
                 lambda x: x + sample_logit_normal(x.shape, device=x.device),
                 lambda x: x + sample_u_shaped(x.shape, device=x.device),

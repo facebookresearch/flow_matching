@@ -873,16 +873,49 @@ class TestCFGModelWrapper(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
-                # Disjoint support fallback stays finite on the simplex (no NaN)
-                cfg_dj = CFGModelWrapper(
+                # Disjoint 3-token support & padded-cond rows preserve exact 0.0 on mutually-zero
+                # forbidden token 2 (never leaking mass onto token 2!), and NaN entries propagate!
+                x_lp3 = torch.zeros((1, 3), device=dev)
+                cfg_dj3 = CFGModelWrapper(
                     _AddModel(),
-                    uncond_kwargs={"y": torch.tensor([[0.0, 1.0]], device=dev)},
+                    uncond_kwargs={"y": torch.tensor([[1.0, 0.0, 0.0]], device=dev)},
                     guidance_scale=0.5,
                     mode="log_prob",
                 )
-                out_dj = cfg_dj(x_lp, t_u, y=torch.tensor([[1.0, 0.0]], device=dev))
-                self.assertTrue(torch.isfinite(out_dj).all())
-                self.assertAlmostEqual(float(out_dj.sum().item()), 1.0, delta=1e-6)
+                out_dj3 = cfg_dj3(
+                    x_lp3, t_u, y=torch.tensor([[0.0, 1.0, 0.0]], device=dev)
+                )
+                torch.testing.assert_close(
+                    out_dj3,
+                    torch.tensor([[0.5, 0.5, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                cfg_pad3 = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.5, 0.5, 0.0]], device=dev)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )
+                out_pad3 = cfg_pad3(
+                    x_lp3, t_u, y=torch.tensor([[0.0, 0.0, 0.0]], device=dev)
+                )
+                torch.testing.assert_close(
+                    out_pad3,
+                    torch.tensor([[0.5, 0.5, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                cfg_nan3 = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.0, 1.0, 0.0]], device=dev)},
+                    guidance_scale=0.5,
+                    mode="log_prob",
+                )
+                out_nan3 = cfg_nan3(
+                    x_lp3, t_u, y=torch.tensor([[float("nan"), 1.0, 0.0]], device=dev)
+                )
+                self.assertTrue(torch.isnan(out_nan3).all().item())
                 # w > 1 keeps cond-zero at exact 0; w < 0 keeps uncond-zero at exact 0!
                 out_lp_gt1 = cfg_lp(
                     x_lp,
@@ -896,10 +929,15 @@ class TestCFGModelWrapper(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+                cfg_dj = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.0, 1.0]], device=dev)},
+                    guidance_scale=-1.0,
+                    mode="log_prob",
+                )
                 out_lp_neg = cfg_dj(
                     x_lp,
                     t_u,
-                    guidance_scale=-1.0,
                     y=torch.tensor([[0.5, 0.5]], device=dev),
                 )
                 self.assertEqual(float(out_lp_neg[0, 0].item()), 0.0)

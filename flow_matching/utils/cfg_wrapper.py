@@ -70,10 +70,14 @@ def _blend_cfg(
     if mode == "log_prob":
         # Exact power-product semantics p_guided(i) \propto p_u(i)^(1-w) * p_c(i)^w:
         # - For 0 < w < 1, any token with p_c == 0 OR p_u == 0 has exact 0 mass whenever
-        #   the support intersection is non-empty (falling back to tiny-clamped log-probs
-        #   only on disjoint-support or all-zero rows so softmax stays finite on the simplex).
+        #   the support intersection is non-empty; on disjoint-support rows, fall back to
+        #   masking only mutually-zero tokens (keeping all-zero rows uniform).
         # - For w > 1, tokens with p_c == 0 stay exact 0 whenever cond has positive support.
         # - For w < 0, tokens with p_u == 0 stay exact 0 whenever uncond has positive support.
+        # Genuine NaNs are never masked so invalid inputs always propagate NaN.
+        both_zero = (uc == 0.0) & (uu == 0.0)
+        union_has_pos = (~both_zero).any(dim=-1, keepdim=True)
+        any_nan = torch.isnan(uc) | torch.isnan(uu)
         if 0.0 < scale < 1.0:
             zero_entry = (uc == 0.0) | (uu == 0.0)
         elif scale > 1.0:
@@ -81,9 +85,10 @@ def _blend_cfg(
         elif scale < 0.0:
             zero_entry = uu == 0.0
         else:
-            zero_entry = (uc == 0.0) & (uu == 0.0)
-        row_has_pos = (~zero_entry).any(dim=-1, keepdim=True)
-        mask_zero = zero_entry & row_has_pos
+            zero_entry = both_zero
+        pref_zero = zero_entry & (~any_nan)
+        pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
+        mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
         log_c = torch.log(uc.clamp_min(tiny))
         log_u = torch.log(uu.clamp_min(tiny))
