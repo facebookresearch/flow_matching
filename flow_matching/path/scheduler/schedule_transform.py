@@ -61,6 +61,11 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
     )
 
 
+def _is_finite_real(val: Any) -> bool:
+    """Return True if scalar ``val`` is finite without calling ``math.isfinite`` (SymFloat-safe)."""
+    return bool(val == val and abs(val) < float("inf"))
+
+
 def _two_prod_float(a: float, b: float) -> tuple[float, float]:
     """Error-free Veltkamp-Dekker float64 product ``a * b == hi + lo`` (pure float, Dynamo-safe)."""
     hi = a * b
@@ -520,10 +525,10 @@ class ScheduleTransformedModel(ModelWrapper):
             # when finite (masking non-finite Bn_so at one_minus_r == 0) so
             # disparate new betas (e.g. B_n >> b_n or s_n/s_o > float64 max)
             # never lose b_n / s_o at r = 1.0 to b_n / s_n underflow or inf * 0.
-            if math.isfinite(bn_so) and math.isfinite(Bn_so):
+            if _is_finite_real(bn_so) and _is_finite_real(Bn_so):
                 dT_new_scaled = bn_so * r_vp + Bn_so * one_minus_r
                 T_new_scaled = one_minus_r * (0.5 * bn_so + 0.5 * dT_new_scaled)
-            elif math.isfinite(bn_so):
+            elif _is_finite_real(bn_so):
                 zero_omr = one_minus_r == 0
                 Bn_term = torch.where(
                     zero_omr, torch.zeros_like(one_minus_r), Bn_so * one_minus_r
@@ -582,11 +587,18 @@ class ScheduleTransformedModel(ModelWrapper):
                             and self._vp_cached_betas == (b_o, B_o, b_n, B_n)
                         ):
                             disc_0_s = self._vp_declining_disc_0_s
-                        else:
+                        elif (
+                            type(b_o) is float
+                            and type(B_o) is float
+                            and type(b_n) is float
+                            and type(B_n) is float
+                        ):
                             disc_0_s = _declining_vp_disc_0_s_float(
                                 b_o, B_o, b_n, B_n, s_o
                             )
-                        if math.isfinite(disc_0_s):
+                        else:
+                            disc_0_s = float("nan")
+                        if _is_finite_real(disc_0_s):
                             delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
                             disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (
                                 ratio * delta_T_s
@@ -640,7 +652,7 @@ class ScheduleTransformedModel(ModelWrapper):
                     dt_big = (dT_new_s / denom_big) * ratio_sqrt
 
                     bn_over_bo = b_n / b_o
-                    if math.isfinite(bn_over_bo):
+                    if _is_finite_real(bn_over_bo):
                         safe_omr = torch.where(
                             is_big, torch.zeros_like(one_minus_r), one_minus_r
                         )
@@ -979,6 +991,12 @@ class ScheduleTransformedModel(ModelWrapper):
                         new_kind == "vp"
                         and r_p_vp is not None
                         and not r_p_vp.dtype.is_complex
+                        and 0.5
+                        * (
+                            cast(VPScheduler, self.new_scheduler).beta_min
+                            + cast(VPScheduler, self.new_scheduler).beta_max
+                        )
+                        > 30.0
                     ):
                         # When integrated VP rate T is large (e.g. Poly(128) ->
                         # VP(2048, 2048)), alpha_r = exp(-T/2) underflows to 0

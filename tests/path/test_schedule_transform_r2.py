@@ -1536,6 +1536,38 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     ).item(),
                     float("inf"),
                 )
+                # Warm compiled VP beta reassignment (B = 5 -> 7 -> 9) triggers SymFloat
+                # recompilation on PyTorch 2.16 and must stay fullgraph-traceable.
+                for orig_s_sym, new_fn_sym in (
+                    (VPScheduler(0.1, 20.0), lambda bv: VPScheduler(1.0, bv)),
+                    (VPScheduler(0.0, 20.0), lambda bv: VPScheduler(0.0, bv)),
+                    (VPScheduler(1.0, 1e200), lambda bv: VPScheduler(2.0, bv)),
+                    (VPScheduler(20.0, 0.1), lambda bv: VPScheduler(1.0, bv)),
+                ):
+                    stm_sym = ScheduleTransformedModel(
+                        _R4ConstModel(1.0), orig_s_sym, new_fn_sym(5.0)
+                    )
+                    try:
+                        c_sym = torch.compile(
+                            lambda xi, ri, m=stm_sym: m(xi, ri),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        r_sym = torch.tensor(
+                            [0.25, 0.75], device=dev, dtype=torch.float64
+                        )
+                        for b_max_new in (5.0, 7.0, 9.0):
+                            stm_sym.new_scheduler = new_fn_sym(b_max_new)
+                            if torch_mm < (2, 4):
+                                torch._dynamo.reset()
+                            torch.testing.assert_close(
+                                c_sym(x2, r_sym),
+                                stm_sym(x2, r_sym),
+                                rtol=1e-12,
+                                atol=1e-12,
+                            )
+                    finally:
+                        torch._dynamo.reset()
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),
