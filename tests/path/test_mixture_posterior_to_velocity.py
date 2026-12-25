@@ -1077,6 +1077,19 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                         tan_out[0, 1].item(), exp_tan, rtol=1e-4, atol=1e-7
                     )
 
+                    # Broadcast t (2,) over singleton-batch logits (1, 2) with requires_grad=True
+                    lg_bc = torch.tensor([[0.5, 0.0]], device=dev, requires_grad=True)
+                    u_bc = MixtureDiscreteProbPath(
+                        CondOTScheduler()
+                    ).posterior_to_velocity(
+                        lg_bc,
+                        torch.tensor([0], device=dev, dtype=torch.long),
+                        torch.tensor([0.25, 0.5], device=dev),
+                    )
+                    self.assertEqual(tuple(u_bc.shape), (2, 2))
+                    (g_bc,) = torch.autograd.grad(u_bc.sum(), (lg_bc,))
+                    self.assertTrue(torch.isfinite(g_bc).all())
+
             # 4. sample() with FP32 small kappa_t avoids 2^-24 float32 uniform-zero bias
             with self.subTest(device=dev, case="sample_small_kappa_unbiased"):
                 mp_s = MixtureDiscreteProbPath(CondOTScheduler())

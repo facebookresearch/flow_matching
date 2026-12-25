@@ -121,7 +121,7 @@ def _zero_inf_times_zero_inplace(res: Tensor, scale_inf: Tensor, delta: Tensor) 
     if n_el == 0:
         return
     if n_el * res.element_size() <= _CHUNK_BYTES_THRESHOLD:
-        m = delta == 0
+        m = delta.expand_as(res) == 0
         m.logical_and_(scale_inf)
         res.masked_fill_(m, 0.0)
         return
