@@ -963,6 +963,62 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 logsnr_max=20.0,
             )
 
+        # Public edge-branch coverage: float64 clamping, generator=None Beta paths,
+        # EDM overflow/negative sigma_min, and custom scheduler under torch.compile!
+        t_fp64 = sample_logit_normal(
+            (16,),
+            mean=0.0,
+            eps=1e-5,
+            dtype=torch.float64,
+            generator=torch.Generator().manual_seed(0),
+        )
+        self.assertEqual(t_fp64.dtype, torch.float64)
+        self.assertTrue(((t_fp64 > 0.0) & (t_fp64 < 1.0)).all().item())
+        with torch.random.fork_rng(devices=[]):
+            for a_ng in (1.0, 0.5, 0.3, 2.0):
+                t_ng = sample_u_shaped((8,), alpha=a_ng)
+                self.assertEqual(t_ng.shape, (8,))
+                self.assertTrue(((t_ng > 0.0) & (t_ng < 1.0)).all().item())
+        with self.assertRaises(ValueError):
+            edm_time_grid(4, sigma_min=-0.1)
+        with self.assertRaises(ValueError):
+            edm_time_grid(4, sigma_min=1e-3, sigma_max=1e300, rho=0.1)
+
+        from flow_matching.path.scheduler.scheduler import Scheduler, SchedulerOutput
+
+        class _CustomLinear(Scheduler):
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                return SchedulerOutput(
+                    alpha_t=t,
+                    sigma_t=1.0 - t,
+                    d_alpha_t=torch.ones_like(t),
+                    d_sigma_t=-torch.ones_like(t),
+                )
+
+            def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                return snr / (1.0 + snr)
+
+        class _ZeroStartCustom(_CustomLinear):
+            def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                out = super().snr_inverse(snr)
+                out = out.clone()
+                out[0] = 0.0
+                return out
+
+        with self.assertRaisesRegex(ValueError, "underflowed to 0.0"):
+            edm_time_grid(4, scheduler=_ZeroStartCustom())
+
+        for fn_cust in (
+            lambda: edm_time_grid(4, scheduler=_CustomLinear()),
+            lambda: logsnr_time_grid(4, scheduler=_CustomLinear()),
+        ):
+            try:
+                c_cust = torch.compile(fn_cust, backend="aot_eager", fullgraph=True)
+                with self.assertRaises((NotImplementedError, Exception)):
+                    c_cust()
+            finally:
+                torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()

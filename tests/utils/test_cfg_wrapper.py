@@ -980,6 +980,127 @@ class TestCFGModelWrapper(unittest.TestCase):
                     finally:
                         torch._dynamo.reset()
 
+                # 4. dynamic=True per-call guidance_scale, mixed-dtype promotions,
+                #    batched_extras validation, and sequential-fallback branches!
+                cfg_dyn = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.zeros(1, 3, device=dev)},
+                    guidance_scale=1.5,
+                )
+                try:
+                    c_dyn = torch.compile(
+                        lambda xx, tt, yy, sc: cfg_dyn(xx, tt, guidance_scale=sc, y=yy),
+                        backend="aot_eager",
+                        fullgraph=True,
+                        dynamic=True,
+                    )
+                    out_d = c_dyn(
+                        torch.ones(2, 3, device=dev),
+                        torch.tensor([0.5, 0.5], device=dev),
+                        torch.full((2, 3), 2.0, device=dev),
+                        2.5,
+                    )
+                    torch.testing.assert_close(
+                        out_d,
+                        torch.full((2, 3), 6.0, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+        # Mixed-dtype promotions (fp32+fp64, fp16+bf16, complex64/complex128),
+        # batched_extras TypeError, 0-D x / nested tuple / mismatched-t fallbacks!
+        class _MixedDtypeModel(nn.Module):
+            def __init__(self, c_dt: torch.dtype, u_dt: torch.dtype) -> None:
+                super().__init__()
+                self.c_dt = c_dt
+                self.u_dt = u_dt
+
+            def forward(self, x: Tensor, t: Tensor, y: Tensor, **kw: object) -> Tensor:
+                dt = self.u_dt if float(y.real.sum().item()) == 0.0 else self.c_dt
+                return (x + y).to(dtype=dt)
+
+        for c_dt, u_dt, exp_dt in (
+            (torch.float64, torch.float32, torch.float64),
+            (torch.float16, torch.bfloat16, torch.float32),
+        ):
+            cm = CFGModelWrapper(
+                _MixedDtypeModel(c_dt, u_dt),
+                uncond_kwargs={"y": torch.zeros(2, 2)},
+                guidance_scale=2.0,
+                batched=False,
+            )
+            out_m = cm(torch.ones(2, 2), torch.tensor([0.5, 0.5]), y=torch.ones(2, 2))
+            self.assertEqual(out_m.dtype, exp_dt)
+        from flow_matching.utils.cfg_wrapper import _promote_cfg_dtype
+
+        self.assertEqual(
+            _promote_cfg_dtype(torch.complex64, torch.float32), torch.complex64
+        )
+        self.assertEqual(
+            _promote_cfg_dtype(torch.complex128, torch.complex64), torch.complex128
+        )
+
+        with self.assertRaises(TypeError):
+            CFGModelWrapper(
+                _AddModel(), uncond_kwargs={"y": torch.zeros(1)}, batched_extras="y"
+            )
+
+        class _FlexModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor, **kw: object) -> Tensor:
+                return x + y
+
+        cfg_fl = CFGModelWrapper(
+            _FlexModel(),
+            uncond_kwargs={"y": torch.zeros(1)},
+            guidance_scale=2.0,
+            batched=True,
+        )
+        # 0-D x, mismatched t shape (3,), nested tuple extra, and missing-key ValueError
+        self.assertEqual(
+            cfg_fl(torch.tensor(1.0), torch.tensor(0.5), y=torch.tensor(2.0)).shape,
+            (1,),
+        )
+        self.assertEqual(
+            cfg_fl(
+                torch.ones(2, 2),
+                torch.tensor([0.5, 0.5, 0.5]),
+                y=torch.ones(2, 2),
+            ).shape,
+            (2, 2),
+        )
+        self.assertEqual(
+            cfg_fl(
+                torch.ones(2, 2),
+                torch.tensor(0.5),
+                y=torch.ones(2, 2),
+                nested=(torch.zeros(2),),
+            ).shape,
+            (2, 2),
+        )
+        with self.assertRaises(ValueError):
+            cfg_fl(torch.ones(2, 2), torch.tensor(0.5))
+        # Direct _blend_cfg scale=0.0 in log_prob mode & guidance_interval out-of-range dtype cast
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        out_lp0 = _blend_cfg(
+            torch.tensor([[0.2, 0.8]]),
+            torch.tensor([[0.5, 0.5]]),
+            0.0,
+            "log_prob",
+        )
+        torch.testing.assert_close(out_lp0, torch.tensor([[0.5, 0.5]]))
+        cfg_gi = CFGModelWrapper(
+            _MixedDtypeModel(torch.float32, torch.float64),
+            uncond_kwargs={"y": torch.zeros(2, 2)},
+            guidance_scale=0.0,
+            guidance_interval=(0.2, 0.8),
+            batched=False,
+        )
+        out_gi = cfg_gi(torch.ones(2, 2), torch.tensor([0.9, 0.9]), y=torch.ones(2, 2))
+        self.assertEqual(out_gi.dtype, torch.float64)
+
 
 if __name__ == "__main__":
     unittest.main()
