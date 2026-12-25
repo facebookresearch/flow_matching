@@ -327,6 +327,210 @@ class TestScheduler(unittest.TestCase):
                 self.assert_output_shapes(out, t_nd.shape)
                 self.assert_recover_t_from_snr(scheduler, t_nd, atol=1e-10, rtol=0.0)
 
+    def test_poly_factored_fast_paths_fp16_neg_pow_grad_and_large_snr_inverse(
+        self,
+    ) -> None:
+        import math
+
+        # 1. Factored n=2 and n=3 paths: exact near t=1, IEEE +0.0 and exact 1st/2nd grads at t=1.
+        for n in (2.0, 3.0):
+            sched = PolynomialConvexScheduler(n=n)
+            for dt in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                eps_step = (
+                    2.0**-10
+                    if dt == torch.float16
+                    else (
+                        2.0**-7
+                        if dt == torch.bfloat16
+                        else (2.0**-24 if dt == torch.float32 else 2.0**-53)
+                    )
+                )
+                t = torch.tensor(
+                    [0.0, 0.5, 1.0 - eps_step, 1.0], dtype=dt, requires_grad=True
+                )
+                out = sched(t)
+                self.assertEqual(out.sigma_t.dtype, dt)
+                self.assertEqual(out.sigma_t[-1].item(), 0.0)
+                self.assertFalse(bool(torch.signbit(out.sigma_t[-1]).item()))
+                expected_near = 1.0 - (1.0 - eps_step) ** n
+                tol = (
+                    1e-2
+                    if dt in (torch.float16, torch.bfloat16)
+                    else (1e-6 if dt == torch.float32 else 1e-15)
+                )
+                torch.testing.assert_close(
+                    out.sigma_t[2].double(),
+                    torch.tensor(expected_near, dtype=torch.float64),
+                    rtol=tol,
+                    atol=0.0,
+                )
+                if dt in (torch.float32, torch.float64):
+                    (g_sig,) = torch.autograd.grad(
+                        out.sigma_t[-1], (t,), create_graph=True
+                    )
+                    torch.testing.assert_close(
+                        g_sig[-1].double(),
+                        torch.tensor(-n, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-6 if dt == torch.float32 else 1e-12,
+                    )
+                    (g2_sig,) = torch.autograd.grad(g_sig[-1], (t,))
+                    torch.testing.assert_close(
+                        g2_sig[-1].double(),
+                        torch.tensor(-n * (n - 1.0), dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-6 if dt == torch.float32 else 1e-12,
+                    )
+
+            # Near-zero 1st/2nd derivatives of sigma_t must stay cancellation-free,
+            # t = -inf must not produce NaN for n=3, and scaled fp16 backward must stay finite.
+            for dt_s, tv_s in (
+                (torch.float32, 1e-8 if n == 2.0 else 1e-4),
+                (torch.float64, 1e-18 if n == 2.0 else 1e-10),
+            ):
+                t_sm = torch.tensor([tv_s], dtype=dt_s, requires_grad=True)
+                (g1_sm,) = torch.autograd.grad(
+                    sched(t_sm).sigma_t.sum(), (t_sm,), create_graph=True
+                )
+                torch.testing.assert_close(
+                    g1_sm.double(),
+                    torch.tensor([-n * (tv_s ** (n - 1.0))], dtype=torch.float64),
+                    rtol=1e-5 if dt_s == torch.float32 else 1e-12,
+                    atol=0.0,
+                )
+                (g2_sm,) = torch.autograd.grad(g1_sm.sum(), (t_sm,))
+                torch.testing.assert_close(
+                    g2_sm.double(),
+                    torch.tensor(
+                        [-n * (n - 1.0) * (tv_s ** (n - 2.0))], dtype=torch.float64
+                    ),
+                    rtol=1e-5 if dt_s == torch.float32 else 1e-12,
+                    atol=0.0,
+                )
+            t_ninf = torch.tensor(
+                [float("-inf")], dtype=torch.float32, requires_grad=True
+            )
+            o_ninf = sched(t_ninf)
+            self.assertFalse(torch.isnan(o_ninf.sigma_t).any())
+            self.assertEqual(
+                o_ninf.sigma_t.item(), float("-inf") if n == 2.0 else float("inf")
+            )
+            fp16_cases = (
+                ((15000.0, 0.0), (15000.0, 0.5))
+                if n == 2.0
+                else ((15000.0, 0.0), (15000.0, 0.125), (32768.0, 0.0625))
+            )
+            for scale_f16, tv_f16 in fp16_cases:
+                t_sc = torch.tensor([tv_f16], dtype=torch.float16, requires_grad=True)
+                o_sc = sched(t_sc)
+                (g_sc,) = torch.autograd.grad(
+                    (scale_f16 * (o_sc.d_alpha_t - o_sc.d_sigma_t)).sum(), (t_sc,)
+                )
+                self.assertTrue(torch.isfinite(g_sc).all())
+            t_one16 = torch.tensor([1.0], dtype=torch.float16, requires_grad=True)
+            o_one16 = sched(t_one16)
+            (g_one16,) = torch.autograd.grad(
+                (32768.0 * (o_one16.alpha_t + o_one16.sigma_t)).sum(), (t_one16,)
+            )
+            self.assertTrue(torch.isfinite(g_one16).all())
+            self.assertEqual(g_one16.item(), 0.0)
+
+        # 2. FP16 negative-exponent backward isolation: t = [2**-11, 0.5], Poly(0.5).d_alpha_t.
+        #    Must not overflow fp16 x**(p-1) into NaN sibling grad or -inf self grad.
+        t_fp16 = torch.tensor([2.0**-11, 0.5], dtype=torch.float16, requires_grad=True)
+        y_da = PolynomialConvexScheduler(0.5)(t_fp16).d_alpha_t
+        (g_row1,) = torch.autograd.grad(y_da[1], (t_fp16,), retain_graph=True)
+        self.assertTrue(torch.isfinite(g_row1).all())
+        self.assertEqual(g_row1[0].item(), 0.0)
+        torch.testing.assert_close(
+            g_row1[1].float(),
+            torch.tensor(-0.25 * (0.5**-1.5), dtype=torch.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        (g_row0,) = torch.autograd.grad(y_da[0], (t_fp16,))
+        self.assertTrue(torch.isfinite(g_row0).all())
+        torch.testing.assert_close(
+            g_row0[0].float(),
+            torch.tensor(-0.25 * ((2.0**-11) ** -1.5), dtype=torch.float32),
+            rtol=1e-2,
+            atol=10.0,
+        )
+
+        # 3. Large snr / tiny n in PolynomialConvexScheduler.snr_inverse avoids snr/(1+snr) -> 1 rounding.
+        sched_tiny = PolynomialConvexScheduler(1e-8)
+        snr_big = torch.tensor(
+            [1e8, float("inf")], dtype=torch.float32, requires_grad=True
+        )
+        t_inv = sched_tiny.snr_inverse(snr_big)
+        expected_t0 = math.exp(-math.log1p(1e-8) / 1e-8)
+        torch.testing.assert_close(
+            t_inv[0].double(),
+            torch.tensor(expected_t0, dtype=torch.float64),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        self.assertEqual(t_inv[1].item(), 1.0)
+        (g_inv,) = torch.autograd.grad(t_inv[0], (snr_big,))
+        self.assertTrue(torch.isfinite(g_inv).all())
+        self.assertEqual(g_inv[1].item(), 0.0)
+
+        # Instance-level kappa_inverse override on PolynomialConvexScheduler must still be honored.
+        sched_ov = PolynomialConvexScheduler(2.0)
+        ov_calls = 0
+
+        def _custom_ki(kappa: torch.Tensor) -> torch.Tensor:
+            nonlocal ov_calls
+            ov_calls += 1
+            return kappa * 0.5
+
+        setattr(sched_ov, "kappa_inverse", _custom_ki)
+        res_ov = sched_ov.snr_inverse(torch.tensor([3.0], dtype=torch.float32))
+        self.assertEqual(ov_calls, 1)
+        torch.testing.assert_close(
+            res_ov, torch.tensor([0.375], dtype=torch.float32), rtol=0.0, atol=1e-6
+        )
+
+        # 4. torch.compile(fullgraph=True) parity for Poly(2), Poly(3), VP, Cosine.
+        t_comp = torch.linspace(0.05, 0.99, 16, dtype=torch.float32)
+        try:
+            for sc in (
+                PolynomialConvexScheduler(2.0),
+                PolynomialConvexScheduler(3.0),
+                PolynomialConvexScheduler(1e-8),
+                VPScheduler(),
+                CosineScheduler(),
+            ):
+                comp_fn = torch.compile(
+                    lambda x, s=sc: (
+                        s(x).alpha_t,
+                        s(x).sigma_t,
+                        s(x).d_alpha_t,
+                        s(x).d_sigma_t,
+                    ),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                ref_o = sc(t_comp)
+                for a_c, a_r in zip(
+                    comp_fn(t_comp),
+                    (ref_o.alpha_t, ref_o.sigma_t, ref_o.d_alpha_t, ref_o.d_sigma_t),
+                ):
+                    torch.testing.assert_close(a_c, a_r, rtol=1e-5, atol=1e-6)
+            comp_snr = torch.compile(
+                sched_tiny.snr_inverse, backend="aot_eager", fullgraph=True
+            )
+            torch.testing.assert_close(
+                comp_snr(torch.tensor([0.5, 1.0, 1e8], dtype=torch.float32)),
+                sched_tiny.snr_inverse(
+                    torch.tensor([0.5, 1.0, 1e8], dtype=torch.float32)
+                ),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+        finally:
+            torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()

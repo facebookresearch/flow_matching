@@ -28,24 +28,28 @@ def _zero_safe_pow(x: Tensor, p: float) -> Tensor:
     """Compute ``x**p`` (``p > 0``) with a zero-subgradient surrogate at ``x == 0``."""
     if not x.dtype.is_floating_point:
         return torch.pow(x, p)
-    is_zero = x == 0
-    safe_x = torch.where(is_zero, torch.ones_like(x), x)
-    return torch.where(is_zero, torch.zeros_like(safe_x), torch.pow(safe_x, p))
+    promote_half = p < 1.0 and x.dtype in (torch.float16, torch.bfloat16)
+    x_w = x.to(dtype=torch.float32) if promote_half else x
+    is_zero = x_w == 0
+    safe_x = torch.where(is_zero, x_w.new_ones(()), x_w)
+    out = torch.where(is_zero, x_w.new_zeros(()), torch.pow(safe_x, p))
+    return out.to(dtype=x.dtype) if promote_half else out
 
 
 def _zero_safe_neg_pow(x: Tensor, c: float, p: float) -> Tensor:
     """Compute ``c * x**p`` (``p < 0``) isolating ``x == 0`` from sibling gradients."""
     if not x.dtype.is_floating_point:
         return c * torch.pow(x, p)
-    is_zero = x == 0
-    safe_x = torch.where(is_zero, torch.ones_like(x), x)
-    return torch.where(
-        is_zero,
-        torch.copysign(
-            torch.full_like(safe_x, float("inf")), torch.full_like(safe_x, c)
-        ),
-        c * torch.pow(safe_x, p),
-    )
+    # Promote half-precision inputs to float32 so backward x**(p - 1) does not
+    # overflow fp16's 65504 limit on small positive t (e.g. t = 2**-11, n = 0.5)
+    # and leak 0 * inf = NaN into sibling gradients.
+    promote_half = x.dtype in (torch.float16, torch.bfloat16)
+    x_w = x.to(dtype=torch.float32) if promote_half else x
+    is_zero = x_w == 0
+    safe_x = torch.where(is_zero, x_w.new_ones(()), x_w)
+    inf_signed = x_w.new_full((), math.copysign(float("inf"), c))
+    out = torch.where(is_zero, inf_signed, c * torch.pow(safe_x, p))
+    return out.to(dtype=x.dtype) if promote_half else out
 
 
 def _high_prec_dtype(dtype: torch.dtype, device: torch.device) -> torch.dtype:
@@ -246,20 +250,76 @@ class PolynomialConvexScheduler(ConvexScheduler):
 
     def __call__(self, t: Tensor) -> SchedulerOutput:
         n = float(self.n)
-        if n % 1.0 != 0.0:
-            alpha_t = _zero_safe_pow(t, n)
-            sigma_pow = 1.0 - _zero_safe_pow(t, n)
-            if n < 1.0:
-                d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
-                d_sigma_t = _zero_safe_neg_pow(t, -n, n - 1.0)
+        if t.dtype.is_floating_point and (n == 2.0 or n == 3.0):
+            # Use 1 - alpha near 0 (preserving exact small-t 1st/2nd derivatives
+            # and t = -inf) and the factored (1 - t) form on (0.5, 1.5] (exact
+            # near t = 1 with IEEE +0.0 and exact derivatives at t = 1). Promote
+            # half precision to float32 before computing all four outputs so
+            # scaled fp16 backward never overflows shared nodes.
+            out_dt = t.dtype
+            half = out_dt in (torch.float16, torch.bfloat16)
+            t_w = t.to(dtype=torch.float32) if half else t
+            t2_w = t_w * t_w
+            near_one = (t_w > 0.5) & (t_w <= 1.5)
+            safe_t = torch.where(near_one, t_w, t_w.new_ones(()))
+            if n == 2.0:
+                alpha_w = t2_w
+                sigma_near = (1.0 - safe_t) * (1.0 + safe_t)
+                d_alpha_w = 2.0 * t_w
             else:
-                d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
-                d_sigma_t = -n * _zero_safe_pow(t, n - 1.0)
+                alpha_w = t2_w * t_w
+                sigma_near = (1.0 - safe_t) * (1.0 + safe_t + safe_t * safe_t)
+                d_alpha_w = 3.0 * t2_w
+            sigma_w = torch.where(near_one, sigma_near, 1.0 - alpha_w)
+            d_sigma_w = -d_alpha_w
+            if half:
+                return SchedulerOutput(
+                    alpha_t=alpha_w.to(dtype=out_dt),
+                    sigma_t=sigma_w.to(dtype=out_dt),
+                    d_alpha_t=d_alpha_w.to(dtype=out_dt),
+                    d_sigma_t=d_sigma_w.to(dtype=out_dt),
+                )
+            return SchedulerOutput(
+                alpha_t=alpha_w,
+                sigma_t=sigma_w,
+                d_alpha_t=d_alpha_w,
+                d_sigma_t=d_sigma_w,
+            )
+
+        if n % 1.0 != 0.0:
+            if t.dtype == torch.float16:
+                t_f32 = t.to(dtype=torch.float32)
+                alpha_w = _zero_safe_pow(t_f32, n)
+                alpha_t = alpha_w.to(dtype=torch.float16)
+                sigma_pow = (1.0 - alpha_w).to(dtype=torch.float16)
+                if n < 1.0:
+                    d_alpha_w = _zero_safe_neg_pow(t_f32, n, n - 1.0)
+                else:
+                    d_alpha_w = n * _zero_safe_pow(t_f32, n - 1.0)
+                d_alpha_t = d_alpha_w.to(dtype=torch.float16)
+                d_sigma_t = (-d_alpha_w).to(dtype=torch.float16)
+            else:
+                alpha_t = _zero_safe_pow(t, n)
+                sigma_pow = 1.0 - alpha_t
+                if n < 1.0:
+                    d_alpha_t = _zero_safe_neg_pow(t, n, n - 1.0)
+                else:
+                    d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
+                d_sigma_t = -d_alpha_t
         else:
-            alpha_t = t**n
-            sigma_pow = 1.0 - t**n
-            d_alpha_t = n * (t ** (n - 1.0))
-            d_sigma_t = -n * (t ** (n - 1.0))
+            if t.dtype == torch.float16:
+                t_f32 = t.to(dtype=torch.float32)
+                alpha_w = t_f32**n
+                alpha_t = alpha_w.to(dtype=torch.float16)
+                sigma_pow = (1.0 - alpha_w).to(dtype=torch.float16)
+                d_alpha_w = n * (t_f32 ** (n - 1.0))
+                d_alpha_t = d_alpha_w.to(dtype=torch.float16)
+                d_sigma_t = (-d_alpha_w).to(dtype=torch.float16)
+            else:
+                alpha_t = t**n
+                sigma_pow = 1.0 - alpha_t
+                d_alpha_t = n * (t ** (n - 1.0))
+                d_sigma_t = -d_alpha_t
 
         # In the cancellation regime (0 < t <= 1 and 1 - t**n < 0.05), evaluate
         # sigma_t via -expm1(n * log(t)) (using log1p(t - 1) for t > 0.5) so both
@@ -274,19 +334,21 @@ class PolynomialConvexScheduler(ConvexScheduler):
             )
             if n <= torch.finfo(work_dt).max:
                 t_w = t.to(dtype=work_dt)
+                zero_w = t_w.new_zeros(())
+                one_w = t_w.new_ones(())
                 use_expm1 = (
                     (t_w > 0.0) & (t_w <= 1.0) & (sigma_pow.to(dtype=work_dt) < 0.05)
                 )
                 gt_half = use_expm1 & (t_w > 0.5)
                 le_half = use_expm1 & (~gt_half)
-                safe_dm1 = torch.where(gt_half, t_w - 1.0, torch.zeros_like(t_w))
-                safe_t_l = torch.where(le_half, t_w, torch.ones_like(t_w))
+                safe_dm1 = torch.where(gt_half, t_w - 1.0, zero_w)
+                safe_t_l = torch.where(le_half, t_w, one_w)
                 log_t = torch.where(gt_half, torch.log1p(safe_dm1), torch.log(safe_t_l))
                 expm1_val = -torch.expm1(n * log_t)
                 at_one = t_w == 1.0
                 sigma_near = torch.where(
                     at_one,
-                    torch.zeros_like(expm1_val) + (expm1_val - expm1_val.detach()),
+                    zero_w + (expm1_val - expm1_val.detach()),
                     expm1_val,
                 ).to(dtype=out_dt)
                 sigma_t = torch.where(use_expm1, sigma_near, sigma_pow)
@@ -306,6 +368,47 @@ class PolynomialConvexScheduler(ConvexScheduler):
         if inv_n % 1.0 != 0.0:
             return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
+
+    def snr_inverse(self, snr: Tensor) -> Tensor:
+        compiling = (
+            _TORCH_IS_COMPILING()
+            if _TORCH_IS_COMPILING is not None
+            else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
+        )
+        if (
+            not snr.dtype.is_floating_point
+            or type(self) is not PolynomialConvexScheduler
+            or (
+                not (compiling and _TORCH_MM < (2, 9))
+                and "kappa_inverse" in self.__dict__
+            )
+        ):
+            return super().snr_inverse(snr)
+
+        # For large positive snr (>= 1), compute (snr / (1 + snr))**(1/n) directly
+        # as exp(-log1p(1 / snr) / n) so snr / (1 + snr) never rounds to 1.0 before
+        # exponentiation (e.g. n = 1e-8, snr = 1e8 -> exp(-1) = 0.36787944, not 1.0).
+        n = float(self.n)
+        work_dtype = _high_prec_dtype(snr.dtype, snr.device)
+        snr_w = snr.to(dtype=work_dtype)
+        is_inf = torch.isinf(snr_w)
+        is_neg_one = snr_w == -1.0
+        use_hi = (snr_w >= 1.0) & (~is_inf)
+        one_w = snr_w.new_ones(())
+        safe_hi = torch.where(use_hi, snr_w, one_w)
+        hi_res = torch.exp(-torch.log1p(1.0 / safe_hi) / n)
+
+        singular = is_inf | is_neg_one | use_hi
+        safe_lo = torch.where(singular, one_w, snr_w)
+        kappa_lo = safe_lo / (1.0 + safe_lo)
+        kappa_lo = torch.where(
+            is_inf,
+            one_w,
+            torch.where(is_neg_one, snr_w.new_full((), float("-inf")), kappa_lo),
+        )
+        lo_res = self.kappa_inverse(kappa=kappa_lo)
+        out = torch.where(use_hi, hi_res, lo_res)
+        return out.to(dtype=snr.dtype)
 
 
 class VPScheduler(Scheduler):
@@ -472,17 +575,18 @@ class VPScheduler(Scheduler):
             )
 
         if not t.dtype.is_floating_point:
-            T = 0.5 * (1 - t) ** 2 * (B - b) + (1 - t) * b
-            dT = -(1 - t) * (B - b) - b
+            one_minus_t = 1 - t
+            T = 0.5 * one_minus_t * one_minus_t * (B - b) + one_minus_t * b
+            dT = -one_minus_t * (B - b) - b
             alpha_t = torch.exp(-0.5 * T)
-            d_alpha_t = -0.5 * dT * torch.exp(-0.5 * T)
+            d_alpha_t = -0.5 * dT * alpha_t
             variance = -torch.expm1(-T)
             sigma_t = torch.sqrt(variance)
             return SchedulerOutput(
                 alpha_t=alpha_t,
                 sigma_t=sigma_t,
                 d_alpha_t=d_alpha_t,
-                d_sigma_t=0.5 * dT * torch.exp(-T) / sigma_t,
+                d_sigma_t=0.5 * dT * (alpha_t * alpha_t) / sigma_t,
             )
         # Promote fp16/bf16 intermediates to float32 so high-beta and scaled
         # backward passes (e.g. dT^2 or large grad_outputs on d_alpha_t) do not
@@ -492,19 +596,20 @@ class VPScheduler(Scheduler):
             t_w = t.to(dtype=torch.float32)
         else:
             t_w = t
-        T_w = 0.5 * (1.0 - t_w) ** 2 * (B - b) + (1.0 - t_w) * b
-        dT_w = -(1.0 - t_w) * (B - b) - b
+        one_minus_t = 1.0 - t_w
+        T_w = 0.5 * one_minus_t * one_minus_t * (B - b) + one_minus_t * b
+        dT_w = -one_minus_t * (B - b) - b
         alpha_w = torch.exp(-0.5 * T_w)
-        d_alpha_w = -0.5 * dT_w * torch.exp(-0.5 * T_w)
+        d_alpha_w = -0.5 * dT_w * alpha_w
         variance = -torch.expm1(-T_w)
         is_zero = variance == 0
-        safe_var = torch.where(is_zero, torch.ones_like(variance), variance)
+        safe_var = torch.where(is_zero, variance.new_ones(()), variance)
         sqrt_var = torch.sqrt(safe_var)
-        sigma_w = torch.where(is_zero, torch.zeros_like(sqrt_var), sqrt_var)
+        sigma_w = torch.where(is_zero, sqrt_var.new_zeros(()), sqrt_var)
         d_sigma_w = torch.where(
             is_zero,
-            torch.copysign(torch.full_like(sqrt_var, float("inf")), dT_w),
-            0.5 * dT_w * torch.exp(-T_w) / sqrt_var,
+            torch.copysign(sqrt_var.new_full((), float("inf")), dT_w),
+            0.5 * dT_w * (alpha_w * alpha_w) / sqrt_var,
         )
         return SchedulerOutput(
             alpha_t=alpha_w.to(dtype=out_dtype),
@@ -677,11 +782,13 @@ class CosineScheduler(Scheduler):
                 d_alpha_t=(pi / 2 * s).to(dtype=out_dt),
                 d_sigma_t=(-pi / 2 * a).to(dtype=out_dt),
             )
+        a = torch.sin(pi / 2 * t)
+        s = torch.sin(pi / 2 * (1 - t))
         return SchedulerOutput(
-            alpha_t=torch.sin(pi / 2 * t),
-            sigma_t=torch.sin(pi / 2 * (1 - t)),
-            d_alpha_t=pi / 2 * torch.sin(pi / 2 * (1 - t)),
-            d_sigma_t=-pi / 2 * torch.sin(pi / 2 * t),
+            alpha_t=a,
+            sigma_t=s,
+            d_alpha_t=pi / 2 * s,
+            d_sigma_t=-pi / 2 * a,
         )
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
