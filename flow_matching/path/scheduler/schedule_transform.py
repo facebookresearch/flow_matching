@@ -68,25 +68,39 @@ def _vp_sqrt_disc_disparate(
 
     Keeps the base scale at ``b_o`` (avoiding subnormal ``(b_o / B_o)^2`` and
     backward ``(B_o / b_o)^2`` overflow) so both values and derivatives at ``T = 0``
-    (e.g. ``VP(1, 1e155)``, ``VP(1, 1e161)``, ``VP(1, 1e200)``, ``VP(1, 1e308)``)
-    remain finite and accurate.
+    (e.g. ``VP(1, 1e155)``, ``VP(1, 1e200)``, ``VP(0.1, 2e307)``) remain finite
+    and accurate even when ``(B_o - b_o) / b_o`` itself exceeds ``float64`` max.
     """
     c_b = (B_o - b_o) / b_o
-    # Split well before 2 * c_b * T_over_bo exceeds float64 range, and compute
-    # 2.0 * (c_b * safe_small) so 2.0 * c_b itself never overflows when c_b ~ 1e308.
-    limit = 0.5e290 / max(c_b, 1.0)
-    big = T_over_bo > limit
-    safe_small = torch.where(big, torch.zeros_like(T_over_bo), T_over_bo)
-    inner = 1.0 + 2.0 * (c_b * safe_small)
-    disc_nonpos = (~big) & (inner <= 0)
-    disc_neg = (~big) & (inner < 0)
-    safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
-    sqrt_small = torch.sqrt(safe_inner)
-    safe_big = torch.where(big, T_over_bo, torch.ones_like(T_over_bo))
-    sqrt_big = torch.sqrt(2.0 * safe_big) * math.sqrt(c_b)
-    sqrt_pos = torch.where(big, sqrt_big, sqrt_small)
-    sqrt_pos = torch.where(disc_nonpos, torch.ones_like(sqrt_pos), sqrt_pos)
-    return sqrt_pos, disc_nonpos, disc_neg
+    if math.isfinite(c_b):
+        # Split well before 2 * c_b * T_over_bo exceeds float64 range, and compute
+        # 2.0 * (c_b * safe_small) so 2.0 * c_b itself never overflows when c_b ~ 1e308.
+        limit = 0.5e290 / max(c_b, 1.0)
+        big = T_over_bo > limit
+        safe_small = torch.where(big, torch.zeros_like(T_over_bo), T_over_bo)
+        inner = 1.0 + 2.0 * (c_b * safe_small)
+        disc_nonpos = (~big) & (inner <= 0)
+        disc_neg = (~big) & (inner < 0)
+        safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
+        sqrt_small = torch.sqrt(safe_inner)
+        safe_big = torch.where(big, T_over_bo, torch.ones_like(T_over_bo))
+        sqrt_big = torch.sqrt(2.0 * safe_big) * math.sqrt(c_b)
+        sqrt_pos = torch.where(big, sqrt_big, sqrt_small)
+        sqrt_pos = torch.where(disc_nonpos, torch.ones_like(sqrt_pos), sqrt_pos)
+        return sqrt_pos, disc_nonpos, disc_neg
+    # (B_o - b_o) / b_o overflows float64 (e.g. b_o = 0.1, B_o = 2e307), yet
+    # sqrt_cb = sqrt(B_o - b_o) / sqrt(b_o) is finite (~4.47e153).
+    sqrt_cb = math.sqrt(B_o - b_o) / math.sqrt(b_o)
+    t_pos = T_over_bo > 0
+    t_neg = T_over_bo < 0
+    safe_t_pos = torch.where(t_pos, T_over_bo, torch.ones_like(T_over_bo))
+    mag = torch.sqrt(2.0 * safe_t_pos) * sqrt_cb
+    sqrt_pos = torch.where(
+        t_pos,
+        torch.hypot(torch.ones_like(mag), mag),
+        torch.ones_like(T_over_bo),
+    )
+    return sqrt_pos, t_neg, t_neg
 
 
 def _is_identical_builtin_scheduler(

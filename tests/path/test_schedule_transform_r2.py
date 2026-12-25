@@ -1338,6 +1338,35 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 torch.testing.assert_close(
                     gr_disp_lvp[1].item(), 4e155, rtol=1e-12, atol=0.0
                 )
+                # Extreme B_o / b_o exceeding float64 max: VP(0.1, 2e307) -> VP(0.2, 0.3) and LinearVP
+                r_ext = torch.tensor([0.75, 1.0], device=dev, dtype=torch.float64)
+                out_ext_vp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    VPScheduler(0.2, 0.3),
+                )(x2, r_ext)
+                exp_ext_vp_0 = 0.225 / (math.sqrt(2.0 * 0.053125) * math.sqrt(2e307))
+                torch.testing.assert_close(
+                    out_ext_vp[0].item(), exp_ext_vp_0, rtol=1e-12, atol=0.0
+                )
+                torch.testing.assert_close(
+                    out_ext_vp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                )
+                out_ext_lvp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    LinearVPScheduler(),
+                )(x2, r_ext)
+                T_lvp_75 = -2.0 * math.log(0.75)
+                exp_ext_lvp_0 = (2.0 / 0.75) / (
+                    math.sqrt(2.0 * T_lvp_75) * math.sqrt(2e307)
+                )
+                torch.testing.assert_close(
+                    out_ext_lvp[0].item(), exp_ext_lvp_0, rtol=1e-12, atol=0.0
+                )
+                torch.testing.assert_close(
+                    out_ext_lvp[1].item(), 20.0, rtol=1e-12, atol=0.0
+                )
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),
