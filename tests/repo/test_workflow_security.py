@@ -31,16 +31,12 @@ _UNTRUSTED_CTX_RE = re.compile(
 # Reject predictable shell redirects and virtualenv paths directly inside /tmp/
 # (CWE-377); use mktemp / mktemp -d inside $RUNNER_TEMP instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
-_VENV_CMD_RE = re.compile(
-    r"(?:^|[\s;|&(])(?:[^\s;|&(]*/)?(?:"
-    r"python[0-9.]*(?:\s+(?:-[WXO]\s+\S+|-[A-Za-z0-9=]+))*\s+-m\s+venv"
-    r"|virtualenv"
-    r"|uv\s+venv"
-    r")\b"
-)
+_PYTHON_BIN_RE = re.compile(r"^python[0-9.]*$")
+_PYTHON_OPT_VALUE_FLAGS = frozenset({"-W", "-X"})
 _VENV_VALUE_FLAGS = frozenset(
     {"--prompt", "-p", "--python", "--python-preference", "--link-mode"}
 )
+_SHELL_TOKEN_RE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""")
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
@@ -174,12 +170,45 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
 
 def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
     """Return True if a venv/virtualenv/uv venv command targets a positional /tmp/ path."""
-    for match in _VENV_CMD_RE.finditer(venv_line):
-        rest = venv_line[match.end() :]
-        # Stop at the end of this simple shell command.
-        cmd_tail = re.split(r"[;|&()]", rest, maxsplit=1)[0]
-        tokens = re.findall(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""", cmd_tail)
-        idx = 0
+    for cmd in re.split(r"[;|&()]", venv_line):
+        tokens = _SHELL_TOKEN_RE.findall(cmd)
+        if not tokens:
+            continue
+        # Skip leading environment assignments like FOO=1 python -m venv /tmp/v.
+        cmd_idx = 0
+        while (
+            cmd_idx < len(tokens)
+            and "=" in tokens[cmd_idx]
+            and not tokens[cmd_idx].startswith(("-", "'", '"'))
+        ):
+            cmd_idx += 1
+        if cmd_idx >= len(tokens):
+            continue
+        prog = tokens[cmd_idx].strip("'\"")
+        base = prog.rsplit("/", 1)[-1]
+        arg_start: Optional[int] = None
+        if base == "virtualenv":
+            arg_start = cmd_idx + 1
+        elif (
+            base == "uv" and cmd_idx + 1 < len(tokens) and tokens[cmd_idx + 1] == "venv"
+        ):
+            arg_start = cmd_idx + 2
+        elif _PYTHON_BIN_RE.fullmatch(base):
+            j = cmd_idx + 1
+            while j < len(tokens):
+                t = tokens[j]
+                if t == "-m" and j + 1 < len(tokens) and tokens[j + 1] == "venv":
+                    arg_start = j + 2
+                    break
+                if t in _PYTHON_OPT_VALUE_FLAGS:
+                    j += 2
+                elif t.startswith("-"):
+                    j += 1
+                else:
+                    break
+        if arg_start is None:
+            continue
+        idx = arg_start
         skip_flags = False
         while idx < len(tokens):
             tok = tokens[idx]
