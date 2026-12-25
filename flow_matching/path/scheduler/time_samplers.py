@@ -551,11 +551,12 @@ def _eval_builtin_logsnrs_py(
                         if t0 > 1.0
                         else -math.log(math.expm1(t0))
                     )
-                    raise ValueError(
-                        f"VPScheduler(beta_min={sched.beta_min}, beta_max={sched.beta_max}) "
-                        f"reaches minimum log-SNR {min_logsnr:.6g} at t=0; requested {context} "
-                        f"is outside [0, 1] (produced t={tv}). Use logsnr_min > {min_logsnr:.6g}."
-                    )
+                    if lam < min_logsnr:
+                        raise ValueError(
+                            f"VPScheduler(beta_min={sched.beta_min}, beta_max={sched.beta_max}) "
+                            f"reaches minimum log-SNR {min_logsnr:.6g} at t=0; requested {context} "
+                            f"is outside [0, 1] (produced t={tv}). Use logsnr_min > {min_logsnr:.6g}."
+                        )
             raise ValueError(
                 f"scheduler.snr_inverse produced invalid time {tv} for {context}."
             )

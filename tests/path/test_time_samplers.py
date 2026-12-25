@@ -867,6 +867,18 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 edm_time_grid(4, dtype=float8_dt)
         with self.assertRaisesRegex(ValueError, "reaches minimum log-SNR"):
             logsnr_time_grid(8, scheduler=VPScheduler(0.0, 20.0))
+        # High-logSNR underflow on VP(0, 1) (lam >= min_logsnr) must NOT emit the low-logSNR hint!
+        with self.assertRaisesRegex(
+            ValueError, "scheduler.snr_inverse produced invalid time"
+        ):
+            logsnr_time_grid(
+                3,
+                scheduler=VPScheduler(0.0, 1.0),
+                logsnr_min=800.0,
+                logsnr_max=805.0,
+                include_endpoints=False,
+                dtype=torch.float64,
+            )
 
         # torch.compile(..., fullgraph=True, dynamic=True) works on ALL 4 functions!
         with torch.random.fork_rng(devices=[]):
