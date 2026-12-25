@@ -473,7 +473,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             ``narrow[0] == t.shape[0]``); if both batched and right-aligned shared
             readings are valid (for example ``B == L``), a ``ValueError`` is raised
             asking for explicit axes. With a 0-D scalar ``t``, standard
-            right-aligned broadcasting is used.
+            right-aligned broadcasting is used. At singular jump-rate endpoints
+            (such as ``t = 1`` where ``sigma_t == 0``, or ``t = 0`` for
+            ``PolynomialConvexScheduler(n < 1)``), exact point-mass posteriors
+            map ``0 * inf`` to ``0`` and reverse-/forward-mode derivatives on
+            singular rows use a zero surrogate so unselected singular rows do
+            not inject ``NaN`` into shared gradients.
 
         Returns:
             Tensor: velocity.
