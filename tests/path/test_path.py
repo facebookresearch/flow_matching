@@ -19,6 +19,7 @@ from flow_matching.path.scheduler import (
     CosineScheduler,
     LinearVPScheduler,
     PolynomialConvexScheduler,
+    Scheduler,
     VPScheduler,
 )
 from flow_matching.utils.manifolds import Euclidean, FlatTorus, Sphere
@@ -1597,6 +1598,42 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     )
                 finally:
                     torch._dynamo.reset()
+
+                # Subclass overriding scheduler setter or getter preserves property dispatch
+                class _SetterOverridePath(AffineProbPath):
+                    @property
+                    def scheduler(self) -> Scheduler:
+                        return super().scheduler
+
+                    @scheduler.setter
+                    def scheduler(self, value: Scheduler) -> None:
+                        AffineProbPath.scheduler.fset(  # type: ignore[attr-defined]
+                            self, PolynomialConvexScheduler(2.0)
+                        )
+
+                class _GetterOverridePath(AffineProbPath):
+                    @property
+                    def scheduler(self) -> Scheduler:
+                        return PolynomialConvexScheduler(2.0)
+
+                    @scheduler.setter
+                    def scheduler(self, value: Scheduler) -> None:
+                        AffineProbPath.scheduler.fset(  # type: ignore[attr-defined]
+                            self, value
+                        )
+
+                for sub_p in (
+                    _SetterOverridePath(CondOTScheduler()),
+                    _GetterOverridePath(CondOTScheduler()),
+                ):
+                    ps_sub = sub_p.sample(
+                        torch.zeros((1, 1), device=dev),
+                        torch.ones((1, 1), device=dev),
+                        torch.tensor([0.5], device=dev),
+                    )
+                    torch.testing.assert_close(
+                        ps_sub.x_t.item(), 0.25, rtol=1e-6, atol=1e-6
+                    )
 
                 for sched_iso in (
                     CondOTScheduler(),
