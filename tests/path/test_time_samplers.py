@@ -1008,13 +1008,30 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "underflowed to 0.0"):
             edm_time_grid(4, scheduler=_ZeroStartCustom())
 
+        from unittest.mock import patch
+
+        with patch(
+            "flow_matching.path.scheduler.time_samplers._is_compiling",
+            return_value=True,
+        ):
+            with self.assertRaisesRegex(
+                NotImplementedError, "custom Scheduler subclasses"
+            ):
+                edm_time_grid(4, scheduler=_CustomLinear())
+            with self.assertRaisesRegex(
+                NotImplementedError, "custom Scheduler subclasses"
+            ):
+                logsnr_time_grid(4, scheduler=_CustomLinear())
+
         for fn_cust in (
             lambda: edm_time_grid(4, scheduler=_CustomLinear()),
             lambda: logsnr_time_grid(4, scheduler=_CustomLinear()),
         ):
             try:
                 c_cust = torch.compile(fn_cust, backend="aot_eager", fullgraph=True)
-                with self.assertRaises((NotImplementedError, Exception)):
+                with self.assertRaises(
+                    (NotImplementedError, torch._dynamo.exc.Unsupported)
+                ):
                     c_cust()
             finally:
                 torch._dynamo.reset()
