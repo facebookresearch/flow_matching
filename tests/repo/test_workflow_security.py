@@ -28,16 +28,121 @@ _UNTRUSTED_CTX_RE = re.compile(
     r"""|github\b(?!\s*\.)|env\b)""",
     re.IGNORECASE,
 )
-# Reject predictable shell redirects to fixed paths inside /tmp/ (CWE-377);
-# use mktemp inside $RUNNER_TEMP (or stdin heredocs) instead.
+# Reject predictable shell redirects and virtualenv paths directly inside /tmp/
+# (CWE-377); use mktemp / mktemp -d inside $RUNNER_TEMP instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
+_FIXED_TMP_VENV_RE = re.compile(
+    r"(?:^|[\s;|&(])"
+    r"(?:(?:[^\s;|&(]*/)?python[0-9.]*(?:\s+-[A-Za-z0-9]+)*\s+-m\s+venv|virtualenv|uv\s+venv)"
+    r"\b[^;|&()]*?\s['\"]?/tmp/"
+)
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
+def _is_escaped(text: str, idx: int) -> bool:
+    """Return True if text[idx] is preceded by an odd number of backslashes."""
+    bs = 0
+    j = idx - 1
+    while j >= 0 and text[j] == "\\":
+        bs += 1
+        j -= 1
+    return (bs % 2) == 1
+
+
+def _parse_flow_mapping(text: str) -> dict[str, str]:
+    """Parse top-level key: value pairs from a YAML flow mapping `{ ... }`."""
+    s = text.strip()
+    if not s.startswith("{"):
+        return {}
+    in_single = False
+    in_double = False
+    depth = 0
+    end_idx = len(s)
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < len(s) and s[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single and not _is_escaped(s, i):
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+        i += 1
+
+    body = s[1:end_idx]
+    entries: List[str] = []
+    start = 0
+    in_single = False
+    in_double = False
+    depth = 0
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < len(body) and body[i + 1] == "'":
+                i += 2
+                continue
+            in_single = not in_single
+        elif ch == '"' and not in_single and not _is_escaped(body, i):
+            in_double = not in_double
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                entries.append(body[start:i])
+                start = i + 1
+        i += 1
+    if start <= len(body):
+        entries.append(body[start:])
+
+    result: dict[str, str] = {}
+    for entry in entries:
+        in_single = False
+        in_double = False
+        depth = 0
+        colon_idx = -1
+        i = 0
+        while i < len(entry):
+            ch = entry[i]
+            if ch == "'" and not in_double:
+                if in_single and i + 1 < len(entry) and entry[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = not in_single
+            elif ch == '"' and not in_single and not _is_escaped(entry, i):
+                in_double = not in_double
+            elif not in_single and not in_double:
+                if ch in "{[":
+                    depth += 1
+                elif ch in "}]":
+                    depth = max(0, depth - 1)
+                elif ch == ":" and depth == 0:
+                    colon_idx = i
+                    break
+            i += 1
+        if colon_idx != -1:
+            key = _unquote_yaml_scalar(entry[:colon_idx])
+            val = entry[colon_idx + 1 :].strip()
+            if key:
+                result[key] = val
+    return result
+
+
 def _has_fixed_tmp_write(run_text: str) -> bool:
-    """Detect shell redirections to fixed /tmp/ paths while ignoring comments, heredoc bodies, and quoted '>'."""
+    """Detect shell redirections or venv creation targeting fixed /tmp/ paths."""
     heredoc_delim: Optional[str] = None
     in_single = False
     in_double = False
@@ -47,27 +152,40 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 heredoc_delim = None
             continue
         out: List[str] = []
+        # For venv checks, blank letters of `venv`/`virtualenv`/`uv` inside quotes so
+        # `echo "python -m venv /tmp/x"` passes while `python -m venv "/tmp/x"` fails.
+        venv_out: List[str] = []
         i = 0
         while i < len(raw_line):
             ch = raw_line[i]
             if ch == "'" and not in_double:
                 in_single = not in_single
                 out.append(ch)
+                venv_out.append(ch)
             elif ch == '"' and not in_single:
-                if i == 0 or raw_line[i - 1] != "\\":
+                if not _is_escaped(raw_line, i):
                     in_double = not in_double
                 out.append(ch)
+                venv_out.append(ch)
             elif ch == "#" and not in_single and not in_double:
                 if i == 0 or raw_line[i - 1].isspace():
                     break
                 out.append(ch)
+                venv_out.append(ch)
             elif ch in "<>" and (in_single or in_double):
                 out.append(" ")
+                venv_out.append(" ")
+            elif in_single or in_double:
+                out.append(ch)
+                venv_out.append(ch if ch in "/tmp0123456789._-" else " ")
             else:
                 out.append(ch)
+                venv_out.append(ch)
             i += 1
         sanitized = "".join(out)
-        if _FIXED_TMP_WRITE_RE.search(sanitized):
+        if _FIXED_TMP_WRITE_RE.search(sanitized) or _FIXED_TMP_VENV_RE.search(
+            "".join(venv_out)
+        ):
             return True
         if not in_single and not in_double:
             hd_match = _HEREDOC_OPENER_RE.search(_ARITHMETIC_RE.sub(" ", sanitized))
@@ -269,20 +387,20 @@ def _parse_step_fields(
 
     # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
     if first_after_dash.startswith("{"):
-        joined = " ".join(_strip_yaml_comment(ln).strip() for ln in item_lines)
-        uses_m = re.search(r"""(?:^|[{,\s])['"]?uses['"]?\s*:\s*([^,}]+)""", joined)
-        uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
-        run_m = re.search(r"""(?:^|[{,\s])['"]?run['"]?\s*:\s*([^,}]+)""", joined)
-        run_texts = [_unquote_yaml_scalar(run_m.group(1))] if run_m else []
-        with_m = re.search(r"""(?:^|[{,\s])['"]?with['"]?\s*:\s*\{([^}]*)\}""", joined)
+        joined = " ".join(
+            [first_after_dash]
+            + [_strip_yaml_comment(ln).strip() for ln in item_lines[1:]]
+        )
+        fields = _parse_flow_mapping(joined)
+        uses_val = _unquote_yaml_scalar(fields["uses"]) if "uses" in fields else None
+        run_texts = [_unquote_yaml_scalar(fields["run"])] if "run" in fields else []
         persist_val: Optional[str] = None
-        if with_m:
-            pc_m = re.search(
-                r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
-                with_m.group(1),
-            )
-            if pc_m:
-                persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
+        if "with" in fields and fields["with"].startswith("{"):
+            with_fields = _parse_flow_mapping(fields["with"])
+            if "persist-credentials" in with_fields:
+                persist_val = _unquote_yaml_scalar(
+                    with_fields["persist-credentials"]
+                ).lower()
         return uses_val, persist_val, run_texts
 
     # Normalize first line `- key: val` to the step key indentation (`item_indent + 2`).
@@ -338,12 +456,11 @@ def _parse_step_fields(
         if with_m:
             inline_with = with_m.group(1).strip()
             if inline_with.startswith("{"):
-                pc_m = re.search(
-                    r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
-                    inline_with,
-                )
-                if pc_m:
-                    persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
+                with_fields = _parse_flow_mapping(inline_with)
+                if "persist-credentials" in with_fields:
+                    persist_val = _unquote_yaml_scalar(
+                        with_fields["persist-credentials"]
+                    ).lower()
                 idx += 1
             else:
                 idx += 1
@@ -773,16 +890,25 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"          persist-credentials: false\n"
                 f"      - run: |\n"
                 f"          # old: cat <<'EOF' > /tmp/run.py\n"
+                f"          # old: python -m venv /tmp/pkg-smoke-venv\n"
                 f'          echo "copying artifact -> /tmp/out"\n'
+                f'          echo "python -m venv /tmp/not_executed"\n'
                 f'          echo "diagnostic line 1\n'
                 f'          > /tmp/not_a_redirect"\n'
                 f"          python - <<'PY'\n"
                 f'          assert "z" > "/tmp/a"\n'
                 f"          PY\n"
+                f'          VENV_DIR=$(mktemp -d "${{RUNNER_TEMP:-/tmp}}/smoke.XXXXXX")\n'
+                f'          python -m venv "$VENV_DIR"\n'
                 f'          SCRIPT=$(mktemp --suffix=.py "${{RUNNER_TEMP:-/tmp}}/audit.XXXXXX")\n'
                 f"          cat <<'EOF' > \"$SCRIPT\"\n"
                 f"          print(1)\n"
                 f"          EOF\n"
+            ),
+            "flow_mapping_with_expression_before_persist_credentials": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f'      - {{ uses: actions/checkout@{sha}, with: {{ ref: "${{{{ github.sha }}}}", persist-credentials: false }} }}\n'
             ),
         }
 
@@ -1037,6 +1163,84 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - run: |\n"
                 f"          echo $(( a << b ))\n"
                 f"          echo hi > /tmp/out.py\n"
+            ),
+            "fixed_tmp_flow_mapping_comma_in_double_quotes": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ run: "echo a, b > /tmp/out.py" }}\n'
+            ),
+            "fixed_tmp_flow_mapping_comma_in_single_quotes": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ run: 'echo a, b > /tmp/out.py' }}\n"
+            ),
+            "fixed_tmp_venv_creation": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -m venv /tmp/pkg-smoke-venv\n"
+            ),
+            "fixed_tmp_quoted_venv_with_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: python3 -m venv --clear "/tmp/sdist-smoke-venv"\n'
+            ),
+            "fixed_tmp_uv_venv": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: uv venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_prompt_and_flags": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/python3 -P -m venv --prompt myenv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_after_escaped_backslash_quote": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f'          echo "\\\\" && (python -m venv /tmp/v)\n'
+            ),
+            "flow_mapping_key_shadowed_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "run: safe", run: "echo hi > /tmp/out.py" }}\n'
+            ),
+            "flow_mapping_key_shadowed_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "uses: actions/setup-python@{sha}, ok", uses: actions/setup-python@v6 }}\n'
+            ),
+            "flow_mapping_key_shadowed_with_persist": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f'      - {{ name: "with: {{ persist-credentials: false }}", uses: actions/checkout@{sha} }}\n'
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
