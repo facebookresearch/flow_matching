@@ -1034,6 +1034,48 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                         rtol=1e-3,
                         atol=1.0,
                     )
+                    # Same FP16 logits + FP32 t must match between grad and no_grad
+                    lg_tail = torch.tensor(
+                        [[20.0, 0.0]], device=dev, dtype=torch.float16
+                    )
+                    t_tail = torch.tensor(
+                        [1.0 - 2.0**-15], device=dev, dtype=torch.float32
+                    )
+                    xt0 = torch.zeros(1, device=dev, dtype=torch.long)
+                    with torch.no_grad():
+                        u_tail_ng = MixtureDiscreteProbPath(
+                            CondOTScheduler()
+                        ).posterior_to_velocity(lg_tail, xt0, t_tail)
+                    lg_tail_g = lg_tail.clone().requires_grad_(True)
+                    u_tail_g = MixtureDiscreteProbPath(
+                        CondOTScheduler()
+                    ).posterior_to_velocity(lg_tail_g, xt0, t_tail)
+                    self.assertTrue(torch.equal(u_tail_ng, u_tail_g))
+                    self.assertGreater(u_tail_ng[0, 1].item(), 1e-5)
+
+                    # Forward-AD dual tensor tangent works without NotImplementedError
+                    z_d = torch.tensor(
+                        [[20.0, 0.0]],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    tz_d = torch.tensor([[0.0, 1.0]], device=dev, dtype=torch.float32)
+                    with torch.autograd.forward_ad.dual_level():
+                        dual_z = torch.autograd.forward_ad.make_dual(z_d, tz_d)
+                        out_dual = MixtureDiscreteProbPath(
+                            CondOTScheduler()
+                        ).posterior_to_velocity(dual_z, xt0, t_tail)
+                        tan_out = torch.autograd.forward_ad.unpack_dual(
+                            out_dual
+                        ).tangent
+                    self.assertIsNotNone(tan_out)
+                    assert tan_out is not None
+                    p1 = 1.0 / (1.0 + math.exp(20.0))
+                    exp_tan = (1.0 / (2.0**-15)) * p1 * (1.0 - p1)
+                    torch.testing.assert_close(
+                        tan_out[0, 1].item(), exp_tan, rtol=1e-4, atol=1e-7
+                    )
 
             # 4. sample() with FP32 small kappa_t avoids 2^-24 float32 uniform-zero bias
             with self.subTest(device=dev, case="sample_small_kappa_unbiased"):

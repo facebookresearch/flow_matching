@@ -112,28 +112,38 @@ def _reduce_to_shape(grad: Tensor, target_shape: torch.Size) -> Tensor:
     return grad
 
 
+_CHUNK_BYTES_THRESHOLD = 4 * 1024 * 1024
+
+
 def _zero_inf_times_zero_inplace(res: Tensor, scale_inf: Tensor, delta: Tensor) -> None:
-    """Zero ``0 * +-inf -> NaN`` entries in place on ``res`` with minimal scratch HBM."""
-    if res.numel() == 0:
+    """Zero ``0 * +-inf -> NaN`` entries in place on ``res`` with bounded launches and HBM."""
+    n_el = res.numel()
+    if n_el == 0:
         return
-    if res.ndim >= 2 and res.shape[0] > 1:
-        s_inf = scale_inf.expand_as(res)
-        d_exp = delta.expand_as(res)
-        for i in range(res.shape[0]):
-            m_i = d_exp[i] == 0
-            m_i.logical_and_(s_inf[i])
-            res[i].masked_fill_(m_i, 0.0)
-    else:
-        n_el = res.numel()
-        chunk = max(1, (n_el + 7) // 8)
-        r_f = res.reshape(-1)
-        d_f = delta.expand_as(res).reshape(-1)
-        s_f = scale_inf.expand_as(res).reshape(-1)
-        for start in range(0, n_el, chunk):
-            end = min(start + chunk, n_el)
-            m_c = d_f[start:end] == 0
-            m_c.logical_and_(s_f[start:end])
-            r_f[start:end].masked_fill_(m_c, 0.0)
+    if n_el * res.element_size() <= _CHUNK_BYTES_THRESHOLD:
+        m = delta == 0
+        m.logical_and_(scale_inf)
+        res.masked_fill_(m, 0.0)
+        return
+    # Slice along the first axis with size > 1 into <= 8 chunks without copying
+    # broadcast tensors (<= 0.06x bool scratch, <= 8 launches independent of B).
+    dim = 0
+    for d in range(res.ndim):
+        if res.shape[d] > 1:
+            dim = d
+            break
+    dim_size = res.shape[dim]
+    step = max(1, (dim_size + 7) // 8)
+    s_exp = scale_inf.expand_as(res)
+    d_exp = delta.expand_as(res)
+    for start in range(0, dim_size, step):
+        length = min(step, dim_size - start)
+        r_sl = res.narrow(dim, start, length)
+        d_sl = d_exp.narrow(dim, start, length)
+        s_sl = s_exp.narrow(dim, start, length)
+        m_c = d_sl == 0
+        m_c.logical_and_(s_sl)
+        r_sl.masked_fill_(m_c, 0.0)
 
 
 class _ZeroSafeScaleMulFn(torch.autograd.Function):
@@ -466,12 +476,13 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             and posterior_logits.requires_grad
             and torch.is_grad_enabled()
         )
-        promote_fp16_poly_grad = is_fp16_grad and (
-            t.dtype in (torch.float32, torch.float64)
-            or (
-                _is_builtin_poly_call(self.scheduler)
-                and float(self.scheduler.n) < 1.0  # type: ignore[attr-defined]
-            )
+        promote_fp16_poly_grad = (
+            posterior_logits.dtype == torch.float16
+            and t.dtype in (torch.float32, torch.float64)
+        ) or (
+            is_fp16_grad
+            and _is_builtin_poly_call(self.scheduler)
+            and float(self.scheduler.n) < 1.0  # type: ignore[attr-defined]
         )
         narrow_fp16_poly_grad = promote_fp16_poly_grad and (
             t.dtype == torch.float16 or not t.dtype.is_floating_point
@@ -592,19 +603,31 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 out.shape, scale.shape
             ):
                 if scale_inf is not None and out.numel() > 0:
-                    s_inf = scale_inf.expand_as(out)
-                    s_exp = scale.expand_as(out)
-                    if out.ndim >= 2 and out.shape[0] > 1:
-                        for i in range(out.shape[0]):
-                            m_i = out[i] == 0
-                            m_i.logical_and_(s_inf[i])
-                            out[i].mul_(s_exp[i])
-                            out[i].masked_fill_(m_i, 0.0)
-                    else:
+                    n_el = out.numel()
+                    if n_el * out.element_size() <= _CHUNK_BYTES_THRESHOLD:
                         m = out == 0
-                        m.logical_and_(s_inf)
-                        out.mul_(s_exp)
+                        m.logical_and_(scale_inf)
+                        out.mul_(scale)
                         out.masked_fill_(m, 0.0)
+                    else:
+                        dim = 0
+                        for d in range(out.ndim):
+                            if out.shape[d] > 1:
+                                dim = d
+                                break
+                        dim_size = out.shape[dim]
+                        step = max(1, (dim_size + 7) // 8)
+                        s_inf_exp = scale_inf.expand_as(out)
+                        s_exp = scale.expand_as(out)
+                        for start in range(0, dim_size, step):
+                            length = min(step, dim_size - start)
+                            o_sl = out.narrow(dim, start, length)
+                            s_inf_sl = s_inf_exp.narrow(dim, start, length)
+                            s_sl = s_exp.narrow(dim, start, length)
+                            m_c = o_sl == 0
+                            m_c.logical_and_(s_inf_sl)
+                            o_sl.mul_(s_sl)
+                            o_sl.masked_fill_(m_c, 0.0)
                     return out
                 out.mul_(scale)
                 return out
@@ -616,10 +639,15 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return res_ng
         delta = out.scatter(-1, idx, diag)
         del out
+        has_dual_tangent = (
+            torch.autograd.forward_ad.unpack_dual(delta).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(scale).tangent is not None
+        )
         use_custom_mul = (
             torch.is_grad_enabled()
             and (delta.requires_grad or scale.requires_grad)
             and not scale.dtype.is_complex
+            and not has_dual_tangent
             and not torch._C._are_functorch_transforms_active()
             and not torch.jit.is_tracing()
         )
