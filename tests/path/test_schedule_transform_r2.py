@@ -1302,28 +1302,41 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 # Disparate finite betas where (b_o / scale)^2 underflows float64:
                 # VP(1, 1e200) -> VP(2, 3) / LinearVP / CondOT and VP(1e-100, 1e80) -> VP(2e-100, 1e80)
                 x2 = torch.zeros((2, 1), device=dev, dtype=torch.float64)
-                r_75_1 = torch.tensor(
+                for big_B in (1e155, 1e161, 1e200, 1e307):
+                    r_75_1 = torch.tensor(
+                        [0.75, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    out_disp_vp = ScheduleTransformedModel(
+                        _R4ConstModel(1.0),
+                        VPScheduler(1.0, big_B),
+                        VPScheduler(2.0, 3.0),
+                    )(x2, r_75_1)
+                    torch.testing.assert_close(
+                        out_disp_vp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                    )
+                    self.assertTrue(torch.isfinite(out_disp_vp).all())
+                    if big_B <= 1e305:
+                        # Exact endpoint oracle: d^2t/dr^2 = [(b_n - B_n) + (B_o - b_o)*(b_n/b_o)^2] / b_o
+                        (gr_disp,) = torch.autograd.grad(out_disp_vp.sum(), (r_75_1,))
+                        self.assertTrue(torch.isfinite(gr_disp).all())
+                        torch.testing.assert_close(
+                            gr_disp[1].item(), 4.0 * big_B, rtol=1e-12, atol=0.0
+                        )
+
+                r_lvp_d = torch.tensor(
                     [0.75, 1.0], device=dev, dtype=torch.float64, requires_grad=True
                 )
-                out_disp_vp = ScheduleTransformedModel(
-                    _R4ConstModel(1.0),
-                    VPScheduler(1.0, 1e200),
-                    VPScheduler(2.0, 3.0),
-                )(x2, r_75_1)
-                torch.testing.assert_close(
-                    out_disp_vp[1].item(), 2.0, rtol=1e-12, atol=0.0
-                )
-                self.assertTrue(torch.isfinite(out_disp_vp).all())
-                (gr_disp,) = torch.autograd.grad(out_disp_vp.sum(), (r_75_1,))
-                self.assertTrue(torch.isfinite(gr_disp).all())
-
                 out_disp_lvp = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
-                    VPScheduler(1.0, 1e200),
+                    VPScheduler(1.0, 1e155),
                     LinearVPScheduler(),
-                )(x2, torch.tensor([0.75, 1.0], device=dev, dtype=torch.float64))
+                )(x2, r_lvp_d)
                 torch.testing.assert_close(
                     out_disp_lvp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                )
+                (gr_disp_lvp,) = torch.autograd.grad(out_disp_lvp.sum(), (r_lvp_d,))
+                torch.testing.assert_close(
+                    gr_disp_lvp[1].item(), 4e155, rtol=1e-12, atol=0.0
                 )
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
