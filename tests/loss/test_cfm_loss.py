@@ -1,0 +1,626 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import math
+import unittest
+from typing import List
+
+import torch
+
+from flow_matching.loss import ConditionalFlowMatchingLoss
+from flow_matching.path import (
+    AffineProbPath,
+    CondOTProbPath,
+    GeodesicProbPath,
+    PathSample,
+)
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    CosineScheduler,
+    PolynomialConvexScheduler,
+    VPScheduler,
+)
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    Manifold,
+    PoincareBall,
+    ProductManifold,
+    SO3,
+    Sphere,
+)
+from torch import Tensor
+from torch.nn import functional as F
+
+
+class _DummyEmbeddedManifold(Manifold):
+    def expmap(self, x: Tensor, u: Tensor) -> Tensor:
+        return x + u
+
+    def logmap(self, x: Tensor, y: Tensor) -> Tensor:
+        return y - x
+
+    def projx(self, x: Tensor) -> Tensor:
+        return x
+
+    def proju(self, x: Tensor, u: Tensor) -> Tensor:
+        return u
+
+
+class TestConditionalFlowMatchingLoss(unittest.TestCase):
+    @staticmethod
+    def _devices() -> List[str]:
+        return ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+    def test_parameterizations_velocity_equivalence_and_min_snr_oracles(self) -> None:
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                g = torch.Generator(device=dev).manual_seed(101)
+                bsz = 12
+                x_0 = torch.randn(
+                    bsz, 3, 4, device=dev, dtype=torch.float64, generator=g
+                )
+                x_1 = torch.randn(
+                    bsz, 3, 4, device=dev, dtype=torch.float64, generator=g
+                )
+                t = torch.linspace(0.08, 0.92, bsz, device=dev, dtype=torch.float64)
+
+                # 1. Uniform velocity loss matches torch.nn.functional.mse_loss identically!
+                cond_ot = CondOTProbPath()
+                sample_ot = cond_ot.sample(x_0=x_0, x_1=x_1, t=t)
+                pred_u = torch.randn(
+                    bsz, 3, 4, device=dev, dtype=torch.float64, generator=g
+                )
+                loss_vel_mean = ConditionalFlowMatchingLoss(reduction="mean")
+                loss_vel_sum = ConditionalFlowMatchingLoss(reduction="sum")
+                loss_vel_none = ConditionalFlowMatchingLoss(reduction="none")
+                torch.testing.assert_close(
+                    loss_vel_mean(pred_u, sample_ot),
+                    F.mse_loss(pred_u, sample_ot.dx_t),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                per_sample_ref = (pred_u - sample_ot.dx_t).square().mean(dim=(1, 2))
+                torch.testing.assert_close(
+                    loss_vel_none(pred_u, sample_ot),
+                    per_sample_ref,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                torch.testing.assert_close(
+                    loss_vel_sum(pred_u, sample_ot),
+                    per_sample_ref.sum(),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                # 1-D (B,) prediction matches scalar MSE cleanly.
+                s1d = cond_ot.sample(x_0=x_0[:, 0, 0], x_1=x_1[:, 0, 0], t=t)
+                p1d = pred_u[:, 0, 0]
+                torch.testing.assert_close(
+                    loss_vel_mean(p1d, s1d),
+                    F.mse_loss(p1d, s1d.dx_t),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # 2. Exact Guide §4.5 equivalence:
+                #    CFMLoss("x_1", path, "velocity_equivalent")(x1_hat, sample)
+                #      == CFMLoss("velocity")(path.target_to_velocity(x1_hat, x_t, t), sample)
+                #    CFMLoss("x_0", path, "velocity_equivalent")(x0_hat, sample)
+                #      == CFMLoss("velocity")(path.epsilon_to_velocity(x0_hat, x_t, t), sample)
+                #    across CondOT, PolynomialConvex(2.0), Cosine, and VP schedulers!
+                for sched in (
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(n=2.0),
+                    CosineScheduler(),
+                    VPScheduler(beta_min=0.1, beta_max=10.0),
+                ):
+                    path = AffineProbPath(scheduler=sched)
+                    smp = path.sample(x_0=x_0, x_1=x_1, t=t)
+                    x1_hat = torch.randn(
+                        bsz, 3, 4, device=dev, dtype=torch.float64, generator=g
+                    )
+                    x0_hat = torch.randn(
+                        bsz, 3, 4, device=dev, dtype=torch.float64, generator=g
+                    )
+                    u_from_x1 = path.target_to_velocity(x1_hat, smp.x_t, t)
+                    u_from_x0 = path.epsilon_to_velocity(x0_hat, smp.x_t, t)
+
+                    l_x1 = ConditionalFlowMatchingLoss(
+                        prediction_type="x_1",
+                        path=path,
+                        loss_weight="velocity_equivalent",
+                        reduction="none",
+                    )(x1_hat, smp)
+                    l_u1 = loss_vel_none(u_from_x1, smp)
+                    torch.testing.assert_close(l_x1, l_u1, rtol=1e-10, atol=1e-10)
+
+                    l_x0 = ConditionalFlowMatchingLoss(
+                        prediction_type="x_0",
+                        path=path,
+                        loss_weight="velocity_equivalent",
+                        reduction="none",
+                    )(x0_hat, smp)
+                    l_u0 = loss_vel_none(u_from_x0, smp)
+                    torch.testing.assert_close(l_x0, l_u0, rtol=1e-10, atol=1e-10)
+
+                # Velocity prediction with velocity_equivalent is uniform weight 1.
+                l_vel_eq = ConditionalFlowMatchingLoss(
+                    prediction_type="velocity",
+                    loss_weight="velocity_equivalent",
+                    reduction="none",
+                )(pred_u, sample_ot)
+                torch.testing.assert_close(
+                    l_vel_eq, per_sample_ref, rtol=1e-12, atol=1e-12
+                )
+
+                # 3. Exact Min-SNR-gamma analytical oracles across all 3 parameterizations,
+                #    including exact boundary times t = 0.0 and t = 1.0 (zero NaN/inf)!
+                gamma = 5.0
+                t_edge = torch.tensor(
+                    [0.0, 0.1, 0.5, 0.9, 1.0], device=dev, dtype=torch.float64
+                )
+                x0_e = torch.zeros(5, 2, device=dev, dtype=torch.float64)
+                x1_e = torch.ones(5, 2, device=dev, dtype=torch.float64)
+                smp_e = cond_ot.sample(x_0=x0_e, x_1=x1_e, t=t_edge)
+                # Constant unit error pred = target + 1 -> per-sample unweighted MSE == 1.0!
+                snr_ref = (t_edge / (1.0 - t_edge).clamp_min(1e-5)).square()
+                # x_1: min(SNR, gamma) -> at t=0: 0, at t=0.5: 1, at t=1: gamma=5
+                w_x1 = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=gamma,
+                    reduction="none",
+                )(smp_e.x_1 + 1.0, smp_e)
+                torch.testing.assert_close(
+                    w_x1,
+                    torch.minimum(snr_ref, torch.full_like(snr_ref, gamma)),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                # x_0: min(1, gamma / SNR) -> at t=0: 1, at t=0.5: 1, at t=0.9: 5/81, at t=1: 0
+                expected_x0 = torch.tensor(
+                    [1.0, 1.0, 1.0, 5.0 / 81.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                w_x0 = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=gamma,
+                    reduction="none",
+                )(smp_e.x_0 + 1.0, smp_e)
+                torch.testing.assert_close(w_x0, expected_x0, rtol=1e-10, atol=1e-10)
+                # velocity: min(SNR, gamma) / (SNR + 1) -> at t=0: 0, t=0.5: 0.5, t=1: 0!
+                expected_v = torch.tensor(
+                    [0.0, (1.0 / 81.0) / (1.0 + 1.0 / 81.0), 0.5, 5.0 / 82.0, 0.0],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                w_v = ConditionalFlowMatchingLoss(
+                    prediction_type="velocity",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=gamma,
+                    reduction="none",
+                )(smp_e.dx_t + 1.0, smp_e)
+                torch.testing.assert_close(w_v, expected_v, rtol=1e-10, atol=1e-10)
+
+                # 4. Custom callable loss_weight (both scalar and (B,) outputs) + extra_repr!
+                l_custom = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: 1.0 + 2.0 * tt, reduction="none"
+                )
+                torch.testing.assert_close(
+                    l_custom(pred_u, sample_ot),
+                    per_sample_ref * (1.0 + 2.0 * t),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                l_scalar_w = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: torch.tensor(3.0, device=tt.device),
+                    reduction="none",
+                )
+                torch.testing.assert_close(
+                    l_scalar_w(pred_u, sample_ot),
+                    per_sample_ref * 3.0,
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                self.assertIn("prediction_type='velocity'", repr(l_custom))
+
+    def test_riemannian_metric_geodesic_speed_oracles_across_all_manifolds(
+        self,
+    ) -> None:
+        # Exact Riemannian oracle (Guide §5):
+        # For CondOTScheduler (alpha_t = t, d_alpha_t = 1), along ANY geodesic x_t,
+        # ||dx_t||_{g_{x_t}}^2 == dist_M(x_0, x_1)^2 identically for all t in (0, 1)!
+        sched = CondOTScheduler()
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                g = torch.Generator(device=dev).manual_seed(202)
+                bsz = 6
+                t = torch.linspace(0.1, 0.9, bsz, device=dev, dtype=torch.float64)
+
+                # Build valid point pairs on every built-in manifold + SE(3) + 5-factor product!
+                so3 = SO3()
+                pb1 = PoincareBall(c=1.0)
+                pb4 = PoincareBall(c=4.0)
+                pb_small = PoincareBall(c=1e-12)
+                sp = Sphere()
+                tor = FlatTorus()
+                euc = Euclidean()
+                emb = _DummyEmbeddedManifold()
+
+                def _rand_on(m: Manifold, dim: int) -> Tensor:
+                    raw = torch.randn(
+                        bsz, dim, device=dev, dtype=torch.float64, generator=g
+                    )
+                    if isinstance(m, PoincareBall):
+                        raw = raw * (0.3 / math.sqrt(float(m.c)))
+                    return m.projx(raw)
+
+                se3 = ProductManifold((so3, 9), (euc, 3))
+                mixed5 = ProductManifold(
+                    (so3, 9), (pb4, 3), (sp, 4), (tor, 2), (euc, 3)
+                )
+
+                cases = [
+                    (euc, _rand_on(euc, 5), _rand_on(euc, 5)),
+                    (sp, _rand_on(sp, 4), _rand_on(sp, 4)),
+                    (tor, _rand_on(tor, 3), _rand_on(tor, 3)),
+                    (so3, _rand_on(so3, 9), _rand_on(so3, 9)),
+                    (pb1, _rand_on(pb1, 3), _rand_on(pb1, 3)),
+                    (pb4, _rand_on(pb4, 3), _rand_on(pb4, 3)),
+                    (pb_small, _rand_on(pb_small, 3), _rand_on(pb_small, 3)),
+                    (se3, _rand_on(se3, 12), _rand_on(se3, 12)),
+                    (mixed5, _rand_on(mixed5, 21), _rand_on(mixed5, 21)),
+                    (emb, _rand_on(emb, 3), _rand_on(emb, 3)),
+                ]
+                for man, x0, x1 in cases:
+                    gpath = GeodesicProbPath(sched, man)
+                    smp = gpath.sample(x_0=x0, x_1=x1, t=t)
+                    loss_fn = ConditionalFlowMatchingLoss(
+                        manifold=man, reduction="none"
+                    )
+                    # Zero velocity prediction -> loss == ||dx_t||_{g_{x_t}}^2 == dist(x0, x1)^2!
+                    zeros = torch.zeros_like(smp.dx_t)
+                    loss_vals = loss_fn(zeros, smp)
+                    expected_dist_sq = man.dist(x0, x1).square()
+                    torch.testing.assert_close(
+                        loss_vals, expected_dist_sq, rtol=1e-7, atol=1e-7
+                    )
+                    # Exact velocity prediction -> loss == 0!
+                    torch.testing.assert_close(
+                        loss_fn(smp.dx_t, smp),
+                        torch.zeros(bsz, device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+
+                # Multi-point (B, L, D) Riemannian tensor with spatial mask (B, L) & NaN isolation!
+                x0_seq = _rand_on(pb1, 3).unsqueeze(1).expand(bsz, 2, 3).clone()
+                x1_seq = _rand_on(pb1, 3).unsqueeze(1).expand(bsz, 2, 3).clone()
+                smp_seq = GeodesicProbPath(sched, pb1).sample(x0_seq, x1_seq, t)
+                pred_seq = torch.zeros_like(smp_seq.dx_t, requires_grad=True)
+                pred_poison = pred_seq.clone()
+                pred_poison_detached = pred_poison.detach().clone()
+                pred_poison_detached[:, 1, :] = float("nan")
+                pred_poison_leaf = pred_poison_detached.requires_grad_(True)
+                rmask = torch.tensor(
+                    [[True, False]] * bsz, device=dev, dtype=torch.bool
+                )
+                rloss = ConditionalFlowMatchingLoss(manifold=pb1, reduction="mean")(
+                    pred_poison_leaf, smp_seq, mask=rmask
+                )
+                self.assertTrue(torch.isfinite(rloss).item())
+                rgrad = torch.autograd.grad(rloss, pred_poison_leaf)[0]
+                self.assertTrue(torch.isfinite(rgrad).all().item())
+                self.assertEqual(float(rgrad[:, 1, :].abs().max().item()), 0.0)
+                self.assertIn(
+                    "manifold=PoincareBall",
+                    repr(ConditionalFlowMatchingLoss(manifold=pb1)),
+                )
+
+    def test_masking_autograd_autocast_compile_empty_and_zero_cuda_syncs(self) -> None:
+        cond_ot = CondOTProbPath()
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                g = torch.Generator(device=dev).manual_seed(303)
+                x0 = torch.randn(4, 3, device=dev, generator=g)
+                x1 = torch.randn(4, 3, device=dev, generator=g)
+                t = torch.tensor([0.2, 0.4, 0.6, 0.8], device=dev)
+                smp = cond_ot.sample(x_0=x0, x_1=x1, t=t)
+
+                # 1. Sample-level 1-D (B,) bool mask with NaN on masked sample -> exact 0 grad!
+                pred_bad = torch.randn(4, 3, device=dev, generator=g)
+                pred_bad[2] = float("nan")
+                pred_bad.requires_grad_(True)
+                smask = torch.tensor([True, True, False, True], device=dev)
+                loss_fn = ConditionalFlowMatchingLoss(reduction="mean")
+                l_masked = loss_fn(pred_bad, smp, mask=smask)
+                ref_active = (
+                    (pred_bad[[0, 1, 3]].detach() - smp.dx_t[[0, 1, 3]]).square().mean()
+                )
+                torch.testing.assert_close(l_masked, ref_active, rtol=1e-6, atol=1e-6)
+                grad_bad = torch.autograd.grad(l_masked, pred_bad)[0]
+                self.assertTrue(torch.isfinite(grad_bad).all().item())
+                self.assertEqual(float(grad_bad[2].abs().max().item()), 0.0)
+
+                # 2. All-masked batch returns finite 0.0 with zero grad (no 0/0 NaN!).
+                zero_mask = torch.zeros(4, device=dev, dtype=torch.bool)
+                l_zero = loss_fn(pred_bad, smp, mask=zero_mask)
+                self.assertEqual(float(l_zero.item()), 0.0)
+                g_zero = torch.autograd.grad(l_zero, pred_bad)[0]
+                self.assertEqual(float(g_zero.abs().max().item()), 0.0)
+
+                # 3. Spatial float mask & empty B=0 / empty event (4, 0) autograd safety!
+                fmask = torch.tensor(
+                    [
+                        [1.0, 2.0, 0.0],
+                        [1.0, 1.0, 1.0],
+                        [0.0, 0.0, 0.0],
+                        [3.0, 0.0, 1.0],
+                    ],
+                    device=dev,
+                )
+                pred_f = torch.randn(4, 3, device=dev, generator=g, requires_grad=True)
+                l_f = loss_fn(pred_f, smp, mask=fmask)
+                self.assertTrue(torch.isfinite(l_f).item())
+                self.assertTrue(
+                    torch.isfinite(torch.autograd.grad(l_f, pred_f)[0]).all()
+                )
+
+                p_empty = torch.empty(0, 3, device=dev, requires_grad=True)
+                s_empty = PathSample(
+                    x_t=torch.empty(0, 3, device=dev),
+                    dx_t=torch.empty(0, 3, device=dev),
+                    x_0=torch.empty(0, 3, device=dev),
+                    x_1=torch.empty(0, 3, device=dev),
+                    t=torch.empty(0, device=dev),
+                )
+                for red in ("mean", "sum", "none"):
+                    le = ConditionalFlowMatchingLoss(
+                        path=cond_ot, loss_weight="min_snr", reduction=red
+                    )(
+                        p_empty,
+                        s_empty,
+                        mask=torch.empty(0, 3, device=dev, dtype=torch.bool),
+                    )
+                    self.assertEqual(le.shape, (0,) if red == "none" else ())
+                    ge = torch.autograd.grad(le.sum(), p_empty)[0]
+                    self.assertEqual(ge.shape, (0, 3))
+
+                p_zero_d = torch.empty(4, 0, device=dev, requires_grad=True)
+                s_zero_d = PathSample(
+                    x_t=torch.empty(4, 0, device=dev),
+                    dx_t=torch.empty(4, 0, device=dev),
+                    x_0=torch.empty(4, 0, device=dev),
+                    x_1=torch.empty(4, 0, device=dev),
+                    t=t,
+                )
+                l_zd = loss_fn(p_zero_d, s_zero_d)
+                self.assertEqual(float(l_zd.item()), 0.0)
+                self.assertEqual(torch.autograd.grad(l_zd, p_zero_d)[0].shape, (4, 0))
+                l_zd_pb = ConditionalFlowMatchingLoss(manifold=PoincareBall())(
+                    p_zero_d, s_zero_d
+                )
+                self.assertEqual(float(l_zd_pb.item()), 0.0)
+
+                # 4. FP64 gradcheck on both Euclidean velocity_equivalent and PoincareBall!
+                gx = torch.randn(
+                    3,
+                    2,
+                    device=dev,
+                    dtype=torch.float64,
+                    generator=g,
+                    requires_grad=True,
+                )
+                gt = torch.tensor([0.2, 0.5, 0.8], device=dev, dtype=torch.float64)
+                gsmp = cond_ot.sample(
+                    x_0=torch.zeros(3, 2, device=dev, dtype=torch.float64),
+                    x_1=torch.ones(3, 2, device=dev, dtype=torch.float64),
+                    t=gt,
+                )
+                l_ve_gc = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="velocity_equivalent",
+                )
+                self.assertTrue(
+                    torch.autograd.gradcheck(lambda p: l_ve_gc(p, gsmp), (gx,))
+                )
+                pb_gc = PoincareBall(c=2.0)
+                gsmp_pb = GeodesicProbPath(CondOTScheduler(), pb_gc).sample(
+                    torch.full((3, 2), 0.1, device=dev, dtype=torch.float64),
+                    torch.full((3, 2), -0.2, device=dev, dtype=torch.float64),
+                    gt,
+                )
+                l_pb_gc = ConditionalFlowMatchingLoss(manifold=pb_gc)
+                self.assertTrue(
+                    torch.autograd.gradcheck(lambda p: l_pb_gc(p, gsmp_pb), (gx,))
+                )
+
+                # 5. Half-precision & autocast stability (large errors > 65504 in FP16
+                #    accumulated in FP32 without overflow during reduction!).
+                ac_dtype = torch.float16 if dev == "cuda" else torch.bfloat16
+                p_half = torch.full((4, 3), 200.0, device=dev, dtype=ac_dtype)
+                s_half = cond_ot.sample(
+                    x_0=torch.zeros(4, 3, device=dev, dtype=ac_dtype),
+                    x_1=torch.ones(4, 3, device=dev, dtype=ac_dtype),
+                    t=t.to(dtype=ac_dtype),
+                )
+                with torch.autocast(device_type=dev, dtype=ac_dtype):
+                    l_ac = ConditionalFlowMatchingLoss(
+                        path=cond_ot, loss_weight="min_snr"
+                    )(p_half, s_half)
+                self.assertTrue(torch.isfinite(l_ac).item())
+
+                # 6. torch.compile(..., fullgraph=True) + dynamic=True + zero CUDA syncs!
+                l_comp_euc = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="velocity_equivalent",
+                )
+                l_comp_riem = ConditionalFlowMatchingLoss(
+                    manifold=ProductManifold((SO3(), 9), (PoincareBall(c=2.0), 3))
+                )
+                pred_ok = torch.randn(4, 3, device=dev, generator=g)
+                r0 = l_comp_riem.manifold.projx(  # type: ignore[union-attr]
+                    torch.randn(4, 12, device=dev, generator=g) * 0.2
+                )
+                r1 = l_comp_riem.manifold.projx(  # type: ignore[union-attr]
+                    torch.randn(4, 12, device=dev, generator=g) * 0.2
+                )
+                smp_r = GeodesicProbPath(CondOTScheduler(), l_comp_riem.manifold).sample(  # type: ignore[arg-type]
+                    r0, r1, t
+                )
+                try:
+                    c_euc = torch.compile(
+                        lambda p, a, b, tt: l_comp_euc(
+                            p, cond_ot.sample(x_0=a, x_1=b, t=tt)
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                        dynamic=True,
+                    )
+                    torch.testing.assert_close(
+                        c_euc(pred_ok, x0, x1, t),
+                        l_comp_euc(pred_ok, smp),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    c_riem = torch.compile(
+                        lambda p, x_t, dx_t, tt: l_comp_riem(
+                            p, PathSample(x_t=x_t, dx_t=dx_t, x_0=r0, x_1=r1, t=tt)
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    torch.testing.assert_close(
+                        c_riem(smp_r.dx_t * 0.5, smp_r.x_t, smp_r.dx_t, smp_r.t),
+                        l_comp_riem(smp_r.dx_t * 0.5, smp_r),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+                if dev == "cuda":
+                    _ = l_comp_euc(pred_ok, smp)
+                    _ = l_comp_riem(smp_r.dx_t * 0.5, smp_r)
+                    torch.cuda.synchronize()
+                    torch.cuda.set_sync_debug_mode("error")
+                    try:
+                        _ = l_comp_euc(pred_ok, smp)
+                        _ = l_comp_riem(smp_r.dx_t * 0.5, smp_r)
+                    finally:
+                        torch.cuda.set_sync_debug_mode("default")
+
+    def test_validation_errors(self) -> None:
+        cond_ot = CondOTProbPath()
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(reduction=1)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(reduction="median")
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(prediction_type=0)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(prediction_type="score")
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(path="bad")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(manifold="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(prediction_type="x_1", manifold=Sphere())
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(loss_weight="unknown")
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(loss_weight=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(
+                prediction_type="x_1", loss_weight="velocity_equivalent"
+            )
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(loss_weight="min_snr")
+        for bad_f in (True, "1.0"):
+            with self.assertRaises(TypeError):
+                ConditionalFlowMatchingLoss(min_snr_gamma=bad_f)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                ConditionalFlowMatchingLoss(eps=bad_f)  # type: ignore[arg-type]
+        for bad_v in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                ConditionalFlowMatchingLoss(min_snr_gamma=bad_v)
+            with self.assertRaises(ValueError):
+                ConditionalFlowMatchingLoss(eps=bad_v)
+
+        loss_fn = ConditionalFlowMatchingLoss()
+        smp = cond_ot.sample(
+            torch.zeros(2, 3), torch.ones(2, 3), torch.tensor([0.2, 0.8])
+        )
+        with self.assertRaises(TypeError):
+            loss_fn("bad", smp)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            loss_fn(torch.zeros(2, 3), "bad")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            loss_fn(torch.zeros(2, 3, dtype=torch.int64), smp)
+        with self.assertRaises(TypeError):
+            loss_fn(torch.zeros(2, 3, dtype=torch.complex64), smp)
+        with self.assertRaises(ValueError):
+            loss_fn(torch.tensor(0.0), smp)
+        with self.assertRaises(ValueError):
+            loss_fn(torch.zeros(2, 4), smp)
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(manifold=SO3())(torch.zeros(2, 3), smp)
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(manifold=ProductManifold((Euclidean(), 4)))(
+                torch.zeros(2, 3), smp
+            )
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(manifold=Euclidean())(
+                torch.zeros(2),
+                PathSample(
+                    x_t=torch.zeros(2),
+                    dx_t=torch.zeros(2),
+                    x_0=torch.zeros(2),
+                    x_1=torch.zeros(2),
+                    t=torch.tensor([0.2, 0.8]),
+                ),
+            )
+        with self.assertRaises(TypeError):
+            loss_fn(torch.zeros(2, 3), smp, mask="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            loss_fn(torch.zeros(2, 3), smp, mask=torch.ones(2, 4))
+        with self.assertRaises(ValueError):
+            loss_fn(torch.zeros(2, 3), smp, mask=torch.ones(2, 2, 3))
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(manifold=Sphere())(
+                torch.zeros(2, 3), smp, mask=torch.ones(2, 3)
+            )
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(loss_weight=lambda tt: torch.ones(2, 2))(
+                torch.zeros(2, 3), smp
+            )
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(loss_weight=lambda tt: 1.0)(  # type: ignore[arg-type,return-value]
+                torch.zeros(2, 3), smp
+            )
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(loss_weight=lambda tt: tt)(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 3),
+                    dx_t=torch.zeros(2, 3),
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t=torch.zeros(2, 2),
+                ),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
