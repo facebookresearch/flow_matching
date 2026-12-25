@@ -10,13 +10,14 @@ from typing import Any, Callable, cast, Optional, Union
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 from torch.nn.modules.loss import _Loss
 
 from flow_matching.path.affine import AffineProbPath
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import VPScheduler
 from flow_matching.utils import unsqueeze_to_match
-from flow_matching.utils.manifolds.manifold import _is_compiling, Manifold
+from flow_matching.utils.manifolds.manifold import Manifold
 from flow_matching.utils.manifolds.poincare import PoincareBall
 from flow_matching.utils.manifolds.product import ProductManifold
 from flow_matching.utils.manifolds.so3 import _autocast_disabled, SO3
@@ -120,8 +121,16 @@ class ConditionalFlowMatchingLoss(_Loss):
     .. math::
 
         \mathcal{L}_{\mathrm{CFM}}(\theta) = \mathbb{E}_{t, X_0, X_1}\!\left[
-            w(t)\,\| f_\theta(X_t, t) - y(X_0, X_1, t) \|_{g_{X_t}}^2
-        \right].
+            w(t)\,\ell\bigl(f_\theta(X_t, t),\, y(X_0, X_1, t);\, X_t\bigr)
+        \right],
+
+    where :math:`\ell` is the elementwise mean squared error over all non-batch
+    axes when ``manifold=None`` (matching ``torch.nn.functional.mse_loss``), or
+    the full Riemannian squared norm
+    :math:`\| f_\theta(X_t, t) - \dot{X}_t \|_{g_{X_t}}^2` summed over the
+    manifold axis ``dim=-1`` (and averaged over any remaining spatial axes) when
+    ``manifold`` is provided. Consequently, ``manifold=Euclidean()`` scales the
+    loss by the manifold dimension ``D`` relative to ``manifold=None``.
 
     Supports three prediction parameterizations:
 
@@ -146,13 +155,19 @@ class ConditionalFlowMatchingLoss(_Loss):
           \qquad
           w_{x_0}(t) = \left(\dot{\sigma}_t - \frac{\dot{\alpha}_t}{\alpha_t}\sigma_t\right)^2,
 
-      with denominators clamped below at ``eps`` for endpoint stability.
+      with ``sigma_t`` / ``alpha_t`` denominators clamped below at ``eps``.
+      Scheduler derivatives that are genuinely singular at exact endpoints
+      (such as ``VPScheduler`` / ``LinearVPScheduler`` at :math:`t = 1` or
+      ``PolynomialConvexScheduler(n < 1)`` at :math:`t = 0`) remain non-finite
+      unless those samples are masked out or sampled inside :math:`(0, 1)`.
     - ``"min_snr"``: Min-SNR-:math:`\gamma` weighting using
       :math:`\operatorname{SNR}(t) = (\alpha_t / \sigma_t)^2` from ``path``:
       :math:`\min(\operatorname{SNR}(t), \gamma)` for ``"x_1"``,
-      :math:`\min(1, \gamma / \operatorname{SNR}(t))` for ``"x_0"``, and
+      :math:`\min(1, \gamma / \operatorname{SNR}(t))` for ``"x_0"``, and the
+      diffusion :math:`v`-target weight
       :math:`\min(\operatorname{SNR}(t), \gamma) / (\operatorname{SNR}(t) + 1)`
-      for ``"velocity"``.
+      for ``"velocity"`` (equivalent up to a constant to the ``"x_1"`` /
+      ``"x_0"`` Min-SNR objective under ``CosineScheduler``).
     - Custom callable ``w(t)``: maps 1-D batch times ``t`` of shape ``(B,)`` to
       a scalar or 1-D weight tensor of shape ``(B,)``.
 
@@ -164,8 +179,13 @@ class ConditionalFlowMatchingLoss(_Loss):
     - ``SO3``: bi-invariant metric
       :math:`\|e\|_{g_R}^2 = \tfrac{1}{2}\|e\|_F^2`.
     - ``PoincareBall(c)``: conformal metric
-      :math:`\|e\|_{g_x}^2 = \left(\frac{2}{1 - c\|x\|_2^2}\right)^2 \|e\|_2^2`.
+      :math:`\|e\|_{g_x}^2 = \left(\frac{2}{1 - c\|x\|_2^2}\right)^2 \|e\|_2^2`
+      (accumulated in ``float64`` off MPS for near-boundary accuracy).
     - ``ProductManifold``: orthogonal direct sum of factor metrics.
+
+    Half-precision (``float16`` / ``bfloat16``) inputs are accumulated in
+    ``float32`` and return a ``float32`` loss (matching
+    ``MixturePathGeneralizedKL``) to prevent loss overflow above ``65504``.
 
     Args:
         prediction_type (str): Target parameterization, one of ``"velocity"``,
@@ -174,9 +194,10 @@ class ConditionalFlowMatchingLoss(_Loss):
             scheduler for ``"velocity_equivalent"`` (with ``"x_1"``/``"x_0"``)
             and ``"min_snr"`` weightings. Defaults to ``None``.
         manifold (Optional[Manifold]): Optional Riemannian manifold defining the
-            tangent-space inner product :math:`g_{X_t}`. Only valid with
-            ``prediction_type="velocity"``. Defaults to ``None`` (Euclidean
-            elementwise MSE).
+            tangent-space inner product :math:`g_{X_t}` summed along ``dim=-1``
+            (unlike ``manifold=None``, which averages over all non-batch
+            elements). Only valid with ``prediction_type="velocity"``.
+            Defaults to ``None`` (Euclidean elementwise MSE).
         loss_weight (Optional[Union[str, Callable[[Tensor], Tensor]]]): Per-time
             weighting scheme: ``None`` / ``"uniform"``,
             ``"velocity_equivalent"``, ``"min_snr"``, or a callable mapping
@@ -187,7 +208,9 @@ class ConditionalFlowMatchingLoss(_Loss):
             denominators (``sigma_t`` / ``alpha_t``). Defaults to ``1e-5``.
         reduction (str): Specifies reduction across the batch: ``"mean"``,
             ``"sum"``, or ``"none"`` (returns per-sample losses of shape
-            ``(B,)``). Defaults to ``"mean"``.
+            ``(B,)``). When ``mask`` is provided, ``"mean"`` computes the mean
+            over active elements within each sample and then averages over all
+            samples that have positive total mask weight. Defaults to ``"mean"``.
 
     Raises:
         TypeError: If arguments have invalid types.
@@ -352,12 +375,7 @@ class ConditionalFlowMatchingLoss(_Loss):
             if lw == "velocity_equivalent":
                 if self.prediction_type == "velocity":
                     return None
-                path = self.path
-                if path is None:
-                    raise ValueError(
-                        "loss_weight='velocity_equivalent' requires an AffineProbPath."
-                    )
-                sched = path.scheduler
+                sched = cast(AffineProbPath, self.path).scheduler
                 sched_out = sched(t_w)
                 alpha_t = sched_out.alpha_t.to(dtype=w_dtype)
                 sigma_t = sched_out.sigma_t.to(dtype=w_dtype)
@@ -384,10 +402,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                 return coeff * coeff
 
             # lw == "min_snr" (exact, eps-free at both endpoints for any gamma > 0!)
-            path = self.path
-            if path is None:
-                raise ValueError("loss_weight='min_snr' requires an AffineProbPath.")
-            sched_out = path.scheduler(t_w)
+            sched_out = cast(AffineProbPath, self.path).scheduler(t_w)
             alpha_t = sched_out.alpha_t.to(dtype=w_dtype)
             sigma_t = sched_out.sigma_t.to(dtype=w_dtype)
             gamma_t = sigma_t.new_full((), self.min_snr_gamma)
@@ -467,14 +482,6 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"mask with shape {tuple(mask.shape)} cannot broadcast to "
                     f"loss shape {tuple(target_shape)} without expanding dimensions."
                 )
-        if (
-            not _is_compiling()
-            and not torch._C._are_functorch_transforms_active()
-            and mask.device.type == "cpu"
-            and mask.dtype != torch.bool
-            and bool((mask < 0).any().item())
-        ):
-            raise ValueError("mask values must be non-negative.")
         return m.expand(target_shape).to(dtype=acc_dtype)
 
     def forward(
@@ -492,14 +499,17 @@ class ConditionalFlowMatchingLoss(_Loss):
                 or ``path_sample.x_0``).
             path_sample (PathSample): Sample from ``AffineProbPath.sample`` or
                 ``GeodesicProbPath.sample``.
-            mask (Optional[Tensor]): Optional boolean or non-negative real mask.
-                For Euclidean losses (``manifold=None``), broadcasts to
-                ``prediction.shape`` (1-D ``(B,)`` sample masks are expanded
+            mask (Optional[Tensor]): Optional boolean or non-negative finite
+                real mask. For Euclidean losses (``manifold=None``), broadcasts
+                to ``prediction.shape`` (1-D ``(B,)`` sample masks are expanded
                 automatically). For Riemannian losses (``manifold`` set),
                 broadcasts to ``prediction.shape[:-1]`` (all axes except the
                 manifold dimension). Masked-out elements contribute zero loss
                 and zero gradient even if their residual, ``x_t``, or weight is
-                non-finite. Defaults to ``None``.
+                non-finite. Rows containing negative or non-finite mask entries
+                return ``NaN`` consistently across CPU, CUDA, and
+                ``torch.compile`` without host synchronization. Defaults to
+                ``None``.
 
         Raises:
             TypeError: If ``prediction``, ``path_sample``, or ``mask`` has an
@@ -586,8 +596,11 @@ class ConditionalFlowMatchingLoss(_Loss):
         target_float_dtype = (
             target.dtype if target.dtype.is_floating_point else prediction.dtype
         )
-        out_dtype = _promoted_float_dtype(prediction.dtype, target_float_dtype)
-        acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        in_dtype = _promoted_float_dtype(prediction.dtype, target_float_dtype)
+        # Accumulate and return in at least float32 (matching MixturePathGeneralizedKL)
+        # so float16/bfloat16 inputs never overflow losses > 65504 to inf.
+        acc_dtype = torch.float64 if in_dtype == torch.float64 else torch.float32
+        out_dtype = acc_dtype
 
         t_1d: Optional[Tensor] = None
         if not (isinstance(self.loss_weight, str) and self.loss_weight == "uniform"):
@@ -610,6 +623,26 @@ class ConditionalFlowMatchingLoss(_Loss):
                         (0,), device=prediction.device, dtype=out_dtype
                     ) + zero_conn.to(dtype=out_dtype)
                 return zero_conn.to(dtype=out_dtype)
+
+            # Fast fused path for uniform, unmasked Euclidean loss (matches F.mse_loss speed & memory).
+            if self.manifold is None and mask is None and t_1d is None:
+                pred_acc = prediction.to(dtype=acc_dtype)
+                tgt_acc = target.to(dtype=acc_dtype)
+                if pred_acc.numel() == 0:
+                    per_empty = (pred_acc * 0.0).sum(dim=tuple(range(1, pred_acc.ndim)))
+                    if self.reduction == "none":
+                        return per_empty
+                    if self.reduction == "sum":
+                        return per_empty.sum()
+                    return per_empty.mean()
+                if self.reduction == "mean":
+                    return F.mse_loss(pred_acc, tgt_acc, reduction="mean")
+                if pred_acc.ndim == 1:
+                    return F.mse_loss(pred_acc, tgt_acc, reduction=self.reduction)
+                per_s = F.mse_loss(pred_acc, tgt_acc, reduction="none").mean(
+                    dim=tuple(range(1, pred_acc.ndim))
+                )
+                return per_s.sum() if self.reduction == "sum" else per_s
 
             # Prepare mask & per-sample validity BEFORE computing built-in scheduler
             # weights so wholly-masked rows never feed singular endpoint times into

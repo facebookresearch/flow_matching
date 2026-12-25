@@ -668,6 +668,7 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 self.assertTrue(torch.isfinite(vm_out).all().item())
 
                 # NaN mask entries propagate NaN (never silently return 0.0!); negative CPU mask raises!
+                # NaN and negative mask entries propagate NaN consistently across CPU, CUDA, and compile!
                 smp_m2 = cond_ot.sample(
                     torch.zeros(2, 2, device=dev),
                     torch.ones(2, 2, device=dev),
@@ -679,20 +680,12 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     mask=torch.tensor([[float("nan"), 0.0], [1.0, 1.0]], device=dev),
                 )
                 self.assertTrue(torch.isnan(l_nan_m).item())
-                if dev == "cpu":
-                    with self.assertRaisesRegex(ValueError, "non-negative"):
-                        loss_fn(
-                            smp_m2.dx_t + 2.0,
-                            smp_m2,
-                            mask=torch.tensor([[-0.9, 1.0], [0.0, 1.0]], device=dev),
-                        )
-                else:
-                    l_neg_cu = loss_fn(
-                        smp_m2.dx_t + 2.0,
-                        smp_m2,
-                        mask=torch.tensor([[-0.9, 1.0], [0.0, 1.0]], device=dev),
-                    )
-                    self.assertTrue(torch.isnan(l_neg_cu).item())
+                l_neg_m = loss_fn(
+                    smp_m2.dx_t + 2.0,
+                    smp_m2,
+                    mask=torch.tensor([[-0.9, 1.0], [0.0, 1.0]], device=dev),
+                )
+                self.assertTrue(torch.isnan(l_neg_m).item())
 
                 # min_snr at t=1 with NaN prediction gives exact 0 loss AND exact 0 grad!
                 p_nan_end = torch.tensor(
@@ -797,10 +790,92 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     atol=1e-12,
                 )
 
-                # 5. Half-precision & autocast stability (large errors > 65504 in FP16
-                #    accumulated in FP32 without overflow during reduction!).
+                # Mutant-killing checks:
+                # (a) eps clamp active when sigma_t < eps at t = 1 -> (1 + 1/eps)^2,
+                # (b) callable infinite weight on a masked row -> finite 2.0 (not NaN),
+                # (c) unmasked multi-point (B, L, D) Riemannian mean averages over L!
+                s_eps = cond_ot.sample(
+                    x_0=torch.zeros(1, 2, dtype=torch.float64, device=dev),
+                    x_1=torch.ones(1, 2, dtype=torch.float64, device=dev),
+                    t=torch.ones(1, dtype=torch.float64, device=dev),
+                )
+                l_eps = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="velocity_equivalent",
+                )(s_eps.x_1 + 1.0, s_eps)
+                torch.testing.assert_close(
+                    l_eps,
+                    torch.tensor((1.0 + 1e5) ** 2, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                s_cm = cond_ot.sample(
+                    x_0=torch.zeros(2, 2, device=dev),
+                    x_1=torch.ones(2, 2, device=dev),
+                    t=torch.tensor([0.5, 1.0], device=dev),
+                )
+                l_cm = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: 1.0 / (1.0 - tt)
+                )(s_cm.dx_t + 1.0, s_cm, mask=torch.tensor([True, False], device=dev))
+                torch.testing.assert_close(
+                    l_cm, torch.tensor(2.0, device=dev), rtol=0.0, atol=1e-6
+                )
+                x_sp_m = Sphere().projx(
+                    torch.randn(3, 4, 3, dtype=torch.float64, device=dev, generator=g)
+                )
+                e_sp_m = Sphere().proju(
+                    x_sp_m,
+                    torch.randn(3, 4, 3, dtype=torch.float64, device=dev, generator=g),
+                )
+                s_sp_m = PathSample(
+                    x_t=x_sp_m,
+                    dx_t=torch.zeros_like(x_sp_m),
+                    x_0=x_sp_m,
+                    x_1=x_sp_m,
+                    t=torch.full((3,), 0.5, dtype=torch.float64, device=dev),
+                )
+                l_sp_m = ConditionalFlowMatchingLoss(
+                    manifold=Sphere(), reduction="none"
+                )(e_sp_m, s_sp_m)
+                torch.testing.assert_close(
+                    l_sp_m, (e_sp_m * e_sp_m).sum(-1).mean(-1), rtol=0.0, atol=1e-12
+                )
+
+                # 5. Half-precision & autocast stability: float16 inputs accumulate AND return
+                #    float32 so losses > 65504 (residual=300 -> 90000, velocity_equivalent at
+                #    t=0.999 -> 262144) stay exact and finite instead of overflowing to inf!
+                x_fp16 = torch.zeros(4, 3, device=dev, dtype=torch.float16)
+                s_fp16 = cond_ot.sample(
+                    x_0=x_fp16,
+                    x_1=x_fp16 + 1.0,
+                    t=torch.full((4,), 0.5, device=dev, dtype=torch.float16),
+                )
+                l_fp16_big = ConditionalFlowMatchingLoss()(s_fp16.dx_t + 300.0, s_fp16)
+                self.assertEqual(l_fp16_big.dtype, torch.float32)
+                torch.testing.assert_close(
+                    l_fp16_big,
+                    torch.tensor(90000.0, device=dev, dtype=torch.float32),
+                    rtol=1e-3,
+                    atol=64.0,
+                )
+                s_fp16_ve = cond_ot.sample(
+                    x_0=x_fp16[:2],
+                    x_1=x_fp16[:2] + 1.0,
+                    t=torch.tensor([0.5, 0.999], device=dev, dtype=torch.float16),
+                )
+                l_fp16_ve = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="velocity_equivalent",
+                    reduction="none",
+                )(s_fp16_ve.x_1 + 0.5, s_fp16_ve)
+                self.assertEqual(l_fp16_ve.dtype, torch.float32)
+                self.assertTrue(torch.isfinite(l_fp16_ve).all().item())
+                self.assertGreater(float(l_fp16_ve[1].item()), 65504.0)
+
                 ac_dtype = torch.float16 if dev == "cuda" else torch.bfloat16
-                p_half = torch.full((4, 3), 200.0, device=dev, dtype=ac_dtype)
+                p_half = torch.full((4, 3), 300.0, device=dev, dtype=ac_dtype)
                 s_half = cond_ot.sample(
                     x_0=torch.zeros(4, 3, device=dev, dtype=ac_dtype),
                     x_1=torch.ones(4, 3, device=dev, dtype=ac_dtype),
@@ -810,6 +885,7 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     l_ac = ConditionalFlowMatchingLoss(
                         path=cond_ot, loss_weight="min_snr"
                     )(p_half, s_half)
+                self.assertEqual(l_ac.dtype, torch.float32)
                 self.assertTrue(torch.isfinite(l_ac).item())
 
                 # 6. torch.compile(..., fullgraph=True) + dynamic=True + zero CUDA syncs!
