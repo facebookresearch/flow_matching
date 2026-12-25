@@ -19,24 +19,33 @@ from flow_matching.utils.manifolds.product import ProductManifold
 from flow_matching.utils.manifolds.torus import FlatTorus
 
 
+def _needs_half_reproj(manifold: Manifold) -> bool:
+    """Return True if ``manifold`` (or any nested factor) has a half-open/open domain."""
+    cls = type(manifold)
+    if cls is FlatTorus or cls is PoincareBall:
+        return True
+    if isinstance(manifold, ProductManifold) and cls is ProductManifold:
+        return any(_needs_half_reproj(cast(Manifold, m)) for m in manifold.manifolds)
+    return False
+
+
 def _reproj_half_output(manifold: Manifold, out: Tensor) -> Tensor:
     """Reproject only built-in open/half-open slices after narrowing to half precision."""
+    if not _needs_half_reproj(manifold):
+        return out
     cls = type(manifold)
     if cls is FlatTorus or cls is PoincareBall:
         return manifold.projx(out)
     if isinstance(manifold, ProductManifold) and cls is ProductManifold:
         parts = []
         offset = 0
-        changed = False
         for sub_m, dim in zip(manifold.manifolds, manifold.dims):
             end = offset + dim
-            sub_out = out[..., offset:end]
-            reproj_sub = _reproj_half_output(cast(Manifold, sub_m), sub_out)
-            if reproj_sub is not sub_out:
-                changed = True
-            parts.append(reproj_sub)
+            parts.append(
+                _reproj_half_output(cast(Manifold, sub_m), out[..., offset:end])
+            )
             offset = end
-        return torch.cat(parts, dim=-1) if changed else out
+        return torch.cat(parts, dim=-1)
     return out
 
 

@@ -1464,6 +1464,34 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-3,
                     atol=1e-3,
                 )
+                # Fullgraph torch.compile of half-precision ProductManifold geodesic (no Tensor is_not)!
+                for pm_comp in (
+                    ProductManifold((euc, 1), (euc, 1)),
+                    ProductManifold((euc, 1), (torus, 1)),
+                ):
+                    try:
+                        c_geo = torch.compile(
+                            lambda a, b, tt, _m=pm_comp: geodesic(_m, a, b)(tt),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        out_cg = c_geo(
+                            torch.zeros(2, dtype=torch.float16, device=dev),
+                            torch.full((2,), 2.0, dtype=torch.float16, device=dev),
+                            torch.tensor([0.25, 0.5], dtype=torch.float16, device=dev),
+                        )
+                        torch.testing.assert_close(
+                            out_cg,
+                            torch.tensor(
+                                [[0.5, 0.5], [1.0, 1.0]],
+                                dtype=torch.float16,
+                                device=dev,
+                            ),
+                            rtol=1e-3,
+                            atol=1e-3,
+                        )
+                    finally:
+                        torch._dynamo.reset()
 
 
 if __name__ == "__main__":
