@@ -1340,7 +1340,8 @@ class TestManifoldNumerics(unittest.TestCase):
                 # 3. Sphere.projx extreme magnitudes (fp32/bf16/fp64) + exact grads
                 #    + unchanged zero/inf -> NaN contract!
                 inv_sqrt2 = math.sqrt(0.5)
-                # Explicit bfloat16 extreme-scale test (catches missing bf16 promotion mutant!).
+                # Explicit bfloat16 extreme-scale & float64-accumulation parity tests
+                # (catches both missing bf16 promotion and falling back to gated bf16!).
                 for bf_mag in (1e25, 1e-25):
                     v_bf = sp.projx(
                         torch.tensor([bf_mag, bf_mag], dtype=torch.bfloat16, device=dev)
@@ -1354,23 +1355,17 @@ class TestManifoldNumerics(unittest.TestCase):
                         rtol=1e-2,
                         atol=1e-2,
                     )
-                # Also verify float64 extreme-scale & float64 proju overflow path!
-                v_64 = sp.projx(
-                    torch.tensor([1e200, 1e200], dtype=torch.float64, device=dev)
+                x_bf16 = (
+                    (
+                        torch.randn(4096, 3, generator=torch.Generator().manual_seed(0))
+                        * 3
+                    )
+                    .bfloat16()
+                    .to(dev)
                 )
-                torch.testing.assert_close(
-                    v_64,
-                    torch.tensor(
-                        [inv_sqrt2, inv_sqrt2], dtype=torch.float64, device=dev
-                    ),
-                    rtol=1e-12,
-                    atol=1e-12,
+                self.assertTrue(
+                    torch.equal(sp.projx(x_bf16), sp.projx(x_bf16.float()).bfloat16())
                 )
-                p_64 = sp.proju(
-                    torch.tensor([0.8, 0.6], dtype=torch.float64, device=dev),
-                    torch.tensor([1.5e308, 1.5e308], dtype=torch.float64, device=dev),
-                )
-                self.assertTrue(torch.isfinite(p_64).all().item())
                 for mag in (1e25, 1e-25, 1e-44):
                     v_in = torch.tensor(
                         [mag, mag], dtype=torch.float32, device=dev, requires_grad=True

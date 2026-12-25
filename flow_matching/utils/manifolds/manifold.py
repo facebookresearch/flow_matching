@@ -350,9 +350,8 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
             Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a
             scalar per manifold point or does not broadcast cleanly to the
             point batch shape. Calling the default ``torch.func.vmap`` + ``jvp``
-            fallback under ``torch.compile`` requires PyTorch ``>= 2.4`` with
-            ``torch.no_grad()``, and PyTorch ``>= 2.6`` inside
-            ``torch.inference_mode()``.
+            fallback under ``torch.compile`` requires PyTorch ``>= 2.4``
+            (``>= 2.8`` inside ``torch.inference_mode()``).
         """
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not _is_compiling() and torch.is_inference_mode_enabled():
@@ -615,8 +614,9 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
             torch.bfloat16,
         ):
             # Promote half-precision endpoints to float32 before subtracting x_1 - x_0
-            # so opposite-sign spans (e.g. fp16 -60000 -> +60000) never overflow u to inf,
-            # while matching exact PyTorch scalar-tensor dtype promotion rules.
+            # so fp16 opposite-sign spans (e.g. -60000 -> +60000) never overflow u to inf
+            # and bf16 keeps full float32 mantissa precision, while matching exact PyTorch
+            # scalar-tensor dtype promotion rules.
             pt_dtype = _promoted_float_dtype(x_0, x_1)
             out_x_dtype = (
                 _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), alpha_t)

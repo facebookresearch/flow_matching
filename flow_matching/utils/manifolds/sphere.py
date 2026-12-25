@@ -261,22 +261,23 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             return x.clone()
         # Lean wider-dtype accumulation:
         # - float16 -> float32 (all finite fp16 norms fit in fp32 with zero rescaling ops)
-        # - bfloat16 / float32 off MPS -> float64 (all finite bf16/fp32 norms including
-        #   1e25, 1e-25, and subnormal 1e-44 fit in fp64 in 2 ops!)
-        # - float64 (or MPS bf16/fp32) -> detached scaling only on extreme rows so normal
-        #   float64 outputs stay bitwise identical to x / x.norm().
+        # - bfloat16 / float32 off MPS -> float64 vector_norm (all finite bf16/fp32 norms
+        #   including 1e25, 1e-25, and subnormal 1e-44 fit in fp64 cleanly!)
+        # - float64 -> native x / x.norm() (2 kernels, bitwise equal to main; overflow
+        #   only occurs above |x| ~ 1e154)
+        # - MPS bfloat16/float32 -> threshold-gated L-inf scaling (MPS has no float64).
         if x.dtype == torch.float16:
             x32 = x.to(dtype=torch.float32)
             return (x32 / x32.norm(dim=-1, keepdim=True)).to(dtype=torch.float16)
         if x.device.type != "mps" and x.dtype in (torch.bfloat16, torch.float32):
-            x64 = x.to(dtype=torch.float64)
-            return (x64 / x64.norm(dim=-1, keepdim=True)).to(dtype=x.dtype)
+            n64 = torch.linalg.vector_norm(x, dim=-1, keepdim=True, dtype=torch.float64)
+            return (x / n64).to(dtype=x.dtype)
+        if x.dtype == torch.float64:
+            return x / x.norm(dim=-1, keepdim=True)
         scale = x.detach().abs().amax(dim=-1, keepdim=True)
-        hi = 1e150 if x.dtype == torch.float64 else 1e18
-        lo = 1e-150 if x.dtype == torch.float64 else 1e-18
         tiny = float(torch.finfo(x.dtype).tiny)
         need_scale = (
-            ((scale > hi) | (scale < lo)) & (scale > 0.0) & torch.isfinite(scale)
+            ((scale > 1e18) | (scale < 1e-18)) & (scale > 0.0) & torch.isfinite(scale)
         )
         safe_s = torch.where(need_scale, scale.clamp_min(tiny), x.new_ones(()))
         x_s = x / safe_s
@@ -303,12 +304,13 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 dtype=torch.float16
             )
         if x.device.type != "mps" and out_dtype in (torch.bfloat16, torch.float32):
-            x64 = x.to(dtype=torch.float64)
-            u64 = u.to(dtype=torch.float64)
-            return (u64 - (x64 * u64).sum(dim=-1, keepdim=True) * x64).to(
-                dtype=out_dtype
-            )
-        # float64 (or MPS bf16/fp32): exact power-of-2 scaling only on overflowing rows.
+            x32 = x.to(dtype=torch.float32)
+            u32 = u.to(dtype=torch.float32)
+            dot64 = (x32 * u32).sum(dim=-1, keepdim=True, dtype=torch.float64)
+            return (u32 - dot64 * x32).to(dtype=out_dtype)
+        if out_dtype == torch.float64:
+            return u - (x * u).sum(dim=-1, keepdim=True) * x
+        # MPS bfloat16/float32 fallback (MPS has no float64): power-of-2 scaling on overflowing rows.
         x_acc = x.to(dtype=out_dtype)
         u_acc = u.to(dtype=out_dtype)
         fmax = float(torch.finfo(out_dtype).max)
