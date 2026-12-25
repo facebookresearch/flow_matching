@@ -1509,6 +1509,8 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         _R4ConstModel(1.0), vp_tiny, new_vp_m
                     )
                     vp_tiny.beta_max = 1e-18
+                    if b_o_m == 3.0:
+                        new_vp_m.beta_max = 2  # type: ignore[assignment]
                     r0_m = torch.tensor([0.0], device=dev, dtype=torch.float64)
                     torch.testing.assert_close(
                         stm_tiny(x0, r0_m).item(), exp_r0, rtol=1e-12, atol=0.0

@@ -588,13 +588,17 @@ class ScheduleTransformedModel(ModelWrapper):
                         ):
                             disc_0_s = self._vp_declining_disc_0_s
                         elif (
-                            type(b_o) is float
-                            and type(B_o) is float
-                            and type(b_n) is float
-                            and type(B_n) is float
+                            type(b_o) in (float, int)
+                            and type(B_o) in (float, int)
+                            and type(b_n) in (float, int)
+                            and type(B_n) in (float, int)
                         ):
                             disc_0_s = _declining_vp_disc_0_s_float(
-                                b_o, B_o, b_n, B_n, s_o
+                                float(b_o),
+                                float(B_o),
+                                float(b_n),
+                                float(B_n),
+                                float(s_o),
                             )
                         else:
                             disc_0_s = float("nan")
