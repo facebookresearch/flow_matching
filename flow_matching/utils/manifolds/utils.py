@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Callable
+from typing import Callable, cast
 
 import torch
 from torch import Tensor
@@ -14,6 +14,19 @@ from flow_matching.utils.manifolds.manifold import (
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
 )
+from flow_matching.utils.manifolds.poincare import PoincareBall
+from flow_matching.utils.manifolds.product import ProductManifold
+from flow_matching.utils.manifolds.torus import FlatTorus
+
+
+def _needs_half_reproj(manifold: Manifold) -> bool:
+    """Return True only for built-in manifolds with open/half-open domains."""
+    cls = type(manifold)
+    if cls is FlatTorus or cls is PoincareBall:
+        return True
+    if isinstance(manifold, ProductManifold) and cls is ProductManifold:
+        return any(_needs_half_reproj(cast(Manifold, m)) for m in manifold.manifolds)
+    return False
 
 
 def geodesic(
@@ -90,12 +103,13 @@ def geodesic(
             base_pt = start_point
             tangent = shooting_tangent_vec
             t_eval = t
+        reproj = _needs_half_reproj(manifold)
         if t.ndim == 0:
             tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
             out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
             if out_dtype is not None:
                 out = out.to(dtype=out_dtype)
-                if out_dtype in (torch.float16, torch.bfloat16):
+                if reproj and out_dtype in (torch.float16, torch.bfloat16):
                     out = manifold.projx(out)
             return out
         if t.ndim != 1:
@@ -106,7 +120,7 @@ def geodesic(
         points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
         if out_dtype is not None:
             points_at_time_t = points_at_time_t.to(dtype=out_dtype)
-            if out_dtype in (torch.float16, torch.bfloat16):
+            if reproj and out_dtype in (torch.float16, torch.bfloat16):
                 points_at_time_t = manifold.projx(points_at_time_t)
             return points_at_time_t
         return points_at_time_t

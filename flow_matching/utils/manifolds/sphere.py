@@ -292,21 +292,20 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         )
         x_acc = x.to(dtype=acc_dtype)
         u_acc = u.to(dtype=acc_dtype)
-        # Scale only the dot-product accumulation by an exact power of two (>= D)
-        # on rows whose L-inf norm could overflow sum(x * u): keeps u_acc unscaled
-        # (so small components like [1e38, 1e-8] never underflow) and keeps backward
-        # scaling bounded by pow2_d (never multiplying upstream grads by 3e38!).
+        # Scale risky rows by an exact power of two (>= D) using device-scalar tensor ops
+        # (PyTorch 2.1-2.16 static & dynamic=True compile safe — no int.bit_length()),
+        # subtracting in scaled coordinates so dot * x never overflows (e.g. x=[0.8,0.6],
+        # u=[3.2e38,3.2e38] -> [-3.84e37, 5.12e37]) while keeping small components exact
+        # (0 ULP bit-shift) and backward scaling bounded by pow2_d.
         fmax = float(torch.finfo(acc_dtype).max)
-        pow2_d = float(1 << max(1, (dim - 1).bit_length()))
+        dim_t = torch.full((), dim, device=u_acc.device, dtype=acc_dtype).clamp_min(2.0)
+        pow2_d = torch.pow(2.0, torch.ceil(torch.log2(dim_t)))
         su = u_acc.detach().abs().amax(dim=-1, keepdim=True)
         need_scale = (su > (fmax / (2.0 * pow2_d))) & torch.isfinite(su)
-        safe_su = torch.where(
-            need_scale,
-            u_acc.new_full((), pow2_d),
-            u_acc.new_ones(()),
-        )
-        dot_scaled = (x_acc * (u_acc / safe_su)).sum(dim=-1, keepdim=True)
-        return (u_acc - (dot_scaled * x_acc) * safe_su).to(dtype=out_dtype)
+        safe_su = torch.where(need_scale, pow2_d, u_acc.new_ones(()))
+        u_s = u_acc / safe_su
+        dot_s = (x_acc * u_s).sum(dim=-1, keepdim=True)
+        return ((u_s - dot_s * x_acc) * safe_su).to(dtype=out_dtype)
 
     @staticmethod
     def _inf_norm_max(x_acc: Tensor, y_acc: Tensor) -> Tensor:

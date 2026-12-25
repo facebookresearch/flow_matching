@@ -1317,6 +1317,37 @@ class TestManifoldNumerics(unittest.TestCase):
                 torch.testing.assert_close(
                     p_tiny, torch.tensor([0.0, 1e-8], device=dev), rtol=1e-6, atol=0.0
                 )
+                p_tiny2 = sp.proju(x_e0, torch.tensor([3e38, 1e-10], device=dev))
+                torch.testing.assert_close(
+                    p_tiny2, torch.tensor([0.0, 1e-10], device=dev), rtol=1e-6, atol=0.0
+                )
+                # Correction dot*x > fmax on x=[0.8, 0.6], u=[3.2e38, 3.2e38] stays finite!
+                p_corr = sp.proju(
+                    torch.tensor([0.8, 0.6], device=dev),
+                    torch.tensor([3.2e38, 3.2e38], device=dev),
+                )
+                torch.testing.assert_close(
+                    p_corr,
+                    torch.tensor([-3.84e37, 5.12e37], device=dev),
+                    rtol=1e-5,
+                    atol=1e32,
+                )
+                # Sphere.proju compiles under fullgraph=True (including dynamic=True)!
+                try:
+                    c_proju = torch.compile(
+                        sp.proju, backend="aot_eager", fullgraph=True, dynamic=True
+                    )
+                    torch.testing.assert_close(
+                        c_proju(
+                            torch.tensor([[0.8, 0.6]], device=dev),
+                            torch.tensor([[3.2e38, 3.2e38]], device=dev),
+                        ),
+                        p_corr.unsqueeze(0),
+                        rtol=1e-5,
+                        atol=1e32,
+                    )
+                finally:
+                    torch._dynamo.reset()
 
                 # 3. Sphere.projx extreme magnitudes (1e25, 1e-25, subnormal 1e-44) + exact grads
                 #    + unchanged zero/inf -> NaN contract!
@@ -1392,6 +1423,23 @@ class TestManifoldNumerics(unittest.TestCase):
                     pt_0d = g_tor(torch.tensor(0.01, dtype=dt_half, device=dev))
                     self.assertTrue(torch.equal(pt_0d, torus.projx(pt_0d)))
                     self.assertEqual(float(pt_0d.item()), 0.0)
+
+                # Custom Euclidean subclass must NOT receive an unexpected projx call in geodesic()!
+                class _NoProjxEuclidean(Euclidean):
+                    def projx(self, x: torch.Tensor) -> torch.Tensor:
+                        raise AssertionError("custom projx must not be called")
+
+                pt_custom = geodesic(
+                    _NoProjxEuclidean(),
+                    torch.tensor([0.0], dtype=torch.float16, device=dev),
+                    torch.tensor([2.0], dtype=torch.float16, device=dev),
+                )(torch.tensor(0.5, dtype=torch.float16, device=dev))
+                torch.testing.assert_close(
+                    pt_custom,
+                    torch.tensor([1.0], dtype=torch.float16, device=dev),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
 
 
 if __name__ == "__main__":
