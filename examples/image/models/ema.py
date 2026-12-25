@@ -78,6 +78,112 @@ def _has_user_load_pre_hooks(root: torch.nn.Module) -> bool:
     return False
 
 
+class _ScopedModules(dict):
+    """One-shot wrapper around module._modules whose items() generator cleans up on exit or exception."""
+
+    def __init__(self, orig_modules: dict, owner: torch.nn.Module, on_exit) -> None:
+        super().__init__(orig_modules)
+        self._orig = orig_modules
+        self._owner = owner
+        self._on_exit = on_exit
+
+    def items(self):
+        self._owner._modules = self._orig
+        try:
+            yield from self._orig.items()
+        finally:
+            self._on_exit()
+
+
+def _cleanup_temp_obs_handles(module: "EMA") -> None:
+    if isinstance(module._modules, _ScopedModules):
+        module._modules = module._modules._orig
+    handles = getattr(module, "_temp_obs_handles", None)
+    if handles is not None:
+        for handle in handles:
+            try:
+                handle.remove()
+            except Exception:
+                pass
+        delattr(module, "_temp_obs_handles")
+
+
+def _is_compatible_param_shape(src_shape: torch.Size, dst_shape: torch.Size) -> bool:
+    """Match PyTorch's _load_from_state_dict shape check (including legacy [1] -> scalar)."""
+    return src_shape == dst_shape or (
+        dst_shape == torch.Size([]) and src_shape == torch.Size([1])
+    )
+
+
+def _attach_ema_load_observers(
+    module: "EMA",
+    alias_groups: Dict[int, List[str]],
+    observed_live: Set[int],
+    observed_live_aliases: Dict[int, List[str]],
+    observed_shadow: Set[int],
+) -> Tuple[List[Any], List[Tuple[str, torch.nn.Module]]]:
+    """Attach temporary end-of-chain pre-hooks to child modules of EMA.
+
+    These run strictly after any user pre-hooks on module.model descendants and
+    module.shadow_params, and strictly before PyTorch copies/assigns parameters,
+    giving exact ground truth without hook replay, missing_keys spoofing,
+    inference-mode version blind spots, or shared-storage version collisions.
+    """
+    by_submod: Dict[torch.nn.Module, List[Tuple[int, str, str]]] = {}
+    orig_owners: List[Tuple[str, torch.nn.Module]] = []
+    for idx, aliases in alias_groups.items():
+        for alias_name in aliases:
+            parts = alias_name.split(".")
+            parent: torch.nn.Module = module.model
+            for part in parts[:-1]:
+                parent = parent._modules[part]
+            orig_owners.append((alias_name, parent))
+            by_submod.setdefault(parent, []).append((idx, alias_name, parts[-1]))
+
+    handles: List[Any] = []
+    for submod, entries in by_submod.items():
+
+        def _make_live_obs(
+            sub_entries: List[Tuple[int, str, str]], target_mod: torch.nn.Module
+        ):
+            def _obs(state_dict, prefix, *_rest) -> None:
+                for p_idx, full_alias, local_name in sub_entries:
+                    key = f"{prefix}{local_name}"
+                    if key in state_dict:
+                        val = state_dict[key]
+                        cur = target_mod._parameters.get(local_name)
+                        if (
+                            isinstance(val, torch.Tensor)
+                            and isinstance(cur, torch.Tensor)
+                            and _is_compatible_param_shape(val.shape, cur.shape)
+                        ):
+                            observed_live.add(p_idx)
+                            if full_alias not in observed_live_aliases.get(p_idx, []):
+                                observed_live_aliases.setdefault(p_idx, []).append(
+                                    full_alias
+                                )
+
+            return _obs
+
+        handles.append(
+            submod._register_load_state_dict_pre_hook(_make_live_obs(entries, submod))
+        )
+
+    def _shadow_obs(state_dict, prefix, *_rest) -> None:
+        for s_idx in range(len(module.shadow_params)):
+            key = f"{prefix}{s_idx}"
+            if key in state_dict:
+                val = state_dict[key]
+                cur = module.shadow_params[s_idx]
+                if isinstance(val, torch.Tensor) and _is_compatible_param_shape(
+                    val.shape, cur.shape
+                ):
+                    observed_shadow.add(s_idx)
+
+    handles.append(module.shadow_params._register_load_state_dict_pre_hook(_shadow_obs))
+    return handles, orig_owners
+
+
 def _clone_snapshot_cpu(tensor: torch.Tensor) -> torch.Tensor:
     # Keep rollback snapshots on CPU so a model with user/spectral_norm load
     # pre-hooks never doubles peak GPU memory during load_state_dict.
@@ -136,6 +242,7 @@ def _snapshot_ema_state(module: "EMA"):
             torch.device,
             torch.dtype,
             torch.Size,
+            Optional[Tuple[int, ...]],
             bool,
             bool,
         ]
@@ -156,6 +263,7 @@ def _snapshot_ema_state(module: "EMA"):
                 param.device,
                 param.dtype,
                 param.shape,
+                param.stride() if param.layout == torch.strided else None,
                 param.is_inference(),
                 param.requires_grad,
             )
@@ -168,6 +276,7 @@ def _snapshot_ema_state(module: "EMA"):
             torch.device,
             torch.dtype,
             torch.Size,
+            Optional[Tuple[int, ...]],
             bool,
         ]
     ] = []
@@ -181,6 +290,7 @@ def _snapshot_ema_state(module: "EMA"):
                     torch.device("cpu"),
                     torch.float32,
                     torch.Size(),
+                    None,
                     False,
                 )
             )
@@ -197,6 +307,7 @@ def _snapshot_ema_state(module: "EMA"):
                 buf.device,
                 buf.dtype,
                 buf.shape,
+                buf.stride() if buf.layout == torch.strided else None,
                 buf.is_inference(),
             )
         )
@@ -257,6 +368,34 @@ def _snapshot_state_dict_cpu(state_dict: Dict[str, Any]):
     return saved
 
 
+def _is_swap_module_params_enabled() -> bool:
+    get_swap = getattr(
+        getattr(torch, "__future__", None),
+        "get_swap_module_params_on_conversion",
+        None,
+    )
+    return bool(callable(get_swap) and get_swap())
+
+
+def _swap_or_set_param(
+    root: torch.nn.Module,
+    alias_names: List[str],
+    existing_param: Parameter,
+    ordinary_param: Parameter,
+    swap_active: bool,
+) -> Parameter:
+    swap_fn = getattr(torch.utils, "swap_tensors", None)
+    if swap_active and callable(swap_fn):
+        swap_fn(existing_param, ordinary_param)
+        for alias_name in alias_names:
+            if root.get_parameter(alias_name) is not existing_param:
+                _set_submodule_param(root, alias_name, existing_param)
+        return existing_param
+    for alias_name in alias_names:
+        _set_submodule_param(root, alias_name, ordinary_param)
+    return ordinary_param
+
+
 def _restore_ema_state(
     module: "EMA",
     snapshot,
@@ -264,6 +403,7 @@ def _restore_ema_state(
     sd_snapshot=None,
 ) -> None:
     saved_params, saved_buffers, saved_backups = snapshot
+    swap_fn = getattr(torch.utils, "swap_tensors", None)
     for (
         name,
         orig_param,
@@ -271,6 +411,7 @@ def _restore_ema_state(
         orig_dev,
         orig_dt,
         orig_sh,
+        orig_stride,
         orig_inf,
         orig_rg,
     ) in saved_params:
@@ -286,6 +427,22 @@ def _restore_ema_state(
                 use_swap=use_swap,
                 orig_requires_grad=orig_rg,
             )
+        elif (
+            use_swap
+            and orig_dev.type == "meta"
+            and not orig_param.is_meta
+            and callable(swap_fn)
+        ):
+            with torch.inference_mode(orig_inf), torch.no_grad():
+                meta_t = (
+                    torch.empty_strided(
+                        orig_sh, orig_stride, dtype=orig_dt, device="meta"
+                    )
+                    if orig_stride is not None
+                    else torch.empty(orig_sh, dtype=orig_dt, device="meta")
+                )
+                meta_param = Parameter(meta_t, requires_grad=orig_rg)
+            swap_fn(orig_param, meta_param)
     for (
         name,
         orig_buf,
@@ -293,6 +450,7 @@ def _restore_ema_state(
         orig_dev,
         orig_dt,
         orig_sh,
+        orig_stride,
         orig_inf,
     ) in saved_buffers:
         if orig_buf is not None:
@@ -307,6 +465,21 @@ def _restore_ema_state(
                     orig_inf,
                     use_swap=use_swap,
                 )
+            elif (
+                use_swap
+                and orig_dev.type == "meta"
+                and not orig_buf.is_meta
+                and callable(swap_fn)
+            ):
+                with torch.inference_mode(orig_inf), torch.no_grad():
+                    meta_b = (
+                        torch.empty_strided(
+                            orig_sh, orig_stride, dtype=orig_dt, device="meta"
+                        )
+                        if orig_stride is not None
+                        else torch.empty(orig_sh, dtype=orig_dt, device="meta")
+                    )
+                swap_fn(orig_buf, meta_b)
     for (
         orig_backup,
         saved_cpu,
@@ -385,10 +558,11 @@ def _ema_pre_load_state_dict(
     error_msgs,
 ) -> None:
     # Clear any stale pending state from an earlier aborted parent-mediated load.
+    _cleanup_temp_obs_handles(module)
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
     module._check_tracked_aliases()
-    _preflight_time_factor_submodules(
+    has_user_hooks = _preflight_time_factor_submodules(
         module.model, state_dict, f"{prefix}model.", strict=False, check_root=module
     )
     tracked = module._tracked_params()
@@ -400,6 +574,7 @@ def _ema_pre_load_state_dict(
     loaded_live_aliases: Dict[int, List[str]] = {}
     loaded_shadow: Set[int] = set()
     orig_entries: Dict[str, Any] = {}
+    model_prefix = f"{prefix}model."
 
     for alias_name, param in module.model.named_parameters(remove_duplicate=False):
         idx = param_id_to_idx.get(id(param))
@@ -407,10 +582,12 @@ def _ema_pre_load_state_dict(
             untracked_prev_requires_grad[alias_name] = param.requires_grad
             continue
         alias_groups[idx].append(alias_name)
-        live_key = f"{prefix}model.{alias_name}"
+        live_key = f"{model_prefix}{alias_name}"
         if live_key in state_dict:
             src_val = state_dict[live_key]
-            if isinstance(src_val, torch.Tensor) and src_val.shape == param.shape:
+            if isinstance(src_val, torch.Tensor) and _is_compatible_param_shape(
+                src_val.shape, param.shape
+            ):
                 loaded_live.add(idx)
                 loaded_live_aliases.setdefault(idx, []).append(alias_name)
                 if not module.training and live_key not in orig_entries:
@@ -427,15 +604,48 @@ def _ema_pre_load_state_dict(
                         else cloned
                     )
 
+    # If EMA- or child-level load pre-hooks can rename legacy keys during eval()
+    # loading, isolate all incoming tensors under prefix so activating eval shadows
+    # never mutates caller tensors under assign=True.
+    if not module.training and has_user_hooks:
+        for key, src_val in list(state_dict.items()):
+            if (
+                key.startswith(prefix)
+                and key not in orig_entries
+                and isinstance(src_val, torch.Tensor)
+                and not src_val.is_meta
+            ):
+                orig_entries[key] = src_val
+                with torch.inference_mode(src_val.is_inference()), torch.no_grad():
+                    cloned = src_val.detach().clone()
+                state_dict[key] = (
+                    Parameter(cloned, requires_grad=src_val.requires_grad)
+                    if isinstance(src_val, Parameter)
+                    else cloned
+                )
+
     for idx in range(len(tracked)):
         shadow_key = f"{prefix}shadow_params.{idx}"
         if shadow_key in state_dict:
             sh_val = state_dict[shadow_key]
-            if (
-                isinstance(sh_val, torch.Tensor)
-                and sh_val.shape == module.shadow_params[idx].shape
+            if isinstance(sh_val, torch.Tensor) and _is_compatible_param_shape(
+                sh_val.shape, module.shadow_params[idx].shape
             ):
                 loaded_shadow.add(idx)
+
+    # When user pre-hooks exist, attach temporary end-of-chain observers on child
+    # modules of module.model and on module.shadow_params to observe the exact
+    # post-migration keys PyTorch loads (without replaying user hooks or relying
+    # on version counters / missing_keys).
+    orig_owners: Optional[List[Tuple[str, torch.nn.Module]]] = None
+    if has_user_hooks:
+        loaded_live = set()
+        loaded_live_aliases = {}
+        loaded_shadow = set()
+        obs_handles, orig_owners = _attach_ema_load_observers(
+            module, alias_groups, loaded_live, loaded_live_aliases, loaded_shadow
+        )
+        module._temp_obs_handles = obs_handles
 
     module._pending_load_info = (
         loaded_live,
@@ -446,15 +656,18 @@ def _ema_pre_load_state_dict(
         loaded_shadow,
         state_dict,
         orig_entries,
+        orig_owners,
     )
 
 
 def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
+    _cleanup_temp_obs_handles(module)
     load_info = getattr(module, "_pending_load_info", None)
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
 
     untracked_prev_requires_grad: Dict[str, bool] = {}
+    swap_active = _is_swap_module_params_enabled()
     if load_info is not None:
         (
             loaded_live,
@@ -465,9 +678,25 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             loaded_shadow,
             state_dict,
             orig_entries,
+            orig_owners,
         ) = load_info
         for key, orig_val in orig_entries.items():
             state_dict[key] = orig_val
+        if orig_owners is not None:
+            for alias_name, orig_parent in orig_owners:
+                parts = alias_name.split(".")
+                cur_parent: Optional[torch.nn.Module] = module.model
+                for part in parts[:-1]:
+                    cur_parent = (
+                        cur_parent._modules.get(part)
+                        if cur_parent is not None
+                        else None
+                    )
+                if cur_parent is not orig_parent:
+                    raise RuntimeError(
+                        f"EMA load_state_dict does not support replacing child submodule "
+                        f"owning tracked parameter {alias_name!r} inside a pre-hook."
+                    )
         # Re-tie any parameters that were shared across distinct submodules
         # before load_state_dict(..., assign=True) replaced them separately,
         # and materialize ordinary autograd-capable Parameters if assign=True
@@ -484,12 +713,17 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             winner_param = module.model.get_parameter(winner_name)
             if winner_param.is_inference():
                 with torch.inference_mode(False), torch.no_grad():
-                    winner_param = Parameter(
+                    ordinary_param = Parameter(
                         winner_param.detach().clone(),
                         requires_grad=prev_requires_grad[idx],
                     )
-                for alias_name in aliases or [canonical_name]:
-                    _set_submodule_param(module.model, alias_name, winner_param)
+                winner_param = _swap_or_set_param(
+                    module.model,
+                    aliases or [canonical_name],
+                    winner_param,
+                    ordinary_param,
+                    swap_active=swap_active,
+                )
             elif len(aliases) > 1:
                 for alias_name in aliases:
                     if module.model.get_parameter(alias_name) is not winner_param:
@@ -498,9 +732,14 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             shadow = module.shadow_params[idx]
             if shadow.is_inference():
                 with torch.inference_mode(False), torch.no_grad():
-                    module.shadow_params[idx] = Parameter(
+                    ordinary_shadow = Parameter(
                         shadow.detach().clone(), requires_grad=False
                     )
+                swap_fn = getattr(torch.utils, "swap_tensors", None)
+                if swap_active and callable(swap_fn):
+                    swap_fn(shadow, ordinary_shadow)
+                else:
+                    module.shadow_params[idx] = ordinary_shadow
         # Materialize any remaining inference Parameters (e.g. untracked frozen
         # params) and buffers (e.g. BatchNorm running stats) on module.model so
         # subsequent training forward/backward works outside inference_mode.
@@ -516,11 +755,19 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
                         alias_name, param.requires_grad
                     )
                     with torch.inference_mode(False), torch.no_grad():
-                        ordinary_p = Parameter(
+                        fresh_p = Parameter(
                             param.detach().clone(), requires_grad=req_grad
                         )
+                    ordinary_p = _swap_or_set_param(
+                        module.model,
+                        [alias_name],
+                        param,
+                        fresh_p,
+                        swap_active=swap_active,
+                    )
                     converted_untracked[pid] = ordinary_p
-                _set_submodule_param(module.model, alias_name, ordinary_p)
+                elif module.model.get_parameter(alias_name) is not ordinary_p:
+                    _set_submodule_param(module.model, alias_name, ordinary_p)
         converted_buffers: Dict[int, torch.Tensor] = {}
         for buf_name, buf in list(module.model.named_buffers(remove_duplicate=False)):
             if buf is not None and buf.is_inference():
@@ -849,6 +1096,42 @@ class EMA(Module):
             with torch.inference_mode(param.is_inference()), torch.no_grad():
                 param.copy_(shadow)
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        try:
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+        except BaseException:
+            _cleanup_temp_obs_handles(self)
+            if hasattr(self, "_pending_load_info"):
+                delattr(self, "_pending_load_info")
+            raise
+        # Arm _ScopedModules ONLY after all root pre-hooks finish so a root
+        # pre-hook calling list(module.named_children()) never disarms child
+        # observers prematurely before PyTorch starts child recursion.
+        if getattr(self, "_temp_obs_handles", None) is not None and not isinstance(
+            self._modules, _ScopedModules
+        ):
+            orig_modules = self._modules
+            self._modules = _ScopedModules(
+                orig_modules, self, lambda: _cleanup_temp_obs_handles(self)
+            )
+
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         has_user_hooks = _preflight_time_factor_submodules(
             self.model, state_dict, "model.", strict=strict, check_root=self
@@ -860,11 +1143,7 @@ class EMA(Module):
         # dynamic hooks. (Parent containers like nn.Sequential(ema).load_state_dict
         # bypass EMA.load_state_dict via PyTorch's child recursion, so atomic
         # rollback for post-migration hook exceptions is scoped to direct loads.)
-        swap_active = bool(
-            assign
-            and hasattr(torch, "__future__")
-            and torch.__future__.get_swap_module_params_on_conversion()
-        )
+        swap_active = bool(assign and _is_swap_module_params_enabled())
         rollback_state = _snapshot_ema_state(self) if has_user_hooks else None
         sd_rollback_state = (
             _snapshot_state_dict_cpu(state_dict)
@@ -888,6 +1167,7 @@ class EMA(Module):
                 )
             raise
         finally:
+            _cleanup_temp_obs_handles(self)
             if hasattr(self, "_pending_load_info"):
                 delattr(self, "_pending_load_info")
 

@@ -5,9 +5,10 @@
 # LICENSE file in the root directory of this source tree.
 import gc
 import logging
+import math
 from argparse import Namespace
 from pathlib import Path
-from typing import Dict, Iterable, List, Union
+from typing import Any, Dict, Iterable, List, Mapping, Union
 
 import PIL.Image
 import torch
@@ -32,6 +33,50 @@ from training.train_loop import MASK_TOKEN, VOCAB_SIZE
 logger = logging.getLogger(__name__)
 
 PRINT_FREQUENCY = 50
+_ADAPTIVE_ODE_METHODS = frozenset(
+    {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
+)
+
+
+def _validate_positive_finite_float(name: str, value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or float(value) <= 0.0
+    ):
+        raise ValueError(
+            f"'{name}' in --ode_options must be a positive finite number, got {value!r}."
+        )
+    return float(value)
+
+
+def validate_ode_options(ode_options: Mapping[str, Any]) -> None:
+    """Validate --ode_options when --edm_schedule is disabled."""
+    if not isinstance(ode_options, Mapping):
+        raise ValueError(
+            f"--ode_options must be a mapping, got {type(ode_options).__name__}."
+        )
+    if "nfe" in ode_options:
+        raise ValueError(
+            "'nfe' in --ode_options is only used with --edm_schedule; "
+            "pass --edm_schedule or specify 'step_size'."
+        )
+    unknown_keys = sorted(set(ode_options.keys()) - {"step_size", "atol", "rtol"})
+    if unknown_keys:
+        raise ValueError(
+            f"Unsupported key(s) in --ode_options: {unknown_keys}. "
+            "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
+        )
+    for key in ("step_size", "atol", "rtol"):
+        if key in ode_options and (key != "step_size" or ode_options[key] is not None):
+            _validate_positive_finite_float(key, ode_options[key])
+
+
+def validate_discrete_fm_steps(steps: Any) -> int:
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+        raise ValueError(f"discrete_fm_steps must be an integer >= 2, got {steps!r}.")
+    return steps
 
 
 def _default_sym_func(t: torch.Tensor) -> torch.Tensor:
@@ -77,15 +122,24 @@ class CFGScaledModel(ModelWrapper):
             device_type=x.device.type, enabled=use_autocast
         ), torch.no_grad():
             conditional = self.model(x, t_batch, extra={"label": label})
-            if apply_cfg:
-                unconditional = self.model(x, t_batch, extra={})
-                result = (1.0 + cfg_scale) * conditional - cfg_scale * unconditional
-            else:
-                result = conditional
+            unconditional = self.model(x, t_batch, extra={}) if apply_cfg else None
 
         self.nfe_counter += 1
-        result = result.to(dtype=torch.float32)
-        return torch.softmax(result, dim=-1) if is_discrete else result
+        # Combine CFG in float32 so large FP16 velocities cannot overflow to inf - inf = NaN.
+        conditional = conditional.to(dtype=torch.float32)
+        if apply_cfg and unconditional is not None:
+            unconditional = unconditional.to(dtype=torch.float32)
+            result = (1.0 + cfg_scale) * conditional - cfg_scale * unconditional
+        else:
+            result = conditional
+        if is_discrete:
+            # Exclude source-only MASK_TOKEN from the target posterior p_{1|t} so sampling
+            # never emits MASK_TOKEN (which would otherwise be clamped to pixel value 255).
+            if result.shape[-1] == VOCAB_SIZE:
+                result = result.clone()
+                result[..., MASK_TOKEN] = float("-inf")
+            return torch.softmax(result, dim=-1)
+        return result
 
     def reset_nfe_counter(self) -> None:
         self.nfe_counter = 0
@@ -122,16 +176,13 @@ def _sample_batch(
             raise TypeError(
                 f"Expected MixtureDiscreteEulerSolver, got {type(solver).__name__}."
             )
-        if args.discrete_fm_steps <= 0:
-            raise ValueError(
-                f"discrete_fm_steps must be positive, got {args.discrete_fm_steps}."
-            )
+        steps = validate_discrete_fm_steps(args.discrete_fm_steps)
         x_0 = torch.full(sample_shape, MASK_TOKEN, dtype=torch.long, device=device)
         div_free = _default_sym_func if args.sym_func else args.sym
         dtype = torch.float64 if args.sampling_dtype == "float64" else torch.float32
         samples = solver.sample(
             x_init=x_0,
-            step_size=1.0 / args.discrete_fm_steps,
+            step_size=1.0 / steps,
             verbose=False,
             div_free=div_free,
             dtype_categorical=dtype,
@@ -149,20 +200,14 @@ def _sample_batch(
         time_grid = get_time_discretization(nfes=nfe).to(device=device)
         step_size = None
     else:
-        if isinstance(ode_opts, dict):
-            if "nfe" in ode_opts:
-                raise ValueError(
-                    "'nfe' in --ode_options is only used with --edm_schedule; "
-                    "pass --edm_schedule or specify 'step_size'."
-                )
-            unknown_keys = sorted(set(ode_opts.keys()) - {"step_size", "atol", "rtol"})
-            if unknown_keys:
-                raise ValueError(
-                    f"Unsupported key(s) in --ode_options: {unknown_keys}. "
-                    "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
-                )
+        validate_ode_options(ode_opts)
         time_grid = torch.tensor([0.0, 1.0], device=device)
-        step_size = ode_opts.get("step_size")
+        # Adaptive torchdiffeq solvers ignore step_size and emit a UserWarning if passed.
+        step_size = (
+            None
+            if args.ode_method in _ADAPTIVE_ODE_METHODS
+            else ode_opts.get("step_size")
+        )
 
     samples = solver.sample(
         time_grid=time_grid,

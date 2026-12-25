@@ -82,7 +82,18 @@ def get_grad_norm_(
             for n in grp_norms:
                 per_tensor_norms.append(n if n.device == device else n.to(device))
         for g in fallback:
-            if norm_type == math.inf and not g.is_sparse:
+            if g.is_sparse:
+                vals = g.coalesce().values()
+                if vals.numel() == 0:
+                    real_dtype = vals.real.dtype if vals.is_complex() else vals.dtype
+                    per_tensor_norms.append(
+                        torch.zeros((), device=device, dtype=real_dtype)
+                    )
+                elif norm_type == math.inf:
+                    per_tensor_norms.append(vals.abs().max().to(device))
+                else:
+                    per_tensor_norms.append(torch.norm(vals, norm_type).to(device))
+            elif norm_type == math.inf:
                 per_tensor_norms.append(g.abs().max().to(device))
             else:
                 per_tensor_norms.append(torch.norm(g, norm_type).to(device))
@@ -130,7 +141,11 @@ class NativeScalerWithGradNormCount:
                 continue
             if g.device not in found_inf_per_dev:
                 continue
-            if g.device.type == "cuda" and not g.is_sparse:
+            if (
+                g.device.type == "cuda"
+                and not g.is_sparse
+                and g.dtype in (torch.float16, torch.float32, torch.float64)
+            ):
                 by_device.setdefault(g.device, []).append(g)
             else:
                 fallback_grads.append(g)
