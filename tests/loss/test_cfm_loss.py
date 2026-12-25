@@ -326,6 +326,57 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     repr(ConditionalFlowMatchingLoss(manifold=pb1)),
                 )
 
+                # 2. Near-boundary FP32 PoincareBall(c=1.0) exact FP64 conformal norm:
+                #    x=[0.6, 0.7999999523162842], residual=[1e-7, 0] -> ~17.59219 (NOT 2.81475!).
+                x_nb = torch.tensor(
+                    [[0.6, 0.7999999523162842]], dtype=torch.float32, device=dev
+                )
+                smp_nb = PathSample(
+                    x_t=x_nb,
+                    dx_t=torch.zeros_like(x_nb),
+                    x_0=x_nb,
+                    x_1=x_nb,
+                    t=torch.tensor([0.5], device=dev),
+                )
+                pred_nb = torch.tensor([[1e-7, 0.0]], dtype=torch.float32, device=dev)
+                l_nb = ConditionalFlowMatchingLoss(manifold=pb1)(pred_nb, smp_nb)
+                x_nb64 = x_nb.double()
+                expected_nb = (2.0 / (1.0 - (x_nb64 * x_nb64).sum())) ** 2 * (1e-7) ** 2
+                torch.testing.assert_close(
+                    l_nb,
+                    expected_nb.to(dtype=torch.float32),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
+                # 3. Masked padded x_t = NaN on PoincareBall / ProductManifold:
+                #    loss == 4.0 and x_t.grad on padded slot == 0.0 (no NaN leak!).
+                xt_pad = torch.tensor(
+                    [[[0.0], [float("nan")]]], device=dev, requires_grad=True
+                )
+                pred_pad = torch.tensor(
+                    [[[1.0], [float("nan")]]], device=dev, requires_grad=True
+                )
+                smp_pad = PathSample(
+                    x_t=xt_pad,
+                    dx_t=torch.zeros(1, 2, 1, device=dev),
+                    x_0=torch.zeros(1, 2, 1, device=dev),
+                    x_1=torch.zeros(1, 2, 1, device=dev),
+                    t=torch.tensor([0.5], device=dev),
+                )
+                l_pad = ConditionalFlowMatchingLoss(manifold=pb1)(
+                    pred_pad,
+                    smp_pad,
+                    mask=torch.tensor([[1.0, 0.0]], device=dev),
+                )
+                torch.testing.assert_close(
+                    l_pad, torch.tensor(4.0, device=dev), rtol=1e-6, atol=1e-6
+                )
+                g_pred_pad, g_xt_pad = torch.autograd.grad(l_pad, (pred_pad, xt_pad))
+                self.assertTrue(torch.isfinite(g_pred_pad).all().item())
+                self.assertTrue(torch.isfinite(g_xt_pad).all().item())
+                self.assertEqual(float(g_xt_pad[0, 1, 0].item()), 0.0)
+
     def test_masking_autograd_autocast_compile_empty_and_zero_cuda_syncs(self) -> None:
         cond_ot = CondOTProbPath()
         for dev in self._devices():
@@ -443,6 +494,95 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 l_pb_gc = ConditionalFlowMatchingLoss(manifold=pb_gc)
                 self.assertTrue(
                     torch.autograd.gradcheck(lambda p: l_pb_gc(p, gsmp_pb), (gx,))
+                )
+
+                # 4b. High-precision float64 t with float32 x on LinearVP (must NOT narrow t->1.0!),
+                #     masked infinite endpoint weight (t=[0.5, 1.0], mask=[1, 0]) -> finite mean,
+                #     min_snr t=1 NaN prediction -> 0 loss & 0 grad, AND differentiable w(t)=t-0.25
+                #     on finite residuals -> exact dL/dt=[1, 4]!
+                from flow_matching.path.scheduler import LinearVPScheduler
+
+                lin_vp = AffineProbPath(scheduler=LinearVPScheduler())
+                t_lvp = torch.tensor([1.0 - 2.0**-26], dtype=torch.float64, device=dev)
+                x_lvp = torch.ones(1, 1, dtype=torch.float32, device=dev)
+                smp_lvp = lin_vp.sample(x_0=x_lvp, x_1=x_lvp, t=t_lvp)
+                pred_lvp = torch.tensor(
+                    [[1.25]], dtype=torch.float32, device=dev, requires_grad=True
+                )
+                l_lvp = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=lin_vp,
+                    loss_weight="velocity_equivalent",
+                )(pred_lvp, smp_lvp)
+                expected_lvp = (0.25 / (1.0 - t_lvp[0] ** 2)) ** 2
+                torch.testing.assert_close(
+                    l_lvp, expected_lvp.float(), rtol=1e-4, atol=1e9
+                )
+                self.assertTrue(
+                    torch.isfinite(torch.autograd.grad(l_lvp, pred_lvp)[0]).all().item()
+                )
+
+                # Masked infinite weight on LinearVP & VP at t=1 does not poison mean!
+                for p_inf in (
+                    lin_vp,
+                    AffineProbPath(scheduler=VPScheduler(0.1, 20.0)),
+                ):
+                    smp_inf = p_inf.sample(
+                        torch.zeros(2, 1, device=dev),
+                        torch.zeros(2, 1, device=dev),
+                        torch.tensor([0.5, 1.0], device=dev),
+                    )
+                    l_inf_m = ConditionalFlowMatchingLoss(
+                        prediction_type="x_1",
+                        path=p_inf,
+                        loss_weight="velocity_equivalent",
+                    )(
+                        torch.tensor([[1.0], [0.0]], device=dev),
+                        smp_inf,
+                        mask=torch.tensor([1.0, 0.0], device=dev),
+                    )
+                    self.assertTrue(torch.isfinite(l_inf_m).item())
+
+                # min_snr at t=1 with NaN prediction gives exact 0 loss AND exact 0 grad!
+                p_nan_end = torch.tensor(
+                    [[float("nan")]], device=dev, requires_grad=True
+                )
+                smp_end = cond_ot.sample(
+                    torch.zeros(1, 1, device=dev),
+                    torch.ones(1, 1, device=dev),
+                    torch.tensor([1.0], device=dev),
+                )
+                l_end_nan = ConditionalFlowMatchingLoss(
+                    prediction_type="velocity", path=cond_ot, loss_weight="min_snr"
+                )(p_nan_end, smp_end)
+                self.assertEqual(float(l_end_nan.item()), 0.0)
+                self.assertEqual(
+                    float(torch.autograd.grad(l_end_nan, p_nan_end)[0].item()), 0.0
+                )
+
+                # Differentiable custom w(t) = t - 0.25 preserves exact dL/dt = [1, 4] at t = 0.25!
+                t_diff = torch.tensor(
+                    [0.25, 0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                smp_diff = PathSample(
+                    x_t=torch.zeros(2, 1, device=dev, dtype=torch.float64),
+                    dx_t=torch.zeros(2, 1, device=dev, dtype=torch.float64),
+                    x_0=torch.zeros(2, 1, device=dev, dtype=torch.float64),
+                    x_1=torch.zeros(2, 1, device=dev, dtype=torch.float64),
+                    t=t_diff,
+                )
+                l_dw = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: tt - 0.25, reduction="sum"
+                )(
+                    torch.tensor([[1.0], [2.0]], device=dev, dtype=torch.float64),
+                    smp_diff,
+                )
+                g_td = torch.autograd.grad(l_dw, t_diff)[0]
+                torch.testing.assert_close(
+                    g_td,
+                    torch.tensor([1.0, 4.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
                 )
 
                 # 5. Half-precision & autocast stability (large errors > 65504 in FP16
