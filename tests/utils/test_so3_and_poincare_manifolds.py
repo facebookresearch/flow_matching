@@ -1934,6 +1934,8 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 for s_mat in (
                     q1 @ d_ref @ q1.transpose(-2, -1),
                     q1 @ d_ref2 @ q2.transpose(-2, -1),
+                    q1 @ d_ref2,
+                    d_ref2 @ q2.transpose(-2, -1),
                     -q1,
                     u_r1 @ v_r1,
                 ):

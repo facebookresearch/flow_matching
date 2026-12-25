@@ -161,16 +161,18 @@ def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
     det2 = s00 * s11 - s01 * s01
     s_max = torch.maximum(torch.maximum(s00.abs(), s11.abs()), s01.abs())
     if is_f64:
-        # Sylvester PSD + scale-invariant Schur angle gate (det2 > 1e-12 * s00 * s11):
-        # admits rotated eps >= 1e-11 near-reflections (5-7+ digits accurate, strictly
-        # positive sensitivity) and anisotropic diagonal scales like diag(1e8, 1, 1),
-        # while gating rotated exact reflections and rank-1/2 singulars to 0.
+        # Sylvester PSD + scale-invariant angle (det2 > 1e-12 * s00 * s11) AND
+        # normalized min-eigenvalue floor (det2 > 1e-12 * (s00 + s11)): admits
+        # rotated eps >= 1e-11 near-reflections (5-7+ digits accurate, strictly
+        # positive sensitivity) and diag(1e8, 1, 1), while gating left-only /
+        # right-only / two-sided Q diag(2, 1, -1) and rank-1 singulars to 0.
         well_cond = (
             piv_ok
             & (s00 > 0.0)
             & (s11 > 0.0)
             & (s_max > 1e-12)
             & (det2 > 1e-12 * (s00 * s11))
+            & (det2 > 1e-12 * (s00 + s11))
         )
     else:
         well_cond = (
@@ -179,6 +181,7 @@ def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
             & (s11 > 0.0)
             & (s_max > 1e-6)
             & (det2 > 1e-5 * (s00 * s11))
+            & (det2 > 1e-6 * (s00 + s11))
         )
     safe_det2 = torch.where(well_cond, det2, one_s)
 
@@ -442,10 +445,10 @@ class SO3(_TrackedOverrideMixin, Manifold):
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
-        if name == "expmap":
-            object.__setattr__(self, "_has_instance_expmap", False)
-        elif name == "logmap":
-            object.__setattr__(self, "_has_instance_logmap", False)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
+        elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
 
     @staticmethod
     @_mark_dynamo_constant
