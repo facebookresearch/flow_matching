@@ -31,10 +31,12 @@ _UNTRUSTED_CTX_RE = re.compile(
 # Reject predictable shell redirects and virtualenv paths directly inside /tmp/
 # (CWE-377); use mktemp / mktemp -d inside $RUNNER_TEMP instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
-_FIXED_TMP_VENV_RE = re.compile(
+_VENV_CMD_RE = re.compile(
     r"(?:^|[\s;|&(])"
-    r"(?:(?:[^\s;|&(]*/)?python[0-9.]*(?:\s+-[A-Za-z0-9]+)*\s+-m\s+venv|virtualenv|uv\s+venv)"
-    r"\b[^;|&()]*?\s['\"]?/tmp/"
+    r"(?:(?:[^\s;|&(]*/)?python[0-9.]*(?:\s+-[A-Za-z0-9]+)*\s+-m\s+venv|virtualenv|uv\s+venv)\b"
+)
+_VENV_VALUE_FLAGS = frozenset(
+    {"--prompt", "-p", "--python", "--python-preference", "--seed", "--link-mode"}
 )
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
@@ -51,6 +53,14 @@ def _is_escaped(text: str, idx: int) -> bool:
     return (bs % 2) == 1
 
 
+def _at_yaml_scalar_start(text: str, idx: int, *, boundaries: str) -> bool:
+    """Return True if text[idx] is at the start of a YAML scalar (not inside a plain scalar)."""
+    j = idx - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    return j < 0 or text[j] in boundaries
+
+
 def _parse_flow_mapping(text: str) -> dict[str, str]:
     """Parse top-level key: value pairs from a YAML flow mapping `{ ... }`."""
     s = text.strip()
@@ -64,12 +74,18 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
     while i < len(s):
         ch = s[i]
         if ch == "'" and not in_double:
-            if in_single and i + 1 < len(s) and s[i + 1] == "'":
-                i += 2
-                continue
-            in_single = not in_single
+            if in_single:
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            elif _at_yaml_scalar_start(s, i, boundaries="{[:,"):
+                in_single = True
         elif ch == '"' and not in_single and not _is_escaped(s, i):
-            in_double = not in_double
+            if in_double:
+                in_double = False
+            elif _at_yaml_scalar_start(s, i, boundaries="{[:,"):
+                in_double = True
         elif not in_single and not in_double:
             if ch in "{[":
                 depth += 1
@@ -90,12 +106,18 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
     while i < len(body):
         ch = body[i]
         if ch == "'" and not in_double:
-            if in_single and i + 1 < len(body) and body[i + 1] == "'":
-                i += 2
-                continue
-            in_single = not in_single
+            if in_single:
+                if i + 1 < len(body) and body[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            elif _at_yaml_scalar_start(body, i, boundaries="{[:,"):
+                in_single = True
         elif ch == '"' and not in_single and not _is_escaped(body, i):
-            in_double = not in_double
+            if in_double:
+                in_double = False
+            elif _at_yaml_scalar_start(body, i, boundaries="{[:,"):
+                in_double = True
         elif not in_single and not in_double:
             if ch in "{[":
                 depth += 1
@@ -118,12 +140,18 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
         while i < len(entry):
             ch = entry[i]
             if ch == "'" and not in_double:
-                if in_single and i + 1 < len(entry) and entry[i + 1] == "'":
-                    i += 2
-                    continue
-                in_single = not in_single
+                if in_single:
+                    if i + 1 < len(entry) and entry[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_single = False
+                elif _at_yaml_scalar_start(entry, i, boundaries="{[:,"):
+                    in_single = True
             elif ch == '"' and not in_single and not _is_escaped(entry, i):
-                in_double = not in_double
+                if in_double:
+                    in_double = False
+                elif _at_yaml_scalar_start(entry, i, boundaries="{[:,"):
+                    in_double = True
             elif not in_single and not in_double:
                 if ch in "{[":
                     depth += 1
@@ -139,6 +167,34 @@ def _parse_flow_mapping(text: str) -> dict[str, str]:
             if key:
                 result[key] = val
     return result
+
+
+def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
+    """Return True if a venv/virtualenv/uv venv command targets a positional /tmp/ path."""
+    for match in _VENV_CMD_RE.finditer(venv_line):
+        rest = venv_line[match.end() :]
+        # Stop at the end of this simple shell command.
+        cmd_tail = re.split(r"[;|&()]", rest, maxsplit=1)[0]
+        tokens = re.findall(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""", cmd_tail)
+        idx = 0
+        skip_flags = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not skip_flags and tok == "--":
+                skip_flags = True
+                idx += 1
+                continue
+            if not skip_flags and tok.startswith("-"):
+                if "=" not in tok and tok in _VENV_VALUE_FLAGS:
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            unquoted = tok.strip("'\"")
+            if unquoted.startswith("/tmp/"):
+                return True
+            idx += 1
+    return False
 
 
 def _has_fixed_tmp_write(run_text: str) -> bool:
@@ -183,7 +239,7 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 venv_out.append(ch)
             i += 1
         sanitized = "".join(out)
-        if _FIXED_TMP_WRITE_RE.search(sanitized) or _FIXED_TMP_VENV_RE.search(
+        if _FIXED_TMP_WRITE_RE.search(sanitized) or _has_fixed_tmp_venv_target(
             "".join(venv_out)
         ):
             return True
@@ -909,6 +965,15 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
                 f'      - {{ uses: actions/checkout@{sha}, with: {{ ref: "${{{{ github.sha }}}}", persist-credentials: false }} }}\n'
+            ),
+            "flow_mapping_plain_scalar_apostrophe_and_venv_prompt": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - {{ name: Runner's checkout, uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}\n"
+                f"      - run: |\n"
+                f'          VENV_DIR=$(mktemp -d "${{RUNNER_TEMP:-/tmp}}/smoke.XXXXXX")\n'
+                f'          python -m venv --prompt /tmp/demo "$VENV_DIR"\n'
+                f'          python -m venv --prompt=/tmp/demo "$VENV_DIR"\n'
             ),
         }
 
