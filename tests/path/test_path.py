@@ -1340,6 +1340,96 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     gw_lvp.item(), -1.0 / math.sqrt(3.0), rtol=1e-5, atol=1e-5
                 )
 
+                # Catch #1: denom == 1 with huge base returns exact x_t (no base + (x-base) cancel/overflow)
+                x_huge = torch.tensor([[1.0], [-3e38]], device=dev, dtype=torch.float32)
+                b_huge = torch.tensor([[1e8], [3e38]], device=dev, dtype=torch.float32)
+                for s_h in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                    p_h = AffineProbPath(s_h)
+                    self.assertTrue(
+                        torch.equal(
+                            p_h.epsilon_to_target(
+                                b_huge, x_huge, torch.ones(2, device=dev)
+                            ),
+                            x_huge,
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            p_h.target_to_epsilon(
+                                b_huge, x_huge, torch.zeros(2, device=dev)
+                            ),
+                            x_huge,
+                        )
+                    )
+
+                # Catch #2: uint8 operands elevate before subtracting (no unsigned wrap)
+                u1 = torch.tensor([[1]], device=dev, dtype=torch.uint8)
+                u2 = torch.tensor([[2]], device=dev, dtype=torch.uint8)
+                t05 = torch.tensor([0.5], device=dev, dtype=torch.float32)
+                torch.testing.assert_close(
+                    AffineProbPath(CondOTScheduler())
+                    .target_to_velocity(u1, u2, t05)
+                    .item(),
+                    -2.0,
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    AffineProbPath(PolynomialConvexScheduler(2.0))
+                    .target_to_velocity(u1, u2, t05)
+                    .item(),
+                    -4.0 / 3.0,
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+
+                # Catch #3: x1 - x_t overflow on Poly(2) small t stays finite
+                o_big_d = AffineProbPath(
+                    PolynomialConvexScheduler(2.0)
+                ).target_to_velocity(
+                    torch.tensor([3e38], device=dev, dtype=torch.float32),
+                    torch.tensor([-3e38], device=dev, dtype=torch.float32),
+                    torch.tensor([0.01], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(
+                    o_big_d.item(),
+                    (2.0 * 0.01 / (1.0 - 0.0001)) * 6e38,
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+
+                # Catch #4: sample().dx_t at t=1 with x0=0 keeps live grad w.r.t. x1
+                for s_live, exp_gx1 in (
+                    (LinearVPScheduler(), 1.0),
+                    (VPScheduler(), 0.05),
+                ):
+                    x1_l = torch.tensor([[2.0]], device=dev, requires_grad=True)
+                    dx_l = (
+                        AffineProbPath(s_live)
+                        .sample(
+                            torch.zeros((1, 1), device=dev),
+                            x1_l,
+                            torch.ones(1, device=dev),
+                        )
+                        .dx_t
+                    )
+                    (gx1_l,) = torch.autograd.grad(dx_l.sum(), (x1_l,))
+                    torch.testing.assert_close(
+                        gx1_l.item(), exp_gx1, rtol=1e-6, atol=1e-6
+                    )
+
+                # Catch #5: VP(0, 20) velocity_to_epsilon at t=1 preserves exact d/dt = -sqrt(10)
+                t_v1 = torch.ones(1, device=dev, requires_grad=True)
+                o_v1 = AffineProbPath(VPScheduler(0.0, 20.0)).velocity_to_epsilon(
+                    torch.zeros((1, 1), device=dev),
+                    torch.ones((1, 1), device=dev),
+                    t_v1,
+                )
+                (gt_v1,) = torch.autograd.grad(o_v1.sum(), (t_v1,))
+                torch.testing.assert_close(
+                    gt_v1.item(), -math.sqrt(10.0), rtol=1e-5, atol=1e-5
+                )
+
                 for sched_iso in (
                     CondOTScheduler(),
                     PolynomialConvexScheduler(0.5),
