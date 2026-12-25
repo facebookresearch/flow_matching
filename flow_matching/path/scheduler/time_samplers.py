@@ -658,7 +658,10 @@ def edm_time_grid(
 
     Args:
         num_steps (int): Number of solver intervals :math:`N` (must be
-            ``>= 1``). Output has length ``num_steps + 1``.
+            ``>= 1``). Output has length ``num_steps + 1``. Under
+            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``
+            requires PyTorch ``>= 2.6`` (older builds require static
+            ``num_steps``).
         scheduler (Optional[Scheduler]): Scheduler mapping SNR
             :math:`\alpha_t / \sigma_t = 1 / \sigma_i` to time ``t``. Defaults
             to ``CondOTScheduler()``.
@@ -850,7 +853,10 @@ def logsnr_time_grid(
 
     Args:
         num_steps (int): Number of solver intervals (must be ``>= 1``). Output
-            has length ``num_steps + 1``.
+            has length ``num_steps + 1``. Under
+            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``
+            requires PyTorch ``>= 2.6`` (older builds require static
+            ``num_steps``).
         scheduler (Optional[Scheduler]): Scheduler providing ``snr_inverse``.
             Defaults to ``CondOTScheduler()``.
         logsnr_min (float): Minimum log-SNR :math:`\lambda_{\min}`. Defaults to
