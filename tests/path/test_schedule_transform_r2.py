@@ -1455,6 +1455,40 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     VPScheduler(1e-150, 1e180),
                 )(x0, r1_only)
                 torch.testing.assert_close(out_dn2.item(), 1.0, rtol=1e-12, atol=0.0)
+                # VP(2000, 2000) -> LinearVP at subnormal r = 1e-310 must stay finite (1e307, not inf)
+                out_310 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(2000.0, 2000.0),
+                    LinearVPScheduler(),
+                )(x0, torch.tensor([1e-310], device=dev, dtype=torch.float64))
+                torch.testing.assert_close(out_310.item(), 1e307, rtol=1e-12, atol=0.0)
+
+                # Direct in-place beta_max mutation on declining VP before fullgraph compile
+                # must stay Dynamo-traceable without hitting Fraction on PyTorch 2.1.2-2.16.
+                vp_mut = VPScheduler(2.0, 0.5)
+                stm_mut = ScheduleTransformedModel(
+                    _R4ConstModel(1.0), vp_mut, VPScheduler(1.0, 1.0)
+                )
+                vp_mut.beta_max = 0.25
+                r_mut = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float64)
+                try:
+                    c_mut = torch.compile(
+                        lambda x_i, r_i: stm_mut(x_i, r_i),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    torch.testing.assert_close(
+                        c_mut(x2, r_mut)[:, 0],
+                        torch.tensor(
+                            [1.0 / math.sqrt(2.25), 0.5],
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                finally:
+                    torch._dynamo.reset()
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),

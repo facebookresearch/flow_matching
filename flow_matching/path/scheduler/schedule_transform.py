@@ -61,6 +61,43 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
     )
 
 
+def _two_prod_float(a: float, b: float) -> tuple[float, float]:
+    """Error-free Veltkamp-Dekker float64 product ``a * b == hi + lo`` (pure float, Dynamo-safe)."""
+    hi = a * b
+    if not math.isfinite(hi):
+        return hi, 0.0
+    split = 134217729.0  # 2^27 + 1
+    ca = split * a
+    cb = split * b
+    if not (math.isfinite(ca) and math.isfinite(cb)):
+        return hi, 0.0
+    a_hi = ca - (ca - a)
+    a_lo = a - a_hi
+    b_hi = cb - (cb - b)
+    b_lo = b - b_hi
+    lo = ((a_hi * b_hi - hi) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    return hi, lo
+
+
+def _declining_vp_disc_0_s_float(
+    b_o: float, B_o: float, b_n: float, B_n: float, s_o: float
+) -> float:
+    """Compute ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2`` in double-double float (Dynamo-safe)."""
+    b_os = b_o / s_o
+    B_os = B_o / s_o
+    bn_so = b_n / s_o
+    Bn_so = B_n / s_o
+    if not (math.isfinite(bn_so) and math.isfinite(Bn_so)):
+        return float("-inf")
+    d_o = B_os - b_os
+    s_new = bn_so + Bn_so
+    if not math.isfinite(s_new):
+        return float("-inf")
+    p1_hi, p1_lo = _two_prod_float(b_os, b_os)
+    p2_hi, p2_lo = _two_prod_float(d_o, s_new)
+    return (p1_hi + p2_hi) + (p1_lo + p2_lo)
+
+
 def _declining_vp_disc_0_s(
     b_o: float, B_o: float, b_n: float, B_n: float, s_o: float
 ) -> float:
@@ -510,7 +547,9 @@ class ScheduleTransformedModel(ModelWrapper):
                         ):
                             disc_0_s = self._vp_declining_disc_0_s
                         else:
-                            disc_0_s = _declining_vp_disc_0_s(b_o, B_o, b_n, B_n, s_o)
+                            disc_0_s = _declining_vp_disc_0_s_float(
+                                b_o, B_o, b_n, B_n, s_o
+                            )
                         if math.isfinite(disc_0_s):
                             delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
                             disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (
@@ -754,7 +793,7 @@ class ScheduleTransformedModel(ModelWrapper):
                     q_vp = torch.where(is_big, q_big, q_small)
                 safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
                 if unit_norm_new:
-                    dt_fin = (2.0 * d_alpha_r / safe_a) / sqrt_disc_unscaled
+                    dt_fin = (2.0 * d_alpha_r) / (safe_a * sqrt_disc_unscaled)
                 else:
                     dt_fin = (
                         2.0
