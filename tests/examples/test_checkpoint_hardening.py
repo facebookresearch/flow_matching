@@ -549,6 +549,21 @@ class TestCheckpointHardening(unittest.TestCase):
             self.assertTrue(torch.equal(model.weight.detach(), orig_weight))
             self.assertEqual(neg_args.start_epoch, 0)
 
+            # _open_regular_checkpoint_readonly must reject leaf symlinks and FIFOs immediately.
+            ckpt_symlink = pathlib.Path(tmpdir) / "link_ckpt.pth"
+            os.symlink(ckpt_path, ckpt_symlink)
+            with self.assertRaises(OSError):
+                ls_mod._open_regular_checkpoint_readonly(ckpt_symlink)
+            ckpt_symlink.unlink()
+            if hasattr(os, "mkfifo"):
+                fifo_path = pathlib.Path(tmpdir) / "pipe_ckpt.pth"
+                os.mkfifo(fifo_path)
+                try:
+                    with self.assertRaises(ValueError):
+                        ls_mod._open_regular_checkpoint_readonly(fifo_path)
+                finally:
+                    fifo_path.unlink()
+
     def test_submitit_positive_bounds_requeue_redaction_and_empty_output_dir(
         self,
     ) -> None:
