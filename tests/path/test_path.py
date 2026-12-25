@@ -1635,6 +1635,103 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         ps_sub.x_t.item(), 0.25, rtol=1e-6, atol=1e-6
                     )
 
+                # Mixed FP16 operands + FP32 t and large FP32 classical fallback in epsilon_to_target
+                t_q = torch.tensor(
+                    [0.25], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                o_h_f = CondOTProbPath().epsilon_to_target(
+                    torch.tensor([[49152.0]], device=dev, dtype=torch.float16),
+                    torch.tensor([[-49152.0]], device=dev, dtype=torch.float16),
+                    t_q,
+                )
+                torch.testing.assert_close(o_h_f.item(), -344064.0, rtol=1e-5, atol=0.0)
+                (gt_q,) = torch.autograd.grad(o_h_f.sum(), (t_q,))
+                torch.testing.assert_close(gt_q.item(), 1572864.0, rtol=1e-5, atol=0.0)
+                o_3e38 = CondOTProbPath().epsilon_to_target(
+                    torch.tensor([[3e38]], device=dev, dtype=torch.float32),
+                    torch.tensor([[2e38]], device=dev, dtype=torch.float32),
+                    torch.tensor([0.25], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(o_3e38.item(), -1e38, rtol=1e-5, atol=0.0)
+
+                # Plain subclass AP(SP(0.5)) compiled fullgraph=True on PyTorch 2.1.2-2.16
+                class _PlainAP(AffineProbPath):
+                    pass
+
+                class _PlainSP(PolynomialConvexScheduler):
+                    pass
+
+                ap_sub = _PlainAP(_PlainSP(0.5))
+                try:
+                    c_sub_ap = torch.compile(
+                        lambda t_in: ap_sub.velocity_to_target(
+                            torch.ones_like(t_in), torch.zeros_like(t_in), t_in
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    torch.testing.assert_close(
+                        c_sub_ap(torch.tensor([0.0, 1.0], device=dev)),
+                        torch.zeros(2, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+                # torch.func.grad(vmap) over scalar times with overflowing unselected row
+                b_vm = torch.tensor([3e38, 1.0], device=dev)
+                x_vm = torch.tensor([-3e38, 2.0], device=dev)
+                g_vm = torch.func.grad(
+                    lambda r_in: torch.func.vmap(
+                        lambda ri: CondOTProbPath().epsilon_to_target(b_vm, x_vm, ri)[1]
+                    )(r_in).sum()
+                )(torch.ones(2, device=dev))
+                torch.testing.assert_close(
+                    g_vm, torch.tensor([-1.0, -1.0], device=dev), rtol=1e-5, atol=1e-5
+                )
+
+                # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
+                torch.testing.assert_close(
+                    AffineProbPath(VPScheduler(0.0, 1e40))
+                    .velocity_to_epsilon(
+                        torch.ones(1, device=dev, dtype=torch.float32),
+                        torch.zeros(1, device=dev, dtype=torch.float32),
+                        torch.ones(1, device=dev, dtype=torch.float32),
+                    )
+                    .item(),
+                    -math.sqrt(2.0) / 1e20,
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    AffineProbPath(VPScheduler(0.0, 1e-310))
+                    .velocity_to_epsilon(
+                        torch.ones(1, device=dev, dtype=torch.float64),
+                        torch.zeros(1, device=dev, dtype=torch.float64),
+                        torch.ones(1, device=dev, dtype=torch.float64),
+                    )
+                    .item(),
+                    -math.sqrt(2.0) / math.sqrt(1e-310),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+
+                # Tiny-n Poly(1e-30) FP32 target_to_velocity avoids d_alpha * diff underflow
+                o_p30 = AffineProbPath(
+                    PolynomialConvexScheduler(1e-30)
+                ).target_to_velocity(
+                    torch.tensor([1e-20], device=dev, dtype=torch.float32),
+                    torch.zeros(1, device=dev, dtype=torch.float32),
+                    torch.tensor([0.5], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(
+                    o_p30.item(),
+                    (2.0 / math.log(2.0)) * 1e-20,
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+
                 for sched_iso in (
                     CondOTScheduler(),
                     PolynomialConvexScheduler(0.5),
