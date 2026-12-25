@@ -194,12 +194,17 @@ class ConvexScheduler(Scheduler):
         is_inf = torch.isinf(snr_w)
         is_neg_one = snr_w == -1.0
         one_w = snr_w.new_ones(())
-        if self._use_poly_hi_snr_inverse and promote:
-            # For large positive snr (>= 1), compute (snr / (1 + snr))**(1/n)
+        if (
+            self._use_poly_hi_snr_inverse
+            and promote
+            and float(getattr(self, "n")) < 1.0
+        ):
+            # For n < 1 and large positive snr (>= 1), compute (snr / (1 + snr))**(1/n)
             # directly as exp(-log1p(1 / snr) / n) so snr / (1 + snr) never
             # rounds to 1.0 before exponentiation (e.g. n = 1e-8, snr = 1e8 ->
-            # exp(-1) = 0.36787944, not 1.0). Kept on ConvexScheduler with an
-            # __init_subclass__ flag so type(s).snr_inverse is
+            # exp(-1) = 0.36787944, not 1.0), while n >= 1 stays on the fast
+            # kappa_inverse path with zero overhead. Kept on ConvexScheduler with
+            # an __init_subclass__ flag so type(s).snr_inverse is
             # ConvexScheduler.snr_inverse stays True and PyTorch 2.1 Dynamo
             # inline construction never traces type(self).
             n = float(getattr(self, "n"))
@@ -337,7 +342,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
                     d_alpha_t = n * _zero_safe_pow(t, n - 1.0)
                 d_sigma_t = -d_alpha_t
         else:
-            if t.dtype == torch.float16:
+            if t.dtype == torch.float16 and n != 1.0:
                 t_f32 = t.to(dtype=torch.float32)
                 alpha_w = t_f32**n
                 alpha_t = alpha_w.to(dtype=torch.float16)
