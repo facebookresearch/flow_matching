@@ -14,7 +14,12 @@ import torch
 import torch.nn.functional as F
 
 from flow_matching.path import MixtureDiscreteProbPath
-from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    ConvexScheduler,
+    PolynomialConvexScheduler,
+    SchedulerOutput,
+)
 from torch.overrides import TorchFunctionMode
 
 
@@ -855,6 +860,202 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                     exp_rep = path_ot.posterior_to_velocity(lg[:1], x[:1], tm)
                     self.assertEqual(tuple(rep.shape), (2, 3))
                     torch.testing.assert_close(rep, exp_rep, rtol=1e-6, atol=1e-6)
+
+    def test_r4_sigma_t_subclass_grad_isolation_point_mass_fp16_and_sample_bias(
+        self,
+    ) -> None:
+        """Verify sigma_t jump rates, Poly subclass matching, singular-row isolation, point-mass 0*inf=0, FP16+FP32 grad, and small-kappa sampling."""
+
+        class _Pow12Convex(ConvexScheduler):
+            def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                s = (1.0 - t) ** 12
+                return SchedulerOutput(
+                    alpha_t=1.0 - s,
+                    sigma_t=s,
+                    d_alpha_t=12.0 * (1.0 - t) ** 11,
+                    d_sigma_t=-12.0 * (1.0 - t) ** 11,
+                )
+
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                return 1.0 - (1.0 - kappa) ** (1.0 / 12.0)
+
+        class _MyPoly(PolynomialConvexScheduler):
+            pass
+
+        parts = torch.__version__.split("+", 1)[0].split(".")
+        torch_mm = (
+            (int(parts[0]), int(parts[1]))
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit()
+            else (0, 0)
+        )
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Custom convex schedule sigma = (1 - t)^12 uses sigma_t (not 1 - alpha_t)
+            with self.subTest(device=dev, case="custom_sigma_t_and_poly_subclass"):
+                p12 = MixtureDiscreteProbPath(_Pow12Convex())
+                t12 = torch.tensor([1.0 - 2.0**-10], device=dev, dtype=torch.float32)
+                u12 = p12.posterior_to_velocity(
+                    torch.zeros((1, 2), device=dev),
+                    torch.zeros(1, device=dev, dtype=torch.long),
+                    t12,
+                )
+                torch.testing.assert_close(
+                    u12,
+                    torch.tensor([[-6144.0, 6144.0]], device=dev),
+                    rtol=1e-5,
+                    atol=1e-3,
+                )
+                # Unmodified PolynomialConvexScheduler subclass uses accurate wide Poly rate
+                t_hi = torch.tensor([0.999755859375], device=dev, dtype=torch.float32)
+                u_sub = MixtureDiscreteProbPath(_MyPoly(0.5)).posterior_to_velocity(
+                    torch.zeros((1, 2), device=dev),
+                    torch.zeros(1, device=dev, dtype=torch.long),
+                    t_hi,
+                )
+                u_ref = MixtureDiscreteProbPath(
+                    PolynomialConvexScheduler(0.5)
+                ).posterior_to_velocity(
+                    torch.zeros((1, 2), device=dev),
+                    torch.zeros(1, device=dev, dtype=torch.long),
+                    t_hi,
+                )
+                self.assertTrue(torch.equal(u_sub, u_ref))
+
+            # 2. Unselected singular-row sibling-gradient isolation (eager, compile, 2nd-order)
+            #    and exact point-mass 0 * inf = 0 at t = 1.0 (preserving NaN logits -> NaN).
+            with self.subTest(
+                device=dev, case="singular_row_grad_isolation_and_point_mass"
+            ):
+                for sched in (
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(0.5),
+                    PolynomialConvexScheduler(2.0),
+                ):
+                    mp = MixtureDiscreteProbPath(sched)
+                    for bad_t in (0.0, 1.0):
+                        w = torch.zeros(
+                            2, device=dev, dtype=torch.float64, requires_grad=True
+                        )
+                        z = w.expand(2, 2)
+                        t = torch.tensor(
+                            [0.5, bad_t],
+                            device=dev,
+                            dtype=torch.float64,
+                            requires_grad=True,
+                        )
+                        u = mp.posterior_to_velocity(
+                            z, torch.zeros(2, device=dev, dtype=torch.long), t
+                        )
+                        gw, gt = torch.autograd.grad(u[0, 1], (w, t), create_graph=True)
+                        self.assertTrue(torch.isfinite(gw).all())
+                        self.assertTrue(torch.isfinite(gt).all())
+                        self.assertEqual(gt[1].item(), 0.0)
+                        g2_w, g2_t = torch.autograd.grad(gw.sum() + gt.sum(), (w, t))
+                        self.assertTrue(torch.isfinite(g2_w).all())
+                        self.assertTrue(torch.isfinite(g2_t).all())
+                        self.assertEqual(g2_t[1].item(), 0.0)
+
+                    # Exact point-mass at t = 1.0 gives 0.0 in both no_grad and grad
+                    z_pm = torch.tensor(
+                        [[0.0, float("-inf")]], device=dev, dtype=torch.float32
+                    )
+                    xt_pm = torch.zeros(1, device=dev, dtype=torch.long)
+                    t_pm = torch.tensor([1.0], device=dev, dtype=torch.float32)
+                    u_ng = mp.posterior_to_velocity(z_pm, xt_pm, t_pm)
+                    self.assertTrue(torch.equal(u_ng, torch.zeros_like(u_ng)))
+                    z_pm_g = z_pm.clone().requires_grad_(True)
+                    u_g = mp.posterior_to_velocity(
+                        z_pm_g, xt_pm, t_pm.clone().requires_grad_(True)
+                    )
+                    self.assertTrue(torch.equal(u_g, torch.zeros_like(u_g)))
+                    # NaN logits at t = 1.0 still return NaN (not masked to 0)
+                    z_nan = torch.tensor(
+                        [[float("nan"), 0.0]], device=dev, dtype=torch.float32
+                    )
+                    self.assertTrue(
+                        torch.isnan(mp.posterior_to_velocity(z_nan, xt_pm, t_pm)).all()
+                    )
+
+                # Compiled fullgraph unselected singular-row isolation
+                mp_c = MixtureDiscreteProbPath(CondOTScheduler())
+                try:
+                    c_p2v = torch.compile(
+                        lambda lg, xt, tm: mp_c.posterior_to_velocity(lg, xt, tm),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    w_c = torch.zeros(
+                        2, device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    t_c = torch.tensor(
+                        [0.5, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    u_c = c_p2v(
+                        w_c.expand(2, 2),
+                        torch.zeros(2, device=dev, dtype=torch.long),
+                        t_c,
+                    )
+                    gw_c, gt_c = torch.autograd.grad(u_c[0, 1], (w_c, t_c))
+                    torch.testing.assert_close(
+                        gw_c,
+                        torch.tensor([-0.5, 0.5], device=dev, dtype=torch.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                    torch.testing.assert_close(
+                        gt_c,
+                        torch.tensor([2.0, 0.0], device=dev, dtype=torch.float64),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+            # 3. CondOT FP16 logits + FP32 t = 1 - 2^-16 keeps finite logit grad [-16384, 16384]
+            if dev == "cuda" or torch_mm >= (2, 2):
+                with self.subTest(device=dev, case="fp16_logits_fp32_t_near_one_grad"):
+                    lg_h = torch.zeros(
+                        (1, 2), device=dev, dtype=torch.float16, requires_grad=True
+                    )
+                    u_h = MixtureDiscreteProbPath(
+                        CondOTScheduler()
+                    ).posterior_to_velocity(
+                        lg_h,
+                        torch.zeros(1, device=dev, dtype=torch.long),
+                        torch.tensor([1.0 - 2.0**-16], device=dev, dtype=torch.float32),
+                    )
+                    (glg,) = torch.autograd.grad(u_h[0, 1], (lg_h,))
+                    torch.testing.assert_close(
+                        glg,
+                        torch.tensor(
+                            [[-16384.0, 16384.0]], device=dev, dtype=torch.float16
+                        ),
+                        rtol=1e-3,
+                        atol=1.0,
+                    )
+
+            # 4. sample() with FP32 small kappa_t avoids 2^-24 float32 uniform-zero bias
+            with self.subTest(device=dev, case="sample_small_kappa_unbiased"):
+                mp_s = MixtureDiscreteProbPath(CondOTScheduler())
+                n_draw = 200_000
+                x0_s = torch.zeros(n_draw, device=dev, dtype=torch.long)
+                x1_s = torch.ones(n_draw, device=dev, dtype=torch.long)
+                # At t = 1e-10, float32 rand gives ~0.012 per 200k; test repeated draws or
+                # verify tiny kappa = 1e-9 on 2M draws has <= 2 flips (expected 0.002 vs 0.12 fp32 zero bias)
+                if dev == "cpu":
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(1234)
+                        ps_s = mp_s.sample(
+                            x0_s, x1_s, torch.full((n_draw,), 1e-10, device=dev)
+                        )
+                else:
+                    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                        torch.cuda.manual_seed(1234)
+                        ps_s = mp_s.sample(
+                            x0_s, x1_s, torch.full((n_draw,), 1e-10, device=dev)
+                        )
+                self.assertEqual(int((ps_s.x_t == 1).sum().item()), 0)
 
 
 if __name__ == "__main__":
