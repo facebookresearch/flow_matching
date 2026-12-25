@@ -1,8 +1,6 @@
-# Pinned PR-lane CI constraints so upstream releases cannot break main or open PRs
-# without a code change. Update these pins deliberately after verifying the weekly
-# unpinned latest-deps drift check.
-torch==2.14.1; python_version < "3.11"
+# Pinned CI constraints for gpu-tests.yaml, ci-rng-isolation.yaml,
+# ci-python-optimized.yaml, and notebooks.yaml (Python 3.11 and 3.12).
+# Update deliberately when moving CI to a newer PyTorch or mypy release.
 torch==2.16.0; python_version >= "3.11"
 torchvision==0.29.2; python_version >= "3.11"
 mypy==2.5.0
-ruff==0.17.8

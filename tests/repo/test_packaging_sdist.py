@@ -10,6 +10,63 @@ import re
 import unittest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_CONSTRAINED_WORKFLOWS = (
+    "ci-python-optimized.yaml",
+    "ci-rng-isolation.yaml",
+    "gpu-tests.yaml",
+    "notebooks.yaml",
+)
+_CONSTRAINT_RE = re.compile(
+    r"(?P<name>[A-Za-z0-9._-]+)==(?P<version>\d+(?:\.\d+)+)"
+    r'(?:\s*;\s*python_version\s*(?P<op><|>=)\s*"3\.(?P<minor>[0-9]+)")?'
+)
+
+
+def _validate_ci_constraints(
+    constraints_text: str, workflow_texts: dict[str, str]
+) -> None:
+    entries: list[re.Match[str]] = []
+    for raw_line in constraints_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _CONSTRAINT_RE.fullmatch(line)
+        if match is None:
+            raise AssertionError(
+                f"Invalid or non-exact constraint entry (no wildcards/unquoted markers): {line!r}"
+            )
+        entries.append(match)
+
+    for workflow, text in workflow_texts.items():
+        installs = [
+            line.strip()
+            for line in text.splitlines()
+            if "pip install" in line
+            and "--upgrade pip" not in line
+            and " -e ." not in line
+        ]
+        if not installs:
+            raise AssertionError(f"{workflow}: no pip install lines found")
+        for line in installs:
+            if "-c .github/ci-constraints.txt" not in line:
+                raise AssertionError(
+                    f"{workflow}: pip install missing '-c .github/ci-constraints.txt': {line}"
+                )
+        minors = re.findall(r'python-version:\s*"3\.([0-9]+)"', text)
+        if not minors:
+            raise AssertionError(f"{workflow}: no python-version found")
+        for minor in map(int, minors):
+            pinned = {
+                entry["name"].lower()
+                for entry in entries
+                if entry["op"] is None
+                or (minor < int(entry["minor"])) == (entry["op"] == "<")
+            }
+            for pkg in ("torch", "torchvision", "mypy"):
+                if pkg not in pinned:
+                    raise AssertionError(
+                        f"{workflow} (Python 3.{minor}) missing exact pin for {pkg}"
+                    )
 
 
 class TestPackagingAndManifest(unittest.TestCase):
@@ -110,26 +167,57 @@ class TestPackagingAndManifest(unittest.TestCase):
         )
 
     def test_ci_constraints_file_pins_core_pr_lane_tools(self) -> None:
-        constraints_path = _REPO_ROOT / ".github" / "ci-constraints.txt"
+        github_dir = _REPO_ROOT / ".github"
+        constraints_path = github_dir / "ci-constraints.txt"
         self.assertTrue(
             constraints_path.is_file(),
             ".github/ci-constraints.txt must exist for reproducible PR lanes",
         )
-        entries = [
-            line.strip()
-            for line in constraints_path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
-        pinned_names = {
-            re.split(r"[<>=!~;\[\s]", entry, maxsplit=1)[0].strip().lower()
-            for entry in entries
-            if "==" in entry.split(";", 1)[0]
+        constraints_text = constraints_path.read_text(encoding="utf-8")
+        workflow_texts = {
+            wf: (github_dir / "workflows" / wf).read_text(encoding="utf-8")
+            for wf in _CONSTRAINED_WORKFLOWS
         }
-        for pkg in ("torch", "torchvision", "mypy", "ruff"):
-            self.assertIn(
-                pkg,
-                pinned_names,
-                f".github/ci-constraints.txt must exact-pin {pkg}",
+        _validate_ci_constraints(constraints_text, workflow_texts)
+
+        sample_wf = {
+            "sample.yaml": (
+                'python-version: "3.11"\n'
+                "python -m pip install -c .github/ci-constraints.txt torch torchvision mypy\n"
+            )
+        }
+        # Negative fixtures: missing >=3.11 marker branch, wildcard version,
+        # unquoted marker, and missing -c flag must each fail validation.
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                'torch==2.14.1; python_version < "3.11"\n'
+                'torchvision==0.29.2; python_version >= "3.11"\n'
+                "mypy==2.5.0\n",
+                sample_wf,
+            )
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                'torch==2.*; python_version >= "3.11"\n'
+                'torchvision==0.29.2; python_version >= "3.11"\n'
+                "mypy==2.5.0\n",
+                sample_wf,
+            )
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                'torch==2.16.0; python_version >= "3.11"\n'
+                "torchvision==0.29.2; python_version >= 3.11\n"
+                "mypy==2.5.0\n",
+                sample_wf,
+            )
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip install torch torchvision mypy\n"
+                    )
+                },
             )
 
 

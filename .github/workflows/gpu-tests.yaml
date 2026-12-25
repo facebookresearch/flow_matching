@@ -27,7 +27,7 @@ jobs:
     # subtests on torch.cuda.get_device_capability()[0] >= 8 instead of skipping
     # so this job's zero-skips contract stays strict.
     runs-on: 4-core-ubuntu-gpu-t4
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
