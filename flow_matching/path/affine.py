@@ -27,7 +27,7 @@ from flow_matching.utils import expand_tensor_like
 
 def _builtin_kind(scheduler: Scheduler) -> str:
     """Return a string tag if ``scheduler`` uses an unmodified built-in ``__call__``."""
-    sched_type = type(scheduler)
+    sched_type = scheduler.__class__
     if sched_type is CondOTScheduler:
         return "condot"
     if sched_type is PolynomialConvexScheduler:
@@ -252,11 +252,22 @@ def _combine_diff_div(
                 (~torch.isfinite(diff)) & torch.isfinite(x_w) & torch.isfinite(y_w)
             )
             safe_diff = torch.where(diff_ovf, torch.zeros_like(diff), diff)
-            scale_safe = safe_n / safe_d
+            n_ovf = torch.where(diff_ovf, safe_n, torch.zeros_like(safe_n))
+            d_ovf = torch.where(diff_ovf, safe_d, torch.ones_like(safe_d))
+            scale_safe = n_ovf / d_ovf
             res_scaled = scale_safe * x_w - scale_safe * y_w
-            finite_res = torch.where(
-                diff_ovf, res_scaled, (safe_n * safe_diff) / safe_d
+            # Isolate rows where quotient or div_backward (num / d^2) overflows
+            # (e.g. subnormal t = 1e-42 with x != y) while keeping exact 0 / d^2 = 0
+            # when x == y (diff == 0).
+            q_det = (safe_n.detach() * safe_diff.detach()) / safe_d.detach()
+            bad_div = (~diff_ovf) & (
+                (~torch.isfinite(q_det)) | (~torch.isfinite(q_det / safe_d.detach()))
             )
+            safe_diff_div = torch.where(bad_div, torch.zeros_like(safe_diff), safe_diff)
+            safe_d_div = torch.where(bad_div, torch.ones_like(safe_d), safe_d)
+            div_live = (safe_n * safe_diff_div) / safe_d_div
+            div_res = torch.where(bad_div, q_det, div_live)
+            finite_res = torch.where(diff_ovf, res_scaled, div_res)
         else:
             finite_res = (safe_n * diff) / safe_d
         sing_res = (n_w.detach() * (x_w.detach() - y_w.detach())) / d_w.detach()
@@ -330,10 +341,30 @@ def _combine_convex_div(
         bad = (~torch.isfinite(d_w)) | (~torch.isfinite(c_w)) | (d_w == 0)
         safe_d = torch.where(bad, torch.ones_like(d_w), d_w)
         safe_c = torch.where(bad, torch.zeros_like(c_w), c_w)
-        classical = (x_w - safe_c * b_w) / safe_d
+        x_cl = torch.where(use_res, torch.zeros_like(x_w), x_w)
+        b_cl = torch.where(use_res, torch.zeros_like(b_w), b_w)
+        num_cl = x_cl - safe_c * b_cl
+        q_cl_det = num_cl.detach() / safe_d.detach()
+        bad_cl = (
+            (~torch.isfinite(num_cl))
+            | (~torch.isfinite(q_cl_det))
+            | (~torch.isfinite(q_cl_det / safe_d.detach()))
+        )
+        safe_num_cl = torch.where(bad_cl, torch.zeros_like(num_cl), num_cl)
+        safe_d_cl = torch.where(bad_cl, torch.ones_like(safe_d), safe_d)
+        classical = torch.where(bad_cl, q_cl_det, safe_num_cl / safe_d_cl)
         x_res = torch.where(use_res, x_w, torch.zeros_like(x_w))
         b_res = torch.where(use_res, b_w, torch.zeros_like(b_w))
-        residual = b_res + (x_res - b_res) / safe_d
+        num_res = x_res - b_res
+        q_res_det = num_res.detach() / safe_d.detach()
+        bad_res = (
+            (~torch.isfinite(num_res))
+            | (~torch.isfinite(q_res_det))
+            | (~torch.isfinite(q_res_det / safe_d.detach()))
+        )
+        safe_num_res = torch.where(bad_res, torch.zeros_like(num_res), num_res)
+        safe_d_res = torch.where(bad_res, torch.ones_like(safe_d), safe_d)
+        residual = b_res + torch.where(bad_res, q_res_det, safe_num_res / safe_d_res)
         finite_res = torch.where(use_res, residual, classical)
         sing_classical = (x_w.detach() - c_w.detach() * b_w.detach()) / d_w.detach()
         sing_residual = b_w.detach() + (x_w.detach() - b_w.detach()) / d_w.detach()
@@ -797,7 +828,14 @@ class AffineProbPath(ProbPath[PathSample]):
                     da_w = sched_out_w.d_alpha_t
                     sg_w = sched_out_w.sigma_t
                     if _needs_grad(da_w, sg_w):
-                        bad_da = (da_w == 0) | (~torch.isfinite(da_w))
+                        bad_da0 = (da_w == 0) | (~torch.isfinite(da_w))
+                        da0_safe = torch.where(bad_da0, torch.ones_like(da_w), da_w)
+                        q_da_det = sg_w.detach() / da0_safe.detach()
+                        bad_da = (
+                            bad_da0
+                            | (~torch.isfinite(q_da_det))
+                            | (~torch.isfinite(q_da_det / da0_safe.detach()))
+                        )
                         safe_da_w = torch.where(bad_da, torch.ones_like(da_w), da_w)
                         b_w = torch.where(
                             bad_da, sg_w.detach() / da_w.detach(), sg_w / safe_da_w
@@ -816,7 +854,14 @@ class AffineProbPath(ProbPath[PathSample]):
                 da_o = scheduler_output.d_alpha_t
                 sg_o = scheduler_output.sigma_t
                 if _needs_grad(da_o, sg_o) and not da_o.dtype.is_complex:
-                    bad_da = (da_o == 0) | (~torch.isfinite(da_o))
+                    bad_da0 = (da_o == 0) | (~torch.isfinite(da_o))
+                    da0_safe = torch.where(bad_da0, torch.ones_like(da_o), da_o)
+                    q_da_det = sg_o.detach() / da0_safe.detach()
+                    bad_da = (
+                        bad_da0
+                        | (~torch.isfinite(q_da_det))
+                        | (~torch.isfinite(q_da_det / da0_safe.detach()))
+                    )
                     safe_da_o = torch.where(bad_da, torch.ones_like(da_o), da_o)
                     b_t = torch.where(
                         bad_da, sg_o.detach() / da_o.detach(), sg_o / safe_da_o
@@ -895,7 +940,17 @@ class AffineProbPath(ProbPath[PathSample]):
                 beta_w = b * t_w + B * one_minus_t
                 T_w = 0.5 * one_minus_t * (b + beta_w)
                 d_alpha_w = 0.5 * beta_w * torch.exp(-0.5 * T_w)
-                b_t = -torch.expm1(-T_w) / d_alpha_w
+                num_v2t = -torch.expm1(-T_w)
+                if _needs_grad(num_v2t, d_alpha_w) and not d_alpha_w.dtype.is_complex:
+                    bad_da = (d_alpha_w == 0) | (~torch.isfinite(d_alpha_w))
+                    safe_da = torch.where(bad_da, torch.ones_like(d_alpha_w), d_alpha_w)
+                    b_t = torch.where(
+                        bad_da,
+                        num_v2t.detach() / d_alpha_w.detach(),
+                        num_v2t / safe_da,
+                    )
+                else:
+                    b_t = num_v2t / d_alpha_w
                 return _combine(
                     a_t.to(dtype=work_dt),
                     x_t,
@@ -1032,7 +1087,7 @@ class AffineProbPath(ProbPath[PathSample]):
             b = sched_v2e.beta_min
             B = sched_v2e.beta_max
             one_minus_t = 1.0 - t_w
-            beta_w = b * t_w + B * one_minus_t
+            beta_w = b * t_w + B * one_minus_t if b > 0.0 else B * one_minus_t
             T_w = 0.5 * one_minus_t * (b + beta_w)
             var_w = -torch.expm1(-T_w)
             t_zero = var_w == 0
@@ -1042,7 +1097,16 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             if b > 0.0:
                 a_t = sigma_w
-                b_t = (-2.0 * sigma_w) / beta_w
+                if _needs_grad(sigma_w, beta_w):
+                    bad_beta = (beta_w == 0) | (~torch.isfinite(beta_w))
+                    safe_beta = torch.where(bad_beta, torch.ones_like(beta_w), beta_w)
+                    b_t = torch.where(
+                        bad_beta,
+                        (-2.0 * sigma_w.detach()) / beta_w.detach(),
+                        (-2.0 * sigma_w) / safe_beta,
+                    )
+                else:
+                    b_t = (-2.0 * sigma_w) / beta_w
             else:
                 small = T_w.abs() < 1e-2
                 T_s = torch.where(small, T_w, torch.zeros_like(T_w))
@@ -1125,4 +1189,4 @@ class CondOTProbPath(AffineProbPath):
     """
 
     def __init__(self) -> None:
-        self.scheduler = CondOTScheduler()
+        super().__init__(CondOTScheduler())
