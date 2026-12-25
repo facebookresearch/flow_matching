@@ -343,7 +343,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 safe_base_denom = torch.where(
                     use_wide, torch.ones_like(base_denom), base_denom
                 )
-                if track_t_grad:
+                if torch.is_grad_enabled() and (
+                    base_out.d_alpha_t.requires_grad or safe_base_denom.requires_grad
+                ):
                     base_scale = _safe_div_grad(base_out.d_alpha_t, safe_base_denom).to(
                         dtype=scale_dt
                     )
@@ -356,7 +358,11 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 )
         scheduler_output = self.scheduler(t_aligned)
         raw_denom = scheduler_output.sigma_t
-        if track_t_grad and not raw_denom.dtype.is_complex:
+        if (
+            torch.is_grad_enabled()
+            and (scheduler_output.d_alpha_t.requires_grad or raw_denom.requires_grad)
+            and not raw_denom.dtype.is_complex
+        ):
             return _safe_div_grad(scheduler_output.d_alpha_t, raw_denom), False
         return scheduler_output.d_alpha_t / raw_denom, False
 
@@ -595,9 +601,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                     return out
                 res_w = (out * s_a) * s_b
                 if scale_inf is not None:
-                    res_w = torch.where(
-                        scale_inf & (out == 0), torch.zeros_like(res_w), res_w
-                    )
+                    _zero_inf_times_zero_inplace(res_w, scale_inf, out)
                 return res_w
             if scale.dtype == out.dtype and out.shape == torch.broadcast_shapes(
                 out.shape, scale.shape
@@ -633,9 +637,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 return out
             res_ng = scale * out
             if scale_inf is not None:
-                res_ng = torch.where(
-                    scale_inf & (out == 0), torch.zeros_like(res_ng), res_ng
-                )
+                _zero_inf_times_zero_inplace(res_ng, scale_inf, out)
             return res_ng
         delta = out.scatter(-1, idx, diag)
         del out

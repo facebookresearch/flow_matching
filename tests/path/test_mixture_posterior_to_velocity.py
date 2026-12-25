@@ -1090,26 +1090,69 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                     (g_bc,) = torch.autograd.grad(u_bc.sum(), (lg_bc,))
                     self.assertTrue(torch.isfinite(g_bc).all())
 
-            # 4. sample() with FP32 small kappa_t avoids 2^-24 float32 uniform-zero bias
+            # 4. Parameterized custom ConvexScheduler isolates unselected t = 1.0 when t.requires_grad=False
+            with self.subTest(
+                device=dev, case="parameterized_custom_scheduler_isolation"
+            ):
+
+                class _SmoothParamConvex(ConvexScheduler):
+                    def __init__(self, param: torch.Tensor) -> None:
+                        self.param = param
+
+                    def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                        s = (1.0 - t) * (1.0 + self.param * t)
+                        ds = -(1.0 + self.param * t) + (1.0 - t) * self.param
+                        return SchedulerOutput(
+                            alpha_t=1.0 - s, sigma_t=s, d_alpha_t=-ds, d_sigma_t=ds
+                        )
+
+                    def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                        return kappa
+
+                param = torch.tensor(
+                    0.25, device=dev, dtype=torch.float64, requires_grad=True
+                )
+                u_p = MixtureDiscreteProbPath(
+                    _SmoothParamConvex(param)
+                ).posterior_to_velocity(
+                    torch.zeros((2, 2), device=dev, dtype=torch.float64),
+                    torch.zeros(2, device=dev, dtype=torch.long),
+                    torch.tensor([0.25, 1.0], device=dev, dtype=torch.float64),
+                )
+                (gp,) = torch.autograd.grad(u_p[0, 1], (param,))
+                self.assertTrue(torch.isfinite(gp).all())
+
+            # 5. sample() with FP32 small kappa_t draws float64 uniforms on CPU/CUDA (avoids 2^-24 zero bias)
             with self.subTest(device=dev, case="sample_small_kappa_unbiased"):
                 mp_s = MixtureDiscreteProbPath(CondOTScheduler())
                 n_draw = 200_000
                 x0_s = torch.zeros(n_draw, device=dev, dtype=torch.long)
                 x1_s = torch.ones(n_draw, device=dev, dtype=torch.long)
-                # At t = 1e-10, float32 rand gives ~0.012 per 200k; test repeated draws or
-                # verify tiny kappa = 1e-9 on 2M draws has <= 2 flips (expected 0.002 vs 0.12 fp32 zero bias)
+                rand_dtypes: list[torch.dtype] = []
+
+                class _CaptureRandDtype(TorchFunctionMode):
+                    def __torch_function__(self, func, types, args=(), kwargs=None):
+                        kw = kwargs or {}
+                        if func is torch.rand and "dtype" in kw:
+                            rand_dtypes.append(kw["dtype"])
+                        return func(*args, **kw)
+
                 if dev == "cpu":
-                    with torch.random.fork_rng(devices=[]):
+                    with torch.random.fork_rng(devices=[]), _CaptureRandDtype():
                         torch.default_generator.manual_seed(1234)
                         ps_s = mp_s.sample(
                             x0_s, x1_s, torch.full((n_draw,), 1e-10, device=dev)
                         )
                 else:
-                    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                    with (
+                        torch.random.fork_rng(devices=[torch.cuda.current_device()]),
+                        _CaptureRandDtype(),
+                    ):
                         torch.cuda.manual_seed(1234)
                         ps_s = mp_s.sample(
                             x0_s, x1_s, torch.full((n_draw,), 1e-10, device=dev)
                         )
+                self.assertEqual(rand_dtypes, [torch.float64])
                 self.assertEqual(int((ps_s.x_t == 1).sum().item()), 0)
 
 
