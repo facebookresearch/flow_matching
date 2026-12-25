@@ -109,6 +109,29 @@ class TestPackagingAndManifest(unittest.TestCase):
             f"__version__ must follow PEP 440 versioning, got {version!r}",
         )
 
+    def test_ci_constraints_file_pins_core_pr_lane_tools(self) -> None:
+        constraints_path = _REPO_ROOT / ".github" / "ci-constraints.txt"
+        self.assertTrue(
+            constraints_path.is_file(),
+            ".github/ci-constraints.txt must exist for reproducible PR lanes",
+        )
+        entries = [
+            line.strip()
+            for line in constraints_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        pinned_names = {
+            re.split(r"[<>=!~;\[\s]", entry, maxsplit=1)[0].strip().lower()
+            for entry in entries
+            if "==" in entry.split(";", 1)[0]
+        }
+        for pkg in ("torch", "torchvision", "mypy", "ruff"):
+            self.assertIn(
+                pkg,
+                pinned_names,
+                f".github/ci-constraints.txt must exact-pin {pkg}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
