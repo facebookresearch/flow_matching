@@ -1471,6 +1471,14 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 )
                 vp_mut.beta_max = 0.25
                 r_mut = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float64)
+                torch.testing.assert_close(
+                    stm_mut(x2, r_mut)[:, 0],
+                    torch.tensor(
+                        [1.0 / math.sqrt(2.25), 0.5], device=dev, dtype=torch.float64
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
                 try:
                     c_mut = torch.compile(
                         lambda x_i, r_i: stm_mut(x_i, r_i),
@@ -1502,6 +1510,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     )
                     vp_tiny.beta_max = 1e-18
                     r0_m = torch.tensor([0.0], device=dev, dtype=torch.float64)
+                    torch.testing.assert_close(
+                        stm_tiny(x0, r0_m).item(), exp_r0, rtol=1e-12, atol=0.0
+                    )
                     try:
                         c_tiny = torch.compile(
                             lambda x_i, r_i: stm_tiny(x_i, r_i),
@@ -1513,6 +1524,18 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         )
                     finally:
                         torch._dynamo.reset()
+                # Eager coverage for extreme declining-VP mutation overflow and ratio = inf
+                vp_ovf_m = VPScheduler(1e-160, 0.5e-160)
+                stm_ovf_m = ScheduleTransformedModel(
+                    _R4ConstModel(1.0), vp_ovf_m, VPScheduler(1e160, 1e160)
+                )
+                vp_ovf_m.beta_max = 0.25e-160
+                self.assertEqual(
+                    stm_ovf_m(
+                        x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                    ).item(),
+                    float("inf"),
+                )
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),
