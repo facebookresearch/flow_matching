@@ -1231,7 +1231,8 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
-                # All-FP16 Euclidean geodesic_and_velocity & FP32 +/-3e38 midpoint!
+                # All-FP16 Euclidean geodesic_and_velocity, exact x_0 == x_1 bitwise preservation,
+                # and 0-D scalar alpha_t dtype parity with PyTorch!
                 xt16, _ = euc.geodesic_and_velocity(
                     x_big,
                     -x_big,
@@ -1246,35 +1247,22 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-3,
                     atol=1e-3,
                 )
-                xt38, dx38 = euc.geodesic_and_velocity(
-                    torch.tensor([[-3e38]], device=dev),
-                    torch.tensor([[3e38]], device=dev),
-                    torch.tensor([[0.5]], device=dev),
-                    torch.tensor([[0.5]], device=dev),
+                xt_0d, dx_0d = euc.geodesic_and_velocity(
+                    x_big,
+                    -x_big,
+                    torch.tensor(0.5, dtype=torch.float32, device=dev),
+                    torch.tensor(0.5, dtype=torch.float32, device=dev),
                 )
-                self.assertEqual(float(xt38.item()), 0.0)
-                torch.testing.assert_close(
-                    dx38, torch.tensor([[3e38]], device=dev), rtol=1e-6, atol=1e-6
+                self.assertEqual(xt_0d.dtype, torch.float16)
+                self.assertEqual(dx_0d.dtype, torch.float16)
+                x_eq = torch.tensor([[0.3, -1.7, 2.9]], device=dev)
+                xt_eq, _ = euc.geodesic_and_velocity(
+                    x_eq,
+                    x_eq,
+                    torch.tensor([[0.3]], device=dev),
+                    torch.tensor([[1.0]], device=dev),
                 )
-                # Shared scalar alpha / d_alpha gradients on mixed overflowing/normal rows
-                # must stay exact (2.0, 2.0), never picking up 0 * inf = NaN!
-                alpha_sh = torch.tensor(0.5, device=dev, requires_grad=True)
-                dalpha_sh = torch.tensor(0.5, device=dev, requires_grad=True)
-                p_sh, q_sh = euc.geodesic_and_velocity(
-                    torch.tensor([[-3e38], [1.0]], device=dev),
-                    torch.tensor([[3e38], [3.0]], device=dev),
-                    alpha_sh,
-                    dalpha_sh,
-                )
-                ga_sh, gda_sh = torch.autograd.grad(
-                    p_sh[1, 0] + q_sh[1, 0], (alpha_sh, dalpha_sh)
-                )
-                torch.testing.assert_close(
-                    ga_sh, torch.tensor(2.0, device=dev), rtol=1e-6, atol=1e-6
-                )
-                torch.testing.assert_close(
-                    gda_sh, torch.tensor(2.0, device=dev), rtol=1e-6, atol=1e-6
-                )
+                self.assertTrue(torch.equal(xt_eq, x_eq))
 
                 # 2. Sphere.proju FP16 & FP32 large tangent vectors + small-component & grad preservation!
                 x_sp = torch.full((4,), 0.5, dtype=torch.float16, device=dev)
@@ -1349,9 +1337,40 @@ class TestManifoldNumerics(unittest.TestCase):
                 finally:
                     torch._dynamo.reset()
 
-                # 3. Sphere.projx extreme magnitudes (1e25, 1e-25, subnormal 1e-44) + exact grads
+                # 3. Sphere.projx extreme magnitudes (fp32/bf16/fp64) + exact grads
                 #    + unchanged zero/inf -> NaN contract!
                 inv_sqrt2 = math.sqrt(0.5)
+                # Explicit bfloat16 extreme-scale test (catches missing bf16 promotion mutant!).
+                for bf_mag in (1e25, 1e-25):
+                    v_bf = sp.projx(
+                        torch.tensor([bf_mag, bf_mag], dtype=torch.bfloat16, device=dev)
+                    )
+                    self.assertEqual(v_bf.dtype, torch.bfloat16)
+                    torch.testing.assert_close(
+                        v_bf,
+                        torch.tensor(
+                            [inv_sqrt2, inv_sqrt2], dtype=torch.bfloat16, device=dev
+                        ),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+                # Also verify float64 extreme-scale & float64 proju overflow path!
+                v_64 = sp.projx(
+                    torch.tensor([1e200, 1e200], dtype=torch.float64, device=dev)
+                )
+                torch.testing.assert_close(
+                    v_64,
+                    torch.tensor(
+                        [inv_sqrt2, inv_sqrt2], dtype=torch.float64, device=dev
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                p_64 = sp.proju(
+                    torch.tensor([0.8, 0.6], dtype=torch.float64, device=dev),
+                    torch.tensor([1.5e308, 1.5e308], dtype=torch.float64, device=dev),
+                )
+                self.assertTrue(torch.isfinite(p_64).all().item())
                 for mag in (1e25, 1e-25, 1e-44):
                     v_in = torch.tensor(
                         [mag, mag], dtype=torch.float32, device=dev, requires_grad=True

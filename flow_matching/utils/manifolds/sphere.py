@@ -259,19 +259,28 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         """
         if x.shape[-1] == 0:
             return x.clone()
-        # Promote half-precision inputs to float32 and pre-scale by detached L-inf
-        # norm so extreme magnitudes (e.g. 1e25 or 1e-25 in fp32) never overflow or
-        # underflow ||x||_2 while keeping exact gradients and NaN for zero/non-finite x.
-        acc_dtype = (
-            torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+        # Lean wider-dtype accumulation:
+        # - float16 -> float32 (all finite fp16 norms fit in fp32 with zero rescaling ops)
+        # - bfloat16 / float32 off MPS -> float64 (all finite bf16/fp32 norms including
+        #   1e25, 1e-25, and subnormal 1e-44 fit in fp64 in 2 ops!)
+        # - float64 (or MPS bf16/fp32) -> detached scaling only on extreme rows so normal
+        #   float64 outputs stay bitwise identical to x / x.norm().
+        if x.dtype == torch.float16:
+            x32 = x.to(dtype=torch.float32)
+            return (x32 / x32.norm(dim=-1, keepdim=True)).to(dtype=torch.float16)
+        if x.device.type != "mps" and x.dtype in (torch.bfloat16, torch.float32):
+            x64 = x.to(dtype=torch.float64)
+            return (x64 / x64.norm(dim=-1, keepdim=True)).to(dtype=x.dtype)
+        scale = x.detach().abs().amax(dim=-1, keepdim=True)
+        hi = 1e150 if x.dtype == torch.float64 else 1e18
+        lo = 1e-150 if x.dtype == torch.float64 else 1e-18
+        tiny = float(torch.finfo(x.dtype).tiny)
+        need_scale = (
+            ((scale > hi) | (scale < lo)) & (scale > 0.0) & torch.isfinite(scale)
         )
-        x_acc = x.to(dtype=acc_dtype)
-        scale = x_acc.detach().abs().amax(dim=-1, keepdim=True)
-        tiny = float(torch.finfo(acc_dtype).tiny)
-        valid_scale = (scale > 0.0) & torch.isfinite(scale)
-        safe_s = torch.where(valid_scale, scale.clamp_min(tiny), x_acc.new_ones(()))
-        x_s = x_acc / safe_s
-        return (x_s / x_s.norm(dim=-1, keepdim=True)).to(dtype=x.dtype)
+        safe_s = torch.where(need_scale, scale.clamp_min(tiny), x.new_ones(()))
+        x_s = x / safe_s
+        return x_s / x_s.norm(dim=-1, keepdim=True)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         r"""Project ambient vector ``u`` onto the tangent space :math:`T_x \mathbb{S}^{D-1}`.
@@ -287,25 +296,30 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         dim = u.shape[-1]
         if x.shape[-1] == 0 or dim == 0:
             return (u - (x * u).sum(dim=-1, keepdim=True) * x).to(dtype=out_dtype)
-        acc_dtype = (
-            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
-        )
-        x_acc = x.to(dtype=acc_dtype)
-        u_acc = u.to(dtype=acc_dtype)
-        # Scale risky rows by an exact power of two (>= D) using device-scalar tensor ops
-        # (PyTorch 2.1-2.16 static & dynamic=True compile safe — no int.bit_length()),
-        # subtracting in scaled coordinates so dot * x never overflows (e.g. x=[0.8,0.6],
-        # u=[3.2e38,3.2e38] -> [-3.84e37, 5.12e37]) while keeping small components exact
-        # (0 ULP bit-shift) and backward scaling bounded by pow2_d.
-        fmax = float(torch.finfo(acc_dtype).max)
-        dim_t = torch.full((), dim, device=u_acc.device, dtype=acc_dtype).clamp_min(2.0)
+        if out_dtype == torch.float16:
+            x32 = x.to(dtype=torch.float32)
+            u32 = u.to(dtype=torch.float32)
+            return (u32 - (x32 * u32).sum(dim=-1, keepdim=True) * x32).to(
+                dtype=torch.float16
+            )
+        if x.device.type != "mps" and out_dtype in (torch.bfloat16, torch.float32):
+            x64 = x.to(dtype=torch.float64)
+            u64 = u.to(dtype=torch.float64)
+            return (u64 - (x64 * u64).sum(dim=-1, keepdim=True) * x64).to(
+                dtype=out_dtype
+            )
+        # float64 (or MPS bf16/fp32): exact power-of-2 scaling only on overflowing rows.
+        x_acc = x.to(dtype=out_dtype)
+        u_acc = u.to(dtype=out_dtype)
+        fmax = float(torch.finfo(out_dtype).max)
+        dim_t = torch.full((), dim, device=u_acc.device, dtype=out_dtype).clamp_min(2.0)
         pow2_d = torch.pow(2.0, torch.ceil(torch.log2(dim_t)))
         su = u_acc.detach().abs().amax(dim=-1, keepdim=True)
         need_scale = (su > (fmax / (2.0 * pow2_d))) & torch.isfinite(su)
         safe_su = torch.where(need_scale, pow2_d, u_acc.new_ones(()))
         u_s = u_acc / safe_su
         dot_s = (x_acc * u_s).sum(dim=-1, keepdim=True)
-        return ((u_s - dot_s * x_acc) * safe_su).to(dtype=out_dtype)
+        return (u_s - dot_s * x_acc) * safe_su
 
     @staticmethod
     def _inf_norm_max(x_acc: Tensor, y_acc: Tensor) -> Tensor:
