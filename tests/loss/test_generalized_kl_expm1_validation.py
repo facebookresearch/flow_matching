@@ -1981,7 +1981,8 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     assert tan_c05 is not None
                     self.assertTrue(torch.isposinf(tan_c05).all())
 
-                # Direct gradgradcheck with check_fwd_over_rev=True passes cleanly.
+                # Direct gradgradcheck with explicit grad_outputs (zero RNG draws) and
+                # check_fwd_over_rev=True passes cleanly.
                 z_gg = torch.tensor(
                     [[[0.2, -0.3]]],
                     device=dev,
@@ -1991,16 +1992,84 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                 t_gg = torch.tensor(
                     [0.4], device=dev, dtype=torch.float64, requires_grad=True
                 )
-                self.assertTrue(
-                    torch.autograd.gradgradcheck(
-                        lambda zz, tt: kl_none(
-                            zz,
-                            torch.tensor([[0]], device=dev, dtype=torch.long),
-                            torch.tensor([[1]], device=dev, dtype=torch.long),
-                            tt,
-                        ),
-                        (z_gg, t_gg),
-                        check_fwd_over_rev=True,
-                        check_rev_over_rev=True,
+                rng_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+                with torch.random.fork_rng(devices=rng_devs):
+                    self.assertTrue(
+                        torch.autograd.gradgradcheck(
+                            lambda zz, tt: kl_none(
+                                zz,
+                                torch.tensor([[0]], device=dev, dtype=torch.long),
+                                torch.tensor([[1]], device=dev, dtype=torch.long),
+                                tt,
+                            ),
+                            (z_gg, t_gg),
+                            grad_outputs=torch.ones(
+                                (1, 1), device=dev, dtype=torch.float64
+                            ),
+                            check_fwd_over_rev=True,
+                            check_rev_over_rev=True,
+                        )
                     )
+
+                # (e) torch.func.jvp & jacfwd with requires_grad=False isolate unselected
+                #     singular t=1 row (dt=0 -> tangent 0, not NaN); differentiating unpacked
+                #     tangent w.r.t. input tangent d keeps exact [-0.5, 0.5]; and Poly(2)/Poly(3)
+                #     with z=[-inf, 0] keep dL/dt = +inf (not NaN from product-rule cancellation).
+                z_jvp = torch.tensor(
+                    [[[0.5, 0.0]], [[0.5, 0.0]]], device=dev, dtype=torch.float64
                 )
+                tok_jvp = torch.zeros((2, 1), device=dev, dtype=torch.long)
+                t_jvp = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float64)
+                dt_jvp = torch.tensor([1.0, 0.0], device=dev, dtype=torch.float64)
+                jvp_res = torch.func.jvp(
+                    lambda a: kl_none(z_jvp, tok_jvp, tok_jvp, a), (t_jvp,), (dt_jvp,)
+                )
+                tan_jvp = jvp_res[1]
+                self.assertEqual(tan_jvp[1, 0].item(), 0.0)
+                self.assertTrue(torch.isfinite(tan_jvp).all())
+                jf = torch.func.jacfwd(lambda a: kl_none(z_jvp, tok_jvp, tok_jvp, a))(
+                    t_jvp
+                )
+                self.assertEqual(jf[1, 0, 0].item(), 0.0)
+
+                z_dt = torch.zeros(
+                    (1, 1, 2), device=dev, dtype=torch.float64, requires_grad=True
+                )
+                d_dt = torch.tensor(
+                    [[[1.0, 0.0]]], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                with torch.autograd.forward_ad.dual_level():
+                    out_dt = kl_none(
+                        torch.autograd.forward_ad.make_dual(z_dt, d_dt),
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        torch.tensor([0.5], device=dev, dtype=torch.float64),
+                    )
+                    _, tan_dt = torch.autograd.forward_ad.unpack_dual(out_dt)
+                assert tan_dt is not None
+                (gd_dt,) = torch.autograd.grad(tan_dt.sum(), (d_dt,))
+                torch.testing.assert_close(
+                    gd_dt.reshape(-1),
+                    torch.tensor([-0.5, 0.5], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                for n_poly, tv_poly in ((2.0, 0.5), (3.0, 0.75)):
+                    kl_pn = MixturePathGeneralizedKL(
+                        MixtureDiscreteProbPath(PolynomialConvexScheduler(n_poly)),
+                        reduction="none",
+                    )
+                    t_pn = torch.tensor(
+                        [tv_poly], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    l_pn = kl_pn(
+                        torch.tensor(
+                            [[[float("-inf"), 0.0]]], device=dev, dtype=torch.float64
+                        ),
+                        torch.tensor([[0]], device=dev, dtype=torch.long),
+                        torch.tensor([[1]], device=dev, dtype=torch.long),
+                        t_pn,
+                    )
+                    (gt_pn,) = torch.autograd.grad(l_pn.sum(), (t_pn,))
+                    self.assertTrue(torch.isposinf(gt_pn).all())

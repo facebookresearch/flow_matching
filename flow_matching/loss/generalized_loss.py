@@ -45,6 +45,27 @@ def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
     return torch.promote_types(a, b)
 
 
+def _has_single_level_fwd_ad(*tensors: Tensor) -> bool:
+    """Return True when active forward-mode AD has a single forward level.
+
+    PyTorch's ``ctx.save_for_forward`` drops outer tangents under nested
+    ``jvp(jvp(...))`` / ``jacfwd(jacfwd(...))``, so nested forward-AD uses
+    native ops while 1st-order ``jvp``, ``jacfwd``, and ``dual_level()`` use
+    the zero-safe custom ``jvp`` functions even when ``requires_grad=False``.
+    """
+    if torch._C._are_functorch_transforms_active():
+        get_stack = getattr(torch._C._functorch, "get_interpreter_stack", None)
+        t_type = getattr(torch._C._functorch, "TransformType", None)
+        if get_stack is not None and t_type is not None:
+            jvp_key = getattr(t_type, "Jvp", None)
+            if jvp_key is not None:
+                return sum(1 for it in get_stack() if it.key() == jvp_key) == 1
+        return False
+    return any(
+        torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in tensors
+    )
+
+
 def _kl_bracket_pure(
     logits: Tensor,
     x_1: Tensor,
@@ -156,9 +177,9 @@ def _kl_bracket_pure(
     bracket = torch.where(aligned, al_val, un_val)
 
     out = torch.where(an_s, float("nan"), bracket)
+    has_fwd_ad = not compiling and _has_single_level_fwd_ad(logits)
     if (
-        torch.is_grad_enabled()
-        and logits.requires_grad
+        ((torch.is_grad_enabled() and logits.requires_grad) or has_fwd_ad)
         and not torch.jit.is_tracing()
         and not (compiling and _TORCH_MM < (2, 2))
     ):
@@ -388,13 +409,10 @@ class _ZeroSafeNanPropagateJvpFn(_ZeroSafeNanPropagateFn):
             if grad_out is not None
             else an_s.new_zeros(an_s.shape, dtype=ctx.logits_dtype)
         )
-        if grad_logits is None:
-            return torch.where(an_s, base.new_full((), float("nan")), base)
-        return torch.where(
-            an_s,
-            base.new_full((), float("nan")) * grad_logits.sum(dim=-1),
-            base,
-        )
+        # Never multiply grad_logits by NaN in the inactive branch of torch.where:
+        # differentiating the unpacked tangent w.r.t. the input tangent d would
+        # otherwise backpropagate 0.0 * NaN = NaN on valid rows.
+        return torch.where(an_s, base.new_full((), float("nan")), base)
 
 
 def _zero_safe_nan_propagate_backward(
@@ -568,14 +586,6 @@ def _jump_rate_parts(
             one_minus_k = 1.0 - t_w
             d_kappa = torch.ones_like(t_w)
             return d_kappa, one_minus_k
-        if n == 2.0:
-            return 2.0 * t_w, (1.0 - t_w) * (1.0 + t_w)
-        if n == 3.0:
-            t2 = t_w * t_w
-            near_one = (t_w > 0.5) & (t_w <= 1.5)
-            safe_t = torch.where(near_one, t_w, t_w.new_ones(()))
-            sigma_near = (1.0 - safe_t) * (1.0 + safe_t + safe_t * safe_t)
-            return 3.0 * t2, torch.where(near_one, sigma_near, 1.0 - t2 * t_w)
         t_pos = t_w > 0.0
         zero_w = t_w.new_zeros(())
         one_w = t_w.new_ones(())
@@ -587,7 +597,9 @@ def _jump_rate_parts(
         safe_pow_base = torch.where(near_one | t_zero, one_w, t_w)
         # Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0
         # from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under
-        # both eager execution and Inductor.
+        # both eager execution and Inductor, while keeping a strictly monotonic
+        # single-sign derivative w.r.t. t (avoiding (+inf)+(-inf)=NaN in backward
+        # when bracket == -inf).
         expm1_one_minus = torch.where(
             safe_expm1_arg == 0.0,
             zero_w,
@@ -756,13 +768,19 @@ class MixturePathGeneralizedKL(_Loss):
         safe_denom = torch.where(zero_over_zero, one_r, denom_exp)
         safe_d_kappa = torch.where(inf_rate_zero, zero_r, d_kappa_exp)
         safe_bracket = torch.where(zero_out, zero_r, bracket_rate)
-        if (
-            not torch.is_grad_enabled()
-            or not (
+        has_rate_fwd_ad = not compiling and _has_single_level_fwd_ad(
+            safe_d_kappa, safe_denom, safe_bracket
+        )
+        needs_rate_fn = (
+            torch.is_grad_enabled()
+            and (
                 safe_d_kappa.requires_grad
                 or safe_denom.requires_grad
                 or safe_bracket.requires_grad
             )
+        ) or has_rate_fwd_ad
+        if (
+            not needs_rate_fn
             or torch.jit.is_tracing()
             or (compiling and _TORCH_MM < (2, 2))
         ):
