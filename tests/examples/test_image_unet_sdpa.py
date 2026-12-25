@@ -619,6 +619,219 @@ class TestImageUNetSDPA(unittest.TestCase):
                     ]
                     self.assertEqual(dep_warns, [])
 
+    def test_checkpoint_sdpa_avoids_forward_graph_hbm_leak_and_prehook_legacy_strict_load(
+        self,
+    ) -> None:
+        import torch.nn.functional as F
+
+        with _scoped_image_path():
+            unet_mod = importlib.import_module("models.unet")
+            devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+            # 1. Normal eager forward+1st-order backward runs SDPA ONCE (uses ctx.forward_graph),
+            #    while checkpoint(..., use_reentrant=False) and save_on_cpu() skip forward_graph
+            #    and preserve exact 1st/2nd-order gradients (including aliased q is k) and
+            #    disable_saved_tensors_hooks error messages.
+            for dev in devices:
+                with self.subTest(device=dev, check="checkpoint_and_save_on_cpu"):
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(909)
+                        qkv = torch.randn(2, 96, 32)
+                    attn = unet_mod.QKVAttention(n_heads=2).to(dev)
+                    orig_sdpa = F.scaled_dot_product_attention
+                    sdpa_calls = 0
+
+                    def _counting_sdpa(*args, **kwargs):
+                        nonlocal sdpa_calls
+                        sdpa_calls += 1
+                        return orig_sdpa(*args, **kwargs)
+
+                    # Normal eager: 1st-order forward + backward calls SDPA ONCE.
+                    x_n = qkv.to(dev).requires_grad_(True)
+                    F.scaled_dot_product_attention = _counting_sdpa  # type: ignore[assignment]
+                    try:
+                        y_n = attn(x_n)
+                        y_n.square().sum().backward()
+                    finally:
+                        F.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
+                    self.assertEqual(sdpa_calls, 1)
+
+                    # save_on_cpu(): skips forward_graph (forward + backward recompute = 2 calls).
+                    sdpa_calls = 0
+                    x_sc = qkv.to(dev).requires_grad_(True)
+                    F.scaled_dot_product_attention = _counting_sdpa  # type: ignore[assignment]
+                    try:
+                        with torch.autograd.graph.save_on_cpu():
+                            y_sc = attn(x_sc)
+                        y_sc.square().sum().backward()
+                    finally:
+                        F.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
+                    self.assertEqual(sdpa_calls, 2)
+                    assert x_n.grad is not None and x_sc.grad is not None
+                    torch.testing.assert_close(
+                        x_sc.grad, x_n.grad, rtol=1e-5, atol=1e-5
+                    )
+
+                    # disable_saved_tensors_hooks preserves its custom error message.
+                    with torch.autograd.graph.disable_saved_tensors_hooks(
+                        "custom-disable-msg"
+                    ):
+                        self.assertFalse(unet_mod._has_active_saved_tensors_hooks())
+                        x_dis = qkv.to(dev).requires_grad_(True)
+                        y_dis = attn(x_dis)
+                        y_dis.square().sum().backward()
+                        with self.assertRaisesRegex(RuntimeError, "custom-disable-msg"):
+                            with torch.autograd.graph.save_on_cpu():
+                                pass
+
+                    x_ref = qkv.to(dev).requires_grad_(True)
+                    y_ref = attn(x_ref)
+                    (g1_ref,) = torch.autograd.grad(
+                        y_ref.square().sum(), (x_ref,), create_graph=True
+                    )
+                    (g2_ref,) = torch.autograd.grad(g1_ref.square().sum(), (x_ref,))
+
+                    x_ck = qkv.to(dev).requires_grad_(True)
+                    y_ck = torch.utils.checkpoint.checkpoint(
+                        attn, x_ck, use_reentrant=False
+                    )
+                    (g1_ck,) = torch.autograd.grad(
+                        y_ck.square().sum(), (x_ck,), create_graph=True
+                    )
+                    (g2_ck,) = torch.autograd.grad(g1_ck.square().sum(), (x_ck,))
+                    torch.testing.assert_close(y_ck, y_ref, rtol=1e-5, atol=1e-5)
+                    torch.testing.assert_close(g1_ck, g1_ref, rtol=1e-5, atol=1e-5)
+                    torch.testing.assert_close(g2_ck, g2_ref, rtol=1e-5, atol=1e-5)
+
+                    # Aliased q is k double backward under checkpoint & save_on_cpu() in float64.
+                    q_al = (
+                        qkv[:, :32, :]
+                        .reshape(2, 2, 16, 32)
+                        .transpose(-2, -1)
+                        .to(device=dev, dtype=torch.float64)
+                    )
+                    v_al = (
+                        qkv[:, 64:, :]
+                        .reshape(2, 2, 16, 32)
+                        .transpose(-2, -1)
+                        .to(device=dev, dtype=torch.float64)
+                    )
+                    q_r = q_al.clone().requires_grad_(True)
+                    v_r = v_al.clone().requires_grad_(True)
+                    with unet_mod._math_sdp_context():
+                        y_al_r = F.scaled_dot_product_attention(q_r, q_r, v_r)
+                    (gq1_r,) = torch.autograd.grad(
+                        y_al_r.square().sum(), (q_r,), create_graph=True
+                    )
+                    (gq2_r,) = torch.autograd.grad(gq1_r.square().sum(), (q_r,))
+                    for mode_al in ("checkpoint", "save_on_cpu"):
+                        q_t = q_al.clone().requires_grad_(True)
+                        v_t = v_al.clone().requires_grad_(True)
+                        if mode_al == "checkpoint":
+                            y_al_t = torch.utils.checkpoint.checkpoint(
+                                lambda qa, va: unet_mod._sdpa(qa, qa, va),
+                                q_t,
+                                v_t,
+                                use_reentrant=False,
+                            )
+                        else:
+                            with torch.autograd.graph.save_on_cpu():
+                                y_al_t = unet_mod._sdpa(q_t, q_t, v_t)
+                        (gq1_t,) = torch.autograd.grad(
+                            y_al_t.square().sum(), (q_t,), create_graph=True
+                        )
+                        (gq2_t,) = torch.autograd.grad(gq1_t.square().sum(), (q_t,))
+                        torch.testing.assert_close(gq1_t, gq1_r, rtol=1e-10, atol=1e-10)
+                        torch.testing.assert_close(gq2_t, gq2_r, rtol=1e-10, atol=1e-10)
+
+            # 2. CUDA peak HBM under checkpoint(use_reentrant=False) on 8x AttentionBlock
+            #    drops from ~448 MiB (leaked ctx.forward_graph) to ~152 MiB (< 250 MiB).
+            if torch.cuda.is_available():
+                dev_idx = torch.cuda.current_device()
+                with torch.random.fork_rng(devices=[dev_idx]):
+                    torch.cuda.manual_seed(910)
+                    attns = torch.nn.ModuleList(
+                        [
+                            unet_mod.AttentionBlock(
+                                256, num_heads=4, use_checkpoint=False
+                            )
+                            for _ in range(8)
+                        ]
+                    ).cuda()
+                    xa = torch.randn(8, 256, 32, 32, device="cuda", requires_grad=True)
+
+                def _run_ckpt() -> torch.Tensor:
+                    h = xa
+                    for blk in attns:
+                        h = torch.utils.checkpoint.checkpoint(
+                            blk, h, use_reentrant=False
+                        )
+                    return h
+
+                # Warm up once, then measure peak HBM cleanly.
+                y_w = _run_ckpt()
+                y_w.sum().backward()
+                attns.zero_grad(set_to_none=True)
+                xa.grad = None
+                del y_w
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+                base_mem = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                y_m = _run_ckpt()
+                y_m.sum().backward()
+                torch.cuda.synchronize()
+                peak_mib = (torch.cuda.max_memory_allocated() - base_mem) / (1024**2)
+                del y_m
+                self.assertLess(
+                    peak_mib,
+                    250.0,
+                    msg=f"Checkpointed 8x AttentionBlock peak HBM {peak_mib:.1f} MiB exceeded 250 MiB",
+                )
+
+            # 3. Legacy checkpoint without _time_factor whose time_embed.0.bias is restored
+            #    by a user load_state_dict pre-hook must still fail strict load into time_factor=1000.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(911)
+                m_legacy = unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    time_factor=1.0,
+                )
+                m_scaled = unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    time_factor=1000.0,
+                )
+            sd = m_legacy.state_dict()
+            sd.pop("_time_factor", None)
+            sd["time_mlp.bias"] = sd.pop("time_embed.0.bias")
+
+            def _migrate_pre_hook(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            ) -> None:
+                old_k = prefix + "time_mlp.bias"
+                if old_k in state_dict:
+                    state_dict[prefix + "time_embed.0.bias"] = state_dict.pop(old_k)
+
+            m_scaled._register_load_state_dict_pre_hook(_migrate_pre_hook)
+            with self.assertRaisesRegex(RuntimeError, "_time_factor"):
+                m_scaled.load_state_dict(sd, strict=True)
+
 
 if __name__ == "__main__":
     unittest.main()

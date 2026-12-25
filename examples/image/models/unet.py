@@ -31,6 +31,45 @@ from models.nn import (
 _TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
 )
+_AUTOGRAD_C = getattr(torch._C, "_autograd", None)
+_SAVED_TENSORS_HOOKS_IS_ENABLED: Optional[Callable[[], bool]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_is_enabled", None
+)
+_TOP_SAVED_TENSORS_HOOKS: Optional[Callable[[bool], Any]] = getattr(
+    _AUTOGRAD_C, "_top_saved_tensors_default_hooks", None
+)
+_SAVED_TENSORS_HOOKS_DISABLE: Optional[Callable[[str], None]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_disable", None
+)
+_SAVED_TENSORS_HOOKS_ENABLE: Optional[Callable[[], None]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_enable", None
+)
+
+
+def _has_active_saved_tensors_hooks() -> bool:
+    """Return True iff a saved-tensors default hook pair is active on the stack.
+
+    Note that ``_saved_tensors_hooks_is_enabled()`` returns True whenever hooks
+    are *permitted* (including normal eager mode); it returns False only inside
+    ``torch.autograd.graph.disable_saved_tensors_hooks(...)``.
+    """
+    if _SAVED_TENSORS_HOOKS_IS_ENABLED is None or not _SAVED_TENSORS_HOOKS_IS_ENABLED():
+        return False
+    if _TOP_SAVED_TENSORS_HOOKS is not None:
+        return _TOP_SAVED_TENSORS_HOOKS(False) is not None
+    if (
+        _SAVED_TENSORS_HOOKS_DISABLE is not None
+        and _SAVED_TENSORS_HOOKS_ENABLE is not None
+    ):
+        try:
+            _SAVED_TENSORS_HOOKS_DISABLE("")
+        except RuntimeError:
+            return True
+        finally:
+            _SAVED_TENSORS_HOOKS_ENABLE()
+    return False
+
+
 _TORCH_MAJOR_MINOR = tuple(
     int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
 )
@@ -125,6 +164,14 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
         ctx.save_for_backward(q, k, v)
         ctx.autocast_state = _capture_autocast_state(q.device.type)
         ctx.sdpa_backends = _capture_sdpa_backends()
+        # When saved-tensors hooks are active (e.g. torch.utils.checkpoint(...,
+        # use_reentrant=False) or save_on_cpu()), do not pin a Python-referenced
+        # forward_graph on ctx (which bypasses pack/unpack hooks and retains
+        # full SDPA activations across all checkpointed layers). Backward falls
+        # back to its recompute branch under the saved autocast/SDPA settings.
+        if _has_active_saved_tensors_hooks():
+            ctx.forward_graph = None
+            return F.scaled_dot_product_attention(q, k, v)
         # Record the SDPA graph once under the caller's exact autocast and
         # sdpa_kernel backend settings so 1st-order backward executes a single
         # forward pass and matches native SDPA autograd bitwise.
@@ -763,9 +810,6 @@ class UNetModel(nn.Module):
         error_msgs,
     ):
         key = prefix + self._TIME_FACTOR_STATE_KEY
-        has_full_legacy_time_embed = all(
-            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
-        )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -775,9 +819,13 @@ class UNetModel(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        # Validate effective _time_factor AFTER super()._load_from_state_dict runs
-        # any user-registered migration pre-hooks on self and BEFORE PyTorch
-        # recurses into child submodules (UNetModel owns no direct parameters).
+        # Inspect legacy time_embed keys and validate effective _time_factor
+        # AFTER super()._load_from_state_dict runs any user-registered migration
+        # pre-hooks on self and BEFORE PyTorch recurses into child submodules
+        # (UNetModel owns no direct parameters).
+        has_full_legacy_time_embed = all(
+            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+        )
         self._check_time_factor_state_dict(state_dict, prefix, strict=False)
         if key in state_dict:
             if key in unexpected_keys:
