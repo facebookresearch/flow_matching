@@ -522,26 +522,108 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     torch.isfinite(torch.autograd.grad(l_lvp, pred_lvp)[0]).all().item()
                 )
 
-                # Masked infinite weight on LinearVP & VP at t=1 does not poison mean!
-                for p_inf in (
-                    lin_vp,
-                    AffineProbPath(scheduler=VPScheduler(0.1, 20.0)),
+                # Masked infinite weight on LinearVP & VP at t=1 does not poison mean OR t.grad!
+                for p_inf, exp_ga in (
+                    (lin_vp, 4.74074074),
+                    (AffineProbPath(scheduler=VPScheduler(0.1, 20.0)), 18.3968315),
                 ):
-                    smp_inf = p_inf.sample(
-                        torch.zeros(2, 1, device=dev),
-                        torch.zeros(2, 1, device=dev),
-                        torch.tensor([0.5, 1.0], device=dev),
-                    )
+                    a_t = torch.tensor(0.5, device=dev, requires_grad=True)
+                    r_t = torch.stack((a_t, 2.0 * a_t))
+                    z_inf = torch.zeros(2, 1, device=dev)
+                    smp_inf = p_inf.sample(z_inf, z_inf, r_t)
+                    p_ones = torch.ones(2, 1, device=dev, requires_grad=True)
                     l_inf_m = ConditionalFlowMatchingLoss(
                         prediction_type="x_1",
                         path=p_inf,
                         loss_weight="velocity_equivalent",
-                    )(
-                        torch.tensor([[1.0], [0.0]], device=dev),
-                        smp_inf,
-                        mask=torch.tensor([1.0, 0.0], device=dev),
-                    )
+                    )(p_ones, smp_inf, mask=torch.tensor([True, False], device=dev))
                     self.assertTrue(torch.isfinite(l_inf_m).item())
+                    ga_inf, gp_inf = torch.autograd.grad(l_inf_m, (a_t, p_ones))
+                    torch.testing.assert_close(
+                        ga_inf, torch.tensor(exp_ga, device=dev), rtol=1e-4, atol=1e-4
+                    )
+                    self.assertEqual(float(gp_inf[1, 0].item()), 0.0)
+
+                # VPScheduler(0.1, 2000) x_0 velocity_equivalent at t=0.2 (alpha_t ~ 1e-139 << eps)
+                # matches exact epsilon_to_velocity MSE oracle (~640016.0) in both FP64 and FP32!
+                vp_hi = AffineProbPath(scheduler=VPScheduler(0.1, 2000.0))
+                expected_vp_x0 = (0.5 * (0.1 + 0.8 * 1999.9)) ** 2
+                for dt_vp in (torch.float64, torch.float32):
+                    t_vp = torch.tensor([0.2], dtype=dt_vp, device=dev)
+                    smp_vp = vp_hi.sample(
+                        torch.zeros(1, 2, dtype=dt_vp, device=dev),
+                        torch.ones(1, 2, dtype=dt_vp, device=dev),
+                        t_vp,
+                    )
+                    x0_h = smp_vp.x_0 + 1.0
+                    l_vp_x0 = ConditionalFlowMatchingLoss(
+                        prediction_type="x_0",
+                        path=vp_hi,
+                        loss_weight="velocity_equivalent",
+                    )(x0_h, smp_vp)
+                    torch.testing.assert_close(
+                        l_vp_x0,
+                        torch.tensor(expected_vp_x0, dtype=dt_vp, device=dev),
+                        rtol=1e-4,
+                        atol=1.0,
+                    )
+                    if dt_vp == torch.float64:
+                        u_ref = vp_hi.epsilon_to_velocity(x0_h, smp_vp.x_t, t_vp)
+                        torch.testing.assert_close(
+                            l_vp_x0,
+                            F.mse_loss(u_ref, smp_vp.dx_t),
+                            rtol=1e-8,
+                            atol=1e-6,
+                        )
+
+                # Out-of-FP32-range min_snr_gamma=1e40 works cleanly on FP32 inputs!
+                for pt_g, exp_g in (("velocity", 0.5), ("x_0", 1.0), ("x_1", 1.0)):
+                    smp_g = cond_ot.sample(
+                        torch.zeros(1, 2, device=dev),
+                        torch.ones(1, 2, device=dev),
+                        torch.tensor([0.5], device=dev),
+                    )
+                    tgt_g = (
+                        smp_g.dx_t
+                        if pt_g == "velocity"
+                        else (smp_g.x_1 if pt_g == "x_1" else smp_g.x_0)
+                    )
+                    l_g40 = ConditionalFlowMatchingLoss(
+                        prediction_type=pt_g,
+                        path=cond_ot,
+                        loss_weight="min_snr",
+                        min_snr_gamma=1e40,
+                    )(tgt_g + 1.0, smp_g)
+                    torch.testing.assert_close(
+                        l_g40, torch.tensor(exp_g, device=dev), rtol=1e-6, atol=1e-6
+                    )
+
+                # NaN mask entries propagate NaN (never silently return 0.0!); negative CPU mask raises!
+                smp_m2 = cond_ot.sample(
+                    torch.zeros(2, 2, device=dev),
+                    torch.ones(2, 2, device=dev),
+                    torch.tensor([0.3, 0.7], device=dev),
+                )
+                l_nan_m = loss_fn(
+                    smp_m2.dx_t + 2.0,
+                    smp_m2,
+                    mask=torch.tensor([[float("nan"), 0.0], [1.0, 1.0]], device=dev),
+                )
+                self.assertTrue(torch.isnan(l_nan_m).item())
+                if dev == "cpu":
+                    with self.assertRaisesRegex(ValueError, "non-negative"):
+                        loss_fn(
+                            smp_m2.dx_t + 2.0,
+                            smp_m2,
+                            mask=torch.tensor([[-0.9, 1.0], [0.0, 1.0]], device=dev),
+                        )
+                else:
+                    l_neg_cu = loss_fn(
+                        smp_m2.dx_t + 2.0,
+                        smp_m2,
+                        mask=torch.tensor([[-0.9, 1.0], [0.0, 1.0]], device=dev),
+                    )
+                    self.assertTrue(torch.isnan(l_neg_cu).item())
 
                 # min_snr at t=1 with NaN prediction gives exact 0 loss AND exact 0 grad!
                 p_nan_end = torch.tensor(
