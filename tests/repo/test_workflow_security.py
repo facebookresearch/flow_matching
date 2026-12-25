@@ -36,7 +36,7 @@ _VENV_CMD_RE = re.compile(
     r"(?:(?:[^\s;|&(]*/)?python[0-9.]*(?:\s+-[A-Za-z0-9]+)*\s+-m\s+venv|virtualenv|uv\s+venv)\b"
 )
 _VENV_VALUE_FLAGS = frozenset(
-    {"--prompt", "-p", "--python", "--python-preference", "--seed", "--link-mode"}
+    {"--prompt", "-p", "--python", "--python-preference", "--link-mode"}
 )
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 _ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
@@ -1267,7 +1267,7 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - uses: actions/checkout@{sha}\n"
                 f"        with:\n"
                 f"          persist-credentials: false\n"
-                f"      - run: uv venv /tmp/v\n"
+                f"      - run: uv venv --seed /tmp/v\n"
             ),
             "fixed_tmp_venv_prompt_and_flags": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
