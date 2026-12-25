@@ -61,6 +61,34 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
     )
 
 
+def _vp_sqrt_disc_disparate(
+    b_o: float, B_o: float, T_over_bo: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute ``sqrt(1 + 2*((B_o - b_o)/b_o)*T_over_bo)`` when ``(b_o/B_o)^2 == 0``.
+
+    Keeps the base scale at ``b_o`` (never multiplying and dividing by ``b_o / B_o``
+    in backward) so both values and derivatives at ``T = 0`` (e.g. ``VP(1, 1e200)``
+    at ``r = 1``) remain finite and accurate without ``1e400`` overflow.
+    """
+    c_b = (B_o - b_o) / b_o
+    # Split where 2 * c_b * T_over_bo would exceed float64 range (> 1e290):
+    # there 1 << 2*c_b*T_over_bo so sqrt(2 * T_over_bo) * sqrt(c_b) is exact
+    # to 53 bits without overflowing 2 * c_b * T_over_bo.
+    limit = 1e290 / max(2.0 * c_b, 1.0)
+    big = T_over_bo > limit
+    safe_small = torch.where(big, torch.zeros_like(T_over_bo), T_over_bo)
+    inner = 1.0 + (2.0 * c_b) * safe_small
+    disc_nonpos = (~big) & (inner <= 0)
+    disc_neg = (~big) & (inner < 0)
+    safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
+    sqrt_small = torch.sqrt(safe_inner)
+    safe_big = torch.where(big, T_over_bo, torch.ones_like(T_over_bo))
+    sqrt_big = torch.sqrt(2.0 * safe_big) * math.sqrt(c_b)
+    sqrt_pos = torch.where(big, sqrt_big, sqrt_small)
+    sqrt_pos = torch.where(disc_nonpos, torch.ones_like(sqrt_pos), sqrt_pos)
+    return sqrt_pos, disc_nonpos, disc_neg
+
+
 def _is_identical_builtin_scheduler(
     orig: Scheduler, new: Scheduler, orig_kind: str, new_kind: str
 ) -> bool:
@@ -217,14 +245,16 @@ class ScheduleTransformedModel(ModelWrapper):
         self.new_scheduler = new_scheduler
 
     def _refresh_vp_pair_cache(self) -> None:
+        orig_sched = getattr(self, "original_scheduler", None)
+        new_sched = getattr(self, "new_scheduler", None)
         if (
             self._orig_kind == "vp"
             and self._new_kind == "vp"
-            and hasattr(self, "_original_scheduler")
-            and hasattr(self, "_new_scheduler")
+            and orig_sched is not None
+            and new_sched is not None
         ):
-            orig_vp = cast(VPScheduler, self._original_scheduler)
-            new_vp = cast(VPScheduler, self._new_scheduler)
+            orig_vp = cast(VPScheduler, orig_sched)
+            new_vp = cast(VPScheduler, new_sched)
             b_o = orig_vp.beta_min
             B_o = orig_vp.beta_max
             b_n = new_vp.beta_min
@@ -244,52 +274,49 @@ class ScheduleTransformedModel(ModelWrapper):
         self._vp_declining_disc_0_s = None
         self._vp_cached_betas = None
 
-    @property
-    def original_scheduler(self) -> Scheduler:
-        """Scheduler used by the wrapped model."""
-        return self._original_scheduler
-
-    @original_scheduler.setter
-    def original_scheduler(self, value: Scheduler) -> None:
-        if not (hasattr(value, "snr_inverse") and callable(value.snr_inverse)):
-            raise AssertionError(
-                "The original scheduler must have a callable 'snr_inverse' method."
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "original_scheduler":
+            if not (hasattr(value, "snr_inverse") and callable(value.snr_inverse)):
+                raise AssertionError(
+                    "The original scheduler must have a callable 'snr_inverse' method."
+                )
+            # Clear any stale module/dict entry when switching between plain
+            # Scheduler objects and nn.Module-backed custom schedulers.
+            if name in self._modules and not isinstance(value, torch.nn.Module):
+                del self._modules[name]
+            elif name in self.__dict__ and isinstance(value, torch.nn.Module):
+                del self.__dict__[name]
+            super().__setattr__(name, value)
+            self._orig_kind = _exact_builtin_kind(value)
+            self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(
+                value
             )
-        self._original_scheduler = value
-        # Store string/bool tags so PyTorch 2.1-2.4 TorchDynamo guards
-        # scheduler reassignment cleanly without class-attribute inspection.
-        self._orig_kind = _exact_builtin_kind(value)
-        self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(value)
-        self._refresh_vp_pair_cache()
-
-    @property
-    def new_scheduler(self) -> Scheduler:
-        """Target scheduler for the transformed velocity."""
-        return self._new_scheduler
-
-    @new_scheduler.setter
-    def new_scheduler(self, value: Scheduler) -> None:
-        self._new_scheduler = value
-        self._new_kind = _exact_builtin_kind(value)
-        self._new_power_kind = _new_power_kind(value)
-        self._refresh_vp_pair_cache()
+            self._refresh_vp_pair_cache()
+            return
+        if name == "new_scheduler":
+            if name in self._modules and not isinstance(value, torch.nn.Module):
+                del self._modules[name]
+            elif name in self.__dict__ and isinstance(value, torch.nn.Module):
+                del self.__dict__[name]
+            super().__setattr__(name, value)
+            self._new_kind = _exact_builtin_kind(value)
+            self._new_power_kind = _new_power_kind(value)
+            self._refresh_vp_pair_cache()
+            return
+        super().__setattr__(name, value)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        orig_legacy = state.pop("original_scheduler", None)
-        new_legacy = state.pop("new_scheduler", None)
-        self.__dict__.update(state)
-        if orig_legacy is not None and "_original_scheduler" not in self.__dict__:
-            self._original_scheduler = orig_legacy
-        if new_legacy is not None and "_new_scheduler" not in self.__dict__:
-            self._new_scheduler = new_legacy
-        if "_original_scheduler" in self.__dict__:
-            self._orig_kind = _exact_builtin_kind(self._original_scheduler)
+        super().__setstate__(state)
+        orig_sched = getattr(self, "original_scheduler", None)
+        new_sched = getattr(self, "new_scheduler", None)
+        if orig_sched is not None:
+            self._orig_kind = _exact_builtin_kind(orig_sched)
             self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(
-                self._original_scheduler
+                orig_sched
             )
-        if "_new_scheduler" in self.__dict__:
-            self._new_kind = _exact_builtin_kind(self._new_scheduler)
-            self._new_power_kind = _new_power_kind(self._new_scheduler)
+        if new_sched is not None:
+            self._new_kind = _exact_builtin_kind(new_sched)
+            self._new_power_kind = _new_power_kind(new_sched)
         self._refresh_vp_pair_cache()
 
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
@@ -337,7 +364,7 @@ class ScheduleTransformedModel(ModelWrapper):
         ``float32`` and should only be used with models that accept ``float32``
         inputs. The direct identity pass-through applies when
         ``original_scheduler is new_scheduler`` or both are equal built-in
-        schedulers; distinct custom scheduler instances use the general transform.
+        schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).
 
         Args:
             x (Tensor): :math:`x_t`, the input tensor.
@@ -464,10 +491,10 @@ class ScheduleTransformedModel(ModelWrapper):
                         ),
                     )
             else:
-                disc_near1 = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
                 if B_o < b_o:
                     # Use precomputed exact rational disc(0) / s_o^2 to eliminate
                     # catastrophic b_o^2 + (B_o - b_o)*(b_n + B_n) cancellation near r = 0.
+                    disc_near1 = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
                     if (
                         self._vp_declining_disc_0_s is not None
                         and self._vp_cached_betas == (b_o, B_o, b_n, B_n)
@@ -486,32 +513,54 @@ class ScheduleTransformedModel(ModelWrapper):
                     delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
                     disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (ratio * delta_T_s)
                     disc = torch.where(r_vp < 0.5, disc_near0, disc_near1)
+                    disc_nonpos = disc <= 0
+                    disc_neg = disc < 0
+                    safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
+                    sqrt_disc_pos = torch.sqrt(safe_disc)
                 else:
-                    disc = disc_near1
-                disc_nonpos = disc <= 0
-                disc_neg = disc < 0
-                safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
-                sqrt_disc_pos = torch.sqrt(safe_disc)
-                denom_q = b_os + sqrt_disc_pos
+                    if b_os * b_os > 0.0:
+                        disc = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
+                        disc_nonpos = disc <= 0
+                        disc_neg = disc < 0
+                        safe_disc = torch.where(
+                            disc_nonpos, torch.ones_like(disc), disc
+                        )
+                        sqrt_disc_pos = torch.sqrt(safe_disc)
+                        b_os_norm = b_os
+                        T_new_norm = T_new_scaled
+                        dT_new_norm = dT_new_scaled
+                    else:
+                        ratio_bo = s_n / b_o
+                        T_new_norm = ratio_bo * T_new_s
+                        dT_new_norm = ratio_bo * dT_new_s
+                        b_os_norm = 1.0
+                        sqrt_disc_pos, disc_nonpos, disc_neg = _vp_sqrt_disc_disparate(
+                            b_o, B_o, T_new_norm
+                        )
+                if B_o < b_o:
+                    b_os_norm = b_os
+                    T_new_norm = T_new_scaled
+                    dT_new_norm = dT_new_scaled
+                denom_q = b_os_norm + sqrt_disc_pos
                 q_vp = torch.where(
                     disc_neg,
-                    torch.full_like(disc, float("nan")),
+                    torch.full_like(T_new_scaled, float("nan")),
                     torch.where(
                         disc_nonpos,
-                        2.0 * T_new_scaled / b_os,
-                        2.0 * T_new_scaled / denom_q,
+                        2.0 * T_new_norm / b_os_norm,
+                        2.0 * T_new_norm / denom_q,
                     ),
                 )
                 dt_vp = torch.where(
                     disc_neg,
-                    torch.full_like(disc, float("nan")),
+                    torch.full_like(T_new_scaled, float("nan")),
                     torch.where(
                         disc_nonpos,
                         torch.copysign(
-                            torch.full_like(disc, float("inf")),
+                            torch.full_like(T_new_scaled, float("inf")),
                             dT_new_scaled.detach(),
                         ),
-                        dT_new_scaled / sqrt_disc_pos,
+                        dT_new_norm / sqrt_disc_pos,
                     ),
                 )
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)
@@ -606,33 +655,44 @@ class ScheduleTransformedModel(ModelWrapper):
                 b_s = b / scale
                 B_s = B / scale
                 T_s = T / scale
-                disc = b_s * b_s + 2.0 * (B_s - b_s) * T_s
-                disc_nonpos = disc <= 0
-                disc_neg = disc < 0
-                safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
-                sqrt_disc_pos = torch.sqrt(safe_disc)
-                q_fin = 2.0 * T_s / (b_s + sqrt_disc_pos)
+                if B < b or b_s * b_s > 0.0:
+                    disc = b_s * b_s + 2.0 * (B_s - b_s) * T_s
+                    disc_nonpos = disc <= 0
+                    disc_neg = disc < 0
+                    safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
+                    sqrt_disc_pos = torch.sqrt(safe_disc)
+                    b_s_norm = b_s
+                    T_s_norm = T_s
+                    sqrt_disc_unscaled = scale * sqrt_disc_pos
+                else:
+                    b_s_norm = 1.0
+                    T_s_norm = T / b
+                    sqrt_disc_pos, disc_nonpos, disc_neg = _vp_sqrt_disc_disparate(
+                        b, B, T_s_norm
+                    )
+                    sqrt_disc_unscaled = b * sqrt_disc_pos
+                q_fin = 2.0 * T_s_norm / (b_s_norm + sqrt_disc_pos)
                 q_vp = torch.where(
                     disc_neg,
-                    torch.full_like(disc, float("nan")),
-                    torch.where(disc_nonpos, 2.0 * T_s / b_s, q_fin),
+                    torch.full_like(T_s, float("nan")),
+                    torch.where(disc_nonpos, 2.0 * T_s_norm / b_s_norm, q_fin),
                 )
                 safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
                 if unit_norm_new:
-                    dt_fin = (2.0 * d_alpha_r / (safe_a * scale)) / sqrt_disc_pos
+                    dt_fin = (2.0 * d_alpha_r / safe_a) / sqrt_disc_unscaled
                 else:
                     dt_fin = (
                         2.0
                         * sigma_r
                         * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                        / (safe_a * s_vp_sq * scale * sqrt_disc_pos)
+                        / (safe_a * s_vp_sq * sqrt_disc_unscaled)
                     )
                 dt_vp = torch.where(
                     disc_neg,
-                    torch.full_like(disc, float("nan")),
+                    torch.full_like(T_s, float("nan")),
                     torch.where(
                         disc_nonpos,
-                        torch.full_like(disc, float("inf")),
+                        torch.full_like(T_s, float("inf")),
                         dt_fin,
                     ),
                 )
