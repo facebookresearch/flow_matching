@@ -4,6 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import torch
 from torch import Tensor
 
 from flow_matching.path.path import ProbPath
@@ -91,12 +92,36 @@ class GeodesicProbPath(ProbPath[PathSample]):
         scheduler_output = self.scheduler(t_sample.squeeze(-1))
         alpha_t = unsqueeze_to_match(scheduler_output.alpha_t, x_0_aligned)
         d_alpha_t = unsqueeze_to_match(scheduler_output.d_alpha_t, x_0_aligned)
-        x_t, dx_t = self.manifold.geodesic_and_velocity(
-            x_0=x_0_aligned,
-            x_1=x_1_aligned,
-            alpha_t=alpha_t,
-            d_alpha_t=d_alpha_t,
-        )
+        if not d_alpha_t.dtype.is_complex:
+            bad_da = ~torch.isfinite(d_alpha_t)
+            safe_d_alpha_t = torch.where(bad_da, torch.ones_like(d_alpha_t), d_alpha_t)
+            x_t, dx_t = self.manifold.geodesic_and_velocity(
+                x_0=x_0_aligned,
+                x_1=x_1_aligned,
+                alpha_t=alpha_t,
+                d_alpha_t=safe_d_alpha_t,
+            )
+            # On non-finite d_alpha_t rows (e.g. Poly(n < 1) at t = 0),
+            # safe_d_alpha_t = 1 returns the finite geometric tangent
+            # v_alpha = d(geodesic)/d(alpha). Rescale those rows with detached
+            # d_alpha_t, mapping 0 * +-inf -> 0 for coincident endpoints and
+            # orthogonal zero components (while preserving NaN inputs), and
+            # keeping unselected singular rows isolated from backward grads.
+            dx_det = dx_t.detach()
+            da_det = d_alpha_t.detach().to(dtype=dx_det.dtype)
+            sing_dx = torch.where(
+                torch.isinf(da_det) & (dx_det == 0),
+                torch.zeros_like(dx_det),
+                da_det * dx_det,
+            )
+            dx_t = torch.where(bad_da, sing_dx, dx_t)
+        else:
+            x_t, dx_t = self.manifold.geodesic_and_velocity(
+                x_0=x_0_aligned,
+                x_1=x_1_aligned,
+                alpha_t=alpha_t,
+                d_alpha_t=d_alpha_t,
+            )
         if x_t.shape == x_1_aligned.shape:
             x_t = x_t.reshape_as(x_1)
             dx_t = dx_t.reshape_as(x_1)
