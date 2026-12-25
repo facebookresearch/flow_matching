@@ -624,14 +624,21 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
             x_1_base = x_1.to(dtype=work_dtype)
             u = x_1_base - x_0_base
             in_unit = (alpha_f >= 0.0) & (alpha_f <= 1.0)
+            u_fin = torch.isfinite(u)
+            zero_u = torch.zeros_like(u)
+            # Mask inactive overflowing u before multiplying so shared scalar
+            # alpha_t / d_alpha_t gradients never pick up 0 * inf = NaN from
+            # unselected rows in torch.where backward!
+            safe_u_xt = torch.where(in_unit, zero_u, u)
+            safe_u_dx = torch.where(u_fin, u, zero_u)
             x_t = torch.where(
                 in_unit,
                 (1.0 - alpha_f) * x_0_base + alpha_f * x_1_base,
-                x_0_base + alpha_f * u,
+                x_0_base + alpha_f * safe_u_xt,
             )
             dx_t = torch.where(
-                torch.isfinite(u),
-                d_alpha_f * u,
+                u_fin,
+                d_alpha_f * safe_u_dx,
                 d_alpha_f * x_1_base - d_alpha_f * x_0_base,
             )
         x_t = x_t.to(dtype=out_dtype)

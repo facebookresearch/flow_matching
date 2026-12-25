@@ -284,20 +284,29 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             Tensor: Orthogonal projection :math:`u - \langle x, u \rangle x`.
         """
         out_dtype = _promoted_float_dtype(x, u)
-        if x.shape[-1] == 0 or u.shape[-1] == 0:
+        dim = u.shape[-1]
+        if x.shape[-1] == 0 or dim == 0:
             return (u - (x * u).sum(dim=-1, keepdim=True) * x).to(dtype=out_dtype)
         acc_dtype = (
             torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
         )
         x_acc = x.to(dtype=acc_dtype)
         u_acc = u.to(dtype=acc_dtype)
+        # Scale only the dot-product accumulation by an exact power of two (>= D)
+        # on rows whose L-inf norm could overflow sum(x * u): keeps u_acc unscaled
+        # (so small components like [1e38, 1e-8] never underflow) and keeps backward
+        # scaling bounded by pow2_d (never multiplying upstream grads by 3e38!).
+        fmax = float(torch.finfo(acc_dtype).max)
+        pow2_d = float(1 << max(1, (dim - 1).bit_length()))
         su = u_acc.detach().abs().amax(dim=-1, keepdim=True)
-        tiny = float(torch.finfo(acc_dtype).tiny)
-        valid_su = (su > 0.0) & torch.isfinite(su)
-        safe_su = torch.where(valid_su, su.clamp_min(tiny), u_acc.new_ones(()))
-        u_s = u_acc / safe_su
-        proj_s = u_s - (x_acc * u_s).sum(dim=-1, keepdim=True) * x_acc
-        return (proj_s * safe_su).to(dtype=out_dtype)
+        need_scale = (su > (fmax / (2.0 * pow2_d))) & torch.isfinite(su)
+        safe_su = torch.where(
+            need_scale,
+            u_acc.new_full((), pow2_d),
+            u_acc.new_ones(()),
+        )
+        dot_scaled = (x_acc * (u_acc / safe_su)).sum(dim=-1, keepdim=True)
+        return (u_acc - (dot_scaled * x_acc) * safe_su).to(dtype=out_dtype)
 
     @staticmethod
     def _inf_norm_max(x_acc: Tensor, y_acc: Tensor) -> Tensor:

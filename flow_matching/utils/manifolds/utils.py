@@ -93,7 +93,11 @@ def geodesic(
         if t.ndim == 0:
             tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
             out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
-            return out.to(dtype=out_dtype) if out_dtype is not None else out
+            if out_dtype is not None:
+                out = out.to(dtype=out_dtype)
+                if out_dtype in (torch.float16, torch.bfloat16):
+                    out = manifold.projx(out)
+            return out
         if t.ndim != 1:
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
@@ -101,7 +105,10 @@ def geodesic(
         tangent_vecs = torch.einsum("i,...k->...ik", t_eval, tangent)
         points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
         if out_dtype is not None:
-            return points_at_time_t.to(dtype=out_dtype)
+            points_at_time_t = points_at_time_t.to(dtype=out_dtype)
+            if out_dtype in (torch.float16, torch.bfloat16):
+                points_at_time_t = manifold.projx(points_at_time_t)
+            return points_at_time_t
         return points_at_time_t
 
     return path

@@ -1256,8 +1256,27 @@ class TestManifoldNumerics(unittest.TestCase):
                 torch.testing.assert_close(
                     dx38, torch.tensor([[3e38]], device=dev), rtol=1e-6, atol=1e-6
                 )
+                # Shared scalar alpha / d_alpha gradients on mixed overflowing/normal rows
+                # must stay exact (2.0, 2.0), never picking up 0 * inf = NaN!
+                alpha_sh = torch.tensor(0.5, device=dev, requires_grad=True)
+                dalpha_sh = torch.tensor(0.5, device=dev, requires_grad=True)
+                p_sh, q_sh = euc.geodesic_and_velocity(
+                    torch.tensor([[-3e38], [1.0]], device=dev),
+                    torch.tensor([[3e38], [3.0]], device=dev),
+                    alpha_sh,
+                    dalpha_sh,
+                )
+                ga_sh, gda_sh = torch.autograd.grad(
+                    p_sh[1, 0] + q_sh[1, 0], (alpha_sh, dalpha_sh)
+                )
+                torch.testing.assert_close(
+                    ga_sh, torch.tensor(2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    gda_sh, torch.tensor(2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
 
-                # 2. Sphere.proju FP16 & FP32 large tangent vectors (no dot-product overflow!).
+                # 2. Sphere.proju FP16 & FP32 large tangent vectors + small-component & grad preservation!
                 x_sp = torch.full((4,), 0.5, dtype=torch.float16, device=dev)
                 u_sp = torch.tensor(
                     [60000.0, 60000.0, 40000.0, 40000.0],
@@ -1285,6 +1304,18 @@ class TestManifoldNumerics(unittest.TestCase):
                     torch.tensor([5e37, 5e37, -5e37, -5e37], device=dev),
                     rtol=1e-6,
                     atol=1e31,
+                )
+                # Large + tiny mixed components keep tiny component exact AND grad finite!
+                x_e0 = torch.tensor([1.0, 0.0], device=dev)
+                u_mix = torch.tensor([3e38, 1.0], device=dev, requires_grad=True)
+                p_mix = sp.proju(x_e0, u_mix)
+                g_mix = torch.autograd.grad(2.0 * p_mix[1], u_mix)[0]
+                torch.testing.assert_close(
+                    g_mix, torch.tensor([0.0, 2.0], device=dev), rtol=1e-6, atol=1e-6
+                )
+                p_tiny = sp.proju(x_e0, torch.tensor([1e38, 1e-8], device=dev))
+                torch.testing.assert_close(
+                    p_tiny, torch.tensor([0.0, 1e-8], device=dev), rtol=1e-6, atol=0.0
                 )
 
                 # 3. Sphere.projx extreme magnitudes (1e25, 1e-25, subnormal 1e-44) + exact grads
@@ -1344,6 +1375,23 @@ class TestManifoldNumerics(unittest.TestCase):
                     atol=1e-3,
                 )
                 torch.testing.assert_close(pts_pb16[1], -x_pb, rtol=1e-3, atol=1e-3)
+                # Half-precision FlatTorus geodesic() stays strictly inside [0, 2*pi) (invariant
+                # under projx, never rounding to dtype(2*pi)!) for both 1-D and 0-D scalar times!
+                torus = FlatTorus()
+                for dt_half in (torch.float16, torch.bfloat16):
+                    g_tor = geodesic(
+                        torus,
+                        torch.tensor([0.0], dtype=dt_half, device=dev),
+                        torch.tensor([6.25], dtype=dt_half, device=dev),
+                    )
+                    pts_1d = g_tor(
+                        torch.tensor([0.0, 0.01, 1.0], dtype=dt_half, device=dev)
+                    )
+                    self.assertTrue(torch.equal(pts_1d, torus.projx(pts_1d)))
+                    self.assertEqual(float(pts_1d[1].item()), 0.0)
+                    pt_0d = g_tor(torch.tensor(0.01, dtype=dt_half, device=dev))
+                    self.assertTrue(torch.equal(pt_0d, torus.projx(pt_0d)))
+                    self.assertEqual(float(pt_0d.item()), 0.0)
 
 
 if __name__ == "__main__":
