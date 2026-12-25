@@ -115,14 +115,21 @@ def _reduce_to_shape(grad: Tensor, target_shape: torch.Size) -> Tensor:
 _CHUNK_BYTES_THRESHOLD = 4 * 1024 * 1024
 
 
-def _zero_inf_times_zero_inplace(res: Tensor, scale_inf: Tensor, delta: Tensor) -> None:
-    """Zero ``0 * +-inf -> NaN`` entries in place on ``res`` with bounded launches and HBM."""
+def _zero_inf_times_zero_inplace(
+    res: Tensor,
+    scale_inf: Tensor,
+    delta: Tensor,
+    mul_scale: Optional[Tensor] = None,
+) -> None:
+    """Zero ``0 * +-inf -> NaN`` entries (optionally multiplying ``mul_scale``) in place with bounded HBM."""
     n_el = res.numel()
     if n_el == 0:
         return
     if n_el * res.element_size() <= _CHUNK_BYTES_THRESHOLD:
         m = delta.expand_as(res) == 0
         m.logical_and_(scale_inf)
+        if mul_scale is not None:
+            res.mul_(mul_scale)
         res.masked_fill_(m, 0.0)
         return
     # Slice along the first axis with size > 1 into <= 8 chunks without copying
@@ -136,6 +143,7 @@ def _zero_inf_times_zero_inplace(res: Tensor, scale_inf: Tensor, delta: Tensor) 
     step = max(1, (dim_size + 7) // 8)
     s_exp = scale_inf.expand_as(res)
     d_exp = delta.expand_as(res)
+    m_exp = mul_scale.expand_as(res) if mul_scale is not None else None
     for start in range(0, dim_size, step):
         length = min(step, dim_size - start)
         r_sl = res.narrow(dim, start, length)
@@ -143,6 +151,8 @@ def _zero_inf_times_zero_inplace(res: Tensor, scale_inf: Tensor, delta: Tensor) 
         s_sl = s_exp.narrow(dim, start, length)
         m_c = d_sl == 0
         m_c.logical_and_(s_sl)
+        if m_exp is not None:
+            r_sl.mul_(m_exp.narrow(dim, start, length))
         r_sl.masked_fill_(m_c, 0.0)
 
 
@@ -572,10 +582,16 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         else:
             tail_diag = -out.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
+        in_functorch = torch._C._are_functorch_transforms_active()
+        has_dual_tangent = (not in_functorch) and (
+            torch.autograd.forward_ad.unpack_dual(posterior).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(scale).tangent is not None
+        )
         if not (
             posterior.requires_grad
             or scale.requires_grad
-            or torch._C._are_functorch_transforms_active()
+            or has_dual_tangent
+            or in_functorch
             or torch.jit.is_tracing()
         ):
             out.scatter_(-1, idx, diag)
@@ -607,31 +623,7 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 out.shape, scale.shape
             ):
                 if scale_inf is not None and out.numel() > 0:
-                    n_el = out.numel()
-                    if n_el * out.element_size() <= _CHUNK_BYTES_THRESHOLD:
-                        m = out == 0
-                        m.logical_and_(scale_inf)
-                        out.mul_(scale)
-                        out.masked_fill_(m, 0.0)
-                    else:
-                        dim = 0
-                        for d in range(out.ndim):
-                            if out.shape[d] > 1:
-                                dim = d
-                                break
-                        dim_size = out.shape[dim]
-                        step = max(1, (dim_size + 7) // 8)
-                        s_inf_exp = scale_inf.expand_as(out)
-                        s_exp = scale.expand_as(out)
-                        for start in range(0, dim_size, step):
-                            length = min(step, dim_size - start)
-                            o_sl = out.narrow(dim, start, length)
-                            s_inf_sl = s_inf_exp.narrow(dim, start, length)
-                            s_sl = s_exp.narrow(dim, start, length)
-                            m_c = o_sl == 0
-                            m_c.logical_and_(s_inf_sl)
-                            o_sl.mul_(s_sl)
-                            o_sl.masked_fill_(m_c, 0.0)
+                    _zero_inf_times_zero_inplace(out, scale_inf, out, mul_scale=scale)
                     return out
                 out.mul_(scale)
                 return out
@@ -641,16 +633,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             return res_ng
         delta = out.scatter(-1, idx, diag)
         del out
-        has_dual_tangent = (
-            torch.autograd.forward_ad.unpack_dual(delta).tangent is not None
-            or torch.autograd.forward_ad.unpack_dual(scale).tangent is not None
-        )
         use_custom_mul = (
             torch.is_grad_enabled()
             and (delta.requires_grad or scale.requires_grad)
             and not scale.dtype.is_complex
             and not has_dual_tangent
-            and not torch._C._are_functorch_transforms_active()
+            and not in_functorch
             and not torch.jit.is_tracing()
         )
         if widened_fp16:

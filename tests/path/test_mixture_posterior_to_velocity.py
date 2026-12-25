@@ -75,7 +75,7 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                             *t_ref.shape, *([1] * (oh.ndim - t_ref.ndim))
                         )
                         so = path.scheduler(tb)
-                        expected = (so.d_alpha_t / (1 - so.alpha_t)) * (p_ref - oh)
+                        expected = (so.d_alpha_t / so.sigma_t) * (p_ref - oh)
 
                         self.assertTrue(torch.equal(actual, expected))
                         self.assertEqual(actual.dtype, expected.dtype)
@@ -1154,6 +1154,100 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                         )
                 self.assertEqual(rand_dtypes, [torch.float64])
                 self.assertEqual(int((ps_s.x_t == 1).sum().item()), 0)
+
+            # 6. torch.func.jvp(vmap(...)) works without aten::_unpack_dual error,
+            #    and forward_ad works both with and without requires_grad=True.
+            with self.subTest(device=dev, case="jvp_vmap_and_forward_ad_no_rg"):
+                mp_j = MixtureDiscreteProbPath(CondOTScheduler())
+                z_j = torch.zeros((3, 2), device=dev, dtype=torch.float64)
+                x_j = torch.zeros(3, device=dev, dtype=torch.long)
+                t_j = torch.tensor(
+                    [[0.01, 0.5, 0.99], [0.01, 0.5, 0.99]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                jv_res = torch.func.jvp(
+                    torch.func.vmap(lambda s: mp_j.posterior_to_velocity(z_j, x_j, s)),
+                    (t_j,),
+                    (torch.ones_like(t_j),),
+                )
+                out_jv, tan_jv = jv_res[0], jv_res[1]
+                self.assertTrue(torch.isfinite(out_jv).all())
+                self.assertTrue(torch.isfinite(tan_jv).all())
+                t_fa = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float64)
+                tt_fa = torch.tensor([1.0, 0.0], device=dev, dtype=torch.float64)
+                with torch.autograd.forward_ad.dual_level():
+                    u_fa = mp_j.posterior_to_velocity(
+                        torch.zeros((2, 2), device=dev, dtype=torch.float64),
+                        torch.zeros(2, device=dev, dtype=torch.long),
+                        torch.autograd.forward_ad.make_dual(t_fa, tt_fa),
+                    )
+                    tan_fa = torch.autograd.forward_ad.unpack_dual(u_fa).tangent
+                self.assertIsNotNone(tan_fa)
+                assert tan_fa is not None
+                torch.testing.assert_close(
+                    tan_fa[:, 1],
+                    torch.tensor([2.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+            # 7. > 4 MiB chunked point-mass zeroing on both CPU and CUDA (no_grad + grad + broadcast)
+            with self.subTest(device=dev, case="large_chunked_point_mass_zeroing"):
+                mp_lg = MixtureDiscreteProbPath(CondOTScheduler())
+                z_lg = torch.full((2, 262_145, 2), float("-inf"), device=dev)
+                z_lg[:, :, 0] = 0.0
+                x_lg = torch.zeros((2, 262_145), device=dev, dtype=torch.long)
+                t_lg = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float32)
+                with torch.no_grad():
+                    u_lg_ng = mp_lg.posterior_to_velocity(z_lg, x_lg, t_lg)
+                self.assertTrue(torch.equal(u_lg_ng, torch.zeros_like(u_lg_ng)))
+                z_lg_b = torch.full((1, 530_000), float("-inf"), device=dev)
+                z_lg_b[0, :2] = 0.0
+                z_lg_b.requires_grad_(True)
+                u_lg_g = mp_lg.posterior_to_velocity(
+                    z_lg_b,
+                    torch.zeros(1, device=dev, dtype=torch.long),
+                    torch.tensor([0.25, 1.0], device=dev, dtype=torch.float64),
+                )
+                self.assertEqual(tuple(u_lg_g.shape), (2, 530_000))
+                torch.testing.assert_close(
+                    u_lg_g[0, :2],
+                    torch.tensor(
+                        [-2.0 / 3.0, 2.0 / 3.0], device=dev, dtype=torch.float64
+                    ),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                self.assertEqual(u_lg_g[1, 2:].abs().max().item(), 0.0)
+                (g_lg_b,) = torch.autograd.grad(u_lg_g[0, 1], (z_lg_b,))
+                self.assertTrue(torch.isfinite(g_lg_b).all())
+
+            # 8. Widened FP16 Poly(2.0) point-mass & broadcast coverage (eager + grad + no_grad + vmap)
+            if dev == "cuda" or torch_mm >= (2, 2):
+                with self.subTest(device=dev, case="widened_fp16_poly_point_mass"):
+                    mp_p2 = MixtureDiscreteProbPath(PolynomialConvexScheduler(2.0))
+                    z_p2 = torch.tensor(
+                        [[0.0, float("-inf")]], device=dev, dtype=torch.float16
+                    )
+                    x_p2 = torch.zeros(1, device=dev, dtype=torch.long)
+                    t_p2_b = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float16)
+                    with torch.no_grad():
+                        u_p2_ng = mp_p2.posterior_to_velocity(z_p2, x_p2, t_p2_b)
+                    self.assertTrue(torch.equal(u_p2_ng, torch.zeros_like(u_p2_ng)))
+                    z_p2_g = z_p2.clone().requires_grad_(True)
+                    t_p2_g = t_p2_b.clone().requires_grad_(True)
+                    u_p2_g = mp_p2.posterior_to_velocity(z_p2_g, x_p2, t_p2_g)
+                    self.assertTrue(torch.equal(u_p2_g, torch.zeros_like(u_p2_g)))
+                    gz_p2, gt_p2 = torch.autograd.grad(u_p2_g[0, 1], (z_p2_g, t_p2_g))
+                    self.assertTrue(
+                        torch.isfinite(gz_p2).all() and torch.isfinite(gt_p2).all()
+                    )
+                    # Exercise functorch fallback on widened_fp16 too
+                    u_p2_vm = torch.func.vmap(
+                        lambda s: mp_p2.posterior_to_velocity(z_p2, x_p2, s)
+                    )(t_p2_b.unsqueeze(-1))
+                    self.assertTrue(torch.equal(u_p2_vm, torch.zeros_like(u_p2_vm)))
 
 
 if __name__ == "__main__":
