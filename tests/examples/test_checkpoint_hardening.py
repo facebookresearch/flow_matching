@@ -276,6 +276,80 @@ def _ddp_toctou_replace_worker(
         dist.destroy_process_group()
 
 
+def _ddp_stale_local_cache_refresh_worker(
+    rank: int,
+    world_size: int,
+    init_file: str,
+    cache_dir: str,
+    result_queue: Any,
+) -> None:
+    """Two-node DDP where node 1 holds a stale v1 cache at rank 0's pathname refreshes to v2."""
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=5),
+    )
+    try:
+        with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            buf_v2 = io.BytesIO()
+            torch.save({"model": {}, "epoch": 20}, buf_v2)
+            v2_bytes = buf_v2.getvalue()
+
+            rank_dir = pathlib.Path(cache_dir) / f"node{rank}"
+            rank_dir.mkdir(parents=True, exist_ok=True)
+            local_file = rank_dir / "checkpoint.pth"
+            if rank == 1:
+                # Stale v1 file already exists at the exact same pathname on node 1.
+                torch.save({"model": {}, "epoch": 1}, local_file)
+
+            dl_calls = 0
+
+            def _fake_dl(*args: Any, **kwargs: Any) -> pathlib.Path:
+                nonlocal dl_calls
+                dl_calls += 1
+                local_file.write_bytes(v2_bytes)
+                return pathlib.Path("checkpoint.pth")
+
+            old_cwd = os.getcwd()
+            os.chdir(rank_dir)
+            try:
+                with (
+                    patch.object(
+                        cd_mod,
+                        "download_https_checkpoint",
+                        side_effect=_fake_dl,
+                    ),
+                    patch.object(
+                        pathlib.Path,
+                        "resolve",
+                        lambda self, strict=False: self,
+                    ),
+                    patch.object(
+                        ls_mod.socket,
+                        "gethostname",
+                        return_value=f"node-{rank}",
+                    ),
+                ):
+                    loaded = ls_mod._load_checkpoint(
+                        "https://example.org/multinode/checkpoint.pth"
+                    )
+                    epoch_loaded = int(loaded["epoch"])
+            finally:
+                os.chdir(old_cwd)
+
+            probe = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(probe)
+            result_queue.put((rank, epoch_loaded, dl_calls, int(probe.item())))
+    finally:
+        dist.destroy_process_group()
+
+
 class TestCheckpointHardening(unittest.TestCase):
     def test_redirect_location_percent_encodes_spaces_and_utf8_while_blocking_controls(
         self,
@@ -451,6 +525,29 @@ class TestCheckpointHardening(unittest.TestCase):
             ls_mod.save_on_master({"epoch": 4}, bracket_ckpt)
             self.assertTrue(bracket_ckpt.is_file())
             self.assertFalse(bracket_stale.exists())
+
+            # Negative checkpoint epoch must raise ValueError BEFORE mutating model weights.
+            neg_ckpt_path = pathlib.Path(tmpdir) / "neg_epoch.pth"
+            opt = torch.optim.SGD(model.parameters(), lr=0.1)
+            orig_weight = model.weight.detach().clone()
+            torch.save(
+                {
+                    "model": {
+                        "weight": torch.full_like(model.weight, 99.0),
+                        "bias": torch.zeros_like(model.bias),
+                    },
+                    "optimizer": opt.state_dict(),
+                    "epoch": -5,
+                },
+                neg_ckpt_path,
+            )
+            neg_args = argparse.Namespace(
+                resume=str(neg_ckpt_path), eval_only=False, start_epoch=0
+            )
+            with self.assertRaises(ValueError):
+                ls_mod.load_model(neg_args, model, optimizer=opt)
+            self.assertTrue(torch.equal(model.weight.detach(), orig_weight))
+            self.assertEqual(neg_args.start_epoch, 0)
 
     def test_submitit_positive_bounds_requeue_redaction_and_empty_output_dir(
         self,
@@ -972,6 +1069,32 @@ class TestCheckpointHardening(unittest.TestCase):
                         self.assertEqual(results[1][1][0], "err")
                         self.assertIn("digest mismatch", results[0][1][1])
                         self.assertIn("digest mismatch", results[1][1][1])
+
+            # Two-node DDP where node 1 holds a stale v1 cache at the same pathname as
+            # rank 0's v2 download must refresh once and succeed with epoch 20 on both ranks.
+            with (
+                self.subTest(stale_cache_refresh=True),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                init_file = str(pathlib.Path(tmpdir) / "ddp_stale_init")
+                cache_dir = str(pathlib.Path(tmpdir) / "cache")
+                q3: Any = ctx.Queue()
+                procs = [
+                    ctx.Process(
+                        target=_ddp_stale_local_cache_refresh_worker,
+                        args=(rank, 2, init_file, cache_dir, q3),
+                    )
+                    for rank in range(2)
+                ]
+                for p in procs:
+                    p.start()
+                for p in procs:
+                    p.join(timeout=20)
+                    self.assertEqual(p.exitcode, 0)
+                results = sorted([q3.get(timeout=5), q3.get(timeout=5)])
+                self.assertEqual([r[3] for r in results], [3, 3])
+                self.assertEqual([r[1] for r in results], [20, 20])
+                self.assertEqual([r[2] for r in results], [1, 1])
 
 
 if __name__ == "__main__":
