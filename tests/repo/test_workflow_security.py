@@ -32,8 +32,11 @@ _UNTRUSTED_CTX_RE = re.compile(
 # (CWE-377); use mktemp / mktemp -d inside $RUNNER_TEMP instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
 _VENV_CMD_RE = re.compile(
-    r"(?:^|[\s;|&(])"
-    r"(?:(?:[^\s;|&(]*/)?python[0-9.]*(?:\s+-[A-Za-z0-9]+)*\s+-m\s+venv|virtualenv|uv\s+venv)\b"
+    r"(?:^|[\s;|&(])(?:[^\s;|&(]*/)?(?:"
+    r"python[0-9.]*(?:\s+(?:-[WXO]\s+\S+|-[A-Za-z0-9=]+))*\s+-m\s+venv"
+    r"|virtualenv"
+    r"|uv\s+venv"
+    r")\b"
 )
 _VENV_VALUE_FLAGS = frozenset(
     {"--prompt", "-p", "--python", "--python-preference", "--link-mode"}
@@ -185,7 +188,11 @@ def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
                 idx += 1
                 continue
             if not skip_flags and tok.startswith("-"):
-                if "=" not in tok and tok in _VENV_VALUE_FLAGS:
+                if tok.startswith("--dest="):
+                    if tok.split("=", 1)[1].strip("'\"").startswith("/tmp/"):
+                        return True
+                    idx += 1
+                elif "=" not in tok and tok in _VENV_VALUE_FLAGS:
                     idx += 2
                 else:
                     idx += 1
@@ -1267,7 +1274,15 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - uses: actions/checkout@{sha}\n"
                 f"        with:\n"
                 f"          persist-credentials: false\n"
-                f"      - run: uv venv --seed /tmp/v\n"
+                f"      - run: /usr/local/bin/uv venv --seed /tmp/v\n"
+            ),
+            "fixed_tmp_virtualenv_dest_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/virtualenv --dest=/tmp/v\n"
             ),
             "fixed_tmp_venv_prompt_and_flags": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
@@ -1275,7 +1290,7 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - uses: actions/checkout@{sha}\n"
                 f"        with:\n"
                 f"          persist-credentials: false\n"
-                f"      - run: /usr/bin/python3 -P -m venv --prompt myenv /tmp/v\n"
+                f"      - run: /usr/bin/python3 -W ignore -X dev -m venv --prompt myenv /tmp/v\n"
             ),
             "fixed_tmp_venv_after_escaped_backslash_quote": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
