@@ -2,6 +2,7 @@ dependencies:
   - pandoc
   - pip:
     - ipython
+    - requests
     - sphinx
     - sphinxcontrib-katex
     - nbsphinx

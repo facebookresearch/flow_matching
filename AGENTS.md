@@ -12,7 +12,7 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 | `tests/` | `unittest` / `pytest` tests for paths, solvers, loss, utilities, and examples. See `tests/test_compile_and_device.py` for device and compilation checks. | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests, `.[dev]` resolution, ≥95% combined line and branch coverage, core & test `mypy`, packaging, and strict Sphinx `-W` docs), `gpu-tests.yaml` (T4 `sm_75` CUDA tests on PyTorch `>=2.16` `cu132` with zero skips and compilation checks), `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, DDP, `MANIFEST.in`/sdist, doc snippets, `torch>=2.1.2` min-deps, repo hygiene), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks), and `ci-python-optimized.yaml` (`python -O`). | — |
+| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests with `pytest` on 3.12, `.[dev]` resolution, ≥95% combined line and branch coverage, tightened core & test `mypy`, PEP 517 packaging, strict Sphinx `-W` docs, and stale-guarded serialized `deploy-docs`), `gpu-tests.yaml` (T4 `sm_75` CUDA tests on PyTorch `>=2.16` `cu132` with zero skips, randomized-order and warning guards, and compilation checks), `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, offline W&B SDK check, DDP, `MANIFEST.in`/sdist, doc snippets, `tqdm`-free `torch>=2.1.2` min-deps, `flake8`/`ruff` Bandit & idiom checks, `ResourceWarning`/env/logging isolation, repo hygiene), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks), and `ci-python-optimized.yaml` (`python -O` with full deps and zero non-CUDA skips). | — |
 
 ## Core Mathematical Conventions
 
@@ -25,7 +25,7 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`setup.py` requires Python `>=3.10.0` and lists `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`PyTorch >= 2.16` `cu132`).
+`pyproject.toml` specifies PEP 517 `[build-system]` metadata (`setuptools>=66.1`), while `setup.py` declares Python `>=3.10.0` and runtime requirements `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`PyTorch >= 2.16` `cu132`).
 
 ```bash
 # Run full unit test suite with whole-package branch coverage (exact CI command)
@@ -41,9 +41,13 @@ CUDA_VISIBLE_DEVICES="" CXX=/nonexistent CC=/nonexistent python -m unittest test
 # Formatting, linting & typing (exact CI commands; formatter/linter pins match .pre-commit-config.yaml)
 git ls-files -z -- '*.py' | xargs -0 ufmt check
 flake8 flow_matching tests
+flake8 examples docs
 pydoclint --style=google flow_matching
-mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs --warn-redundant-casts --no-implicit-optional flow_matching/
-mypy --follow-imports=silent tests/
+ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
+ruff check --select F,E9,W605 --extend-exclude '*.ipynb' tests examples docs setup.py
+ruff check --select F821,E9,W605 examples
+mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs --warn-redundant-casts --no-implicit-optional --strict-equality --warn-unused-configs flow_matching/
+mypy --follow-imports=silent --warn-redundant-casts --no-implicit-optional --strict-equality --warn-unreachable tests/
 
 # Build & validate wheel/sdist (exact CI package job)
 python -m build && twine check dist/*

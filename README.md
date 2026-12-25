@@ -78,7 +78,7 @@ The repository is organized as follows:
 .
 ├── flow_matching                  # Core PyTorch library
 │   ├── loss                       # Discrete generalized KL loss
-│   ├── path                       # Affine, discrete mixture, and Riemannian geodesic paths
+│   ├── path                       # Affine, discrete mixture, Riemannian geodesic paths, and minibatch OT coupling
 │   │   └── scheduler              # Schedulers, schedule transformations, and time samplers/grids
 │   ├── solver                     # ODE, SDE, discrete Euler CTMC, and Riemannian ODE solvers
 │   └── utils                      # ModelWrapper, CFGModelWrapper, manifolds (incl. SO3 & PoincareBall), and tensor utilities
