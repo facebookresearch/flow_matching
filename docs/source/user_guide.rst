@@ -107,7 +107,7 @@ For Euclidean states :math:`X_t = \alpha_t X_1 + \sigma_t X_0`, train a velocity
 Minibatch Optimal Transport Coupling
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-To straighten conditional paths during training (`arXiv:2412.06264 <https://arxiv.org/abs/2412.06264>`_ §4.7),
+To straighten the learned marginal trajectories (multisample couplings, `arXiv:2412.06264 <https://arxiv.org/abs/2412.06264>`_ §4.9.2, motivated by §4.7),
 pair minibatches with :func:`~flow_matching.path.sample_ot_coupling` (backed by
 :func:`~flow_matching.path.sinkhorn_plan`) before calling ``path.sample(...)``.
 With ``replace=True`` (default), every source element ``x_0[i]`` is kept once and paired from row ``i`` of the plan;
@@ -257,7 +257,7 @@ Keep these contracts in mind when writing custom models:
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
-     - ``projx=True`` projects floating-point ``x_init`` before step 0 and states after each step (accumulating ``float16``/``bfloat16`` states in ``float32``); ``proju=True`` projects tangent velocities onto the tangent space.
+     - Accumulates ``float16``/``bfloat16`` states in ``float32``; ``projx=True`` projects floating-point ``x_init`` before step 0 and states after each step; ``proju=True`` projects tangent velocities onto the tangent space.
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``

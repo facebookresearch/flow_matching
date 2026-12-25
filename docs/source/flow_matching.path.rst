@@ -42,7 +42,7 @@ Corresponds to an instance of a sample drawn from the probability path.
 Optimal Transport Coupling
 --------------------------------
 
-Entropic minibatch optimal transport plans and coupled sampling (arXiv:2412.06264 §4.7).
+Entropic minibatch optimal transport plans and coupled sampling (multisample couplings, arXiv:2412.06264 §4.9.2).
 
 .. autosummary::
    :toctree: generated

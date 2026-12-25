@@ -44,7 +44,7 @@ examples/
 - **PyTorch version note:** `examples/image/training/grad_scaler.py` uses `torch.amp.GradScaler(device_type, ...)` (absent on the `2.1.2` core floor; CI verifies the image trainer with `torch==2.5.1` + `torchvision==0.20.1` in `.github/workflows/ci-extended.yaml`).
 - **Model constraints:**
   - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:normalization`), so `model_channels * mult` must be divisible by `32`.
-  - `DiscreteUNetModel` additionally raises `ValueError` unless `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:DiscreteUNetModel.__init__`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
+  - `DiscreteUNetModel` additionally raises `ValueError` unless `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:DiscreteUNetModel.__post_init__`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
   - `zero_module` (`models/nn.py:zero_module`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
   - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
 - **Known traps to be aware of before editing:**
