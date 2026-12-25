@@ -257,7 +257,7 @@ Keep these contracts in mind when writing custom models:
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
-     - ``projx=True`` projects ``x_init`` before step 0 and states after each step (accumulating ``float16``/``bfloat16`` states in ``float32``); ``proju=True`` projects tangent velocities onto the tangent space.
+     - ``projx=True`` projects floating-point ``x_init`` before step 0 and states after each step (accumulating ``float16``/``bfloat16`` states in ``float32``); ``proju=True`` projects tangent velocities onto the tangent space.
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``
