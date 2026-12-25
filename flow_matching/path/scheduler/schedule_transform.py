@@ -441,8 +441,16 @@ class ScheduleTransformedModel(ModelWrapper):
             one_minus_r = 1.0 - r_vp
             dT_new_s = b_ns * r_vp + B_ns * one_minus_r
             T_new_s = 0.5 * one_minus_r * (b_ns + dT_new_s)
-            T_new_scaled = ratio * T_new_s
-            dT_new_scaled = ratio * dT_new_s
+            if math.isfinite(ratio):
+                T_new_scaled = ratio * T_new_s
+                dT_new_scaled = ratio * dT_new_s
+            else:
+                T_new_scaled = torch.where(
+                    T_new_s == 0, torch.zeros_like(T_new_s), ratio * T_new_s
+                )
+                dT_new_scaled = torch.where(
+                    dT_new_s == 0, torch.zeros_like(dT_new_s), ratio * dT_new_s
+                )
             zero_r = 0.0 * r_vp
             if b_o == 0 and B_o > 0:
                 if b_n == 0 and B_n > 0:
@@ -539,40 +547,60 @@ class ScheduleTransformedModel(ModelWrapper):
                     q_big = (denom_big / (B_os - b_os)) * ratio_sqrt
                     dt_big = (dT_new_s / denom_big) * ratio_sqrt
 
-                    safe_omr = torch.where(
-                        is_big, torch.zeros_like(one_minus_r), one_minus_r
-                    )
                     bn_over_bo = b_n / b_o
-                    dT_over_bo = bn_over_bo * r_vp + (B_n * safe_omr) / b_o
-                    T_over_bo = 0.5 * (bn_over_bo * safe_omr + safe_omr * dT_over_bo)
-                    # Note: on ~is_big, 2*(B_o - b_o)*T_new <= 1e20 * b_o^2, so
-                    # ((B_o - b_o) * T_over_bo) / b_o <= 0.5e20 (never overflows!).
-                    inner = 1.0 + 2.0 * (((B_o - b_o) * T_over_bo) / b_o)
-                    disc_nonpos = (~is_big) & (inner <= 0)
-                    disc_neg = (~is_big) & (inner < 0)
-                    safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
-                    sqrt_small = torch.sqrt(safe_inner)
-                    q_small = torch.where(
-                        disc_neg,
-                        torch.full_like(T_over_bo, float("nan")),
-                        torch.where(
-                            disc_nonpos,
-                            2.0 * T_over_bo,
-                            2.0 * T_over_bo / (1.0 + sqrt_small),
-                        ),
-                    )
-                    dt_small = torch.where(
-                        disc_neg,
-                        torch.full_like(T_over_bo, float("nan")),
-                        torch.where(
-                            disc_nonpos,
-                            torch.copysign(
-                                torch.full_like(T_over_bo, float("inf")),
-                                dT_over_bo.detach(),
+                    if math.isfinite(bn_over_bo):
+                        safe_omr = torch.where(
+                            is_big, torch.zeros_like(one_minus_r), one_minus_r
+                        )
+                        dT_over_bo = bn_over_bo * r_vp + (B_n * safe_omr) / b_o
+                        T_over_bo = 0.5 * (
+                            bn_over_bo * safe_omr + safe_omr * dT_over_bo
+                        )
+                        # Note: on ~is_big, 2*(B_o - b_o)*T_new <= 1e20 * b_o^2, so
+                        # ((B_o - b_o) * T_over_bo) / b_o <= 0.5e20 (never overflows!).
+                        inner = 1.0 + 2.0 * (((B_o - b_o) * T_over_bo) / b_o)
+                        disc_nonpos = (~is_big) & (inner <= 0)
+                        disc_neg = (~is_big) & (inner < 0)
+                        safe_inner = torch.where(
+                            disc_nonpos, torch.ones_like(inner), inner
+                        )
+                        sqrt_small = torch.sqrt(safe_inner)
+                        q_small = torch.where(
+                            disc_neg,
+                            torch.full_like(T_over_bo, float("nan")),
+                            torch.where(
+                                disc_nonpos,
+                                2.0 * T_over_bo,
+                                2.0 * T_over_bo / (1.0 + sqrt_small),
                             ),
-                            dT_over_bo / sqrt_small,
-                        ),
-                    )
+                        )
+                        dt_small = torch.where(
+                            disc_neg,
+                            torch.full_like(T_over_bo, float("nan")),
+                            torch.where(
+                                disc_nonpos,
+                                torch.copysign(
+                                    torch.full_like(T_over_bo, float("inf")),
+                                    dT_over_bo.detach(),
+                                ),
+                                dT_over_bo / sqrt_small,
+                            ),
+                        )
+                    else:
+                        t_neg = T_new_s < 0
+                        q_small = torch.where(
+                            t_neg,
+                            torch.full_like(T_new_s, float("nan")),
+                            torch.zeros_like(T_new_s),
+                        )
+                        dt_small = torch.where(
+                            t_neg,
+                            torch.full_like(T_new_s, float("nan")),
+                            torch.copysign(
+                                torch.full_like(T_new_s, float("inf")),
+                                dT_new_s.detach(),
+                            ),
+                        )
                     q_vp = torch.where(is_big, q_big, q_small)
                     dt_vp = torch.where(is_big, dt_big, dt_small)
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)

@@ -1381,12 +1381,22 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     rtol=1e-12,
                     atol=0.0,
                 )
-                out_120 = ScheduleTransformedModel(
+                stm_120 = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1e-120, 1e200),
                     VPScheduler(1e200, 1e200),
-                )(x0, r5)
+                )
+                r5_g = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_120 = stm_120(x0, r5_g)
                 torch.testing.assert_close(out_120.item(), 1.0, rtol=1e-12, atol=0.0)
+                (g_120,) = torch.autograd.grad(out_120.sum(), (r5_g,))
+                torch.testing.assert_close(g_120.item(), 1.0, rtol=1e-12, atol=0.0)
+                out_120_r1 = stm_120(
+                    x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                )
+                self.assertEqual(out_120_r1.item(), float("inf"))
                 out_250 = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1e-200, 1e250),
