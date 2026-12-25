@@ -1728,6 +1728,25 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 (g_40i,) = torch.autograd.grad(out_40i.sum(), (t_40i,))
                 self.assertTrue(torch.isfinite(g_40i).all())
 
+                # Complex operands on VP(0, 1e32) preserve imaginary parts when widening
+                for c_dt in (torch.complex64, torch.complex128):
+                    out_c32 = AffineProbPath(
+                        VPScheduler(0.0, 1e32)
+                    ).velocity_to_epsilon(
+                        torch.tensor([1e16j, 0j], device=dev, dtype=c_dt),
+                        torch.tensor([0j, 2j], device=dev, dtype=c_dt),
+                        torch.tensor([1.0, 0.5], device=dev, dtype=torch.float32),
+                    )
+                    self.assertEqual(out_c32.dtype, c_dt)
+                    torch.testing.assert_close(
+                        out_c32,
+                        torch.tensor(
+                            [-math.sqrt(2.0) * 1j, 2j], device=dev, dtype=c_dt
+                        ),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))

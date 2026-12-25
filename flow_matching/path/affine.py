@@ -1183,11 +1183,15 @@ class AffineProbPath(ProbPath[PathSample]):
                 target_dt = (
                     sigma_t.new_empty(()) + x_t.new_empty(()) + velocity.new_empty(())
                 ).dtype
+                x_w64_dt = torch.complex128 if x_t.dtype.is_complex else torch.float64
+                v_w64_dt = (
+                    torch.complex128 if velocity.dtype.is_complex else torch.float64
+                )
                 res_64 = _combine(
                     a_t,
-                    x_t.to(dtype=torch.float64),
+                    x_t.to(dtype=x_w64_dt),
                     b_t,
-                    velocity.to(dtype=torch.float64),
+                    velocity.to(dtype=v_w64_dt),
                     t,
                 )
                 return res_64.to(dtype=target_dt)
