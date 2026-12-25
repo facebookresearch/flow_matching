@@ -4,7 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast, Optional
+import math
+from fractions import Fraction
+from typing import Any, cast, Optional
 
 import torch
 from torch import Tensor
@@ -21,17 +23,56 @@ from flow_matching.path.scheduler.scheduler import (
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
 
-def _is_identical_builtin_scheduler(orig: Scheduler, new: Scheduler) -> bool:
-    orig_type = type(orig)
-    if orig_type is not type(new):
+def _exact_builtin_kind(scheduler: Scheduler) -> str:
+    """Return a string tag for exact built-in scheduler classes (empty for subclasses)."""
+    sched_type = type(scheduler)
+    if sched_type is VPScheduler:
+        return "vp"
+    if sched_type is LinearVPScheduler:
+        return "linear_vp"
+    if sched_type is PolynomialConvexScheduler:
+        return "poly"
+    if sched_type is CondOTScheduler:
+        return "condot"
+    if sched_type is CosineScheduler:
+        return "cosine"
+    return ""
+
+
+def _new_power_kind(scheduler: Scheduler) -> str:
+    """Return ``"condot"`` or ``"poly"`` if ``scheduler`` inherits their ``__call__``."""
+    sched_call = type(scheduler).__call__
+    if sched_call is CondOTScheduler.__call__:
+        return "condot"
+    if (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and sched_call is PolynomialConvexScheduler.__call__
+    ):
+        return "poly"
+    return ""
+
+
+def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
+    """Return True when ``scheduler`` uses the unmodified ``ConvexScheduler.snr_inverse``."""
+    return (
+        isinstance(scheduler, ConvexScheduler)
+        and "snr_inverse" not in scheduler.__dict__
+        and type(scheduler).snr_inverse is ConvexScheduler.snr_inverse
+    )
+
+
+def _is_identical_builtin_scheduler(
+    orig: Scheduler, new: Scheduler, orig_kind: str, new_kind: str
+) -> bool:
+    if not orig_kind or orig_kind != new_kind:
         return False
-    if orig_type in (CondOTScheduler, CosineScheduler, LinearVPScheduler):
+    if orig_kind in ("condot", "cosine", "linear_vp"):
         return True
-    if orig_type is PolynomialConvexScheduler:
+    if orig_kind == "poly":
         orig_poly = cast(PolynomialConvexScheduler, orig)
         new_poly = cast(PolynomialConvexScheduler, new)
         return orig_poly.n == new_poly.n
-    if orig_type is VPScheduler:
+    if orig_kind == "vp":
         orig_vp = cast(VPScheduler, orig)
         new_vp = cast(VPScheduler, new)
         return (
@@ -41,9 +82,9 @@ def _is_identical_builtin_scheduler(orig: Scheduler, new: Scheduler) -> bool:
 
 
 def _eval_new_scheduler(
-    scheduler: Scheduler, r_val: Tensor
+    scheduler: Scheduler, r_val: Tensor, new_kind: str
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
-    if type(scheduler) is LinearVPScheduler and not r_val.dtype.is_complex:
+    if new_kind == "linear_vp" and not r_val.dtype.is_complex:
         at_end = (r_val == 1.0) | (r_val == -1.0)
         safe_r = torch.where(at_end, torch.zeros_like(r_val), r_val)
         out = scheduler(t=safe_r)
@@ -51,8 +92,8 @@ def _eval_new_scheduler(
         sigma_r = torch.where(at_end, torch.zeros_like(out.sigma_t), out.sigma_t)
         return alpha_r, sigma_r, out.d_alpha_t, out.d_sigma_t, at_end
     if (
-        type(scheduler) is VPScheduler
-        and scheduler.beta_min > 0.0
+        new_kind == "vp"
+        and cast(VPScheduler, scheduler).beta_min > 0.0
         and not r_val.dtype.is_complex
     ):
         at_end = r_val == 1.0
@@ -62,7 +103,7 @@ def _eval_new_scheduler(
         sigma_r = torch.where(at_end, torch.zeros_like(out.sigma_t), out.sigma_t)
         d_alpha_r = torch.where(
             at_end,
-            torch.full_like(out.d_alpha_t, 0.5 * scheduler.beta_min),
+            torch.full_like(out.d_alpha_t, 0.5 * cast(VPScheduler, scheduler).beta_min),
             out.d_alpha_t,
         )
         return alpha_r, sigma_r, d_alpha_r, out.d_sigma_t, at_end
@@ -159,31 +200,97 @@ class ScheduleTransformedModel(ModelWrapper):
         new_scheduler: Scheduler,
     ):
         super().__init__(model=velocity_model)
-        self.original_scheduler = original_scheduler
-        self.new_scheduler = new_scheduler
-        # Precompute once in __init__ so PyTorch 2.1-2.4 TorchDynamo does not
-        # mis-evaluate class-attribute inspection inside forward().
-        self._uses_default_convex_snr_inverse: bool = (
-            isinstance(original_scheduler, ConvexScheduler)
-            and "snr_inverse" not in original_scheduler.__dict__
-            and type(original_scheduler).snr_inverse is ConvexScheduler.snr_inverse
-        )
-        # New schedulers inheriting the built-in CondOT/Polynomial __call__ have
-        # a known power order at r = 0, so the exact r^(m/n) closed form applies.
-        new_call = type(new_scheduler).__call__
-        self._new_is_condot_call: bool = new_call is CondOTScheduler.__call__
-        self._new_is_poly_call: bool = (
-            isinstance(new_scheduler, PolynomialConvexScheduler)
-            and new_call is PolynomialConvexScheduler.__call__
-        )
-
+        self._orig_kind: str = ""
+        self._uses_default_convex_snr_inverse: bool = False
+        self._new_kind: str = ""
+        self._new_power_kind: str = ""
+        self._vp_declining_disc_0_s: Optional[float] = None
+        self._vp_cached_betas: Optional[tuple[float, float, float, float]] = None
         if not (
-            hasattr(self.original_scheduler, "snr_inverse")
-            and callable(self.original_scheduler.snr_inverse)
+            hasattr(original_scheduler, "snr_inverse")
+            and callable(original_scheduler.snr_inverse)
         ):
             raise AssertionError(
                 "The original scheduler must have a callable 'snr_inverse' method."
             )
+        self.original_scheduler = original_scheduler
+        self.new_scheduler = new_scheduler
+
+    def _refresh_vp_pair_cache(self) -> None:
+        if (
+            self._orig_kind == "vp"
+            and self._new_kind == "vp"
+            and hasattr(self, "_original_scheduler")
+            and hasattr(self, "_new_scheduler")
+        ):
+            orig_vp = cast(VPScheduler, self._original_scheduler)
+            new_vp = cast(VPScheduler, self._new_scheduler)
+            b_o = orig_vp.beta_min
+            B_o = orig_vp.beta_max
+            b_n = new_vp.beta_min
+            B_n = new_vp.beta_max
+            if B_o < b_o:
+                s_o = max(b_o, B_o)
+                f_bo = Fraction(b_o)
+                f_Bo = Fraction(B_o)
+                f_bn = Fraction(b_n)
+                f_Bn = Fraction(B_n)
+                f_so = Fraction(s_o)
+                self._vp_declining_disc_0_s = float(
+                    (f_bo * f_bo + (f_Bo - f_bo) * (f_bn + f_Bn)) / (f_so * f_so)
+                )
+                self._vp_cached_betas = (b_o, B_o, b_n, B_n)
+                return
+        self._vp_declining_disc_0_s = None
+        self._vp_cached_betas = None
+
+    @property
+    def original_scheduler(self) -> Scheduler:
+        """Scheduler used by the wrapped model."""
+        return self._original_scheduler
+
+    @original_scheduler.setter
+    def original_scheduler(self, value: Scheduler) -> None:
+        if not (hasattr(value, "snr_inverse") and callable(value.snr_inverse)):
+            raise AssertionError(
+                "The original scheduler must have a callable 'snr_inverse' method."
+            )
+        self._original_scheduler = value
+        # Store string/bool tags so PyTorch 2.1-2.4 TorchDynamo guards
+        # scheduler reassignment cleanly without class-attribute inspection.
+        self._orig_kind = _exact_builtin_kind(value)
+        self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(value)
+        self._refresh_vp_pair_cache()
+
+    @property
+    def new_scheduler(self) -> Scheduler:
+        """Target scheduler for the transformed velocity."""
+        return self._new_scheduler
+
+    @new_scheduler.setter
+    def new_scheduler(self, value: Scheduler) -> None:
+        self._new_scheduler = value
+        self._new_kind = _exact_builtin_kind(value)
+        self._new_power_kind = _new_power_kind(value)
+        self._refresh_vp_pair_cache()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        orig_legacy = state.pop("original_scheduler", None)
+        new_legacy = state.pop("new_scheduler", None)
+        self.__dict__.update(state)
+        if orig_legacy is not None and "_original_scheduler" not in self.__dict__:
+            self._original_scheduler = orig_legacy
+        if new_legacy is not None and "_new_scheduler" not in self.__dict__:
+            self._new_scheduler = new_legacy
+        if "_original_scheduler" in self.__dict__:
+            self._orig_kind = _exact_builtin_kind(self._original_scheduler)
+            self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(
+                self._original_scheduler
+            )
+        if "_new_scheduler" in self.__dict__:
+            self._new_kind = _exact_builtin_kind(self._new_scheduler)
+            self._new_power_kind = _new_power_kind(self._new_scheduler)
+        self._refresh_vp_pair_cache()
 
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
         r"""
@@ -224,10 +331,13 @@ class ScheduleTransformedModel(ModelWrapper):
         ``float32`` to avoid reduced-precision cancellation and overflow during
         backward reductions. Floating-point ``t`` is passed to the wrapped model in
         ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per
-        ``torch.get_default_dtype()``)
-        for compatibility with half-precision model weights; when a model's own
-        internal gradient w.r.t. ``t`` exceeds ``float16`` range (for example,
-        an unscaled sum over large spatial tensors), pass ``t`` in ``float32``.
+        ``torch.get_default_dtype()``) and ``x`` is passed in the promoted dtype of
+        ``(x.dtype, t.dtype)``. A half-precision model therefore expects ``t`` in
+        the same half dtype; passing ``t`` in ``float32`` promotes ``x`` to
+        ``float32`` and should only be used with models that accept ``float32``
+        inputs. The direct identity pass-through applies when
+        ``original_scheduler is new_scheduler`` or both are equal built-in
+        schedulers; distinct custom scheduler instances use the general transform.
 
         Args:
             x (Tensor): :math:`x_t`, the input tensor.
@@ -251,13 +361,13 @@ class ScheduleTransformedModel(ModelWrapper):
             )
         r = r_orig.to(dtype=acc_dtype)
 
-        orig_type = type(self.original_scheduler)
+        orig_kind = self._orig_kind
         lvp_sing: Optional[Tensor] = None
-        new_type = type(self.new_scheduler)
+        new_kind = self._new_kind
         is_identity = (
             self.original_scheduler is self.new_scheduler
             or _is_identical_builtin_scheduler(
-                self.original_scheduler, self.new_scheduler
+                self.original_scheduler, self.new_scheduler, orig_kind, new_kind
             )
         )
         if is_identity:
@@ -294,11 +404,13 @@ class ScheduleTransformedModel(ModelWrapper):
                 torch.full_like(u_out, float("nan")),
                 u_out,
             )
-        if orig_type is VPScheduler and new_type is VPScheduler:
+        if orig_kind == "vp" and new_kind == "vp":
             # Both schedules are unit-norm VP, so matching SNR is equivalent to
             # matching integrated rates T_orig(t) = T_new(r) with s_r == 1 and
-            # d_log_s_r == 0 identically (avoiding float32 cancellation near r = 1
-            # and preserving exact finite values and derivatives at r = 1).
+            # d_log_s_r == 0 identically. Normalize by s_o = max(b_o, B_o) and
+            # s_n = max(b_n, B_n) so extreme scales (1e-200 to 1e+155) never
+            # overflow/underflow b_o^2, and anchor declining discriminants at
+            # r = 0 using exact Fraction arithmetic to avoid cancellation.
             orig_vp = cast(VPScheduler, self.original_scheduler)
             new_vp = cast(VPScheduler, self.new_scheduler)
             vp_acc_dtype = (
@@ -309,50 +421,85 @@ class ScheduleTransformedModel(ModelWrapper):
             B_o = orig_vp.beta_max
             b_n = new_vp.beta_min
             B_n = new_vp.beta_max
+            s_o = max(b_o, B_o)
+            s_n = max(b_n, B_n)
+            b_os = b_o / s_o
+            B_os = B_o / s_o
+            b_ns = b_n / s_n
+            B_ns = B_n / s_n
+            ratio = s_n / s_o
             one_minus_r = 1.0 - r_vp
-            T_new = b_n * one_minus_r + 0.5 * (B_n - b_n) * one_minus_r * one_minus_r
-            dT_new = b_n + (B_n - b_n) * one_minus_r
+            dT_new_s = b_ns * r_vp + B_ns * one_minus_r
+            T_new_s = 0.5 * one_minus_r * (b_ns + dT_new_s)
+            T_new_scaled = ratio * T_new_s
+            dT_new_scaled = ratio * dT_new_s
             zero_r = 0.0 * r_vp
             if b_o == 0 and B_o > 0:
                 if b_n == 0 and B_n > 0:
-                    ratio_sqrt = (B_n / B_o) ** 0.5
+                    ratio_sqrt = math.sqrt(ratio)
                     q_vp = ratio_sqrt * one_minus_r
                     dt_vp = ratio_sqrt + zero_r
                 else:
-                    t_nonpos = T_new <= 0
-                    t_neg = T_new < 0
-                    safe_T_new = torch.where(t_nonpos, torch.ones_like(T_new), T_new)
-                    q_pos = torch.sqrt(2.0 * safe_T_new / B_o)
+                    t_nonpos = T_new_scaled <= 0
+                    t_neg = T_new_scaled < 0
+                    safe_T_new = torch.where(
+                        t_nonpos, torch.ones_like(T_new_scaled), T_new_scaled
+                    )
+                    q_pos = torch.sqrt(2.0 * safe_T_new)
                     q_vp = torch.where(
                         t_neg,
-                        torch.full_like(T_new, float("nan")),
-                        torch.where(t_nonpos, torch.zeros_like(T_new), q_pos),
+                        torch.full_like(T_new_scaled, float("nan")),
+                        torch.where(t_nonpos, torch.zeros_like(T_new_scaled), q_pos),
                     )
                     dt_vp = torch.where(
                         t_neg,
-                        torch.full_like(T_new, float("nan")),
+                        torch.full_like(T_new_scaled, float("nan")),
                         torch.where(
                             t_nonpos,
                             torch.copysign(
-                                torch.full_like(T_new, float("inf")), dT_new.detach()
+                                torch.full_like(T_new_scaled, float("inf")),
+                                dT_new_scaled.detach(),
                             ),
-                            dT_new / (B_o * q_pos),
+                            dT_new_scaled / q_pos,
                         ),
                     )
             else:
-                disc = b_o * b_o + 2.0 * (B_o - b_o) * T_new
+                disc_near1 = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
+                if B_o < b_o:
+                    # Use precomputed exact rational disc(0) / s_o^2 to eliminate
+                    # catastrophic b_o^2 + (B_o - b_o)*(b_n + B_n) cancellation near r = 0.
+                    if (
+                        self._vp_declining_disc_0_s is not None
+                        and self._vp_cached_betas == (b_o, B_o, b_n, B_n)
+                    ):
+                        disc_0_s = self._vp_declining_disc_0_s
+                    else:
+                        f_bo = Fraction(b_o)
+                        f_Bo = Fraction(B_o)
+                        f_bn = Fraction(b_n)
+                        f_Bn = Fraction(B_n)
+                        f_so = Fraction(s_o)
+                        disc_0_s = float(
+                            (f_bo * f_bo + (f_Bo - f_bo) * (f_bn + f_Bn))
+                            / (f_so * f_so)
+                        )
+                    delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
+                    disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (ratio * delta_T_s)
+                    disc = torch.where(r_vp < 0.5, disc_near0, disc_near1)
+                else:
+                    disc = disc_near1
                 disc_nonpos = disc <= 0
                 disc_neg = disc < 0
                 safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
                 sqrt_disc_pos = torch.sqrt(safe_disc)
-                denom_q = b_o + sqrt_disc_pos
+                denom_q = b_os + sqrt_disc_pos
                 q_vp = torch.where(
                     disc_neg,
                     torch.full_like(disc, float("nan")),
                     torch.where(
                         disc_nonpos,
-                        2.0 * T_new / b_o,
-                        2.0 * T_new / denom_q,
+                        2.0 * T_new_scaled / b_os,
+                        2.0 * T_new_scaled / denom_q,
                     ),
                 )
                 dt_vp = torch.where(
@@ -361,16 +508,17 @@ class ScheduleTransformedModel(ModelWrapper):
                     torch.where(
                         disc_nonpos,
                         torch.copysign(
-                            torch.full_like(disc, float("inf")), dT_new.detach()
+                            torch.full_like(disc, float("inf")),
+                            dT_new_scaled.detach(),
                         ),
-                        dT_new / sqrt_disc_pos,
+                        dT_new_scaled / sqrt_disc_pos,
                     ),
                 )
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)
             s_r = (1.0 + zero_r).to(dtype=acc_dtype)
             dt_r = dt_vp.to(dtype=acc_dtype)
             d_log_s_r = zero_r.to(dtype=acc_dtype)
-        elif orig_type is VPScheduler:
+        elif orig_kind == "vp":
             # For VP, alpha_t = exp(-T/2) and sigma_t = sqrt(1 - exp(-T)) satisfy
             # alpha_t^2 + sigma_t^2 = 1. Evaluate the scalar time transform in
             # float64 (where supported) so decreasing-rate discriminants
@@ -380,15 +528,10 @@ class ScheduleTransformedModel(ModelWrapper):
                 torch.float32 if r_orig.device.type == "mps" else torch.float64
             )
             lvp_sing_vp: Optional[Tensor] = None
-            if new_type in (
-                CondOTScheduler,
-                PolynomialConvexScheduler,
-                CosineScheduler,
-                LinearVPScheduler,
-            ):
+            if new_kind in ("condot", "poly", "cosine", "linear_vp"):
                 r_vp = r_orig.to(dtype=vp_acc_dtype)
                 alpha_r, sigma_r, d_alpha_r, d_sigma_r, lvp_sing_vp = (
-                    _eval_new_scheduler(self.new_scheduler, r_vp)
+                    _eval_new_scheduler(self.new_scheduler, r_vp, new_kind)
                 )
             else:
                 r_vp_out = self.new_scheduler(t=r)
@@ -398,7 +541,7 @@ class ScheduleTransformedModel(ModelWrapper):
                 d_sigma_r = r_vp_out.d_sigma_t.to(dtype=vp_acc_dtype)
             b = orig_vp.beta_min
             B = orig_vp.beta_max
-            unit_norm_new = new_type in (CosineScheduler, LinearVPScheduler)
+            unit_norm_new = new_kind in ("cosine", "linear_vp")
             if unit_norm_new:
                 zero_vp = 0.0 * alpha_r
                 s_vp = 1.0 + zero_vp
@@ -411,7 +554,7 @@ class ScheduleTransformedModel(ModelWrapper):
             near_one = alpha_r >= sigma_r
             zero_a0 = (~near_one) & (alpha_r == 0)
             safe_a1 = torch.where(near_one, alpha_r, torch.ones_like(alpha_r))
-            if new_type is LinearVPScheduler and not (b == 0 and B > 0):
+            if new_kind == "linear_vp" and not (b == 0 and B > 0):
                 # For LinearVP on near_one, T(t_r) = -2 * log(r) avoids
                 # LinearVP's singular d(sigma_r)/dr at r = 1; r = 0 is outside
                 # the finite VP inverse domain and masked to NaN without leaking
@@ -459,26 +602,30 @@ class ScheduleTransformedModel(ModelWrapper):
                 q_vp = torch.where(near_one, q_near1, q_near0)
                 dt_vp = torch.where(near_one, dt_near1, dt_near0)
             else:
-                disc = b * b + 2.0 * (B - b) * T
+                scale = max(b, B)
+                b_s = b / scale
+                B_s = B / scale
+                T_s = T / scale
+                disc = b_s * b_s + 2.0 * (B_s - b_s) * T_s
                 disc_nonpos = disc <= 0
                 disc_neg = disc < 0
                 safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
                 sqrt_disc_pos = torch.sqrt(safe_disc)
-                q_fin = 2.0 * T / (b + sqrt_disc_pos)
+                q_fin = 2.0 * T_s / (b_s + sqrt_disc_pos)
                 q_vp = torch.where(
                     disc_neg,
                     torch.full_like(disc, float("nan")),
-                    torch.where(disc_nonpos, 2.0 * T / b, q_fin),
+                    torch.where(disc_nonpos, 2.0 * T_s / b_s, q_fin),
                 )
                 safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
                 if unit_norm_new:
-                    dt_fin = 2.0 * d_alpha_r / (safe_a * sqrt_disc_pos)
+                    dt_fin = (2.0 * d_alpha_r / (safe_a * scale)) / sqrt_disc_pos
                 else:
                     dt_fin = (
                         2.0
                         * sigma_r
                         * (sigma_r * d_alpha_r - alpha_r * d_sigma_r)
-                        / (safe_a * s_vp_sq * sqrt_disc_pos)
+                        / (safe_a * s_vp_sq * scale * sqrt_disc_pos)
                     )
                 dt_vp = torch.where(
                     disc_neg,
@@ -505,7 +652,7 @@ class ScheduleTransformedModel(ModelWrapper):
             s_r = s_vp.to(dtype=acc_dtype)
             dt_r = dt_vp.to(dtype=acc_dtype)
             d_log_s_r = d_log_s_vp.to(dtype=acc_dtype)
-        elif orig_type is LinearVPScheduler and new_type is VPScheduler:
+        elif orig_kind == "linear_vp" and new_kind == "vp":
             # LinearVP and VP are both unit-norm (alpha^2 + sigma^2 = 1) with
             # matching sqrt(1 - r) noise cusps at r = 1: s_r == 1, d_log_s_r == 0,
             # t_r = alpha_r, dt_r = d_alpha_r is smooth and finite at r = 1.
@@ -517,17 +664,17 @@ class ScheduleTransformedModel(ModelWrapper):
             d_log_s_r = zero_r
         else:
             alpha_r, sigma_r, d_alpha_r, d_sigma_r, lvp_sing = _eval_new_scheduler(
-                self.new_scheduler, r
+                self.new_scheduler, r, new_kind
             )
 
             # Restrict closed-form inverses to exact built-in scheduler types so
             # user subclasses overriding __call__/snr_inverse are never bypassed.
-            if orig_type is LinearVPScheduler:
+            if orig_kind == "linear_vp":
                 # For LinearVP, alpha_t = t and sigma_t = sqrt(1 - t^2) satisfy
                 # alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow
                 # directly from (alpha_r, sigma_r) without calling LinearVP's
                 # singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.
-                if new_type in (CosineScheduler, VPScheduler):
+                if new_kind in ("cosine", "vp"):
                     zero_r = 0.0 * r
                     s_r = 1.0 + zero_r
                     t_acc = alpha_r
@@ -543,17 +690,17 @@ class ScheduleTransformedModel(ModelWrapper):
                         / (s_r_sq * s_r)
                     )
                     d_log_s_r = (alpha_r * d_alpha_r + sigma_r * d_sigma_r) / s_r_sq
-            elif orig_type is PolynomialConvexScheduler:
+            elif orig_kind == "poly":
                 # Closed-form PolynomialConvexScheduler (kappa_t = t^n) avoids 0 / 0
                 # and inf / inf removable singularities at r = 0.0 in dt_r. When the
                 # derivative exponent lies in (0, 1), mask zero bases before pow so
                 # unselected-row backward and zero-at-origin models do not leak NaN.
                 orig_poly = cast(PolynomialConvexScheduler, self.original_scheduler)
                 n_orig = float(orig_poly.n)
-                if self._new_is_condot_call or self._new_is_poly_call:
+                if self._new_power_kind in ("condot", "poly"):
                     m_new = (
                         1.0
-                        if self._new_is_condot_call
+                        if self._new_power_kind == "condot"
                         else float(
                             cast(PolynomialConvexScheduler, self.new_scheduler).n
                         )
@@ -596,10 +743,12 @@ class ScheduleTransformedModel(ModelWrapper):
                     poly_acc_dtype = (
                         torch.float32 if r_orig.device.type == "mps" else torch.float64
                     )
-                    if new_type in (CosineScheduler, LinearVPScheduler, VPScheduler):
+                    r_p_vp: Optional[Tensor] = None
+                    if new_kind in ("cosine", "linear_vp", "vp"):
                         r_p = r_orig.to(dtype=poly_acc_dtype)
+                        r_p_vp = r_p
                         a_p, sg_p, da_p, dsg_p, lvp_sing_p = _eval_new_scheduler(
-                            self.new_scheduler, r_p
+                            self.new_scheduler, r_p, new_kind
                         )
                         if lvp_sing_p is not None:
                             lvp_sing = lvp_sing_p
@@ -613,6 +762,37 @@ class ScheduleTransformedModel(ModelWrapper):
                     kappa_p = a_p / s_p
                     d_kappa_p = (sg_p * da_p - a_p * dsg_p) / (s_p * s_p)
                     inv_n = 1.0 / n_orig
+                    large_T: Optional[Tensor] = None
+                    t_large: Optional[Tensor] = None
+                    dt_large: Optional[Tensor] = None
+                    if (
+                        new_kind == "vp"
+                        and r_p_vp is not None
+                        and not r_p_vp.dtype.is_complex
+                    ):
+                        # When integrated VP rate T is large (e.g. Poly(128) ->
+                        # VP(2048, 2048)), alpha_r = exp(-T/2) underflows to 0
+                        # or subnormal even though kappa^(1/n) = exp(-T/(2n)) is
+                        # finite. Evaluate large-T rows directly in log space and
+                        # mask them out of the raw kappa division below.
+                        new_vp = cast(VPScheduler, self.new_scheduler)
+                        one_minus_r_p = 1.0 - r_p_vp
+                        beta_p = (
+                            new_vp.beta_min * r_p_vp + new_vp.beta_max * one_minus_r_p
+                        )
+                        T_p = 0.5 * one_minus_r_p * (new_vp.beta_min + beta_p)
+                        large_T = T_p > 30.0
+                        safe_large_T = torch.where(
+                            large_T, T_p, torch.full_like(T_p, 30.0)
+                        )
+                        var_large = -torch.expm1(-safe_large_T)
+                        log_ratio = 0.5 * (safe_large_T + torch.log(var_large))
+                        log_kappa = -torch.nn.functional.softplus(log_ratio)
+                        t_large = torch.exp(log_kappa * inv_n)
+                        d_log_kappa = torch.sigmoid(log_ratio) * (
+                            0.5 * beta_p / var_large
+                        )
+                        dt_large = inv_n * t_large * d_log_kappa
                     if inv_n == 1.0:
                         t_p = kappa_p
                         dt_p = d_kappa_p
@@ -620,16 +800,17 @@ class ScheduleTransformedModel(ModelWrapper):
                         dt_exp = inv_n - 1.0
                         if 0.0 < inv_n < 1.0:
                             k_zero = kappa_p == 0
+                            k_mask = k_zero | large_T if large_T is not None else k_zero
                             safe_k = torch.where(
-                                k_zero, torch.ones_like(kappa_p), kappa_p
+                                k_mask, torch.ones_like(kappa_p), kappa_p
                             )
                             t_p = torch.where(
-                                k_zero,
+                                k_mask,
                                 torch.zeros_like(kappa_p),
                                 torch.pow(safe_k, inv_n),
                             )
                             dt_p = torch.where(
-                                k_zero,
+                                k_mask,
                                 torch.where(
                                     d_kappa_p == 0,
                                     # 0 * inf: limit depends on the unknown order
@@ -644,18 +825,26 @@ class ScheduleTransformedModel(ModelWrapper):
                             )
                         elif 0.0 < dt_exp < 1.0:
                             k_zero = kappa_p == 0
+                            k_mask = k_zero | large_T if large_T is not None else k_zero
                             safe_k = torch.where(
-                                k_zero, torch.ones_like(kappa_p), kappa_p
+                                k_mask, torch.ones_like(kappa_p), kappa_p
                             )
                             t_p = torch.pow(kappa_p, inv_n)
                             dt_p = torch.where(
-                                k_zero,
+                                k_mask,
                                 torch.zeros_like(kappa_p),
                                 inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
                             )
                         else:
                             t_p = torch.pow(kappa_p, inv_n)
                             dt_p = inv_n * torch.pow(kappa_p, dt_exp) * d_kappa_p
+                    if (
+                        large_T is not None
+                        and t_large is not None
+                        and dt_large is not None
+                    ):
+                        t_p = torch.where(large_T, t_large, t_p)
+                        dt_p = torch.where(large_T, dt_large, dt_p)
                     t_acc = t_p.to(dtype=acc_dtype)
                     s_r = s_p.to(dtype=acc_dtype)
                     dt_r = dt_p.to(dtype=acc_dtype)
@@ -668,7 +857,7 @@ class ScheduleTransformedModel(ModelWrapper):
                     t_acc = self.original_scheduler.kappa_inverse(
                         kappa=alpha_r / (alpha_r + sigma_r)
                     )
-                elif orig_type is CosineScheduler:
+                elif orig_kind == "cosine":
                     t_acc = (2.0 / torch.pi) * torch.atan2(alpha_r, sigma_r)
                 else:
                     t_acc = self.original_scheduler.snr_inverse(alpha_r / sigma_r)
@@ -710,7 +899,7 @@ class ScheduleTransformedModel(ModelWrapper):
                 torch.full_like(d_log_s_r, float("inf")), -r.detach()
             )
             sing_dt = torch.copysign(torch.full_like(dt_r, float("inf")), r.detach())
-            if orig_type is CosineScheduler:
+            if orig_kind == "cosine":
                 # Cosine and LinearVP are both unit-norm (alpha^2 + sigma^2 = 1),
                 # so s_r == 1 and d_log_s_r == 0 identically at r = +-1.
                 d_log_s_r = torch.where(
@@ -758,10 +947,25 @@ class ScheduleTransformedModel(ModelWrapper):
         safe_dlog_u = torch.where(nonfin, torch.zeros_like(dlog_u), dlog_u)
         safe_dt_u = torch.where(nonfin, torch.zeros_like(dt_u), dt_u)
         u_r = safe_dlog_u * x_u + safe_dt_u * safe_s.to(dtype=u_comb_dtype) * u_u
+        raw_nonfin = (
+            dlog_u.detach() * x_u.detach() + (dt_u * s_u).detach() * u_u.detach()
+        )
+        if lvp_sing is not None and orig_kind in ("condot", "poly"):
+            # As r -> 1- on LinearVP or VP(b > 0), d_log_s_r ~ d_sigma_r (-inf)
+            # and s_r * dt_r ~ -d_sigma_r / n (+inf / n), so the combined limit
+            # factors as d_sigma_r * (x - u / n) instead of (-inf) + (+inf) = NaN.
+            n_sing = (
+                1.0
+                if orig_kind == "condot"
+                else float(cast(PolynomialConvexScheduler, self.original_scheduler).n)
+            )
+            at_r_one = unsqueeze_to_match(lvp_sing & (r == 1.0), x)
+            factored_r1 = dlog_u.detach() * (x_u.detach() - u_u.detach() / n_sing)
+            raw_nonfin = torch.where(at_r_one, factored_r1, raw_nonfin)
         nonfin_val = torch.where(
             invalid_t_x,
             torch.full_like(dt_u, float("nan")),
-            dlog_u.detach() * x_u.detach() + (dt_u * s_u).detach() * u_u.detach(),
+            raw_nonfin,
         )
         u_r = torch.where(nonfin, nonfin_val, u_r).to(dtype=out_dtype)
         return u_r
