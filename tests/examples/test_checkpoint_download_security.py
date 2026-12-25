@@ -99,7 +99,7 @@ def _ddp_load_checkpoint_worker(
                 def open(self, request, timeout=None):
                     raise OSError("simulated network failure")
 
-            if mode == "ok":
+            if mode in ("ok", "ok_separate_caches"):
                 opener: Any = _OkOpener()
             elif mode == "error":
                 opener = _ErrOpener()
@@ -110,7 +110,7 @@ def _ddp_load_checkpoint_worker(
             orig_isfile = os.path.isfile
             rank_cache_dir = (
                 os.path.join(cache_dir, f"rank{rank}")
-                if mode == "rank1_error"
+                if mode in ("rank1_error", "ok_separate_caches")
                 else cache_dir
             )
 
@@ -131,7 +131,11 @@ def _ddp_load_checkpoint_worker(
                 )
 
             def _fake_isfile(path: Any) -> bool:
-                if mode == "rank1_error" and rank == 1 and "rank0" in str(path):
+                if (
+                    mode in ("rank1_error", "ok_separate_caches")
+                    and rank == 1
+                    and "rank0" in str(path)
+                ):
                     return False
                 return orig_isfile(path)
 
@@ -141,7 +145,7 @@ def _ddp_load_checkpoint_worker(
                 ),
                 patch.object(os.path, "isfile", side_effect=_fake_isfile),
             ):
-                if mode == "ok":
+                if mode in ("ok", "ok_separate_caches"):
                     loaded = ls_mod._load_checkpoint(url)
                     w = loaded["model"]["w"].tolist()
                     err = None
@@ -617,7 +621,7 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
         self,
     ) -> None:
         ctx = mp.get_context("spawn")
-        for mode in ("ok", "error", "rank1_error"):
+        for mode in ("ok", "ok_separate_caches", "error", "rank1_error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmpdir:
                 init_file = str(pathlib.Path(tmpdir) / "ddp_init")
                 cache_dir = str(pathlib.Path(tmpdir) / "cache")
@@ -638,7 +642,7 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 self.assertEqual([r[0] for r in results], [0, 1])
                 # Both ranks completed the subsequent dist.all_reduce(1 + 2 == 3).
                 self.assertEqual([r[3] for r in results], [3, 3])
-                if mode == "ok":
+                if mode in ("ok", "ok_separate_caches"):
                     self.assertEqual(results[0][1], [3.0, 4.0])
                     self.assertEqual(results[1][1], [3.0, 4.0])
                     self.assertEqual([r[2] for r in results], [None, None])
