@@ -370,12 +370,12 @@ class ConditionalFlowMatchingLoss(_Loss):
                         - (d_sigma_t / torch.maximum(sigma_t, eps_t)) * alpha_t
                     )
                 elif isinstance(sched, VPScheduler) and type(sched) is VPScheduler:
-                    # Exact analytic VP identity: d_sigma - (d_alpha/alpha)*sigma = -beta(t) / (2*sigma),
-                    # avoiding alpha_t underflow when beta_max is large (e.g. VP(0.1, 2000) at t=0.2).
-                    beta_t = sched.beta_min + (1.0 - t_w) * (
-                        sched.beta_max - sched.beta_min
-                    )
-                    coeff = -0.5 * beta_t / torch.maximum(sigma_t, eps_t)
+                    # Exact analytic VP identity: d_alpha/alpha = 0.5 * beta(t) with
+                    # cancellation-free convex beta(t) = beta_min * t + beta_max * (1 - t).
+                    # Using d_sigma_t - 0.5 * beta(t) * sigma_t avoids both alpha_t underflow
+                    # at large beta_max AND 0/eps distortion at t=1 when beta_min=0!
+                    beta_t = sched.beta_min * t_w + sched.beta_max * (1.0 - t_w)
+                    coeff = d_sigma_t - (0.5 * beta_t) * sigma_t
                 else:
                     coeff = (
                         d_sigma_t
@@ -469,6 +469,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                 )
         if (
             not _is_compiling()
+            and not torch._C._are_functorch_transforms_active()
             and mask.device.type == "cpu"
             and mask.dtype != torch.bool
             and bool((mask < 0).any().item())
@@ -635,7 +636,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                     denom = safe_mask_w
                 else:
                     reduce_dims = tuple(range(1, mask_w.ndim))
-                    row_bad_mask = bad_mask.any(dim=reduce_dims)
+                    row_bad_mask = bad_mask.flatten(start_dim=1).any(dim=1)
                     safe_mask_w = torch.where(
                         bad_mask, torch.zeros_like(mask_w), mask_w
                     )
@@ -651,8 +652,21 @@ class ConditionalFlowMatchingLoss(_Loss):
                 else None
             )
 
-            pred_acc = prediction.to(dtype=acc_dtype)
-            tgt_acc = target.to(dtype=acc_dtype)
+            # Promote residual accumulation to match weights.dtype (e.g. float64 when
+            # min_snr_gamma=1e40 or float64 t) so backward through diff^2 never narrows
+            # huge finite weights to +inf and creates 0 * inf = NaN!
+            err_dtype = (
+                _promoted_float_dtype(acc_dtype, weights.dtype)
+                if weights is not None
+                else acc_dtype
+            )
+            if mask_w is not None and mask_w.dtype != err_dtype:
+                mask_w = mask_w.to(dtype=err_dtype)
+            if denom is not None and denom.dtype != err_dtype:
+                denom = denom.to(dtype=err_dtype)
+
+            pred_acc = prediction.to(dtype=err_dtype)
+            tgt_acc = target.to(dtype=err_dtype)
             diff = pred_acc - tgt_acc
 
             # Isolate non-finite residuals on exact zero-weight rows BEFORE squaring

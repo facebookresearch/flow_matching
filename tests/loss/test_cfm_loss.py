@@ -576,7 +576,48 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                             atol=1e-6,
                         )
 
-                # Out-of-FP32-range min_snr_gamma=1e40 works cleanly on FP32 inputs!
+                # VP(0, 20) x_0 velocity_equivalent at t=[1-2^-25, 1] -> [10, 10] AND
+                # declining VP(1e10, 1.) at t=[0, 1e-10] -> [0.25, 1.0] (no cancellation!).
+                vp_z20 = AffineProbPath(scheduler=VPScheduler(0.0, 20.0))
+                t_z20 = torch.tensor(
+                    [1.0 - 2.0**-25, 1.0], dtype=torch.float64, device=dev
+                )
+                smp_z20 = vp_z20.sample(
+                    torch.zeros(2, 1, dtype=torch.float64, device=dev),
+                    torch.ones(2, 1, dtype=torch.float64, device=dev),
+                    t_z20,
+                )
+                l_z20 = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=vp_z20,
+                    loss_weight="velocity_equivalent",
+                    reduction="none",
+                )(torch.ones(2, 1, dtype=torch.float64, device=dev), smp_z20)
+                torch.testing.assert_close(
+                    l_z20,
+                    torch.tensor([10.0, 10.0], dtype=torch.float64, device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                vp_dec = AffineProbPath(scheduler=VPScheduler(1e10, 1.0))
+                z_dec = torch.zeros(2, 1, dtype=torch.float32, device=dev)
+                smp_dec = vp_dec.sample(
+                    z_dec, z_dec, torch.tensor([0.0, 1e-10], device=dev)
+                )
+                l_dec = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=vp_dec,
+                    loss_weight="velocity_equivalent",
+                    reduction="none",
+                )(torch.ones_like(z_dec), smp_dec)
+                torch.testing.assert_close(
+                    l_dec,
+                    torch.tensor([0.25, 1.0], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # Out-of-FP32-range min_snr_gamma=1e40 works cleanly in BOTH forward & backward!
                 for pt_g, exp_g in (("velocity", 0.5), ("x_0", 1.0), ("x_1", 1.0)):
                     smp_g = cond_ot.sample(
                         torch.zeros(1, 2, device=dev),
@@ -597,6 +638,34 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     torch.testing.assert_close(
                         l_g40, torch.tensor(exp_g, device=dev), rtol=1e-6, atol=1e-6
                     )
+                p_g40 = torch.tensor([[1.0], [0.0]], device=dev, requires_grad=True)
+                smp_g40_2 = cond_ot.sample(
+                    torch.zeros(2, 1, device=dev),
+                    torch.zeros(2, 1, device=dev),
+                    torch.tensor([0.5, 1.0], device=dev),
+                )
+                l_g40_sum = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=1e40,
+                    reduction="sum",
+                )(p_g40, smp_g40_2)
+                g_p40 = torch.autograd.grad(l_g40_sum, p_g40)[0]
+                torch.testing.assert_close(
+                    g_p40,
+                    torch.tensor([[2.0], [0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # torch.func.vmap with valid float mask works on CPU & CUDA (no .item() crash!).
+                vm_out = torch.func.vmap(lambda pi, mi: loss_fn(pi, smp, mask=mi))(
+                    torch.stack((pred_f.detach(), pred_f.detach() * 2.0)),
+                    torch.stack((fmask, fmask)),
+                )
+                self.assertEqual(vm_out.shape, (2,))
+                self.assertTrue(torch.isfinite(vm_out).all().item())
 
                 # NaN mask entries propagate NaN (never silently return 0.0!); negative CPU mask raises!
                 smp_m2 = cond_ot.sample(
