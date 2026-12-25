@@ -349,7 +349,10 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         Note:
             Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a
             scalar per manifold point or does not broadcast cleanly to the
-            point batch shape.
+            point batch shape. On PyTorch ``< 2.6``, calling the default
+            ``torch.func.vmap`` + ``jvp`` fallback inside both
+            ``torch.inference_mode()`` and ``torch.compile`` is not supported
+            (use ``torch.no_grad()`` instead of ``torch.inference_mode()``).
         """
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not _is_compiling() and torch.is_inference_mode_enabled():
@@ -601,15 +604,38 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         if type(self) is not Euclidean or not self._has_default_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        out_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
+        work_dtype = (
+            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+        )
+        alpha_f = alpha_t.to(dtype=work_dtype)
+        d_alpha_f = d_alpha_t.to(dtype=work_dtype)
         if not x_0.is_floating_point() or not x_1.is_floating_point():
-            acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
-            u = _exact_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
-            x_0_base = x_0.to(dtype=acc_dtype)
+            u = _exact_diff_to_float64(x_0, x_1).to(dtype=work_dtype)
+            x_0_base = x_0.to(dtype=work_dtype)
+            x_t = x_0_base + alpha_f * u
+            dx_t = d_alpha_f * u
         else:
-            u = x_1 - x_0
-            x_0_base = x_0
-        x_t = x_0_base + alpha_t * u
-        dx_t = d_alpha_t * u
+            # Promote before subtracting so half-precision opposite-sign endpoints
+            # (e.g. fp16 -60000 and +60000) never overflow u = x_1 - x_0 to inf, and
+            # use the convex form (1 - alpha)*x_0 + alpha*x_1 on [0, 1] so large
+            # opposite-sign fp32/fp64 endpoints (e.g. +/-3e38 at t=0.5) cancel cleanly.
+            x_0_base = x_0.to(dtype=work_dtype)
+            x_1_base = x_1.to(dtype=work_dtype)
+            u = x_1_base - x_0_base
+            in_unit = (alpha_f >= 0.0) & (alpha_f <= 1.0)
+            x_t = torch.where(
+                in_unit,
+                (1.0 - alpha_f) * x_0_base + alpha_f * x_1_base,
+                x_0_base + alpha_f * u,
+            )
+            dx_t = torch.where(
+                torch.isfinite(u),
+                d_alpha_f * u,
+                d_alpha_f * x_1_base - d_alpha_f * x_0_base,
+            )
+        x_t = x_t.to(dtype=out_dtype)
+        dx_t = dx_t.to(dtype=out_dtype)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
-            dx_t = dx_t + 0.0 * alpha_t
+            dx_t = dx_t + 0.0 * alpha_t.to(dtype=out_dtype)
         return x_t, dx_t

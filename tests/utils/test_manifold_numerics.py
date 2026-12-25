@@ -1199,6 +1199,152 @@ class TestManifoldNumerics(unittest.TestCase):
                 # + in-place retraction/selection allocates ~2.0x single_buf_bytes (32 MiB).
                 self.assertLess(peak_ng, int(2.5 * single_buf_bytes))
 
+    def test_euclidean_sphere_and_geodesic_extreme_precision_and_scale(self) -> None:
+        from flow_matching.path import GeodesicProbPath
+        from flow_matching.path.scheduler import CondOTScheduler
+        from flow_matching.utils.manifolds import PoincareBall
+
+        euc = Euclidean()
+        sp = Sphere()
+        ball = PoincareBall()
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Euclidean FP16 opposite-sign (-60000 -> +60000) with FP32 time AND all-FP16!
+                x_big = torch.tensor([[-60000.0]] * 3, dtype=torch.float16, device=dev)
+                t_fp32 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32, device=dev)
+                sample = GeodesicProbPath(CondOTScheduler(), euc).sample(
+                    x_big, -x_big, t_fp32
+                )
+                self.assertEqual(sample.x_t.dtype, torch.float32)
+                self.assertEqual(sample.dx_t.dtype, torch.float32)
+                torch.testing.assert_close(
+                    sample.x_t.flatten(),
+                    torch.tensor([-60000.0, 0.0, 60000.0], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    sample.dx_t.flatten(),
+                    torch.tensor([120000.0, 120000.0, 120000.0], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # All-FP16 Euclidean geodesic_and_velocity & FP32 +/-3e38 midpoint!
+                xt16, _ = euc.geodesic_and_velocity(
+                    x_big,
+                    -x_big,
+                    t_fp32.half().unsqueeze(-1),
+                    torch.full((3, 1), 0.5, dtype=torch.float16, device=dev),
+                )
+                torch.testing.assert_close(
+                    xt16.flatten(),
+                    torch.tensor(
+                        [-60000.0, 0.0, 60000.0], dtype=torch.float16, device=dev
+                    ),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                xt38, dx38 = euc.geodesic_and_velocity(
+                    torch.tensor([[-3e38]], device=dev),
+                    torch.tensor([[3e38]], device=dev),
+                    torch.tensor([[0.5]], device=dev),
+                    torch.tensor([[0.5]], device=dev),
+                )
+                self.assertEqual(float(xt38.item()), 0.0)
+                torch.testing.assert_close(
+                    dx38, torch.tensor([[3e38]], device=dev), rtol=1e-6, atol=1e-6
+                )
+
+                # 2. Sphere.proju FP16 & FP32 large tangent vectors (no dot-product overflow!).
+                x_sp = torch.full((4,), 0.5, dtype=torch.float16, device=dev)
+                u_sp = torch.tensor(
+                    [60000.0, 60000.0, 40000.0, 40000.0],
+                    dtype=torch.float16,
+                    device=dev,
+                )
+                p_sp = sp.proju(x_sp, u_sp)
+                self.assertEqual(p_sp.dtype, torch.float16)
+                torch.testing.assert_close(
+                    p_sp,
+                    torch.tensor(
+                        [10000.0, 10000.0, -10000.0, -10000.0],
+                        dtype=torch.float16,
+                        device=dev,
+                    ),
+                    rtol=1e-3,
+                    atol=1.0,
+                )
+                u_sp32 = torch.tensor(
+                    [3e38, 3e38, 2e38, 2e38], dtype=torch.float32, device=dev
+                )
+                p_sp32 = sp.proju(torch.full((4,), 0.5, device=dev), u_sp32)
+                torch.testing.assert_close(
+                    p_sp32,
+                    torch.tensor([5e37, 5e37, -5e37, -5e37], device=dev),
+                    rtol=1e-6,
+                    atol=1e31,
+                )
+
+                # 3. Sphere.projx extreme magnitudes (1e25, 1e-25, subnormal 1e-44) + exact grads
+                #    + unchanged zero/inf -> NaN contract!
+                inv_sqrt2 = math.sqrt(0.5)
+                for mag in (1e25, 1e-25, 1e-44):
+                    v_in = torch.tensor(
+                        [mag, mag], dtype=torch.float32, device=dev, requires_grad=True
+                    )
+                    v_out = sp.projx(v_in)
+                    torch.testing.assert_close(
+                        v_out,
+                        torch.tensor([inv_sqrt2, inv_sqrt2], device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    if mag >= 1e-25:
+                        g_v = torch.autograd.grad(v_out[0], v_in)[0]
+                        self.assertTrue(torch.isfinite(g_v).all())
+                        expected_g = 0.5 * inv_sqrt2 / mag
+                        torch.testing.assert_close(
+                            g_v,
+                            torch.tensor([expected_g, -expected_g], device=dev),
+                            rtol=1e-5,
+                            atol=0.0,
+                        )
+                self.assertTrue(
+                    torch.isnan(sp.projx(torch.zeros(2, device=dev))).all().item()
+                )
+                inf_out = sp.projx(torch.tensor([float("inf"), 1.0], device=dev))
+                self.assertTrue(torch.isnan(inf_out[0]).item())
+                self.assertEqual(float(inf_out[1].item()), 0.0)
+
+                # 4. geodesic() FP16 near-boundary PoincareBall antipodes (midpoint 0, endpoint -x!).
+                x_pb = torch.tensor(
+                    [0.59814453125, 0.79736328125], dtype=torch.float16, device=dev
+                )
+                pts_pb = geodesic(ball, x_pb, -x_pb)(
+                    torch.tensor([0.5, 1.0], dtype=torch.float32, device=dev)
+                )
+                self.assertEqual(pts_pb.dtype, torch.float32)
+                torch.testing.assert_close(
+                    pts_pb[0], torch.zeros(2, device=dev), rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    pts_pb[1], (-x_pb).float(), rtol=1e-4, atol=1e-4
+                )
+                # All-FP16 geodesic() preserves FP16 output dtype & exact midpoint/endpoint!
+                pts_pb16 = geodesic(ball, x_pb, -x_pb)(
+                    torch.tensor([0.5, 1.0], dtype=torch.float16, device=dev)
+                )
+                self.assertEqual(pts_pb16.dtype, torch.float16)
+                torch.testing.assert_close(
+                    pts_pb16[0],
+                    torch.zeros(2, dtype=torch.float16, device=dev),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                torch.testing.assert_close(pts_pb16[1], -x_pb, rtol=1e-3, atol=1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

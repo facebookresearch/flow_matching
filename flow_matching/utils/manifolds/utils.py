@@ -32,11 +32,31 @@ def geodesic(
 
     deferred_disp = manifold._build_geodesic_endpoints(start_point, end_point)
     both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
-    shooting_tangent_vec = (
-        deferred_disp
-        if deferred_disp is not None
-        else manifold.logmap(start_point, end_point)
+    # Promote half-precision endpoints to float32 before logmap so large boundary
+    # tangents (e.g. near-boundary PoincareBall antipodes or large fp16 Euclidean
+    # spans) are not quantized or overflowed before evaluating at time t.
+    promote_half = (
+        deferred_disp is None
+        and start_point.is_floating_point()
+        and end_point.is_floating_point()
+        and (
+            start_point.dtype in (torch.float16, torch.bfloat16)
+            or end_point.dtype in (torch.float16, torch.bfloat16)
+        )
     )
+    if deferred_disp is not None:
+        shooting_tangent_vec = deferred_disp
+    elif promote_half:
+        pt_work_dtype = (
+            torch.float64
+            if (start_point.dtype == torch.float64 or end_point.dtype == torch.float64)
+            else torch.float32
+        )
+        shooting_tangent_vec = manifold.logmap(
+            start_point.to(dtype=pt_work_dtype), end_point.to(dtype=pt_work_dtype)
+        )
+    else:
+        shooting_tangent_vec = manifold.logmap(start_point, end_point)
 
     def path(t: Tensor) -> Tensor:
         """Generate parameterized function for geodesic curve.
@@ -50,6 +70,7 @@ def geodesic(
         Returns:
             Tensor: geodesic path evaluated at time t.
         """
+        out_dtype = None
         if deferred_disp is not None:
             acc_dtype = (
                 _promoted_float_dtype(t, t)
@@ -59,20 +80,28 @@ def geodesic(
             base_pt = start_point.to(dtype=acc_dtype)
             tangent = shooting_tangent_vec.to(dtype=acc_dtype)
             t_eval = t.to(dtype=acc_dtype)
+        elif promote_half:
+            out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
+            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+            base_pt = start_point.to(dtype=acc_dtype)
+            tangent = shooting_tangent_vec.to(dtype=acc_dtype)
+            t_eval = t.to(dtype=acc_dtype)
         else:
             base_pt = start_point
             tangent = shooting_tangent_vec
             t_eval = t
         if t.ndim == 0:
             tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
-            return manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
+            out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
+            return out.to(dtype=out_dtype) if out_dtype is not None else out
         if t.ndim != 1:
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
             )
         tangent_vecs = torch.einsum("i,...k->...ik", t_eval, tangent)
         points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
-
+        if out_dtype is not None:
+            return points_at_time_t.to(dtype=out_dtype)
         return points_at_time_t
 
     return path

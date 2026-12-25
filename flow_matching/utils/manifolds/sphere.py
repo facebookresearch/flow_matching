@@ -259,13 +259,19 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         """
         if x.shape[-1] == 0:
             return x.clone()
-        # Promote float16 (5-bit exponent, max 65504) to float32 so large
-        # upstream gradients do not overflow in backward; bf16/fp32/fp64 keep
-        # native precision with zero extra overhead.
-        if x.dtype == torch.float16:
-            x32 = x.to(dtype=torch.float32)
-            return (x32 / x32.norm(dim=-1, keepdim=True)).to(dtype=torch.float16)
-        return x / x.norm(dim=-1, keepdim=True)
+        # Promote half-precision inputs to float32 and pre-scale by detached L-inf
+        # norm so extreme magnitudes (e.g. 1e25 or 1e-25 in fp32) never overflow or
+        # underflow ||x||_2 while keeping exact gradients and NaN for zero/non-finite x.
+        acc_dtype = (
+            torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+        )
+        x_acc = x.to(dtype=acc_dtype)
+        scale = x_acc.detach().abs().amax(dim=-1, keepdim=True)
+        tiny = float(torch.finfo(acc_dtype).tiny)
+        valid_scale = (scale > 0.0) & torch.isfinite(scale)
+        safe_s = torch.where(valid_scale, scale.clamp_min(tiny), x_acc.new_ones(()))
+        x_s = x_acc / safe_s
+        return (x_s / x_s.norm(dim=-1, keepdim=True)).to(dtype=x.dtype)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
         r"""Project ambient vector ``u`` onto the tangent space :math:`T_x \mathbb{S}^{D-1}`.
@@ -277,7 +283,21 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         Returns:
             Tensor: Orthogonal projection :math:`u - \langle x, u \rangle x`.
         """
-        return u - (x * u).sum(dim=-1, keepdim=True) * x
+        out_dtype = _promoted_float_dtype(x, u)
+        if x.shape[-1] == 0 or u.shape[-1] == 0:
+            return (u - (x * u).sum(dim=-1, keepdim=True) * x).to(dtype=out_dtype)
+        acc_dtype = (
+            torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+        )
+        x_acc = x.to(dtype=acc_dtype)
+        u_acc = u.to(dtype=acc_dtype)
+        su = u_acc.detach().abs().amax(dim=-1, keepdim=True)
+        tiny = float(torch.finfo(acc_dtype).tiny)
+        valid_su = (su > 0.0) & torch.isfinite(su)
+        safe_su = torch.where(valid_su, su.clamp_min(tiny), u_acc.new_ones(()))
+        u_s = u_acc / safe_su
+        proj_s = u_s - (x_acc * u_s).sum(dim=-1, keepdim=True) * x_acc
+        return (proj_s * safe_su).to(dtype=out_dtype)
 
     @staticmethod
     def _inf_norm_max(x_acc: Tensor, y_acc: Tensor) -> Tensor:
