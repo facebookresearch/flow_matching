@@ -1048,6 +1048,262 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     t=torch.zeros(2, 2),
                 ),
             )
+        # Huge int overflow, non-Tensor/complex target/t/mask/weight, bad x_t, and device mismatches!
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(min_snr_gamma=10**400)
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(loss_weight=lambda tt: tt)(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 3),
+                    dx_t=torch.zeros(2, 3),
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t="bad",  # type: ignore[arg-type]
+                ),
+            )
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(loss_weight=lambda tt: tt)(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 3),
+                    dx_t=torch.zeros(2, 3),
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t=torch.zeros(2, dtype=torch.complex64),
+                ),
+            )
+        with self.assertRaises(TypeError):
+            ConditionalFlowMatchingLoss(
+                loss_weight=lambda tt: tt.to(dtype=torch.complex64)
+            )(torch.zeros(2, 3), smp)
+        with self.assertRaises(TypeError):
+            loss_fn(
+                torch.zeros(2, 3),
+                smp,
+                mask=torch.ones(2, 3, dtype=torch.complex64),
+            )
+        with self.assertRaises(TypeError):
+            loss_fn(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 3),
+                    dx_t="bad",  # type: ignore[arg-type]
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t=torch.zeros(2),
+                ),
+            )
+        with self.assertRaises(TypeError):
+            loss_fn(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 3),
+                    dx_t=torch.zeros(2, 3, dtype=torch.complex64),
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t=torch.zeros(2),
+                ),
+            )
+        with self.assertRaises(ValueError):
+            ConditionalFlowMatchingLoss(manifold=Sphere())(
+                torch.zeros(2, 3),
+                PathSample(
+                    x_t=torch.zeros(2, 4),
+                    dx_t=torch.zeros(2, 3),
+                    x_0=torch.zeros(2, 3),
+                    x_1=torch.zeros(2, 3),
+                    t=torch.zeros(2),
+                ),
+            )
+        if torch.cuda.is_available():
+            smp_cu = cond_ot.sample(
+                torch.zeros(2, 3, device="cuda"),
+                torch.ones(2, 3, device="cuda"),
+                torch.tensor([0.2, 0.8], device="cuda"),
+            )
+            with self.assertRaises(ValueError):
+                loss_fn(torch.zeros(2, 3), smp_cu)
+            with self.assertRaises(ValueError):
+                loss_fn(
+                    torch.zeros(2, 3),
+                    smp,
+                    mask=torch.ones(2, 3, device="cuda"),
+                )
+            with self.assertRaises(ValueError):
+                ConditionalFlowMatchingLoss(loss_weight=lambda tt: tt)(
+                    torch.zeros(2, 3),
+                    PathSample(
+                        x_t=torch.zeros(2, 3),
+                        dx_t=torch.zeros(2, 3),
+                        x_0=torch.zeros(2, 3),
+                        x_1=torch.zeros(2, 3),
+                        t=torch.tensor([0.2, 0.8], device="cuda"),
+                    ),
+                )
+            with self.assertRaises(ValueError):
+                ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: tt.to(device="cuda")
+                )(torch.zeros(2, 3), smp)
+            with self.assertRaises(ValueError):
+                ConditionalFlowMatchingLoss(manifold=Sphere())(
+                    torch.zeros(2, 3),
+                    PathSample(
+                        x_t=torch.zeros(2, 3, device="cuda"),
+                        dx_t=torch.zeros(2, 3),
+                        x_0=torch.zeros(2, 3),
+                        x_1=torch.zeros(2, 3),
+                        t=torch.zeros(2),
+                    ),
+                )
+
+    def test_public_edge_shapes_reductions_and_weighted_mean_parity(self) -> None:
+        cond_ot = CondOTProbPath()
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                t = torch.tensor([0.2, 0.5, 0.8], device=dev)
+                # 1. Weighted unmasked reduction="mean" equals reduction="none".mean() for B > 1
+                #    (catches .mean() -> .sum() mutant on the general weighted path!).
+                smp3 = cond_ot.sample(
+                    torch.zeros(3, 2, device=dev),
+                    torch.ones(3, 2, device=dev),
+                    t,
+                )
+                pred3 = smp3.dx_t + torch.tensor(
+                    [[1.0, 2.0], [3.0, 4.0], [0.5, 1.5]], device=dev
+                )
+                l_w_none = ConditionalFlowMatchingLoss(
+                    path=cond_ot, loss_weight="min_snr", reduction="none"
+                )(pred3, smp3)
+                l_w_mean = ConditionalFlowMatchingLoss(
+                    path=cond_ot, loss_weight="min_snr", reduction="mean"
+                )(pred3, smp3)
+                l_w_sum = ConditionalFlowMatchingLoss(
+                    path=cond_ot, loss_weight="min_snr", reduction="sum"
+                )(pred3, smp3)
+                torch.testing.assert_close(
+                    l_w_mean, l_w_none.mean(), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    l_w_sum, l_w_none.sum(), rtol=1e-6, atol=1e-6
+                )
+
+                # 2. 1-D (B,) uniform/weighted/masked Euclidean & (B, 0) empty-event reductions!
+                s1d = cond_ot.sample(
+                    torch.zeros(3, device=dev), torch.ones(3, device=dev), t
+                )
+                p1d = torch.tensor([2.0, 3.0, 4.0], device=dev)
+                torch.testing.assert_close(
+                    ConditionalFlowMatchingLoss(reduction="sum")(p1d, s1d),
+                    (p1d - s1d.dx_t).square().sum(),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    ConditionalFlowMatchingLoss(reduction="none")(p1d, s1d),
+                    (p1d - s1d.dx_t).square(),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                l_1d_w = ConditionalFlowMatchingLoss(
+                    path=cond_ot, loss_weight="min_snr", reduction="none"
+                )(p1d, s1d)
+                self.assertEqual(l_1d_w.shape, (3,))
+                l_1d_m = ConditionalFlowMatchingLoss(reduction="mean")(
+                    p1d, s1d, mask=torch.tensor([1.0, 0.0, 1.0], device=dev)
+                )
+                torch.testing.assert_close(
+                    l_1d_m,
+                    ((p1d[[0, 2]] - s1d.dx_t[[0, 2]]).square()).mean(),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Empty-event (3, 0) across uniform none/sum AND weighted!
+                s_e0 = PathSample(
+                    x_t=torch.empty(3, 0, device=dev),
+                    dx_t=torch.empty(3, 0, device=dev),
+                    x_0=torch.empty(3, 0, device=dev),
+                    x_1=torch.empty(3, 0, device=dev),
+                    t=t.unsqueeze(
+                        -1
+                    ),  # also exercises (B, 1) time shape with weighting!
+                )
+                p_e0 = torch.empty(3, 0, device=dev)
+                self.assertEqual(
+                    ConditionalFlowMatchingLoss(reduction="none")(p_e0, s_e0).shape,
+                    (3,),
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss(reduction="sum")(p_e0, s_e0).item()
+                    ),
+                    0.0,
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss(
+                            path=cond_ot, loss_weight="min_snr", reduction="mean"
+                        )(p_e0, s_e0).item()
+                    ),
+                    0.0,
+                )
+
+                # 3. Riemannian (B, 0, 3) empty spatial axis & (B, 3) with 1-D (B,) mask!
+                sp = Sphere()
+                s_r0 = PathSample(
+                    x_t=torch.empty(3, 0, 3, device=dev),
+                    dx_t=torch.empty(3, 0, 3, device=dev),
+                    x_0=torch.empty(3, 0, 3, device=dev),
+                    x_1=torch.empty(3, 0, 3, device=dev),
+                    t=t.unsqueeze(-1),
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss(manifold=sp)(
+                            torch.empty(3, 0, 3, device=dev), s_r0
+                        ).item()
+                    ),
+                    0.0,
+                )
+                x_sp = sp.projx(
+                    torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device=dev)
+                )
+                s_sp2 = PathSample(
+                    x_t=x_sp,
+                    dx_t=torch.zeros_like(x_sp),
+                    x_0=x_sp,
+                    x_1=x_sp,
+                    t=torch.tensor([[0.3], [0.7]], device=dev),
+                )
+                l_rm1d = ConditionalFlowMatchingLoss(
+                    manifold=sp, loss_weight=lambda tt: 2.0 * tt, reduction="mean"
+                )(
+                    torch.tensor([[0.0, 2.0, 0.0], [3.0, 0.0, 0.0]], device=dev),
+                    s_sp2,
+                    mask=torch.tensor([1.0, 0.0], device=dev),
+                )
+                torch.testing.assert_close(
+                    l_rm1d, torch.tensor(4.0 * 0.6, device=dev), rtol=1e-6, atol=1e-6
+                )
+                # Empty B=0 Riemannian with mask exercises manifold empty-batch mask branch!
+                s_re = PathSample(
+                    x_t=torch.empty(0, 3, device=dev),
+                    dx_t=torch.empty(0, 3, device=dev),
+                    x_0=torch.empty(0, 3, device=dev),
+                    x_1=torch.empty(0, 3, device=dev),
+                    t=torch.empty(0, device=dev),
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss(manifold=sp)(
+                            torch.empty(0, 3, device=dev),
+                            s_re,
+                            mask=torch.empty(0, device=dev),
+                        ).item()
+                    ),
+                    0.0,
+                )
 
 
 if __name__ == "__main__":
