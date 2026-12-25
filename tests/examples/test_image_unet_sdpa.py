@@ -647,7 +647,7 @@ class TestImageUNetSDPA(unittest.TestCase):
                         return orig_sdpa(*args, **kwargs)
 
                     # Normal eager: 1st-order forward + backward calls SDPA ONCE.
-                    x_n = qkv.to(dev).requires_grad_(True)
+                    x_n = qkv.detach().clone().to(dev).requires_grad_(True)
                     F.scaled_dot_product_attention = _counting_sdpa  # type: ignore[assignment]
                     try:
                         y_n = attn(x_n)
@@ -658,7 +658,7 @@ class TestImageUNetSDPA(unittest.TestCase):
 
                     # save_on_cpu(): skips forward_graph (forward + backward recompute = 2 calls).
                     sdpa_calls = 0
-                    x_sc = qkv.to(dev).requires_grad_(True)
+                    x_sc = qkv.detach().clone().to(dev).requires_grad_(True)
                     F.scaled_dot_product_attention = _counting_sdpa  # type: ignore[assignment]
                     try:
                         with torch.autograd.graph.save_on_cpu():
@@ -668,6 +668,7 @@ class TestImageUNetSDPA(unittest.TestCase):
                         F.scaled_dot_product_attention = orig_sdpa  # type: ignore[assignment]
                     self.assertEqual(sdpa_calls, 2)
                     assert x_n.grad is not None and x_sc.grad is not None
+                    self.assertIsNot(x_sc, x_n)
                     torch.testing.assert_close(
                         x_sc.grad, x_n.grad, rtol=1e-5, atol=1e-5
                     )
@@ -677,21 +678,21 @@ class TestImageUNetSDPA(unittest.TestCase):
                         "custom-disable-msg"
                     ):
                         self.assertFalse(unet_mod._has_active_saved_tensors_hooks())
-                        x_dis = qkv.to(dev).requires_grad_(True)
+                        x_dis = qkv.detach().clone().to(dev).requires_grad_(True)
                         y_dis = attn(x_dis)
                         y_dis.square().sum().backward()
                         with self.assertRaisesRegex(RuntimeError, "custom-disable-msg"):
                             with torch.autograd.graph.save_on_cpu():
                                 pass
 
-                    x_ref = qkv.to(dev).requires_grad_(True)
+                    x_ref = qkv.detach().clone().to(dev).requires_grad_(True)
                     y_ref = attn(x_ref)
                     (g1_ref,) = torch.autograd.grad(
                         y_ref.square().sum(), (x_ref,), create_graph=True
                     )
                     (g2_ref,) = torch.autograd.grad(g1_ref.square().sum(), (x_ref,))
 
-                    x_ck = qkv.to(dev).requires_grad_(True)
+                    x_ck = qkv.detach().clone().to(dev).requires_grad_(True)
                     y_ck = torch.utils.checkpoint.checkpoint(
                         attn, x_ck, use_reentrant=False
                     )
@@ -831,6 +832,45 @@ class TestImageUNetSDPA(unittest.TestCase):
             m_scaled._register_load_state_dict_pre_hook(_migrate_pre_hook)
             with self.assertRaisesRegex(RuntimeError, "_time_factor"):
                 m_scaled.load_state_dict(sd, strict=True)
+
+            # Descendant pre-hook on time_embed[0] (both direct and wrapped in nn.Sequential)
+            # must also fail strict load into time_factor=1000 when _time_factor is absent.
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(912)
+                m_child = unet_mod.UNetModel(
+                    in_channels=3,
+                    model_channels=32,
+                    out_channels=3,
+                    num_res_blocks=1,
+                    attention_resolutions=(),
+                    channel_mult=(1,),
+                    time_factor=1000.0,
+                )
+            sd_child = m_legacy.state_dict()
+            sd_child.pop("_time_factor", None)
+            sd_child["time_embed.0.old_bias"] = sd_child.pop("time_embed.0.bias")
+
+            def _child_migrate(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            ) -> None:
+                old_k = prefix + "old_bias"
+                if old_k in state_dict:
+                    state_dict[prefix + "bias"] = state_dict.pop(old_k)
+
+            m_child.time_embed[0]._register_load_state_dict_pre_hook(_child_migrate)
+            with self.assertRaisesRegex(RuntimeError, "_time_factor"):
+                m_child.load_state_dict(dict(sd_child), strict=True)
+
+            seq_child = torch.nn.Sequential(m_child)
+            sd_seq = {f"0.{k}": v for k, v in sd_child.items()}
+            with self.assertRaisesRegex(RuntimeError, r"0\._time_factor"):
+                seq_child.load_state_dict(sd_seq, strict=True)
 
 
 if __name__ == "__main__":

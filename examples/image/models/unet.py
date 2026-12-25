@@ -11,7 +11,7 @@ import math
 import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -809,6 +809,7 @@ class UNetModel(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
+        self._pending_legacy_tf_prefix = None
         key = prefix + self._TIME_FACTOR_STATE_KEY
         super()._load_from_state_dict(
             state_dict,
@@ -832,12 +833,13 @@ class UNetModel(nn.Module):
                 unexpected_keys.remove(key)
             return
 
-        if (
-            not self.ignore_time
-            and has_full_legacy_time_embed
-            and self.time_factor != 1.0
-        ):
-            missing_keys.append(key)
+        if not self.ignore_time and self.time_factor != 1.0:
+            if has_full_legacy_time_embed:
+                missing_keys.append(key)
+            else:
+                # Defer check to post-hook in case a descendant pre-hook
+                # (e.g. on time_embed[0]) migrates legacy time_embed keys.
+                self._pending_legacy_tf_prefix = prefix
 
     def _check_time_factor_state_dict(
         self, state_dict, prefix: str, strict: bool
@@ -906,16 +908,32 @@ class UNetModel(nn.Module):
     ):
         module._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
+    @staticmethod
+    def _finalize_time_factor_post_hook(module, incompatible_keys):
+        prefix = getattr(module, "_pending_legacy_tf_prefix", None)
+        module._pending_legacy_tf_prefix = None
+        if prefix is None or module.ignore_time or module.time_factor == 1.0:
+            return
+        key = prefix + module._TIME_FACTOR_STATE_KEY
+        missing = incompatible_keys.missing_keys
+        if key not in missing and not any(
+            (prefix + k) in missing for k in module._LEGACY_TIME_EMBED_KEYS
+        ):
+            missing.append(key)
+
     def __post_init__(self):
         super().__init__()
 
         _, self.time_factor = validate_timestep_embedding_params(
             dim=self.model_channels, max_period=10000, time_factor=self.time_factor
         )
-        # Register unbound function with with_module=True so the hook dict never
-        # captures a bound reference cycle to self (allowing immediate `del model` free).
+        # Register unbound functions so hook dicts never capture a bound
+        # reference cycle to self (allowing immediate `del model` free).
         self._register_load_state_dict_pre_hook(
             type(self)._validate_time_factor_pre_hook, with_module=True
+        )
+        self.register_load_state_dict_post_hook(
+            type(self)._finalize_time_factor_post_hook
         )
 
         if self.with_fourier_features:
