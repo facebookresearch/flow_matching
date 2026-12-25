@@ -97,9 +97,10 @@ def _blend_cfg(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
-    # Preserve both shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
-    # via the equivalent linear form (1 - w)*u_u + w*u_c without creating (-inf) + (+inf) = NaN,
-    # while letting opposite-sign infs and genuine NaNs propagate unchanged.
+    # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
+    # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
+    # fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign
+    # infs and genuine NaNs propagate unchanged.
     both_neginf = torch.isneginf(uc) & torch.isneginf(uu)
     both_posinf = torch.isposinf(uc) & torch.isposinf(uu)
     uncond_only_inf = torch.isinf(uu) & torch.isfinite(uc)
@@ -113,16 +114,10 @@ def _blend_cfg(
         blended = (1.0 - scale) * safe_uu + scale * safe_uc
     else:
         blended = safe_uu + scale * (safe_uc - safe_uu)
-    blended = torch.where(
-        uncond_only_inf,
-        torch.where(uncond_only_inf, (1.0 - scale) * uu, torch.zeros_like(blended)),
-        blended,
-    )
-    blended = torch.where(
-        cond_only_inf,
-        torch.where(cond_only_inf, scale * uc, torch.zeros_like(blended)),
-        blended,
-    )
+    uncond_inf_val = uc if scale == 1.0 else (uu if scale < 1.0 else -uu)
+    cond_inf_val = uu if scale == 0.0 else (uc if scale > 0.0 else -uc)
+    blended = torch.where(uncond_only_inf, uncond_inf_val, blended)
+    blended = torch.where(cond_only_inf, cond_inf_val, blended)
     blended = torch.where(both_neginf, torch.full_like(blended, float("-inf")), blended)
     blended = torch.where(both_posinf, torch.full_like(blended, float("inf")), blended)
     return blended.to(dtype=out_dtype)
@@ -325,11 +320,12 @@ class CFGModelWrapper(ModelWrapper):
     ) -> Optional[Tuple[Tensor, Tensor]]:
         if x.ndim == 0:
             return None
-        if (
-            (not _is_compiling() or _TORCH_MAJOR_MINOR >= (2, 8))
-            and _IS_BATCHED_TENSOR is not None
-            and _IS_BATCHED_TENSOR(x)
-        ):
+        if _is_compiling() and _TORCH_MAJOR_MINOR < (2, 8):
+            # PyTorch 2.1-2.7 cannot trace is_batchedtensor(x) under TorchDynamo,
+            # which would silently concatenate along feature dim 0 under
+            # torch.compile(vmap(cfg)); fall back to sequential forward instead.
+            return None
+        if _IS_BATCHED_TENSOR is not None and _IS_BATCHED_TENSOR(x):
             return None
         if set(extras.keys()) != set(uncond_extras.keys()):
             return None

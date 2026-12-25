@@ -826,6 +826,10 @@ class TestCFGModelWrapper(unittest.TestCase):
                     )
                     out_ci = cfg_ci(x_u, t_u, y=y_u)
                     self.assertTrue(torch.isneginf(out_ci[0, 0]).item())
+                    # Tiny w=1e-50 in FP32 must not underflow 0.0 * (-inf) = NaN!
+                    out_tiny_w = cfg_ci(x_u, t_u, guidance_scale=1e-50, y=y_u)
+                    self.assertTrue(torch.isneginf(out_tiny_w[0, 0]).item())
+                    self.assertTrue(torch.isfinite(out_tiny_w[0, 1:]).all().item())
                     # Finite large opposite-sign +/-3e38 at w=0.5 cancels cleanly to 0.0 (not +inf)!
                     cfg_big = CFGModelWrapper(
                         _AddModel(),
@@ -961,7 +965,7 @@ class TestCFGModelWrapper(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
-                if _TORCH_MAJOR_MINOR >= (2, 8):
+                if _TORCH_MAJOR_MINOR >= (2, 4):
                     try:
                         c_vm = torch.compile(
                             lambda xx, tt, yy: torch.func.vmap(
