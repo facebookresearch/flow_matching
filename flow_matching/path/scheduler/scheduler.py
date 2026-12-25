@@ -117,14 +117,19 @@ class ConvexScheduler(Scheduler):
     # in higher precision for float16/bfloat16 inputs without changing custom
     # ConvexScheduler subclasses' kappa_inverse dtype contract.
     _promote_half_kappa_inverse: bool = False
+    _use_poly_hi_snr_inverse: bool = False
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        # Keep promotion opt-in per concrete built-in class so custom subclasses
-        # (including MRO mixins and instance-bound overrides) default to False
-        # without defining __setattr__ (which blocks PyTorch 2.1 Dynamo construction).
+        # Keep promotion and polynomial large-SNR dispatch opt-in per concrete
+        # built-in class so custom subclasses (including MRO mixins and
+        # instance-bound overrides) default to False without defining
+        # __setattr__ or calling type(self) (which blocks PyTorch 2.1 Dynamo
+        # inline construction).
         if "_promote_half_kappa_inverse" not in cls.__dict__:
             cls._promote_half_kappa_inverse = False
+        if "_use_poly_hi_snr_inverse" not in cls.__dict__:
+            cls._use_poly_hi_snr_inverse = False
 
     @abstractmethod
     def __call__(self, t: Tensor) -> SchedulerOutput:
@@ -189,13 +194,15 @@ class ConvexScheduler(Scheduler):
         is_inf = torch.isinf(snr_w)
         is_neg_one = snr_w == -1.0
         one_w = snr_w.new_ones(())
-        if type(self) is PolynomialConvexScheduler and promote:
+        if self._use_poly_hi_snr_inverse and promote:
             # For large positive snr (>= 1), compute (snr / (1 + snr))**(1/n)
             # directly as exp(-log1p(1 / snr) / n) so snr / (1 + snr) never
             # rounds to 1.0 before exponentiation (e.g. n = 1e-8, snr = 1e8 ->
-            # exp(-1) = 0.36787944, not 1.0). Kept on ConvexScheduler so
-            # type(s).snr_inverse is ConvexScheduler.snr_inverse stays True.
-            n = float(self.n)
+            # exp(-1) = 0.36787944, not 1.0). Kept on ConvexScheduler with an
+            # __init_subclass__ flag so type(s).snr_inverse is
+            # ConvexScheduler.snr_inverse stays True and PyTorch 2.1 Dynamo
+            # inline construction never traces type(self).
+            n = float(getattr(self, "n"))
             use_hi = (snr_w >= 1.0) & (~is_inf)
             safe_hi = torch.where(use_hi, snr_w, one_w)
             hi_res = torch.exp(-torch.log1p(1.0 / safe_hi) / n)
@@ -251,6 +258,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
     """
 
     _promote_half_kappa_inverse: bool = True
+    _use_poly_hi_snr_inverse: bool = True
 
     def __init__(self, n: Union[float, int]) -> None:
         if isinstance(n, bool) or not isinstance(n, (float, int)):
