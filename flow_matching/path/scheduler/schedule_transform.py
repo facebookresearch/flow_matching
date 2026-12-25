@@ -79,23 +79,54 @@ def _two_prod_float(a: float, b: float) -> tuple[float, float]:
     return hi, lo
 
 
+def _two_sum_float(a: float, b: float) -> tuple[float, float]:
+    """Error-free Knuth float64 sum ``a + b == s + e`` (pure float, Dynamo-safe)."""
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
 def _declining_vp_disc_0_s_float(
     b_o: float, B_o: float, b_n: float, B_n: float, s_o: float
 ) -> float:
-    """Compute ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2`` in double-double float (Dynamo-safe)."""
+    """Compute exact ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2`` via Shewchuk expansion (Dynamo-safe)."""
     b_os = b_o / s_o
     B_os = B_o / s_o
     bn_so = b_n / s_o
     Bn_so = B_n / s_o
     if not (math.isfinite(bn_so) and math.isfinite(Bn_so)):
         return float("-inf")
-    d_o = B_os - b_os
-    s_new = bn_so + Bn_so
-    if not math.isfinite(s_new):
-        return float("-inf")
-    p1_hi, p1_lo = _two_prod_float(b_os, b_os)
-    p2_hi, p2_lo = _two_prod_float(d_o, s_new)
-    return (p1_hi + p2_hi) + (p1_lo + p2_lo)
+    # Expand b_os^2 + (B_os - b_os)*(bn_so + Bn_so) into 5 error-free products
+    # so tiny terms (e.g. B_os = 1e-18, bn_so = 1e-18) are never lost before
+    # multiplying, and accumulate with an exact Shewchuk expansion.
+    terms: list[float] = []
+    for x_f, y_f in (
+        (b_os, b_os),
+        (B_os, bn_so),
+        (B_os, Bn_so),
+        (-b_os, bn_so),
+        (-b_os, Bn_so),
+    ):
+        hi, lo = _two_prod_float(x_f, y_f)
+        if not math.isfinite(hi):
+            return float("-inf")
+        if hi != 0.0:
+            terms.append(hi)
+        if lo != 0.0:
+            terms.append(lo)
+    exp: list[float] = []
+    for val in terms:
+        q = val
+        new_exp: list[float] = []
+        for comp in exp:
+            q, err = _two_sum_float(q, comp)
+            if err != 0.0:
+                new_exp.append(err)
+        if q != 0.0:
+            new_exp.append(q)
+        exp = new_exp
+    return math.fsum(exp) if exp else 0.0
 
 
 def _declining_vp_disc_0_s(
