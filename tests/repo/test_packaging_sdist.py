@@ -20,6 +20,14 @@ _CONSTRAINT_RE = re.compile(
     r"(?P<name>[A-Za-z0-9._-]+)==(?P<version>\d+(?:\.\d+)+)"
     r'(?:\s*;\s*python_version\s*(?P<op><|>=)\s*"3\.(?P<minor>[0-9]+)")?'
 )
+_PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*\s+install\b")
+_BOOTSTRAP_INSTALL_RE = re.compile(
+    r"python -m pip install "
+    r"(?:--upgrade pip(?: setuptools)?|--no-deps --no-build-isolation -e \.)"
+)
+_CONSTRAINT_FLAG_RE = re.compile(
+    r"(?:-c|--constraint)[ =]\.github/ci-constraints\.txt(?=\s|$)"
+)
 
 
 def _validate_ci_constraints(
@@ -38,21 +46,25 @@ def _validate_ci_constraints(
         entries.append(match)
 
     for workflow, text in workflow_texts.items():
-        installs = [
+        # Join backslash continuations so each shell command is validated as one line.
+        commands = [
             line.strip()
-            for line in text.splitlines()
-            if "pip install" in line
-            and "--upgrade pip" not in line
-            and " -e ." not in line
+            for line in re.sub(r"\\\n\s*", " ", text).splitlines()
+            if not line.lstrip().startswith("#")
+        ]
+        installs = [
+            cmd
+            for cmd in commands
+            if _PIP_INSTALL_RE.search(cmd) and not _BOOTSTRAP_INSTALL_RE.fullmatch(cmd)
         ]
         if not installs:
             raise AssertionError(f"{workflow}: no pip install lines found")
-        for line in installs:
-            if "-c .github/ci-constraints.txt" not in line:
+        for cmd in installs:
+            if not _CONSTRAINT_FLAG_RE.search(cmd):
                 raise AssertionError(
-                    f"{workflow}: pip install missing '-c .github/ci-constraints.txt': {line}"
+                    f"{workflow}: pip install missing '-c .github/ci-constraints.txt': {cmd}"
                 )
-        minors = re.findall(r'python-version:\s*"3\.([0-9]+)"', text)
+        minors = re.findall(r"python-version:\s*[\"']?3\.([0-9]+)", text)
         if not minors:
             raise AssertionError(f"{workflow}: no python-version found")
         for minor in map(int, minors):
@@ -219,6 +231,33 @@ class TestPackagingAndManifest(unittest.TestCase):
                     )
                 },
             )
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip install --upgrade pip setuptools torch\n"
+                    )
+                },
+            )
+        with self.assertRaises(AssertionError):
+            _validate_ci_constraints(
+                constraints_text,
+                {"sample.yaml": ('python-version: "3.11"\n' "pip3 install torch\n")},
+            )
+        # Positive fixtures: continuation lines, --constraint flag, and comments pass.
+        _validate_ci_constraints(
+            constraints_text,
+            {
+                "sample.yaml": (
+                    'python-version: "3.11"\n'
+                    "# Note: pip install order matters.\n"
+                    "python -m pip install \\\n"
+                    "  --constraint .github/ci-constraints.txt torch torchvision mypy\n"
+                )
+            },
+        )
 
 
 if __name__ == "__main__":
