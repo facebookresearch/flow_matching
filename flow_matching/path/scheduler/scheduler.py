@@ -188,13 +188,35 @@ class ConvexScheduler(Scheduler):
         snr_w = snr.to(dtype=work_dtype)
         is_inf = torch.isinf(snr_w)
         is_neg_one = snr_w == -1.0
+        one_w = snr_w.new_ones(())
+        if type(self) is PolynomialConvexScheduler and promote:
+            # For large positive snr (>= 1), compute (snr / (1 + snr))**(1/n)
+            # directly as exp(-log1p(1 / snr) / n) so snr / (1 + snr) never
+            # rounds to 1.0 before exponentiation (e.g. n = 1e-8, snr = 1e8 ->
+            # exp(-1) = 0.36787944, not 1.0). Kept on ConvexScheduler so
+            # type(s).snr_inverse is ConvexScheduler.snr_inverse stays True.
+            n = float(self.n)
+            use_hi = (snr_w >= 1.0) & (~is_inf)
+            safe_hi = torch.where(use_hi, snr_w, one_w)
+            hi_res = torch.exp(-torch.log1p(1.0 / safe_hi) / n)
+            singular = is_inf | is_neg_one | use_hi
+            safe_lo = torch.where(singular, one_w, snr_w)
+            kappa_lo = safe_lo / (1.0 + safe_lo)
+            kappa_lo = torch.where(
+                is_inf,
+                one_w,
+                torch.where(is_neg_one, snr_w.new_full((), float("-inf")), kappa_lo),
+            )
+            lo_res = self.kappa_inverse(kappa=kappa_lo)
+            return torch.where(use_hi, hi_res, lo_res).to(dtype=snr.dtype)
+
         singular = is_inf | is_neg_one
-        safe_snr = torch.where(singular, torch.ones_like(snr_w), snr_w)
+        safe_snr = torch.where(singular, one_w, snr_w)
         kappa_t = safe_snr / (1.0 + safe_snr)
         kappa_t = torch.where(
             is_inf,
-            torch.ones_like(kappa_t),
-            torch.where(is_neg_one, torch.full_like(kappa_t, float("-inf")), kappa_t),
+            one_w,
+            torch.where(is_neg_one, snr_w.new_full((), float("-inf")), kappa_t),
         )
         res = self.kappa_inverse(kappa=kappa_t)
         return res.to(dtype=snr.dtype) if promote else res
@@ -368,47 +390,6 @@ class PolynomialConvexScheduler(ConvexScheduler):
         if inv_n % 1.0 != 0.0:
             return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
-
-    def snr_inverse(self, snr: Tensor) -> Tensor:
-        compiling = (
-            _TORCH_IS_COMPILING()
-            if _TORCH_IS_COMPILING is not None
-            else "torch._dynamo" in sys.modules and torch._dynamo.is_compiling()
-        )
-        if (
-            not snr.dtype.is_floating_point
-            or type(self) is not PolynomialConvexScheduler
-            or (
-                not (compiling and _TORCH_MM < (2, 9))
-                and "kappa_inverse" in self.__dict__
-            )
-        ):
-            return super().snr_inverse(snr)
-
-        # For large positive snr (>= 1), compute (snr / (1 + snr))**(1/n) directly
-        # as exp(-log1p(1 / snr) / n) so snr / (1 + snr) never rounds to 1.0 before
-        # exponentiation (e.g. n = 1e-8, snr = 1e8 -> exp(-1) = 0.36787944, not 1.0).
-        n = float(self.n)
-        work_dtype = _high_prec_dtype(snr.dtype, snr.device)
-        snr_w = snr.to(dtype=work_dtype)
-        is_inf = torch.isinf(snr_w)
-        is_neg_one = snr_w == -1.0
-        use_hi = (snr_w >= 1.0) & (~is_inf)
-        one_w = snr_w.new_ones(())
-        safe_hi = torch.where(use_hi, snr_w, one_w)
-        hi_res = torch.exp(-torch.log1p(1.0 / safe_hi) / n)
-
-        singular = is_inf | is_neg_one | use_hi
-        safe_lo = torch.where(singular, one_w, snr_w)
-        kappa_lo = safe_lo / (1.0 + safe_lo)
-        kappa_lo = torch.where(
-            is_inf,
-            one_w,
-            torch.where(is_neg_one, snr_w.new_full((), float("-inf")), kappa_lo),
-        )
-        lo_res = self.kappa_inverse(kappa=kappa_lo)
-        out = torch.where(use_hi, hi_res, lo_res)
-        return out.to(dtype=snr.dtype)
 
 
 class VPScheduler(Scheduler):

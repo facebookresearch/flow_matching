@@ -531,6 +531,44 @@ class TestScheduler(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
+        # 5. PolynomialConvexScheduler (and trivial subclasses) must keep
+        #    ConvexScheduler.snr_inverse identity so ScheduleTransformedModel keeps
+        #    its analytic r = 1 derivative.
+        from flow_matching.path.scheduler import (
+            ConvexScheduler,
+            ScheduleTransformedModel,
+        )
+        from flow_matching.utils import ModelWrapper
+
+        class _PolySub(PolynomialConvexScheduler):
+            pass
+
+        class _UnitModel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras
+            ) -> torch.Tensor:
+                return torch.ones_like(x)
+
+        self.assertIs(
+            PolynomialConvexScheduler.snr_inverse, ConvexScheduler.snr_inverse
+        )
+        self.assertIs(_PolySub.snr_inverse, ConvexScheduler.snr_inverse)
+        st_sub = ScheduleTransformedModel(
+            _UnitModel(), _PolySub(2.0), CondOTScheduler()
+        )
+        r_st = torch.tensor([0.5, 1.0], dtype=torch.float64, requires_grad=True)
+        v_st = st_sub(torch.zeros((2, 1), dtype=torch.float64), r_st)
+        (gv_st,) = torch.autograd.grad(v_st.sum(), (r_st,))
+        torch.testing.assert_close(
+            gv_st,
+            torch.tensor([-0.5 / (0.5**0.5), -0.25], dtype=torch.float64),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
