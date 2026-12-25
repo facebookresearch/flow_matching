@@ -1430,6 +1430,38 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     gt_v1.item(), -math.sqrt(10.0), rtol=1e-5, atol=1e-5
                 )
 
+                # Inactive overflowing residual/diff rows must not poison shared scalar t grad
+                for s_ov, exp_g1, exp_g0 in (
+                    (CondOTScheduler(), 1e8, -1e8),
+                    (PolynomialConvexScheduler(2.0), 2e8, -1e8),
+                ):
+                    p_ov = AffineProbPath(s_ov)
+                    a1 = torch.tensor(1.0, device=dev, requires_grad=True)
+                    y_e2t = p_ov.epsilon_to_target(b_huge, x_huge, a1)
+                    (ga1,) = torch.autograd.grad(y_e2t[0].sum(), (a1,))
+                    torch.testing.assert_close(ga1.item(), exp_g1, rtol=1e-4, atol=0.0)
+                    if isinstance(s_ov, CondOTScheduler):
+                        a0 = torch.tensor(0.0, device=dev, requires_grad=True)
+                        y_t2e = p_ov.target_to_epsilon(b_huge, x_huge, a0)
+                        (ga0,) = torch.autograd.grad(y_t2e[0].sum(), (a0,))
+                        torch.testing.assert_close(
+                            ga0.item(), exp_g0, rtol=1e-4, atol=0.0
+                        )
+
+                t_ov = torch.tensor(0.01, device=dev, requires_grad=True)
+                x1_ov = torch.tensor([[3e38], [1.0]], device=dev)
+                xt_ov = torch.tensor([[-3e38], [0.0]], device=dev)
+                y_ov = AffineProbPath(
+                    PolynomialConvexScheduler(2.0)
+                ).target_to_velocity(x1_ov, xt_ov, t_ov)
+                self.assertTrue(torch.isfinite(y_ov).all())
+                (gt_ov,) = torch.autograd.grad(y_ov[1].sum(), (t_ov,))
+                # Analytic d/dt [2*t / (1 - t^2)] at t = 0.01 = 2*(1 + t^2)/(1 - t^2)^2
+                exp_gt_ov = 2.0 * (1.0 + 0.0001) / ((1.0 - 0.0001) ** 2)
+                torch.testing.assert_close(
+                    gt_ov.item(), exp_gt_ov, rtol=1e-5, atol=1e-5
+                )
+
                 for sched_iso in (
                     CondOTScheduler(),
                     PolynomialConvexScheduler(0.5),

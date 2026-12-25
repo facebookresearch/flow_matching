@@ -251,9 +251,12 @@ def _combine_diff_div(
             diff_ovf = (
                 (~torch.isfinite(diff)) & torch.isfinite(x_w) & torch.isfinite(y_w)
             )
+            safe_diff = torch.where(diff_ovf, torch.zeros_like(diff), diff)
             scale_safe = safe_n / safe_d
             res_scaled = scale_safe * x_w - scale_safe * y_w
-            finite_res = torch.where(diff_ovf, res_scaled, (safe_n * diff) / safe_d)
+            finite_res = torch.where(
+                diff_ovf, res_scaled, (safe_n * safe_diff) / safe_d
+            )
         else:
             finite_res = (safe_n * diff) / safe_d
         sing_res = (n_w.detach() * (x_w.detach() - y_w.detach())) / d_w.detach()
@@ -328,7 +331,9 @@ def _combine_convex_div(
         safe_d = torch.where(bad, torch.ones_like(d_w), d_w)
         safe_c = torch.where(bad, torch.zeros_like(c_w), c_w)
         classical = (x_w - safe_c * b_w) / safe_d
-        residual = b_w + (x_w - b_w) / safe_d
+        x_res = torch.where(use_res, x_w, torch.zeros_like(x_w))
+        b_res = torch.where(use_res, b_w, torch.zeros_like(b_w))
+        residual = b_res + (x_res - b_res) / safe_d
         finite_res = torch.where(use_res, residual, classical)
         sing_classical = (x_w.detach() - c_w.detach() * b_w.detach()) / d_w.detach()
         sing_residual = b_w.detach() + (x_w.detach() - b_w.detach()) / d_w.detach()
