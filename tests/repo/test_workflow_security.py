@@ -33,6 +33,12 @@ _UNTRUSTED_CTX_RE = re.compile(
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
 _PYTHON_BIN_RE = re.compile(r"^python[0-9.]*$")
 _PYTHON_OPT_VALUE_FLAGS = frozenset({"-W", "-X"})
+# `-m venv`, `-Im venv`, `-mvenv`: boolean flags may be combined before `m`.
+_PYTHON_MODULE_FLAG_RE = re.compile(r"-[bBdEiIOPqsSuvx]*m(\S*)")
+# Shell words that can precede the program of a simple command.
+_SHELL_CMD_PREFIXES = frozenset(
+    {"!", "{", "if", "then", "elif", "else", "while", "until", "do"}
+)
 _VENV_VALUE_FLAGS = frozenset(
     {"--prompt", "-p", "--python", "--python-preference", "--link-mode"}
 )
@@ -58,6 +64,36 @@ def _at_yaml_scalar_start(text: str, idx: int, *, boundaries: str) -> bool:
     while j >= 0 and text[j] in " \t":
         j -= 1
     return j < 0 or text[j] in boundaries
+
+
+def _strip_flow_comments(text: str) -> str:
+    """Drop YAML comments from a (multi-line) flow collection, keeping quoted '#'."""
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"' and not _is_escaped(text, i):
+                in_double = False
+        elif ch in "'\"" and _at_yaml_scalar_start(text, i, boundaries="{[:,\n"):
+            in_single = ch == "'"
+            in_double = ch == '"'
+        elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _parse_flow_mapping(text: str) -> dict[str, str]:
@@ -209,6 +245,19 @@ def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
                 cmd_idx += 1
                 continue
             tok_base = tok.strip("'\"").rsplit("/", 1)[-1]
+            if tok in _SHELL_CMD_PREFIXES:
+                cmd_idx += 1
+                continue
+            if tok_base == "timeout":
+                # timeout [OPTION]... DURATION COMMAND
+                cmd_idx += 1
+                while cmd_idx < len(tokens) and tokens[cmd_idx].startswith("-"):
+                    opt = tokens[cmd_idx]
+                    cmd_idx += 1
+                    if opt in ("-k", "--kill-after", "-s", "--signal"):
+                        cmd_idx += 1
+                cmd_idx += 1
+                continue
             if tok_base in _SHELL_WRAPPER_VALUE_FLAGS:
                 wrapper_val_flags = _SHELL_WRAPPER_VALUE_FLAGS[tok_base]
                 cmd_idx += 1
@@ -236,8 +285,12 @@ def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
             j = cmd_idx + 1
             while j < len(tokens):
                 t = tokens[j]
-                if t == "-m" and j + 1 < len(tokens) and tokens[j + 1] == "venv":
-                    arg_start = j + 2
+                m_flag = _PYTHON_MODULE_FLAG_RE.fullmatch(t)
+                if m_flag is not None:
+                    if m_flag.group(1) == "venv":
+                        arg_start = j + 1
+                    elif not m_flag.group(1) and tokens[j + 1 : j + 2] == ["venv"]:
+                        arg_start = j + 2
                     break
                 if t in _PYTHON_OPT_VALUE_FLAGS:
                     j += 2
@@ -277,15 +330,16 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
     heredoc_delim: Optional[str] = None
     in_single = False
     in_double = False
+    pending_out = ""
+    pending_venv = ""
     for raw_line in run_text.splitlines():
         if heredoc_delim is not None:
             if raw_line.strip() == heredoc_delim:
                 heredoc_delim = None
             continue
         out: List[str] = []
-        # For venv checks, blank letters of `venv`/`virtualenv`/`uv` inside quotes so
-        # `echo "python -m venv /tmp/x"` passes while `python -m venv "/tmp/x"` fails.
         venv_out: List[str] = []
+        comment = False
         i = 0
         while i < len(raw_line):
             ch = raw_line[i]
@@ -300,6 +354,7 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 venv_out.append(ch)
             elif ch == "#" and not in_single and not in_double:
                 if i == 0 or raw_line[i - 1].isspace():
+                    comment = True
                     break
                 out.append(ch)
                 venv_out.append(ch)
@@ -308,14 +363,26 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 venv_out.append(" ")
             elif in_single or in_double:
                 out.append(ch)
-                venv_out.append(ch if ch in "/tmp0123456789._-" else " ")
+                venv_out.append(" " if ch in ";|&()" else ch)
             else:
                 out.append(ch)
                 venv_out.append(ch)
             i += 1
-        sanitized = "".join(out)
+        sanitized = pending_out + "".join(out)
+        venv_line = pending_venv + "".join(venv_out)
+        # Join `\`-newline continuations (outside comments and single quotes).
+        if (
+            not comment
+            and not in_single
+            and raw_line.endswith("\\")
+            and _is_escaped(raw_line + " ", len(raw_line))
+        ):
+            pending_out, pending_venv = sanitized[:-1], venv_line[:-1]
+            continue
+        pending_out = ""
+        pending_venv = ""
         if _FIXED_TMP_WRITE_RE.search(sanitized) or _has_fixed_tmp_venv_target(
-            "".join(venv_out)
+            venv_line
         ):
             return True
         if not in_single and not in_double:
@@ -518,10 +585,10 @@ def _parse_step_fields(
 
     # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
     if first_after_dash.startswith("{"):
-        joined = " ".join(
-            [first_after_dash]
-            + [_strip_yaml_comment(ln).strip() for ln in item_lines[1:]]
+        flow_text = _strip_flow_comments(
+            "\n".join([item_lines[0][item_indent + 1 :]] + item_lines[1:])
         )
+        joined = " ".join(ln.strip() for ln in flow_text.splitlines())
         fields = _parse_flow_mapping(joined)
         uses_val = _unquote_yaml_scalar(fields["uses"]) if "uses" in fields else None
         run_texts = [_unquote_yaml_scalar(fields["run"])] if "run" in fields else []
@@ -1046,9 +1113,18 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
                 f"      - {{ name: Runner's checkout, uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}\n"
                 f"      - run: |\n"
+                f"          # comment ending in backslash \\\n"
+                f'          echo "then python -m venv /tmp/not_executed"\n'
                 f'          VENV_DIR=$(mktemp -d "${{RUNNER_TEMP:-/tmp}}/smoke.XXXXXX")\n'
                 f'          python -m venv --prompt /tmp/demo "$VENV_DIR"\n'
                 f'          python -m venv --prompt=/tmp/demo "$VENV_DIR"\n'
+                f'          python -m venv --prompt "a;b" "$VENV_DIR"\n'
+            ),
+            "block_step_inline_with_persist_credentials_false": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with: {{ fetch-depth: 0, persist-credentials: false }}\n"
             ),
         }
 
@@ -1399,6 +1475,113 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f"      - run: nice -n 10 python -m venv /tmp/v\n"
+            ),
+            "multiline_flow_apostrophe_comment_fixed_tmp": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: Don't skip,  # see issue 12\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_apostrophe_comment_unpinned_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: Don't pin,  # keep\n"
+                f"          uses: actions/setup-python@v6 }}\n"
+            ),
+            "multiline_flow_escaped_backslash_comment_fixed_tmp": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "C:\\\\",  # windows root\n'
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "fixed_tmp_venv_after_then_keyword": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: if [ ! -d /tmp/v ]; then python3 -m venv /tmp/v; fi\n"
+            ),
+            "fixed_tmp_venv_combined_im_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -Im venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_compact_mvenv_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -mvenv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_line_continuation": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          python -m venv \\\n"
+                f"            /tmp/v\n"
+            ),
+            "fixed_tmp_venv_quoted_interpreter": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: '\"$pythonLocation/bin/python\" -m venv /tmp/v'\n"
+            ),
+            "fixed_tmp_venv_stacked_timeout_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: sudo env -i PATH=/usr/bin timeout 300 python3 -m venv /tmp/v\n"
+            ),
+            "block_step_inline_with_shadowed_persist_credentials": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f'        with: {{ token: "a, persist-credentials: false, b" }}\n'
+            ),
+            "fixed_tmp_venv_boolean_isolated_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python3 -I -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_path_env_unset_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/env -u HOME python3 -m venv /tmp/v\n"
+            ),
+            "flow_mapping_quoted_uses_key_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ "uses": actions/setup-python@v6 }}\n'
             ),
             "fixed_tmp_venv_after_escaped_backslash_quote": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
