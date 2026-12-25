@@ -61,46 +61,20 @@ def _uses_default_convex_snr_inverse(scheduler: Scheduler) -> bool:
     )
 
 
-def _vp_sqrt_disc_disparate(
-    b_o: float, B_o: float, T_over_bo: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
-    """Compute ``sqrt(1 + 2*((B_o - b_o)/b_o)*T_over_bo)`` for disparate ``B_o >> b_o``.
-
-    Keeps the base scale at ``b_o`` (avoiding subnormal ``(b_o / B_o)^2`` and
-    backward ``(B_o / b_o)^2`` overflow) so both values and derivatives at ``T = 0``
-    (e.g. ``VP(1, 1e155)``, ``VP(1, 1e200)``, ``VP(0.1, 2e307)``) remain finite
-    and accurate even when ``(B_o - b_o) / b_o`` itself exceeds ``float64`` max.
-    """
-    c_b = (B_o - b_o) / b_o
-    if math.isfinite(c_b):
-        # Split well before 2 * c_b * T_over_bo exceeds float64 range, and compute
-        # 2.0 * (c_b * safe_small) so 2.0 * c_b itself never overflows when c_b ~ 1e308.
-        limit = 0.5e290 / max(c_b, 1.0)
-        big = T_over_bo > limit
-        safe_small = torch.where(big, torch.zeros_like(T_over_bo), T_over_bo)
-        inner = 1.0 + 2.0 * (c_b * safe_small)
-        disc_nonpos = (~big) & (inner <= 0)
-        disc_neg = (~big) & (inner < 0)
-        safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
-        sqrt_small = torch.sqrt(safe_inner)
-        safe_big = torch.where(big, T_over_bo, torch.ones_like(T_over_bo))
-        sqrt_big = torch.sqrt(2.0 * safe_big) * math.sqrt(c_b)
-        sqrt_pos = torch.where(big, sqrt_big, sqrt_small)
-        sqrt_pos = torch.where(disc_nonpos, torch.ones_like(sqrt_pos), sqrt_pos)
-        return sqrt_pos, disc_nonpos, disc_neg
-    # (B_o - b_o) / b_o overflows float64 (e.g. b_o = 0.1, B_o = 2e307), yet
-    # sqrt_cb = sqrt(B_o - b_o) / sqrt(b_o) is finite (~4.47e153).
-    sqrt_cb = math.sqrt(B_o - b_o) / math.sqrt(b_o)
-    t_pos = T_over_bo > 0
-    t_neg = T_over_bo < 0
-    safe_t_pos = torch.where(t_pos, T_over_bo, torch.ones_like(T_over_bo))
-    mag = torch.sqrt(2.0 * safe_t_pos) * sqrt_cb
-    sqrt_pos = torch.where(
-        t_pos,
-        torch.hypot(torch.ones_like(mag), mag),
-        torch.ones_like(T_over_bo),
-    )
-    return sqrt_pos, t_neg, t_neg
+def _declining_vp_disc_0_s(
+    b_o: float, B_o: float, b_n: float, B_n: float, s_o: float
+) -> float:
+    """Compute exact ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2``, returning ``+-inf`` on overflow."""
+    f_bo = Fraction(b_o)
+    f_Bo = Fraction(B_o)
+    f_bn = Fraction(b_n)
+    f_Bn = Fraction(B_n)
+    f_so = Fraction(s_o)
+    frac = (f_bo * f_bo + (f_Bo - f_bo) * (f_bn + f_Bn)) / (f_so * f_so)
+    try:
+        return float(frac)
+    except OverflowError:
+        return float("-inf") if frac.numerator < 0 else float("inf")
 
 
 def _is_identical_builtin_scheduler(
@@ -275,13 +249,8 @@ class ScheduleTransformedModel(ModelWrapper):
             B_n = new_vp.beta_max
             if B_o < b_o:
                 s_o = max(b_o, B_o)
-                f_bo = Fraction(b_o)
-                f_Bo = Fraction(B_o)
-                f_bn = Fraction(b_n)
-                f_Bn = Fraction(B_n)
-                f_so = Fraction(s_o)
-                self._vp_declining_disc_0_s = float(
-                    (f_bo * f_bo + (f_Bo - f_bo) * (f_bn + f_Bn)) / (f_so * f_so)
+                self._vp_declining_disc_0_s = _declining_vp_disc_0_s(
+                    b_o, B_o, b_n, B_n, s_o
                 )
                 self._vp_cached_betas = (b_o, B_o, b_n, B_n)
                 return
@@ -477,7 +446,7 @@ class ScheduleTransformedModel(ModelWrapper):
             zero_r = 0.0 * r_vp
             if b_o == 0 and B_o > 0:
                 if b_n == 0 and B_n > 0:
-                    ratio_sqrt = math.sqrt(ratio)
+                    ratio_sqrt = math.sqrt(B_n) / math.sqrt(B_o)
                     q_vp = ratio_sqrt * one_minus_r
                     dt_vp = ratio_sqrt + zero_r
                 else:
@@ -505,78 +474,107 @@ class ScheduleTransformedModel(ModelWrapper):
                         ),
                     )
             else:
-                if B_o < b_o:
-                    # Use precomputed exact rational disc(0) / s_o^2 to eliminate
-                    # catastrophic b_o^2 + (B_o - b_o)*(b_n + B_n) cancellation near r = 0.
+                if B_o < b_o or b_os >= 1e-75:
                     disc_near1 = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
-                    if (
-                        self._vp_declining_disc_0_s is not None
-                        and self._vp_cached_betas == (b_o, B_o, b_n, B_n)
-                    ):
-                        disc_0_s = self._vp_declining_disc_0_s
+                    if B_o < b_o:
+                        # Use precomputed exact rational disc(0) / s_o^2 to eliminate
+                        # catastrophic b_o^2 + (B_o - b_o)*(b_n + B_n) cancellation near r = 0.
+                        if (
+                            self._vp_declining_disc_0_s is not None
+                            and self._vp_cached_betas == (b_o, B_o, b_n, B_n)
+                        ):
+                            disc_0_s = self._vp_declining_disc_0_s
+                        else:
+                            disc_0_s = _declining_vp_disc_0_s(b_o, B_o, b_n, B_n, s_o)
+                        if math.isfinite(disc_0_s):
+                            delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
+                            disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (
+                                ratio * delta_T_s
+                            )
+                            disc = torch.where(r_vp < 0.5, disc_near0, disc_near1)
+                        else:
+                            disc = disc_near1
                     else:
-                        f_bo = Fraction(b_o)
-                        f_Bo = Fraction(B_o)
-                        f_bn = Fraction(b_n)
-                        f_Bn = Fraction(B_n)
-                        f_so = Fraction(s_o)
-                        disc_0_s = float(
-                            (f_bo * f_bo + (f_Bo - f_bo) * (f_bn + f_Bn))
-                            / (f_so * f_so)
-                        )
-                    delta_T_s = 0.5 * r_vp * (B_ns + dT_new_s)
-                    disc_near0 = disc_0_s - 2.0 * (B_os - b_os) * (ratio * delta_T_s)
-                    disc = torch.where(r_vp < 0.5, disc_near0, disc_near1)
+                        disc = disc_near1
                     disc_nonpos = disc <= 0
                     disc_neg = disc < 0
                     safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
                     sqrt_disc_pos = torch.sqrt(safe_disc)
-                else:
-                    if b_os >= 1e-75:
-                        disc = b_os * b_os + 2.0 * (B_os - b_os) * T_new_scaled
-                        disc_nonpos = disc <= 0
-                        disc_neg = disc < 0
-                        safe_disc = torch.where(
-                            disc_nonpos, torch.ones_like(disc), disc
-                        )
-                        sqrt_disc_pos = torch.sqrt(safe_disc)
-                        b_os_norm = b_os
-                        T_new_norm = T_new_scaled
-                        dT_new_norm = dT_new_scaled
-                    else:
-                        ratio_bo = s_n / b_o
-                        T_new_norm = ratio_bo * T_new_s
-                        dT_new_norm = ratio_bo * dT_new_s
-                        b_os_norm = 1.0
-                        sqrt_disc_pos, disc_nonpos, disc_neg = _vp_sqrt_disc_disparate(
-                            b_o, B_o, T_new_norm
-                        )
-                if B_o < b_o:
-                    b_os_norm = b_os
-                    T_new_norm = T_new_scaled
-                    dT_new_norm = dT_new_scaled
-                denom_q = b_os_norm + sqrt_disc_pos
-                q_vp = torch.where(
-                    disc_neg,
-                    torch.full_like(T_new_scaled, float("nan")),
-                    torch.where(
-                        disc_nonpos,
-                        2.0 * T_new_norm / b_os_norm,
-                        2.0 * T_new_norm / denom_q,
-                    ),
-                )
-                dt_vp = torch.where(
-                    disc_neg,
-                    torch.full_like(T_new_scaled, float("nan")),
-                    torch.where(
-                        disc_nonpos,
-                        torch.copysign(
-                            torch.full_like(T_new_scaled, float("inf")),
-                            dT_new_scaled.detach(),
+                    denom_q = b_os + sqrt_disc_pos
+                    q_vp = torch.where(
+                        disc_neg,
+                        torch.full_like(T_new_scaled, float("nan")),
+                        torch.where(
+                            disc_nonpos,
+                            2.0 * T_new_scaled / b_os,
+                            2.0 * T_new_scaled / denom_q,
                         ),
-                        dT_new_norm / sqrt_disc_pos,
-                    ),
-                )
+                    )
+                    dt_vp = torch.where(
+                        disc_neg,
+                        torch.full_like(T_new_scaled, float("nan")),
+                        torch.where(
+                            disc_nonpos,
+                            torch.copysign(
+                                torch.full_like(T_new_scaled, float("inf")),
+                                dT_new_scaled.detach(),
+                            ),
+                            dT_new_scaled / sqrt_disc_pos,
+                        ),
+                    )
+                else:
+                    # Disparate non-declining betas (B_o > 1e75 * b_o):
+                    # - For large T_new where 2*(B_o - b_o)*T_new > 1e20 * b_o^2,
+                    #   b_o^2 is below ulp(1)^2 relative to 2*(B_o - b_o)*T_new, so
+                    #   scale by sqrt(s_n) / sqrt(s_o) without ever forming s_n / b_o.
+                    # - Near T_new == 0 (including r = 1.0), keep base scale b_o and
+                    #   compute ((B_o - b_o) * T_over_bo) / b_o so both values and
+                    #   derivatives at r = 1.0 stay exact even when (B_o - b_o)/b_o > float64 max.
+                    ratio_sqrt = math.sqrt(s_n) / math.sqrt(s_o)
+                    t_pos = T_new_s > 0
+                    safe_T_s_pos = torch.where(t_pos, T_new_s, torch.ones_like(T_new_s))
+                    denom_big = torch.sqrt(2.0 * (B_os - b_os) * safe_T_s_pos)
+                    w_over_so_sqrt = denom_big * ratio_sqrt
+                    is_big = t_pos & (w_over_so_sqrt > (1e10 * b_os))
+                    q_big = (denom_big / (B_os - b_os)) * ratio_sqrt
+                    dt_big = (dT_new_s / denom_big) * ratio_sqrt
+
+                    safe_omr = torch.where(
+                        is_big, torch.zeros_like(one_minus_r), one_minus_r
+                    )
+                    bn_over_bo = b_n / b_o
+                    dT_over_bo = bn_over_bo * r_vp + (B_n * safe_omr) / b_o
+                    T_over_bo = 0.5 * (bn_over_bo * safe_omr + safe_omr * dT_over_bo)
+                    # Note: on ~is_big, 2*(B_o - b_o)*T_new <= 1e20 * b_o^2, so
+                    # ((B_o - b_o) * T_over_bo) / b_o <= 0.5e20 (never overflows!).
+                    inner = 1.0 + 2.0 * (((B_o - b_o) * T_over_bo) / b_o)
+                    disc_nonpos = (~is_big) & (inner <= 0)
+                    disc_neg = (~is_big) & (inner < 0)
+                    safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
+                    sqrt_small = torch.sqrt(safe_inner)
+                    q_small = torch.where(
+                        disc_neg,
+                        torch.full_like(T_over_bo, float("nan")),
+                        torch.where(
+                            disc_nonpos,
+                            2.0 * T_over_bo,
+                            2.0 * T_over_bo / (1.0 + sqrt_small),
+                        ),
+                    )
+                    dt_small = torch.where(
+                        disc_neg,
+                        torch.full_like(T_over_bo, float("nan")),
+                        torch.where(
+                            disc_nonpos,
+                            torch.copysign(
+                                torch.full_like(T_over_bo, float("inf")),
+                                dT_over_bo.detach(),
+                            ),
+                            dT_over_bo / sqrt_small,
+                        ),
+                    )
+                    q_vp = torch.where(is_big, q_big, q_small)
+                    dt_vp = torch.where(is_big, dt_big, dt_small)
             t_acc = (1.0 - q_vp).to(dtype=acc_dtype)
             s_r = (1.0 + zero_r).to(dtype=acc_dtype)
             dt_r = dt_vp.to(dtype=acc_dtype)
@@ -675,22 +673,40 @@ class ScheduleTransformedModel(ModelWrapper):
                     disc_neg = disc < 0
                     safe_disc = torch.where(disc_nonpos, torch.ones_like(disc), disc)
                     sqrt_disc_pos = torch.sqrt(safe_disc)
-                    b_s_norm = b_s
-                    T_s_norm = T_s
+                    q_fin = 2.0 * T_s / (b_s + sqrt_disc_pos)
+                    q_vp = torch.where(
+                        disc_neg,
+                        torch.full_like(T_s, float("nan")),
+                        torch.where(disc_nonpos, 2.0 * T_s / b_s, q_fin),
+                    )
                     sqrt_disc_unscaled = scale * sqrt_disc_pos
                 else:
-                    b_s_norm = 1.0
-                    T_s_norm = T / b
-                    sqrt_disc_pos, disc_nonpos, disc_neg = _vp_sqrt_disc_disparate(
-                        b, B, T_s_norm
+                    # Disparate non-declining betas (B > 1e75 * b): compute large-T
+                    # sqrt(2 * (B - b) * T) at unscaled magnitude (never forming T / b,
+                    # which overflows for b = 1e-200) and keep base-b scaling only for
+                    # small T near 0 where b^2 is comparable to 2 * (B - b) * T.
+                    t_pos = T > 0
+                    safe_T_pos = torch.where(t_pos, T, torch.ones_like(T))
+                    w_sqrt = torch.sqrt(2.0 * safe_T_pos) * math.sqrt(B - b)
+                    is_big = t_pos & (w_sqrt > (1e10 * b))
+                    safe_T_small = torch.where(is_big, torch.zeros_like(T), T)
+                    inner = 1.0 + 2.0 * (((B - b) * (safe_T_small / b)) / b)
+                    disc_nonpos = (~is_big) & (inner <= 0)
+                    disc_neg = (~is_big) & (inner < 0)
+                    safe_inner = torch.where(disc_nonpos, torch.ones_like(inner), inner)
+                    sqrt_small = torch.sqrt(safe_inner)
+                    sqrt_disc_unscaled = torch.where(is_big, w_sqrt, b * sqrt_small)
+                    q_small = torch.where(
+                        disc_neg,
+                        torch.full_like(T, float("nan")),
+                        torch.where(
+                            disc_nonpos,
+                            2.0 * (safe_T_small / b),
+                            2.0 * (safe_T_small / b) / (1.0 + sqrt_small),
+                        ),
                     )
-                    sqrt_disc_unscaled = b * sqrt_disc_pos
-                q_fin = 2.0 * T_s_norm / (b_s_norm + sqrt_disc_pos)
-                q_vp = torch.where(
-                    disc_neg,
-                    torch.full_like(T_s, float("nan")),
-                    torch.where(disc_nonpos, 2.0 * T_s_norm / b_s_norm, q_fin),
-                )
+                    q_big = 2.0 * T / (b + w_sqrt)
+                    q_vp = torch.where(is_big, q_big, q_small)
                 safe_a = torch.where(alpha_r == 0, torch.ones_like(alpha_r), alpha_r)
                 if unit_norm_new:
                     dt_fin = (2.0 * d_alpha_r / safe_a) / sqrt_disc_unscaled
@@ -861,7 +877,7 @@ class ScheduleTransformedModel(ModelWrapper):
                         )
                         var_large = -torch.expm1(-safe_large_T)
                         log_ratio = 0.5 * (safe_large_T + torch.log(var_large))
-                        log_kappa = -torch.nn.functional.softplus(log_ratio)
+                        log_kappa = -(log_ratio + torch.log1p(torch.exp(-log_ratio)))
                         t_large = torch.exp(log_kappa * inv_n)
                         d_log_kappa = torch.sigmoid(log_ratio) * (
                             0.5 * beta_p / var_large

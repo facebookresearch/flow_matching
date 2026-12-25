@@ -1367,6 +1367,70 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 torch.testing.assert_close(
                     out_ext_lvp[1].item(), 20.0, rtol=1e-12, atol=0.0
                 )
+                # Extreme disparate scales where s_n / b_o or T / b overflows float64,
+                # declining VP Fraction overflow, b_o == b_n == 0 extreme ratio, and
+                # finite r = 1.0 derivative when B_o / b_o > float64 max.
+                out_160 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-160, 1e160),
+                    VPScheduler(2e-160, 1e160),
+                )(x2, r_ext)
+                torch.testing.assert_close(
+                    out_160[:, 0],
+                    torch.tensor([1.0, 2.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                out_120 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-120, 1e200),
+                    VPScheduler(1e200, 1e200),
+                )(x0, r5)
+                torch.testing.assert_close(out_120.item(), 1.0, rtol=1e-12, atol=0.0)
+                out_250 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-200, 1e250),
+                    CondOTScheduler(),
+                )(x0, r5)
+                exp_250 = (math.hypot(0.5, 0.5) * 4.0) / (
+                    math.sqrt(2.0 * math.log(2.0)) * 1e125
+                )
+                torch.testing.assert_close(
+                    out_250.item(), exp_250, rtol=1e-12, atol=0.0
+                )
+
+                # Finite r = 1.0 derivative when (B_o - b_o) / b_o > float64 max
+                r_g307 = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_g307 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    VPScheduler(1e-10, 1e-10),
+                )(x0, r_g307)
+                (g307,) = torch.autograd.grad(out_g307.sum(), (r_g307,))
+                torch.testing.assert_close(g307.item(), 2e290, rtol=1e-12, atol=0.0)
+
+                # Declining VP Fraction overflow must not raise OverflowError in __init__/forward
+                stm_ovf = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1.0, 0.0),
+                    VPScheduler(1e308, 1e308),
+                )
+                out_ovf_1 = stm_ovf(
+                    x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                )
+                torch.testing.assert_close(
+                    out_ovf_1.item(), 1e308, rtol=1e-12, atol=0.0
+                )
+
+                # b_o == b_n == 0 extreme B_n / B_o > float64 max avoids sqrt(B_n / B_o) overflow
+                out_b0 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.0, 1e-200),
+                    VPScheduler(0.0, 1e200),
+                )(x0, r5)
+                torch.testing.assert_close(out_b0.item(), 1e200, rtol=1e-12, atol=0.0)
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),
@@ -1414,6 +1478,33 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 torch.testing.assert_close(
                     out_pvp[1].item(), 8.0 * math.exp(-6.0), rtol=1e-12, atol=0.0
                 )
+                # Exact log1p(exp(-log_ratio)) (no softplus threshold=20 jump at T = 40.1)
+                for n_sp in (0.1, 0.5, 1.0, 2.0):
+                    r_40 = 1.0 - 40.1 / 50.0
+                    stm_sp = ScheduleTransformedModel(
+                        _R4ConstModel(1.0),
+                        PolynomialConvexScheduler(n_sp),
+                        VPScheduler(50.0, 50.0),
+                    )
+                    out_sp = stm_sp(
+                        torch.zeros((1, 1), device=dev, dtype=torch.float64),
+                        torch.tensor([r_40], device=dev, dtype=torch.float64),
+                    )
+                    # Independent float64 scalar oracle at T = 40.1
+                    v40 = -math.expm1(-40.1)
+                    lr40 = 0.5 * (40.1 + math.log(v40))
+                    lk40 = -(lr40 + math.log1p(math.exp(-lr40)))
+                    s40 = math.exp(-20.05) + math.sqrt(v40)
+                    exp_sp = (
+                        s40
+                        * (1.0 / n_sp)
+                        * math.exp(lk40 / n_sp)
+                        * (1.0 / (1.0 + math.exp(-lr40)))
+                        * (25.0 / v40)
+                    )
+                    torch.testing.assert_close(
+                        out_sp.item(), exp_sp, rtol=1e-13, atol=0.0
+                    )
                 self.assertTrue(torch.isfinite(out_pvp[:2]).all())
                 (gr_pvp,) = torch.autograd.grad(out_pvp[:2].sum(), (r_pvp,))
                 self.assertTrue(torch.isfinite(gr_pvp).all())
