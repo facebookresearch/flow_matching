@@ -1440,6 +1440,30 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-3,
                     atol=1e-3,
                 )
+                # Mixed & nested ProductManifold reprojects ONLY FlatTorus/PoincareBall slices!
+                from flow_matching.utils.manifolds import ProductManifold
+
+                pm_mix = ProductManifold(
+                    (_NoProjxEuclidean(), 1),
+                    (ProductManifold((_NoProjxEuclidean(), 1), (torus, 1)), 2),
+                )
+                g_pm = geodesic(
+                    pm_mix,
+                    torch.tensor([0.0, 0.0, 0.0], dtype=torch.float16, device=dev),
+                    torch.tensor([2.0, 2.0, 6.25], dtype=torch.float16, device=dev),
+                )
+                pt_pm0 = g_pm(torch.tensor(0.01, dtype=torch.float16, device=dev))
+                self.assertEqual(float(pt_pm0[2].item()), 0.0)
+                pt_pm1 = g_pm(
+                    torch.tensor([0.01, 0.5], dtype=torch.float16, device=dev)
+                )
+                self.assertEqual(float(pt_pm1[0, 2].item()), 0.0)
+                torch.testing.assert_close(
+                    pt_pm1[1, :2],
+                    torch.tensor([1.0, 1.0], dtype=torch.float16, device=dev),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
 
 
 if __name__ == "__main__":

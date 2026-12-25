@@ -19,14 +19,25 @@ from flow_matching.utils.manifolds.product import ProductManifold
 from flow_matching.utils.manifolds.torus import FlatTorus
 
 
-def _needs_half_reproj(manifold: Manifold) -> bool:
-    """Return True only for built-in manifolds with open/half-open domains."""
+def _reproj_half_output(manifold: Manifold, out: Tensor) -> Tensor:
+    """Reproject only built-in open/half-open slices after narrowing to half precision."""
     cls = type(manifold)
     if cls is FlatTorus or cls is PoincareBall:
-        return True
+        return manifold.projx(out)
     if isinstance(manifold, ProductManifold) and cls is ProductManifold:
-        return any(_needs_half_reproj(cast(Manifold, m)) for m in manifold.manifolds)
-    return False
+        parts = []
+        offset = 0
+        changed = False
+        for sub_m, dim in zip(manifold.manifolds, manifold.dims):
+            end = offset + dim
+            sub_out = out[..., offset:end]
+            reproj_sub = _reproj_half_output(cast(Manifold, sub_m), sub_out)
+            if reproj_sub is not sub_out:
+                changed = True
+            parts.append(reproj_sub)
+            offset = end
+        return torch.cat(parts, dim=-1) if changed else out
+    return out
 
 
 def geodesic(
@@ -103,14 +114,13 @@ def geodesic(
             base_pt = start_point
             tangent = shooting_tangent_vec
             t_eval = t
-        reproj = _needs_half_reproj(manifold)
         if t.ndim == 0:
             tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
             out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
             if out_dtype is not None:
                 out = out.to(dtype=out_dtype)
-                if reproj and out_dtype in (torch.float16, torch.bfloat16):
-                    out = manifold.projx(out)
+                if out_dtype in (torch.float16, torch.bfloat16):
+                    out = _reproj_half_output(manifold, out)
             return out
         if t.ndim != 1:
             raise ValueError(
@@ -120,8 +130,8 @@ def geodesic(
         points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
         if out_dtype is not None:
             points_at_time_t = points_at_time_t.to(dtype=out_dtype)
-            if reproj and out_dtype in (torch.float16, torch.bfloat16):
-                points_at_time_t = manifold.projx(points_at_time_t)
+            if out_dtype in (torch.float16, torch.bfloat16):
+                points_at_time_t = _reproj_half_output(manifold, points_at_time_t)
             return points_at_time_t
         return points_at_time_t
 
