@@ -11,7 +11,14 @@ from typing import Any, Iterator, List, Tuple
 import torch
 from flow_matching.path import GeodesicProbPath
 from flow_matching.path.scheduler import CondOTScheduler
-from flow_matching.utils.manifolds import Euclidean, FlatTorus, ProductManifold, Sphere
+from flow_matching.utils.manifolds import (
+    Euclidean,
+    FlatTorus,
+    PoincareBall,
+    ProductManifold,
+    SO3,
+    Sphere,
+)
 
 
 @contextlib.contextmanager
@@ -423,6 +430,209 @@ class TestProductManifoldHomogeneousBatching(unittest.TestCase):
             torch.testing.assert_close(y_g, x1_g, rtol=1e-4, atol=1e-5)
             self.assertEqual(s_g.x_t.shape, (16, 16))
             self.assertEqual(d_g.shape, (16,))
+
+    def test_so3_and_poincare_homogeneous_batching_overrides_and_live_curvature(
+        self,
+    ) -> None:
+        # 1. Pure 8x SO3 collapses every op to 1 batched SO3 call matching per-factor oracle.
+        pm_so3 = ProductManifold(*[(SO3(), 9) for _ in range(8)])
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(201)
+            x_raw = torch.randn(4, 72, dtype=torch.float64)
+            y_raw = torch.randn(4, 72, dtype=torch.float64)
+            u_raw = torch.randn(4, 72, dtype=torch.float64)
+        x_s = pm_so3.projx(x_raw)
+        y_s = pm_so3.projx(y_raw)
+        u_s = pm_so3.proju(x_s, u_raw)
+        a_t = torch.linspace(0.1, 0.9, 4, dtype=torch.float64).unsqueeze(-1)
+        da_t = torch.ones_like(a_t)
+
+        for method_name, call_args, ref_args, ref_kwargs in (
+            ("projx", (x_raw,), (x_raw,), {}),
+            ("proju", (x_s, u_raw), (x_s, u_raw), {}),
+            ("expmap", (x_s, u_s), (x_s, u_s), {}),
+            ("logmap", (x_s, y_s), (x_s, y_s), {}),
+            ("dist", (x_s, y_s), (x_s, y_s), {}),
+            (
+                "geodesic_and_velocity",
+                (x_s, y_s, a_t, da_t),
+                (x_s, y_s),
+                {"alpha_t": a_t, "d_alpha_t": da_t},
+            ),
+        ):
+            target_attr = "_dist_components" if method_name == "dist" else method_name
+            with self.subTest(manifold="SO3", method=method_name):
+                with _count_method_calls(SO3, target_attr) as calls:
+                    actual = getattr(pm_so3, method_name)(*call_args)
+                self.assertEqual(calls[0], 1)
+                expected = _reference_factor_loop(
+                    pm_so3, method_name, *ref_args, **ref_kwargs
+                )
+                if isinstance(actual, tuple):
+                    assert isinstance(expected, tuple)
+                    torch.testing.assert_close(
+                        actual[0], expected[0], rtol=0.0, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        actual[1], expected[1], rtol=0.0, atol=1e-12
+                    )
+                else:
+                    assert isinstance(expected, torch.Tensor)
+                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-12)
+
+        # 1b. SO3 runs cap chunk width at 8 (10 factors -> 2 calls), and instance dist override splits run.
+        pm_so3_10 = ProductManifold(*[(SO3(), 9) for _ in range(10)])
+        with _count_method_calls(SO3, "logmap") as calls_10:
+            x10 = pm_so3_10.projx(torch.eye(3).reshape(1, 9).repeat(2, 10))
+            pm_so3_10.logmap(x10, x10)
+        self.assertEqual(calls_10[0], 2)
+
+        so3_a, so3_b, so3_c = SO3(), SO3(), SO3()
+        custom_dist_calls = 0
+
+        def _custom_so3_dist(
+            x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+        ) -> torch.Tensor:
+            nonlocal custom_dist_calls
+            custom_dist_calls += 1
+            return SO3.dist(so3_b, x, y, keepdim=keepdim) * 2.0
+
+        setattr(so3_b, "dist", _custom_so3_dist)
+        pm_so3_ov = ProductManifold((so3_a, 9), (so3_b, 9), (so3_c, 9))
+        d_ov = pm_so3_ov.dist(x_s[:, :27], y_s[:, :27])
+        self.assertEqual(custom_dist_calls, 1)
+        d_ov_ref = _reference_factor_loop(pm_so3_ov, "dist", x_s[:, :27], y_s[:, :27])
+        assert isinstance(d_ov_ref, torch.Tensor)
+        torch.testing.assert_close(d_ov, d_ov_ref, rtol=0.0, atol=1e-12)
+
+        # 2. Equal-(dim, c) PoincareBall runs collapse to 1 call; different c or dim split runs;
+        #    live curvature mutation m.c = ... immediately splits the run on next call.
+        pb1, pb2, pb3 = PoincareBall(c=2.0), PoincareBall(c=2.0), PoincareBall(c=2.0)
+        pm_pb = ProductManifold(
+            (pb1, 4),
+            (pb2, 4),
+            (pb3, 4),
+            (PoincareBall(c=0.5), 4),
+            (PoincareBall(c=0.5), 4),
+            (PoincareBall(c=0.5), 3),
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(202)
+            xp = pm_pb.projx(torch.randn(5, 23, dtype=torch.float64) * 0.2)
+            yp = pm_pb.projx(torch.randn(5, 23, dtype=torch.float64) * 0.2)
+            up = pm_pb.proju(xp, torch.randn(5, 23, dtype=torch.float64) * 0.1)
+        ap = torch.linspace(0.1, 0.9, 5, dtype=torch.float64).unsqueeze(-1)
+        dap = torch.ones_like(ap)
+
+        # Expect 3 runs: [3x (4, c=2.0)], [2x (4, c=0.5)], [1x (3, c=0.5)].
+        for method_name, call_args, ref_args, ref_kwargs in (
+            ("projx", (xp,), (xp,), {}),
+            ("proju", (xp, up), (xp, up), {}),
+            ("expmap", (xp, up), (xp, up), {}),
+            ("logmap", (xp, yp), (xp, yp), {}),
+            ("dist", (xp, yp), (xp, yp), {}),
+            (
+                "geodesic_and_velocity",
+                (xp, yp, ap, dap),
+                (xp, yp),
+                {"alpha_t": ap, "d_alpha_t": dap},
+            ),
+        ):
+            target_attr = "_dist_components" if method_name == "dist" else method_name
+            with self.subTest(manifold="PoincareBall", method=method_name):
+                with _count_method_calls(PoincareBall, target_attr) as calls:
+                    actual = getattr(pm_pb, method_name)(*call_args)
+                self.assertEqual(calls[0], 3)
+                expected = _reference_factor_loop(
+                    pm_pb, method_name, *ref_args, **ref_kwargs
+                )
+                if isinstance(actual, tuple):
+                    assert isinstance(expected, tuple)
+                    torch.testing.assert_close(
+                        actual[0], expected[0], rtol=0.0, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        actual[1], expected[1], rtol=0.0, atol=1e-12
+                    )
+                else:
+                    assert isinstance(expected, torch.Tensor)
+                    torch.testing.assert_close(actual, expected, rtol=0.0, atol=1e-12)
+
+        # Live curvature mutation on pb2 must split the first run immediately (3 -> 5 runs).
+        pb2.c = 4.0
+        with _count_method_calls(PoincareBall, "_dist_components") as calls_mut:
+            d_mut = pm_pb.dist(xp, yp)
+        self.assertEqual(calls_mut[0], 5)
+        d_mut_ref = _reference_factor_loop(pm_pb, "dist", xp, yp)
+        assert isinstance(d_mut_ref, torch.Tensor)
+        torch.testing.assert_close(d_mut, d_mut_ref, rtol=0.0, atol=1e-12)
+
+        # Instance override on PoincareBall.dist must not be merged.
+        pb2.c = 2.0
+        pb_dist_calls = 0
+
+        def _custom_pb_dist(
+            x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+        ) -> torch.Tensor:
+            nonlocal pb_dist_calls
+            pb_dist_calls += 1
+            return PoincareBall.dist(pb2, x, y, keepdim=keepdim) * 3.0
+
+        setattr(pb2, "dist", _custom_pb_dist)
+        d_pb_ov = pm_pb.dist(xp, yp)
+        self.assertEqual(pb_dist_calls, 1)
+        d_pb_ov_ref = _reference_factor_loop(pm_pb, "dist", xp, yp)
+        assert isinstance(d_pb_ov_ref, torch.Tensor)
+        torch.testing.assert_close(d_pb_ov, d_pb_ov_ref, rtol=0.0, atol=1e-12)
+
+        # 3. 1-D, broadcast, empty (0, D), vmap, torch.compile(fullgraph=True), and CUDA zero-sync.
+        pm_se3 = ProductManifold(
+            (SO3(), 9), (SO3(), 9), (PoincareBall(c=1.5), 4), (PoincareBall(c=1.5), 4)
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(203)
+            x1d = pm_se3.projx(torch.randn(26, dtype=torch.float64) * 0.2)
+            y1d = pm_se3.projx(torch.randn(26, dtype=torch.float64) * 0.2)
+            x2d = pm_se3.projx(torch.randn(4, 26, dtype=torch.float32) * 0.2)
+            y2d = pm_se3.projx(torch.randn(4, 26, dtype=torch.float32) * 0.2)
+        torch.testing.assert_close(
+            pm_se3.dist(x1d, y1d),
+            _reference_factor_loop(pm_se3, "dist", x1d, y1d),  # type: ignore[arg-type]
+            rtol=0.0,
+            atol=1e-12,
+        )
+        self.assertEqual(pm_se3.dist(x2d[:0], y2d[:0]).shape, (0,))
+        torch.testing.assert_close(
+            torch.vmap(pm_se3.dist)(x2d, y2d),
+            pm_se3.dist(x2d, y2d),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        try:
+            comp_se3 = torch.compile(
+                pm_se3.dist, backend="aot_eager", fullgraph=True, dynamic=True
+            )
+            torch.testing.assert_close(
+                comp_se3(x2d, y2d), pm_se3.dist(x2d, y2d), rtol=1e-5, atol=1e-6
+            )
+        finally:
+            torch._dynamo.reset()
+
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            xg, yg = x2d.to(dev), y2d.to(dev)
+            _ = pm_se3.logmap(xg, yg)
+            _ = pm_se3.dist(xg, yg)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                ug = pm_se3.logmap(xg, yg)
+                outg = pm_se3.expmap(xg, ug)
+                dg = pm_se3.dist(xg, yg)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+            torch.testing.assert_close(outg, yg, rtol=1e-4, atol=1e-5)
+            self.assertEqual(dg.shape, (4,))
 
 
 if __name__ == "__main__":
