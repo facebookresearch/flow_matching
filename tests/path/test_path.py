@@ -1691,6 +1691,43 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     g_vm, torch.tensor([-1.0, -1.0], device=dev), rtol=1e-5, atol=1e-5
                 )
 
+                # Mixed-batch & near-1 interior VP(0, 1e40) FP32 velocity_to_epsilon
+                t_40m = torch.tensor(
+                    [1.0, 0.5], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                out_40m = AffineProbPath(VPScheduler(0.0, 1e40)).velocity_to_epsilon(
+                    torch.tensor([1.0, 1e38], device=dev, dtype=torch.float32),
+                    torch.zeros(2, device=dev, dtype=torch.float32),
+                    t_40m,
+                )
+                torch.testing.assert_close(
+                    out_40m[0].item(), -math.sqrt(2.0) / 1e20, rtol=1e-5, atol=0.0
+                )
+                torch.testing.assert_close(
+                    out_40m[1].item(), -0.04, rtol=1e-5, atol=0.0
+                )
+                (g_40m,) = torch.autograd.grad(out_40m[0].sum(), (t_40m,))
+                self.assertTrue(torch.isfinite(g_40m).all())
+                self.assertEqual(g_40m[0].item(), 0.0)
+                self.assertEqual(g_40m[1].item(), 0.0)
+
+                t_40i = torch.tensor(
+                    [1.0 - 2.0**-24],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                out_40i = AffineProbPath(VPScheduler(0.0, 1e40)).velocity_to_epsilon(
+                    torch.ones(1, device=dev, dtype=torch.float32),
+                    torch.zeros(1, device=dev, dtype=torch.float32),
+                    t_40i,
+                )
+                torch.testing.assert_close(
+                    out_40i.item(), -2.0 / (1e40 * 2.0**-24), rtol=1e-5, atol=0.0
+                )
+                (g_40i,) = torch.autograd.grad(out_40i.sum(), (t_40i,))
+                self.assertTrue(torch.isfinite(g_40i).all())
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))

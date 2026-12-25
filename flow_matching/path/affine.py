@@ -1105,12 +1105,21 @@ class AffineProbPath(ProbPath[PathSample]):
                 if (t.dtype.is_floating_point or t.dtype.is_complex)
                 else torch.get_default_dtype()
             )
-            work_dt = (
-                torch.float32 if out_dt in (torch.float16, torch.bfloat16) else out_dt
-            )
-            t_w = t.to(dtype=work_dt)
             b = sched_v2e.beta_min
             B = sched_v2e.beta_max
+            widen_vp0_f64 = (
+                b == 0.0
+                and B > 1e30
+                and out_dt in (torch.float16, torch.bfloat16, torch.float32)
+                and t.device.type != "mps"
+            )
+            if widen_vp0_f64:
+                work_dt = torch.float64
+            elif out_dt in (torch.float16, torch.bfloat16):
+                work_dt = torch.float32
+            else:
+                work_dt = out_dt
+            t_w = t.to(dtype=work_dt)
             one_minus_t = 1.0 - t_w
             if b > 0.0:
                 beta_w = b * t_w + B * one_minus_t
@@ -1170,6 +1179,18 @@ class AffineProbPath(ProbPath[PathSample]):
                 safe_beta = torch.where(small, torch.ones_like(beta_w), beta_w)
                 b_large = (-2.0 * sigma_w) / safe_beta
                 b_t = torch.where(small, b_small, b_large)
+            if widen_vp0_f64:
+                target_dt = (
+                    sigma_t.new_empty(()) + x_t.new_empty(()) + velocity.new_empty(())
+                ).dtype
+                res_64 = _combine(
+                    a_t,
+                    x_t.to(dtype=torch.float64),
+                    b_t,
+                    velocity.to(dtype=torch.float64),
+                    t,
+                )
+                return res_64.to(dtype=target_dt)
             return _combine(a_t, x_t, b_t, velocity, t, half_source=sigma_t)
 
         rem_sing = (alpha_t == 0) & torch.isinf(d_alpha_t)
