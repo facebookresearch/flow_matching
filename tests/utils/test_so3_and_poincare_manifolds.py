@@ -1883,6 +1883,158 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     torch.isfinite(g1_ap).all() and torch.isfinite(g2_ap).all()
                 )
 
+    def test_poincare_r4_moderate_c_float32_fp16_subnormal_clamp_and_trivial_subclass(
+        self,
+    ) -> None:
+        """Verify Wave-4 PoincareBall float32 accumulation, c=1e12 fp16 open-ball clamp, and subclass fast path."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Multi-dimensional subnormal open-ball clamping across float16, bfloat16,
+                #    and float32 guarantees ||projx(x)|| * sqrt(c) < 1.0 and ||expmap|| * sqrt(c) < 1.0.
+                for c_cl, dt_cl, shape_cl in (
+                    (1e12, torch.float16, (1, 2)),
+                    (1e12, torch.float16, (1, 128)),
+                    (4e12, torch.float16, (1, 128)),
+                    (1e8, torch.float16, (1, 128)),
+                    (1.1e14, torch.float16, (1, 3)),
+                    (1e78, torch.bfloat16, (1, 128)),
+                    (1e85, torch.float32, (1, 16)),
+                ):
+                    pb_cl = PoincareBall(c=c_cl)
+                    x_cl = torch.ones(shape_cl, dtype=dt_cl, device=dev)
+                    p_cl = pb_cl.projx(x_cl)
+                    self.assertEqual(p_cl.dtype, dt_cl)
+                    self.assertLess(
+                        float(p_cl.double().norm().item()) * (c_cl**0.5), 1.0
+                    )
+                    e_cl = pb_cl.expmap(torch.zeros_like(x_cl), x_cl * 100.0)
+                    self.assertLess(
+                        float(e_cl.double().norm().item()) * (c_cl**0.5), 1.0
+                    )
+
+                # 2. Moderate c (e.g. c = 2.0, 0.5) stays in float32 for float32 inputs while
+                #    extreme curvatures (c = 1e-16, 1e16) still promote to float64.
+                pb2 = PoincareBall(c=2.0)
+                self.assertEqual(pb2._acc_dtype(torch.float32, dev), torch.float32)
+                self.assertEqual(
+                    PoincareBall(c=1e-16)._acc_dtype(torch.float32, dev), torch.float64
+                )
+                self.assertEqual(
+                    PoincareBall(c=1e16)._acc_dtype(torch.float32, dev), torch.float64
+                )
+
+                # Parity against float64 oracle for moderate c = 2.0 (including near-boundary projx points).
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(407)
+                    x32 = pb2.projx(torch.randn((8, 16), dtype=torch.float32) * 0.2).to(
+                        dev
+                    )
+                    y32 = pb2.projx(torch.randn((8, 16), dtype=torch.float32) * 0.2).to(
+                        dev
+                    )
+                    u32 = (torch.randn((8, 16), dtype=torch.float32) * 0.1).to(dev)
+                x64, y64, u64 = x32.double(), y32.double(), u32.double()
+                torch.testing.assert_close(
+                    pb2.logmap(x32, y32).double(),
+                    pb2.logmap(x64, y64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    pb2.expmap(x32, u32).double(),
+                    pb2.expmap(x64, u64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    pb2.dist(x32, y32).double(),
+                    pb2.dist(x64, y64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                # Near-boundary radial geodesic velocity at r_unit = 0.99999 for c = 2.0 & 10.0.
+                for c_nb in (2.0, 10.0):
+                    pb_nb = PoincareBall(c=c_nb)
+                    x_nb32 = torch.tensor(
+                        [[0.99999 / (c_nb**0.5), 0.0]], dtype=torch.float32, device=dev
+                    )
+                    y_nb32 = -x_nb32
+                    a_nb = torch.tensor([[0.5]], dtype=torch.float32, device=dev)
+                    da_nb = torch.tensor([[1.0]], dtype=torch.float32, device=dev)
+                    _, v_nb32 = pb_nb.geodesic_and_velocity(x_nb32, y_nb32, a_nb, da_nb)
+                    _, v_nb64 = pb_nb.geodesic_and_velocity(
+                        x_nb32.double(), y_nb32.double(), a_nb.double(), da_nb.double()
+                    )
+                    torch.testing.assert_close(
+                        v_nb32.double(), v_nb64, rtol=1e-4, atol=1e-4
+                    )
+
+                # 3. Trivial subclass uses closed-form geodesic_and_velocity; custom expmap falls back.
+                class _TrivialPB(PoincareBall):
+                    pass
+
+                class _CustomExpPB(PoincareBall):
+                    exp_calls = 0
+
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        _CustomExpPB.exp_calls += 1
+                        return super().expmap(x, u)
+
+                self.assertTrue(PoincareBall._class_uses_default_exp_log(_TrivialPB))
+                self.assertFalse(PoincareBall._class_uses_default_exp_log(_CustomExpPB))
+                a_t = torch.full((8, 1), 0.35, dtype=torch.float64, device=dev)
+                da_t = torch.ones((8, 1), dtype=torch.float64, device=dev)
+                xt_t, dxt_t = _TrivialPB(c=2.0).geodesic_and_velocity(
+                    x64, y64, a_t, da_t
+                )
+                xt_b, dxt_b = pb2.geodesic_and_velocity(x64, y64, a_t, da_t)
+                torch.testing.assert_close(xt_t, xt_b, rtol=0.0, atol=1e-13)
+                torch.testing.assert_close(dxt_t, dxt_b, rtol=0.0, atol=1e-13)
+                _CustomExpPB.exp_calls = 0
+                _CustomExpPB(c=2.0).geodesic_and_velocity(x64, y64, a_t, da_t)
+                self.assertGreater(_CustomExpPB.exp_calls, 0)
+
+                class _ExpMixinPB:
+                    mixin_calls = 0
+
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        _ExpMixinPB.mixin_calls += 1
+                        return PoincareBall.expmap(self, x, u)  # type: ignore[arg-type]
+
+                class _MixinSubPB(_ExpMixinPB, PoincareBall):
+                    pass
+
+                self.assertFalse(PoincareBall._class_uses_default_exp_log(_MixinSubPB))
+                _ExpMixinPB.mixin_calls = 0
+                _MixinSubPB(c=2.0).geodesic_and_velocity(x64, y64, a_t, da_t)
+                self.assertGreater(_ExpMixinPB.mixin_calls, 0)
+
+                # Instance expmap override must agree between eager and torch.compile(fullgraph=True).
+                pb_inst = PoincareBall(c=2.0)
+                setattr(
+                    pb_inst,
+                    "expmap",
+                    lambda x_in, u_in: PoincareBall.expmap(pb_inst, x_in, u_in * 0.5),
+                )
+                e_xt, e_dxt = pb_inst.geodesic_and_velocity(
+                    x64[:2], y64[:2], a_t[:2], da_t[:2]
+                )
+                from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
+
+                if _TORCH_MAJOR_MINOR >= (2, 4):
+                    try:
+                        c_gv = torch.compile(
+                            pb_inst.geodesic_and_velocity,
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        c_xt, c_dxt = c_gv(x64[:2], y64[:2], a_t[:2], da_t[:2])
+                        torch.testing.assert_close(c_xt, e_xt, rtol=1e-12, atol=1e-12)
+                        torch.testing.assert_close(c_dxt, e_dxt, rtol=1e-12, atol=1e-12)
+                    finally:
+                        torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()

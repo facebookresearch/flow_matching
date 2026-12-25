@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple, Type
 
 import torch
 from torch import Tensor
@@ -17,7 +17,7 @@ from flow_matching.utils.manifolds.manifold import (
     _TrackedOverrideMixin,
     Manifold,
 )
-from flow_matching.utils.manifolds.so3 import _broadcast_pair
+from flow_matching.utils.manifolds.so3 import _broadcast_pair, _mark_dynamo_constant
 
 
 def _validate_curvature(value: float) -> Tuple[float, float]:
@@ -48,10 +48,10 @@ def _eps_for_dtype(dtype: torch.dtype) -> float:
 def _asinh_over_x(u_sq: Tensor) -> Tensor:
     """Smooth ``asinh(sqrt(u_sq)) / sqrt(u_sq)`` with exact 1st/2nd grads and no inactive overflow."""
     small = u_sq < 1e-4
-    safe_sq = torch.where(small, torch.ones_like(u_sq), u_sq)
+    safe_sq = torch.where(small, u_sq.new_ones(()), u_sq)
     u = torch.sqrt(safe_sq)
     # Mask u_sq before cubic powers so large inactive entries never overflow 0 * inf in backward.
-    u_sq_s = torch.where(small, u_sq, torch.zeros_like(u_sq))
+    u_sq_s = torch.where(small, u_sq, u_sq.new_zeros(()))
     poly = (
         1.0
         - u_sq_s / 6.0
@@ -81,7 +81,7 @@ def _conformal_denom_unit(x_tilde: Tensor, eps: float) -> Tensor:
     """
     xt_sq = (x_tilde * x_tilde).sum(dim=-1, keepdim=True)
     near_origin = xt_sq < 0.5
-    safe_far = torch.where(near_origin, torch.zeros_like(x_tilde), x_tilde)
+    safe_far = torch.where(near_origin, x_tilde.new_zeros(()), x_tilde)
     r_far = _safe_l2_norm(safe_far, keepdim=True)
     s_far = (1.0 - r_far) * (1.0 + r_far)
     s_near = 1.0 - xt_sq
@@ -119,6 +119,27 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
     _dist_override_version: int = 0
     _c: float = 1.0
     _sqrt_c: float = 1.0
+    _has_instance_expmap: bool = False
+    _has_instance_logmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+        elif name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", False)
+        elif name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", False)
+
+    @staticmethod
+    @_mark_dynamo_constant
+    def _class_uses_default_exp_log(cls: Type["PoincareBall"]) -> bool:
+        return cls.expmap is PoincareBall.expmap and cls.logmap is PoincareBall.logmap
 
     def __init__(self, c: float = 1.0) -> None:
         super().__init__()
@@ -146,28 +167,97 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         object.__setattr__(self, "_sqrt_c", sqrt_c)
 
     def _acc_dtype(self, out_dtype: torch.dtype, device_type: str) -> torch.dtype:
-        """Promote accumulation to ``float64`` for ``float64`` inputs or non-unit curvature ``c != 1``."""
-        if device_type != "mps" and (out_dtype == torch.float64 or self._c != 1.0):
+        """Promote accumulation to ``float64`` for ``float64`` inputs or extreme curvatures.
+
+        Moderate curvatures ``1e-12 <= c <= 1e12`` (``1e-6 <= sqrt(c) <= 1e6``)
+        stay safely inside ``float32`` normal range without doubling memory.
+        """
+        if device_type != "mps" and (
+            out_dtype == torch.float64 or self._c < 1e-12 or self._c > 1e12
+        ):
             return torch.float64
         return torch.float32
 
     def _to_unit_ball(self, x: Tensor) -> Tensor:
         """Scale ``x`` into unit ball ``x_tilde = sqrt(c) * x`` (already in ``_acc_dtype``)."""
+        if self._c == 1.0:
+            return x
         return x * self._sqrt_c
 
     def _from_unit_ball(self, x_tilde: Tensor) -> Tensor:
+        if self._c == 1.0:
+            return x_tilde
         return x_tilde / self._sqrt_c
 
-    def _clamp_unit_ball(self, xt: Tensor, out_dtype: torch.dtype) -> Tensor:
-        """Clamp finite unit-ball tensor ``xt`` strictly inside ``||xt|| < 1`` in ``out_dtype``."""
-        # Leave extra margin in low-precision fp16/bf16 so rounding after /sqrt(c) never crosses 1/sqrt(c).
+    def _conformal_denom(self, x: Tensor, xt: Tensor, eps: float) -> Tensor:
+        """Compute cancellation-free ``1 - c ||x||^2`` without promoting ``(..., D)`` to ``float64``.
+
+        For moderate non-unit curvature ``c != 1`` on ``float32`` inputs, uses
+        ``1 - c * sum(x^2)`` near the origin (smooth C^inf 2nd/3rd derivatives,
+        ``c ||x||^2 < 0.25`` so ``x * x`` never overflows) and
+        ``torch.linalg.vector_norm(..., dtype=float64) * sqrt(c)`` away from the
+        origin so ``1 - c ||x||^2`` retains full 53-bit boundary precision
+        without overflowing ``float32`` squaring on large unprojected inputs or
+        promoting full ``(..., D)`` tensors to ``float64``.
+        """
+        if self._c != 1.0 and x.dtype == torch.float32 and x.device.type != "mps":
+            dim = x.shape[-1]
+            if dim == 0:
+                return x.new_ones((*x.shape[:-1], 1))
+            max_abs = x.detach().abs().amax(dim=-1, keepdim=True)
+            near_origin = (max_abs.to(dtype=torch.float64) * self._sqrt_c) < (
+                0.5 / math.sqrt(dim)
+            )
+            x_near = torch.where(near_origin, x, x.new_zeros(()))
+            x_far = torch.where(near_origin, x.new_ones(()), x)
+            s_near = 1.0 - self._c * (x_near * x_near).sum(
+                dim=-1, keepdim=True, dtype=torch.float64
+            )
+            r_far = (
+                torch.linalg.vector_norm(
+                    x_far, dim=-1, keepdim=True, dtype=torch.float64
+                )
+                * self._sqrt_c
+            )
+            s_far = (1.0 - r_far) * (1.0 + r_far)
+            return (
+                torch.where(near_origin, s_near, s_far).clamp_min(eps).to(dtype=x.dtype)
+            )
+        return _conformal_denom_unit(xt, eps)
+
+    def _max_norm_for_dtype(self, out_dtype: torch.dtype, dim: int) -> float:
+        """Return max Euclidean norm strictly inside ``1 / sqrt(c)`` after rounding to ``out_dtype``."""
         eps = _eps_for_dtype(out_dtype)
         max_unit = 1.0 - (
             2.0 * eps if out_dtype in (torch.float16, torch.bfloat16) else eps
         )
+        raw = max_unit / self._sqrt_c
+        bound = 1.0 / self._sqrt_c
+        # Account for worst-case IEEE-754 coordinate rounding in D dimensions
+        # (including subnormal coordinates where |round(p_i) - p_i| <= 0.5 * step).
+        if out_dtype == torch.float16:
+            step, eps_rel = 2.0**-24, 2.0**-10
+        elif out_dtype == torch.bfloat16:
+            step, eps_rel = 2.0**-133, 2.0**-7
+        elif out_dtype == torch.float32:
+            step, eps_rel = 2.0**-149, 2.0**-23
+        else:
+            return raw
+        if bound <= step:
+            return 0.0
+        safe_mink = (bound - 0.5 * math.sqrt(max(1, dim)) * step) / (
+            1.0 + 0.5 * eps_rel
+        )
+        safe_half = math.nextafter(0.5 * bound, 0.0)
+        cap = math.nextafter(max(safe_mink, safe_half), 0.0)
+        return min(raw, cap)
+
+    def _clamp_unit_ball(self, xt: Tensor, out_dtype: torch.dtype) -> Tensor:
+        """Clamp finite unit-ball tensor ``xt`` strictly inside ``||xt|| < 1`` in ``out_dtype``."""
+        max_unit = self._max_norm_for_dtype(out_dtype, xt.shape[-1]) * self._sqrt_c
         norm = _safe_l2_norm(xt, keepdim=True)
         exceeds = norm > max_unit
-        safe_norm = torch.where(exceeds, norm, torch.ones_like(norm))
+        safe_norm = torch.where(exceeds, norm, norm.new_ones(()))
         return torch.where(exceeds, xt * (max_unit / safe_norm), xt)
 
     def _clamp_ball_scale_safe(self, x: Tensor, out_dtype: torch.dtype) -> Tensor:
@@ -178,15 +268,13 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         ``DivBackward0`` (preserving exact 0 second derivatives), while
         ``c = 4, x = 2e38`` and ``c = 1e-40, x = 1e-27`` stay exact.
         """
-        eps = _eps_for_dtype(out_dtype)
-        max_unit = 1.0 - (
-            2.0 * eps if out_dtype in (torch.float16, torch.bfloat16) else eps
-        )
-        max_norm_f = max_unit / self._sqrt_c
+        max_norm_f = self._max_norm_for_dtype(out_dtype, x.shape[-1])
         x_det = x.detach()
+        one_s = x.new_ones(())
+        zero_s = x.new_zeros(())
         scale_d = x_det.abs().amax(dim=-1, keepdim=True)
         has_scale = scale_d > 0.0
-        safe_sd = torch.where(has_scale, scale_d, torch.ones_like(scale_d))
+        safe_sd = torch.where(has_scale, scale_d, one_s)
         xu_d = x_det / safe_sd
         nu_d = torch.sqrt((xu_d * xu_d).sum(dim=-1, keepdim=True).clamp_min(1.0))
         if x.device.type != "mps":
@@ -197,14 +285,11 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             exceeds = (scale_d * nu_d) > max_norm_f
 
         # Sanitize both numerator and detached scale on non-exceeding rows BEFORE dividing!
-        safe_scale = torch.where(exceeds, safe_sd, torch.ones_like(safe_sd))
-        x_ex = torch.where(exceeds, x, torch.zeros_like(x))
+        safe_scale = torch.where(exceeds, safe_sd, one_s)
+        x_ex = torch.where(exceeds, x, zero_s)
         x_u = x_ex / safe_scale
         n_u = torch.sqrt(
-            (x_u * x_u).sum(dim=-1, keepdim=True)
-            + torch.where(
-                exceeds, torch.zeros_like(safe_scale), torch.ones_like(safe_scale)
-            )
+            (x_u * x_u).sum(dim=-1, keepdim=True) + torch.where(exceeds, zero_s, one_s)
         )
         if x.device.type != "mps":
             proj = (
@@ -302,7 +387,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
 
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
         x_tilde = self._to_unit_ball(safe_x)
-        s_x = _conformal_denom_unit(x_tilde, eps_work)
+        s_x = self._conformal_denom(safe_x, x_tilde, eps_work)
         # Decide small-step vs large-step on detached L-inf magnitudes so small-step
         # tangents (e.g. 1e-20) NEVER divide by a tiny scale in backward!
         u_det = safe_u.detach()
@@ -369,7 +454,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         a_sq = (a * a).sum(dim=-1, keepdim=True)
         b_sq = (b * b).sum(dim=-1, keepdim=True)
         e1 = torch.exp(-safe_psi)
-        e2 = torch.exp(-2.0 * safe_psi)
+        e2 = e1 * e1
         q0_tilde = a_sq + e2 * b_sq
         den_l = (2.0 * s_x * e1 + q0_tilde).clamp_min(
             float(torch.finfo(acc_dtype).tiny)
@@ -415,8 +500,8 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
         xt = self._to_unit_ball(safe_x)
         yt = self._to_unit_ball(safe_y)
-        s_x = _conformal_denom_unit(xt, eps_work)
-        s_y = _conformal_denom_unit(yt, eps_work)
+        s_x = self._conformal_denom(safe_x, xt, eps_work)
+        s_y = self._conformal_denom(safe_y, yt, eps_work)
         # Subtract before scaling by sqrt(c) so adjacent float32 points never collapse under rounding!
         diff_t = self._to_unit_ball(safe_y - safe_x)
         diff_t_sq = (diff_t * diff_t).sum(dim=-1, keepdim=True)
@@ -462,8 +547,8 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
         xt = self._to_unit_ball(safe_x)
         yt = self._to_unit_ball(safe_y)
-        s_x = _conformal_denom_unit(xt, eps_work)
-        s_y = _conformal_denom_unit(yt, eps_work)
+        s_x = self._conformal_denom(safe_x, xt, eps_work)
+        s_y = self._conformal_denom(safe_y, yt, eps_work)
         # Subtract before scaling by sqrt(c) so adjacent float32 points never collapse under rounding!
         diff_t = self._to_unit_ball(safe_y - safe_x)
         diff_t_sq = (diff_t * diff_t).sum(dim=-1, keepdim=True)
@@ -546,7 +631,11 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         Returns:
             Tuple[Tensor, Tensor]: Geodesic state ``x_t`` and tangent velocity ``dx_t``.
         """
-        if type(self) is not PoincareBall:
+        if (
+            not self._class_uses_default_exp_log(type(self))
+            or self._has_instance_expmap
+            or self._has_instance_logmap
+        ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         base_dtype = _promoted_float_dtype(x_0, x_1)
@@ -581,8 +670,8 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
         xt0 = self._to_unit_ball(safe_x0)
         xt1 = self._to_unit_ball(safe_x1)
-        s0 = _conformal_denom_unit(xt0, eps_work)
-        s1 = _conformal_denom_unit(xt1, eps_work)
+        s0 = self._conformal_denom(safe_x0, xt0, eps_work)
+        s1 = self._conformal_denom(safe_x1, xt1, eps_work)
 
         # Lift unit-ball points to hyperboloid H_1^d: (p0, p_vec) and (q0, q_vec).
         xt0_sq = (xt0 * xt0).sum(dim=-1, keepdim=True)
