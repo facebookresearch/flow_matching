@@ -20,6 +20,14 @@ _VALID_REDUCTIONS = ("mean", "sum", "none")
 
 _TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 _TORCH_MM = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+if _TORCH_MM == (2, 3):
+    # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
+    # a custom autograd.Function jvp transform on a cold process raises
+    # `clone is not supported by NestedIntSymNode` from nested_tensor.py.
+    try:
+        import torch.nested._internal.nested_tensor  # noqa: F401
+    except Exception:
+        pass
 
 
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
@@ -43,6 +51,18 @@ def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
             return torch.float64
         return torch.float32
     return torch.promote_types(a, b)
+
+
+def _count_grad_tracking_layers(t: Tensor, is_gt: Any, is_bt: Any, get_uw: Any) -> int:
+    cur, layers = t, 0
+    for _ in range(8):
+        if is_gt(cur):
+            layers, cur = layers + 1, get_uw(cur)
+        elif is_bt is not None and is_bt(cur):
+            cur = get_uw(cur)
+        else:
+            break
+    return layers
 
 
 def _has_single_level_fwd_ad(*tensors: Tensor) -> bool:
@@ -69,28 +89,21 @@ def _has_single_level_fwd_ad(*tensors: Tensor) -> bool:
         jvp_key = getattr(t_type, "Jvp", None) if t_type is not None else None
         if get_stack is not None and jvp_key is not None:
             return sum(1 for it in get_stack() if it.key() == jvp_key) == 1
-        # PyTorch 2.1-2.2 fallback (get_interpreter_stack was added in 2.3):
-        # count GradTracking/Dual wrapper layers on inputs (1st-order jvp and
-        # jacfwd wrap in 1 layer; nested jacfwd(jacfwd) / jvp(jvp) wrap in >= 2).
+        # PyTorch 2.1-2.2 fallback (get_interpreter_stack was added in 2.3).
         is_gt = getattr(torch._C._functorch, "is_gradtrackingtensor", None)
         is_bt = getattr(torch._C._functorch, "is_batchedtensor", None)
         get_uw = getattr(torch._C._functorch, "get_unwrapped", None)
         if is_gt is not None and get_uw is not None:
-            max_layers = 0
-            for t in tensors:
-                cur = t
-                layers = 0
-                for _ in range(8):
-                    if is_gt(cur):
-                        layers += 1
-                        cur = get_uw(cur)
-                    elif is_bt is not None and is_bt(cur):
-                        cur = get_uw(cur)
-                    else:
-                        break
-                if layers > max_layers:
-                    max_layers = layers
-            return max_layers == 1
+            return (
+                max(
+                    (
+                        _count_grad_tracking_layers(t, is_gt, is_bt, get_uw)
+                        for t in tensors
+                    ),
+                    default=0,
+                )
+                == 1
+            )
         return False
     return any(
         torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in tensors

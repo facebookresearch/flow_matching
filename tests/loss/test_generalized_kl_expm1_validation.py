@@ -2073,3 +2073,35 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     )
                     (gt_pn,) = torch.autograd.grad(l_pn.sum(), (t_pn,))
                     self.assertTrue(torch.isposinf(gt_pn).all())
+
+                # Compiled backward + logits-only jvp cover the non-JvpFn compiled
+                # helpers and zero-tangent d_dk/d_den/d_br branches cleanly.
+                tan_z_only = torch.func.jvp(
+                    lambda zz: kl_none(
+                        zz,
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        torch.tensor([0.5], device=dev, dtype=torch.float64),
+                    ),
+                    (z_dt.detach(),),
+                    (d_dt.detach(),),
+                )[1]
+                self.assertTrue(torch.isfinite(tan_z_only).all())
+                z_cb = z_dt.detach().clone().requires_grad_(True)
+                t_cb = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                try:
+                    c_kl = torch.compile(kl_none, backend="aot_eager", fullgraph=True)
+                    l_cb = c_kl(
+                        z_cb,
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        torch.zeros((1, 1), device=dev, dtype=torch.long),
+                        t_cb,
+                    )
+                    gz_cb, gt_cb = torch.autograd.grad(l_cb.sum(), (z_cb, t_cb))
+                    self.assertTrue(
+                        torch.isfinite(gz_cb).all() and torch.isfinite(gt_cb).all()
+                    )
+                finally:
+                    torch._dynamo.reset()
