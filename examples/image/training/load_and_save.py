@@ -211,11 +211,14 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                 try:
                     if is_main_process():
                         try:
-                            dl_path = download_https_checkpoint(
+                            raw_dl = download_https_checkpoint(
                                 resume_str,
                                 url_validator=_validate_download_hop,
                                 ip_checker=_is_disallowed_ip,
-                            ).resolve()
+                            )
+                            # Resolve parent directory symlinks without dereferencing
+                            # the leaf so O_NOFOLLOW still rejects a leaf symlink on rank 0.
+                            dl_path = raw_dl.parent.resolve() / raw_dl.name
                             rank0_fp = _open_regular_checkpoint_readonly(dl_path)
                             st0 = os.fstat(rank0_fp.fileno())
                             digest0 = _sha256_stream(rank0_fp)
