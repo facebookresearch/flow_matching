@@ -361,7 +361,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                     )
                 return coeff * coeff
 
-            # lw == "min_snr"
+            # lw == "min_snr" (exact, eps-free at both endpoints for any gamma > 0!)
             path = self.path
             if path is None:
                 raise ValueError("loss_weight='min_snr' requires an AffineProbPath.")
@@ -369,31 +369,28 @@ class ConditionalFlowMatchingLoss(_Loss):
             sched_out = path.scheduler(t_w)
             alpha_t = sched_out.alpha_t.to(dtype=w_dtype)
             sigma_t = sched_out.sigma_t.to(dtype=w_dtype)
-            eps_t = sigma_t.new_full((), self.eps)
+            gamma_t = sigma_t.new_full((), self.min_snr_gamma)
             sqrt_gamma_t = sigma_t.new_full((), math.sqrt(self.min_snr_gamma))
             zero_t = sigma_t.new_zeros(())
+            one_t = sigma_t.new_ones(())
             if self.prediction_type == "x_1":
-                clipped = torch.minimum(
-                    torch.maximum(alpha_t / torch.maximum(sigma_t, eps_t), zero_t),
-                    sqrt_gamma_t,
+                at_cap = alpha_t >= sqrt_gamma_t * sigma_t
+                safe_s = torch.where(at_cap, one_t, sigma_t)
+                ratio = torch.maximum(alpha_t / safe_s, zero_t)
+                return torch.where(
+                    at_cap, gamma_t, torch.minimum(ratio * ratio, gamma_t)
                 )
-                return clipped * clipped
             if self.prediction_type == "x_0":
-                one_t = sigma_t.new_ones(())
-                clipped = torch.minimum(
-                    torch.maximum(
-                        sqrt_gamma_t * (sigma_t / torch.maximum(alpha_t, eps_t)),
-                        zero_t,
-                    ),
-                    one_t,
-                )
-                return clipped * clipped
+                at_cap = (sqrt_gamma_t * sigma_t) >= alpha_t
+                safe_a = torch.where(at_cap, one_t, alpha_t)
+                ratio = torch.maximum((sqrt_gamma_t * sigma_t) / safe_a, zero_t)
+                return torch.where(at_cap, one_t, torch.minimum(ratio * ratio, one_t))
             # prediction_type == "velocity": min(SNR, gamma) / (SNR + 1) = min(a^2, gamma*s^2) / (a^2 + s^2)
             a2 = alpha_t * alpha_t
             s2 = sigma_t * sigma_t
             tiny_t = sigma_t.new_full((), float(torch.finfo(w_dtype).tiny))
             denom = torch.maximum(a2 + s2, tiny_t)
-            return torch.minimum(a2, self.min_snr_gamma * s2) / denom
+            return torch.minimum(a2, gamma_t * s2) / denom
 
         # Custom callable weight w(t)
         w = lw(t_1d)

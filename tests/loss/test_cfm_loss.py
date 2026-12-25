@@ -559,6 +559,67 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 self.assertEqual(
                     float(torch.autograd.grad(l_end_nan, p_nan_end)[0].item()), 0.0
                 )
+                # Exact eps-free min_snr endpoints for extreme gamma (1e12 at t=1, 1e-12 at t=0)
+                # AND LinearVP t=[0.5, 1.0] singular dx_t at zero weight -> exact 0 grad!
+                l_g_big = ConditionalFlowMatchingLoss(
+                    prediction_type="x_1",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=1e12,
+                )(
+                    torch.full((1, 1), 2.0, dtype=torch.float64, device=dev),
+                    cond_ot.sample(
+                        torch.zeros(1, 1, dtype=torch.float64, device=dev),
+                        torch.ones(1, 1, dtype=torch.float64, device=dev),
+                        torch.tensor([1.0], dtype=torch.float64, device=dev),
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_g_big,
+                    torch.tensor(1e12, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                l_g_small = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=cond_ot,
+                    loss_weight="min_snr",
+                    min_snr_gamma=1e-12,
+                )(
+                    torch.ones(1, 1, dtype=torch.float64, device=dev),
+                    cond_ot.sample(
+                        torch.zeros(1, 1, dtype=torch.float64, device=dev),
+                        torch.ones(1, 1, dtype=torch.float64, device=dev),
+                        torch.tensor([0.0], dtype=torch.float64, device=dev),
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_g_small,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                p_lvp_v = torch.zeros(2, 1, device=dev, requires_grad=True)
+                smp_lvp_v = lin_vp.sample(
+                    torch.ones(2, 1, device=dev),
+                    torch.zeros(2, 1, device=dev),
+                    torch.tensor([0.5, 1.0], device=dev),
+                )
+                l_lvp_v = ConditionalFlowMatchingLoss(
+                    prediction_type="velocity",
+                    path=lin_vp,
+                    loss_weight="min_snr",
+                    reduction="none",
+                )(p_lvp_v, smp_lvp_v)
+                torch.testing.assert_close(
+                    l_lvp_v,
+                    torch.tensor([1.0 / 12.0, 0.0], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                g_lvp_v = torch.autograd.grad(l_lvp_v.sum(), p_lvp_v)[0]
+                self.assertTrue(torch.isfinite(g_lvp_v).all().item())
+                self.assertEqual(float(g_lvp_v[1, 0].item()), 0.0)
 
                 # Differentiable custom w(t) = t - 0.25 preserves exact dL/dt = [1, 4] at t = 0.25!
                 t_diff = torch.tensor(
