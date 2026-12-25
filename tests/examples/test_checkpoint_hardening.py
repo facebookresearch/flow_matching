@@ -188,6 +188,94 @@ def _ddp_same_path_diff_inode_worker(
         dist.destroy_process_group()
 
 
+def _ddp_toctou_replace_worker(
+    rank: int,
+    world_size: int,
+    init_file: str,
+    cache_dir: str,
+    mode: str,
+    result_queue: Any,
+) -> None:
+    """Test concurrent path replacement during DDP checkpoint load (TOCTOU guard)."""
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=5),
+    )
+    try:
+        with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
+            ls_mod = importlib.import_module("training.load_and_save")
+            cd_mod = importlib.import_module("training.checkpoint_download")
+
+            shared_ckpt = pathlib.Path(cache_dir) / "shared_checkpoint.pth"
+            swapped_ckpt = pathlib.Path(cache_dir) / "swapped_epoch9.pth"
+            if rank == 0:
+                shared_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"model": {}, "epoch": 2}, shared_ckpt)
+                torch.save({"model": {}, "epoch": 9}, swapped_ckpt)
+            dist.barrier()
+
+            orig_torch_load = torch.load
+            replaced = False
+
+            def _swap_before_load(f: Any, *args: Any, **kwargs: Any):
+                nonlocal replaced
+                # Synchronize both ranks once inside torch.load (after both have opened fp)
+                # so rank 1 deterministically replaces the pathname without racing rank 0's open():
+                # - If _load_checkpoint passed a pathname (TOCTOU bug), torch.load
+                #   opens the replaced file and silently returns epoch=9!
+                # - If _load_checkpoint holds an already-verified open FD, torch.load
+                #   reads the original verified inode and returns epoch=2!
+                if mode == "after_open" and not replaced:
+                    replaced = True
+                    dist.barrier()
+                    if rank == 1:
+                        os.replace(swapped_ckpt, shared_ckpt)
+                    dist.barrier()
+                return orig_torch_load(f, *args, **kwargs)
+
+            orig_isfile = os.path.isfile
+
+            def _swap_before_open(path: Any) -> bool:
+                nonlocal replaced
+                ok = orig_isfile(path)
+                if (
+                    rank == 1
+                    and mode == "before_open"
+                    and not replaced
+                    and str(path) == str(shared_ckpt.resolve())
+                ):
+                    replaced = True
+                    os.replace(swapped_ckpt, shared_ckpt)
+                return ok
+
+            with (
+                patch.object(
+                    cd_mod,
+                    "download_https_checkpoint",
+                    return_value=shared_ckpt,
+                ),
+                patch.object(torch, "load", side_effect=_swap_before_load),
+                patch.object(os.path, "isfile", side_effect=_swap_before_open),
+            ):
+                try:
+                    loaded = ls_mod._load_checkpoint(
+                        "https://example.org/toctou/shared_checkpoint.pth"
+                    )
+                    outcome: Any = ("ok", int(loaded["epoch"]))
+                except Exception as exc:
+                    outcome = ("err", f"{type(exc).__name__}: {exc}")
+
+            probe = torch.tensor([rank + 1], dtype=torch.int64)
+            dist.all_reduce(probe)
+            result_queue.put((rank, outcome, int(probe.item())))
+    finally:
+        dist.destroy_process_group()
+
+
 class TestCheckpointHardening(unittest.TestCase):
     def test_redirect_location_percent_encodes_spaces_and_utf8_while_blocking_controls(
         self,
@@ -317,25 +405,52 @@ class TestCheckpointHardening(unittest.TestCase):
             self.assertEqual(preexisting.read_bytes(), b"KEEP_ME")
             preexisting.unlink()
 
-            # Stale (>1h) owned .tmp files from killed saves are pruned on next save,
-            # while fresh (<1h) owned .tmp files and unrelated .tmp files (even >2h old)
-            # remain untouched.
+            # Stale (>1h) owned .tmp files from killed saves (including epoch siblings
+            # like .checkpoint-3.pth.<pid>.<hex12>.tmp) are pruned on next save, while
+            # fresh (<1h) owned .tmp files, unrelated .tmp files (even >2h old), and
+            # symlinks matching the tmp naming pattern remain untouched.
             stale_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.0123456789ab.tmp"
+            stale_epoch_tmp = (
+                pathlib.Path(tmpdir) / ".checkpoint-3.pth.99999.0123456789ac.tmp"
+            )
             fresh_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.99999.abcdef012345.tmp"
             unrelated_tmp = pathlib.Path(tmpdir) / ".checkpoint.pth.notes.tmp"
+            symlink_target = pathlib.Path(tmpdir) / "keep_target.bin"
+            symlink_tmp = (
+                pathlib.Path(tmpdir) / ".checkpoint.pth.99999.deadbeefcafe.tmp"
+            )
             stale_tmp.write_bytes(b"stale")
+            stale_epoch_tmp.write_bytes(b"stale-epoch")
             fresh_tmp.write_bytes(b"fresh")
             unrelated_tmp.write_bytes(b"user-notes")
+            symlink_target.write_bytes(b"do-not-delete")
+            os.symlink(symlink_target, symlink_tmp)
             old_ts = time.time() - 7200.0
             os.utime(stale_tmp, (old_ts, old_ts))
+            os.utime(stale_epoch_tmp, (old_ts, old_ts))
             os.utime(unrelated_tmp, (old_ts, old_ts))
+            os.utime(symlink_target, (old_ts, old_ts))
             ls_mod.save_on_master({"epoch": 3}, ckpt_path)
             self.assertFalse(stale_tmp.exists())
+            self.assertFalse(stale_epoch_tmp.exists())
             self.assertTrue(fresh_tmp.exists())
             self.assertTrue(unrelated_tmp.exists())
             self.assertEqual(unrelated_tmp.read_bytes(), b"user-notes")
+            self.assertTrue(symlink_tmp.is_symlink())
+            self.assertEqual(symlink_target.read_bytes(), b"do-not-delete")
             fresh_tmp.unlink()
             unrelated_tmp.unlink()
+            symlink_tmp.unlink()
+            symlink_target.unlink()
+
+            # Filenames with glob metacharacters (e.g. ckpt[0].pth) prune owned stale tmps cleanly.
+            bracket_ckpt = pathlib.Path(tmpdir) / "ckpt[0].pth"
+            bracket_stale = pathlib.Path(tmpdir) / ".ckpt[0].pth.99999.0123456789ad.tmp"
+            bracket_stale.write_bytes(b"stale-bracket")
+            os.utime(bracket_stale, (old_ts, old_ts))
+            ls_mod.save_on_master({"epoch": 4}, bracket_ckpt)
+            self.assertTrue(bracket_ckpt.is_file())
+            self.assertFalse(bracket_stale.exists())
 
     def test_submitit_positive_bounds_requeue_redaction_and_empty_output_dir(
         self,
@@ -823,6 +938,40 @@ class TestCheckpointHardening(unittest.TestCase):
                     self.assertEqual([r[2] for r in results], [3, 3])
                     self.assertIn("digest mismatch", results[0][1])
                     self.assertIn("digest mismatch", results[1][1])
+
+            # Concurrent path replacement during DDP load must never cause silent cross-rank divergence:
+            # - Replacing after rank 1 opens the verified FD still deserializes epoch 2 on both ranks.
+            # - Replacing before rank 1 opens triggers inode/SHA-256 mismatch and fails both ranks.
+            for mode in ("after_open", "before_open"):
+                with (
+                    self.subTest(toctou_mode=mode),
+                    tempfile.TemporaryDirectory() as tmpdir,
+                ):
+                    init_file = str(pathlib.Path(tmpdir) / "ddp_toctou_init")
+                    cache_dir = str(pathlib.Path(tmpdir) / "cache")
+                    q2: Any = ctx.Queue()
+                    procs = [
+                        ctx.Process(
+                            target=_ddp_toctou_replace_worker,
+                            args=(rank, 2, init_file, cache_dir, mode, q2),
+                        )
+                        for rank in range(2)
+                    ]
+                    for p in procs:
+                        p.start()
+                    for p in procs:
+                        p.join(timeout=20)
+                        self.assertEqual(p.exitcode, 0)
+                    results = sorted([q2.get(timeout=5), q2.get(timeout=5)])
+                    self.assertEqual([r[2] for r in results], [3, 3])
+                    if mode == "after_open":
+                        self.assertEqual(results[0][1], ("ok", 2))
+                        self.assertEqual(results[1][1], ("ok", 2))
+                    else:
+                        self.assertEqual(results[0][1][0], "err")
+                        self.assertEqual(results[1][1][0], "err")
+                        self.assertIn("digest mismatch", results[0][1][1])
+                        self.assertIn("digest mismatch", results[1][1][1])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import string
 import tempfile
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional, Union
+from typing import BinaryIO, Callable, Optional, Union
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
 
 import torch
@@ -201,15 +201,19 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_stream(fp: BinaryIO) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(_DOWNLOAD_CHUNK_SIZE)
-            if not chunk:
-                break
-            digest.update(chunk)
+    while True:
+        chunk = fp.read(_DOWNLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        digest.update(chunk)
     return digest.hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    with open(path, "rb") as f:
+        return _sha256_stream(f)
 
 
 def _extract_safe_filename(url: str) -> str:

@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import time
 import unicodedata
 from contextlib import nullcontext
@@ -24,6 +25,7 @@ from training.distributed_mode import is_main_process
 logger = logging.getLogger(__name__)
 
 _STALE_TMP_MAX_AGE_SECONDS = 3600.0
+_EPOCH_CKPT_NAME_RE = re.compile(r"^checkpoint(?:-[0-9]+)?\.pth$")
 _THIS_NETWORK_V4 = ipaddress.IPv4Network("0.0.0.0/8")
 _METADATA_V4 = frozenset({ipaddress.IPv4Address("100.100.100.200")})
 _METADATA_V6 = frozenset({ipaddress.IPv6Address("fd00:ec2::254")})
@@ -169,7 +171,7 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
     with safe_ctx:
         if is_url:
             from training.checkpoint_download import (
-                _sha256_file,
+                _sha256_stream,
                 download_https_checkpoint,
             )
 
@@ -194,9 +196,11 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         ).resolve()
-                        st0 = dl_path.stat()
+                        with open(dl_path, "rb") as fp0:
+                            st0 = os.fstat(fp0.fileno())
+                            digest0 = _sha256_stream(fp0)
                         status[0] = str(dl_path)
-                        status[1] = _sha256_file(dl_path)
+                        status[1] = digest0
                         status[2] = (
                             local_host,
                             st0.st_dev,
@@ -219,45 +223,42 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                 local_exc: Optional[BaseException] = None
                 local_err: Optional[str] = None
                 try:
-                    same_host_same_inode = False
                     if status[0] is not None and os.path.isfile(status[0]):
                         cached_path = Path(status[0])
-                        if status[2] is not None:
-                            st_local = cached_path.stat()
-                            local_id = (
-                                local_host,
-                                st_local.st_dev,
-                                st_local.st_ino,
-                                st_local.st_size,
-                                st_local.st_mtime_ns,
-                            )
-                            same_host_same_inode = local_id == status[2]
                     else:
                         cached_path = download_https_checkpoint(
                             resume_str,
                             url_validator=_validate_download_hop,
                             ip_checker=_is_disallowed_ip,
                         )
-                    # Skip re-hashing only on rank 0 or on peer ranks on the same host
-                    # opening the exact same inode as rank 0. Any different node or
-                    # distinct inode (even at an identical pathname) verifies SHA-256.
-                    expected_digest = status[1]
-                    if (
-                        not is_main_process()
-                        and not same_host_same_inode
-                        and expected_digest is not None
-                    ):
-                        actual_digest = _sha256_file(cached_path)
-                        if actual_digest != expected_digest:
-                            raise RuntimeError(
-                                f"Checkpoint digest mismatch across DDP ranks for "
-                                f"{_redact_checkpoint_url(resume_str)!r} "
-                                f"(rank 0: {expected_digest[:12]}, "
-                                f"rank {torch.distributed.get_rank()}: {actual_digest[:12]})."
+                    # Open once and use the exact same file descriptor for fstat identity,
+                    # optional SHA-256 verification, and torch.load() so a concurrent
+                    # writer replacing the path cannot introduce a TOCTOU mismatch.
+                    with open(cached_path, "rb") as fp:
+                        st_local = os.fstat(fp.fileno())
+                        same_host_same_inode = (
+                            status[2] is not None
+                            and (
+                                local_host,
+                                st_local.st_dev,
+                                st_local.st_ino,
+                                st_local.st_size,
+                                st_local.st_mtime_ns,
                             )
-                    loaded = torch.load(
-                        cached_path, map_location="cpu", weights_only=True
-                    )
+                            == status[2]
+                        )
+                        expected_digest = status[1]
+                        if not same_host_same_inode and expected_digest is not None:
+                            actual_digest = _sha256_stream(fp)
+                            if actual_digest != expected_digest:
+                                raise RuntimeError(
+                                    f"Checkpoint digest mismatch across DDP ranks for "
+                                    f"{_redact_checkpoint_url(resume_str)!r} "
+                                    f"(rank 0: {expected_digest[:12]}, "
+                                    f"rank {torch.distributed.get_rank()}: {actual_digest[:12]})."
+                                )
+                            fp.seek(0)
+                        loaded = torch.load(fp, map_location="cpu", weights_only=True)
                 except Exception as exc:
                     local_exc = exc
                     local_err = (
@@ -274,12 +275,12 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     if local_exc is not None:
                         raise local_exc
                     raise RuntimeError(
-                        f"Distributed checkpoint load failed for {resume_str!r}: "
+                        f"Distributed checkpoint load failed for {_redact_checkpoint_url(resume_str)!r}: "
                         f"{'; '.join(failed_peers)}"
                     )
                 if loaded is None:
                     raise RuntimeError(
-                        f"Distributed checkpoint load returned no data for {resume_str!r}."
+                        f"Distributed checkpoint load returned no data for {_redact_checkpoint_url(resume_str)!r}."
                     )
                 return loaded
             return torch.load(cached_path, map_location="cpu", weights_only=True)
@@ -301,18 +302,28 @@ def save_on_master(*args, **kwargs) -> None:
         target_path = Path(os.fspath(raw_target))
         target_path.parent.mkdir(parents=True, exist_ok=True)
         now = time.time()
-        owned_tmp_re = re.compile(
-            rf"^\.{re.escape(target_path.name)}\.[0-9]+\.[0-9a-f]{{12}}\.tmp$"
-        )
-        for stale in target_path.parent.glob(f".{target_path.name}.*.tmp"):
-            if not owned_tmp_re.match(stale.name):
+        if _EPOCH_CKPT_NAME_RE.fullmatch(target_path.name):
+            owned_tmp_re = re.compile(
+                r"^\.checkpoint(?:-[0-9]+)?\.pth\.[0-9]+\.[0-9a-f]{12}\.tmp$"
+            )
+        else:
+            owned_tmp_re = re.compile(
+                rf"^\.{re.escape(target_path.name)}\.[0-9]+\.[0-9a-f]{{12}}\.tmp$"
+            )
+        try:
+            entries = list(target_path.parent.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not owned_tmp_re.fullmatch(entry.name):
                 continue
             try:
+                st = entry.lstat()
                 if (
-                    stale.is_file()
-                    and now - stale.stat().st_mtime > _STALE_TMP_MAX_AGE_SECONDS
+                    stat.S_ISREG(st.st_mode)
+                    and now - st.st_mtime > _STALE_TMP_MAX_AGE_SECONDS
                 ):
-                    stale.unlink()
+                    entry.unlink()
             except OSError:
                 pass
         tmp_path: Optional[Path] = (
