@@ -441,9 +441,26 @@ class ScheduleTransformedModel(ModelWrapper):
             one_minus_r = 1.0 - r_vp
             dT_new_s = b_ns * r_vp + B_ns * one_minus_r
             T_new_s = 0.5 * one_minus_r * (b_ns + dT_new_s)
-            if math.isfinite(ratio):
-                T_new_scaled = ratio * T_new_s
-                dT_new_scaled = ratio * dT_new_s
+            bn_so = b_n / s_o
+            Bn_so = B_n / s_o
+            # Compute dT_new / s_o and T_new / s_o directly from (b_n/s_o, B_n/s_o)
+            # when finite (masking non-finite Bn_so at one_minus_r == 0) so
+            # disparate new betas (e.g. B_n >> b_n or s_n/s_o > float64 max)
+            # never lose b_n / s_o at r = 1.0 to b_n / s_n underflow or inf * 0.
+            if math.isfinite(bn_so) and math.isfinite(Bn_so):
+                dT_new_scaled = bn_so * r_vp + Bn_so * one_minus_r
+                T_new_scaled = one_minus_r * (0.5 * bn_so + 0.5 * dT_new_scaled)
+            elif math.isfinite(bn_so):
+                zero_omr = one_minus_r == 0
+                Bn_term = torch.where(
+                    zero_omr, torch.zeros_like(one_minus_r), Bn_so * one_minus_r
+                )
+                dT_new_scaled = bn_so * r_vp + Bn_term
+                T_new_scaled = torch.where(
+                    zero_omr,
+                    torch.zeros_like(one_minus_r),
+                    one_minus_r * (0.5 * bn_so + 0.5 * dT_new_scaled),
+                )
             else:
                 T_new_scaled = torch.where(
                     T_new_s == 0, torch.zeros_like(T_new_s), ratio * T_new_s

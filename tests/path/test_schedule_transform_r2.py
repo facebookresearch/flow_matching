@@ -1441,6 +1441,20 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     VPScheduler(0.0, 1e200),
                 )(x0, r5)
                 torch.testing.assert_close(out_b0.item(), 1e200, rtol=1e-12, atol=0.0)
+                # Disparate new betas (s_n / s_o overflow or b_n / s_n underflow) keep exact b_n / b_o at r = 1.0
+                r1_only = torch.tensor([1.0], device=dev, dtype=torch.float64)
+                out_dn1 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-5, 1e-3),
+                    VPScheduler(2e-5, 1e307),
+                )(x0, r1_only)
+                torch.testing.assert_close(out_dn1.item(), 2.0, rtol=1e-12, atol=0.0)
+                out_dn2 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-150, 1e-100),
+                    VPScheduler(1e-150, 1e180),
+                )(x0, r1_only)
+                torch.testing.assert_close(out_dn2.item(), 1.0, rtol=1e-12, atol=0.0)
                 out_disp_ot = ScheduleTransformedModel(
                     _R4ConstModel(1.0),
                     VPScheduler(1.0, 1e200),
