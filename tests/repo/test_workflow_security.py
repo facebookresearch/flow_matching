@@ -44,8 +44,25 @@ _VENV_VALUE_FLAGS = frozenset(
 )
 _SHELL_TOKEN_RE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""")
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-_ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
+
+
+def _blank_arithmetic(text: str) -> str:
+    """Blank each `((...))` span (also inside `$((...))`) in linear time."""
+    out: List[str] = []
+    i = 0
+    while True:
+        j = text.find("((", i)
+        if j < 0:
+            break
+        k = text.find("))", j + 2)
+        if k < 0:
+            break
+        out.append(text[i:j])
+        out.append(" ")
+        i = k + 2
+    out.append(text[i:])
+    return "".join(out)
 
 
 def _is_escaped(text: str, idx: int) -> bool:
@@ -224,6 +241,7 @@ _SHELL_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
             "-p",
             "-r",
             "-t",
+            "-T",
             "-U",
         }
     ),
@@ -330,8 +348,9 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
     heredoc_delim: Optional[str] = None
     in_single = False
     in_double = False
-    pending_out = ""
-    pending_venv = ""
+    # Parts of a logical line continued with `\`-newline, joined once (linear).
+    pending_out: List[str] = []
+    pending_venv: List[str] = []
     for raw_line in run_text.splitlines():
         if heredoc_delim is not None:
             if raw_line.strip() == heredoc_delim:
@@ -368,8 +387,8 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
                 out.append(ch)
                 venv_out.append(ch)
             i += 1
-        sanitized = pending_out + "".join(out)
-        venv_line = pending_venv + "".join(venv_out)
+        line_out = "".join(out)
+        line_venv = "".join(venv_out)
         # Join `\`-newline continuations (outside comments and single quotes).
         if (
             not comment
@@ -377,19 +396,26 @@ def _has_fixed_tmp_write(run_text: str) -> bool:
             and raw_line.endswith("\\")
             and _is_escaped(raw_line + " ", len(raw_line))
         ):
-            pending_out, pending_venv = sanitized[:-1], venv_line[:-1]
+            pending_out.append(line_out[:-1])
+            pending_venv.append(line_venv[:-1])
             continue
-        pending_out = ""
-        pending_venv = ""
+        sanitized = "".join(pending_out) + line_out
+        venv_line = "".join(pending_venv) + line_venv
+        pending_out.clear()
+        pending_venv.clear()
         if _FIXED_TMP_WRITE_RE.search(sanitized) or _has_fixed_tmp_venv_target(
             venv_line
         ):
             return True
         if not in_single and not in_double:
-            hd_match = _HEREDOC_OPENER_RE.search(_ARITHMETIC_RE.sub(" ", sanitized))
+            hd_match = _HEREDOC_OPENER_RE.search(_blank_arithmetic(sanitized))
             if hd_match:
                 heredoc_delim = hd_match.group(2)
-    return False
+    # A `\` on the last line continues into the end of the script.
+    return bool(pending_out) and (
+        _FIXED_TMP_WRITE_RE.search("".join(pending_out)) is not None
+        or _has_fixed_tmp_venv_target("".join(pending_venv))
+    )
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -1582,6 +1608,87 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
                 f'      - {{ "uses": actions/setup-python@v6 }}\n'
+            ),
+            "fixed_tmp_redirect_on_trailing_backslash_line": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo a\n"
+                f"          echo hi > /tmp/out.py \\\n"
+            ),
+            "fixed_tmp_venv_on_trailing_backslash_line": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -m venv /tmp/v \\\n"
+            ),
+            "multiline_flow_escaped_single_quote_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: 'it''s, # not a comment',  # real comment\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_escaped_double_quote_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "say \\"hi\\" # not a comment",  # real comment\n'
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_unspaced_hash_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: a#b,  # c\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "fixed_tmp_venv_timeout_kill_after_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: timeout -k 5 300 python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_quoted_semicolon_in_prompt": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: python -m venv --prompt "a;b" /tmp/v\n'
+            ),
+            "fixed_tmp_venv_after_comment_trailing_backslash": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo ok # note \\\n"
+                f"          python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_after_escaped_trailing_backslash": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo a \\\\\n"
+                f"          python -m venv /tmp/v\n"
             ),
             "fixed_tmp_venv_after_escaped_backslash_quote": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
