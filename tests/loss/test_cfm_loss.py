@@ -1729,6 +1729,56 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 self.assertEqual(
                     float(loss_mod.state_dict()["_scheduler_module.scale"].item()), 3.5
                 )
+                # Direct & parent (nn.Sequential) load_state_dict immediately after
+                # mutating loss.path.scheduler loads into the NEW scheduler (never stale)!
+                ms_old = _ModSched()
+                ms_new = _ModSched()
+                ms_src = _ModSched()
+                with torch.no_grad():
+                    ms_old.scale.fill_(1.0)
+                    ms_new.scale.fill_(2.0)
+                    ms_src.scale.fill_(4.0)
+                dst_direct = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms_old)
+                ).to(dev)
+                sd_src = (
+                    ConditionalFlowMatchingLoss(path=AffineProbPath(scheduler=ms_src))
+                    .to(dev)
+                    .state_dict()
+                )
+                assert dst_direct.path is not None
+                dst_direct.path.scheduler = ms_new.to(dev)
+                dst_direct.load_state_dict(sd_src, strict=True)
+                self.assertEqual(float(ms_old.scale.item()), 1.0)
+                self.assertEqual(float(ms_new.scale.item()), 4.0)
+
+                ms_old2 = _ModSched()
+                ms_new2 = _ModSched()
+                with torch.no_grad():
+                    ms_old2.scale.fill_(1.0)
+                    ms_new2.scale.fill_(2.0)
+                dst_child = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms_old2)
+                ).to(dev)
+                parent_dst = nn.Sequential(dst_child)
+                parent_src = nn.Sequential(
+                    ConditionalFlowMatchingLoss(
+                        path=AffineProbPath(scheduler=ms_src)
+                    ).to(dev)
+                )
+                assert dst_child.path is not None
+                dst_child.path.scheduler = ms_new2.to(dev)
+                parent_dst.load_state_dict(parent_src.state_dict(), strict=True)
+                self.assertEqual(float(ms_old2.scale.item()), 1.0)
+                self.assertEqual(float(ms_new2.scale.item()), 4.0)
+
+                # Already-infinite sq (p=2^80 in FP32) with wide mask keeps +inf (never NaN)!
+                l_inf_sq = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[2.0**80, 0.0]], device=dev),
+                    s_n32,
+                    mask=torch.tensor([[2.0**-80, 2.0**80]], device=dev),
+                )
+                self.assertTrue(torch.isposinf(l_inf_sq).item())
                 loss_mod.loss_weight = "uniform"
                 self.assertEqual(loss_mod.loss_weight, "uniform")
                 loss_mod.path = None

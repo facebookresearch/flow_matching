@@ -127,14 +127,15 @@ def _masked_row_sums(
     """
     if sq.ndim == 1:
         with torch.no_grad():
-            overflow = torch.isinf(sq * mask_w)
+            overflow = torch.isfinite(sq) & torch.isinf(sq * mask_w)
         w = mask_w / torch.where(overflow, mask_w.detach(), torch.ones_like(mask_w))
         return sq * w, torch.where(overflow, w, denom)
     dims = tuple(range(1, sq.ndim))
     if sq.numel() == 0:
         return (sq * mask_w).sum(dim=dims), denom
     with torch.no_grad():
-        overflow = torch.isinf((sq * mask_w).sum(dim=dims))
+        sq_fin = torch.isfinite(sq).flatten(start_dim=1).all(dim=1)
+        overflow = sq_fin & torch.isinf((sq * mask_w).sum(dim=dims))
         w_max = mask_w.flatten(start_dim=1).amax(dim=1)
     scale = torch.where(overflow, w_max, torch.ones_like(w_max))
     w = mask_w / unsqueeze_to_match(scale, mask_w)
@@ -378,6 +379,10 @@ class ConditionalFlowMatchingLoss(_Loss):
     def state_dict(self, *args: Any, **kwargs: Any) -> Any:
         self._sync_scheduler_module()
         return super().state_dict(*args, **kwargs)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._sync_scheduler_module()
+        super()._load_from_state_dict(*args, **kwargs)
 
     def __setattr__(self, name: str, value: Any) -> None:
         # Allow reassigning loss_weight/manifold/path between nn.Module and plain
