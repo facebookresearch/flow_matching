@@ -4,7 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import math
 import unittest
+from typing import Callable
 
 import torch
 from flow_matching.loss import ConditionalFlowMatchingLoss, MixturePathGeneralizedKL
@@ -51,6 +53,34 @@ class _BadShapeScheduler(Scheduler):
         return torch.linspace(0.1, 0.9, snr.numel() + 1, dtype=snr.dtype)
 
 
+def _reference_sinkhorn(cost: Tensor, reg: float, iters: int = 2000) -> Tensor:
+    """Independent float64 log-domain Sinkhorn with uniform marginals."""
+    c = cost.double()
+    n, m = c.shape
+    log_a = torch.full((n,), -math.log(n), dtype=torch.float64)
+    log_b = torch.full((m,), -math.log(m), dtype=torch.float64)
+    f = torch.zeros(n, dtype=torch.float64)
+    g = torch.zeros(m, dtype=torch.float64)
+    for _ in range(iters):
+        f = reg * (log_a - torch.logsumexp((g[None, :] - c) / reg, dim=1))
+        g = reg * (log_b - torch.logsumexp((f[:, None] - c) / reg, dim=0))
+    return torch.exp((f[:, None] + g[None, :] - c) / reg)
+
+
+def _central_diff(
+    fn: Callable[[Tensor], Tensor], x: Tensor, eps: float = 1e-6
+) -> Tensor:
+    """Gradient of fn(x).sum() by float64 central differences."""
+    grad = torch.zeros_like(x)
+    flat = grad.view(-1)
+    for idx in range(x.numel()):
+        e = torch.zeros(x.numel(), dtype=x.dtype)
+        e[idx] = eps
+        e = e.view_as(x)
+        flat[idx] = (fn(x + e).sum() - fn(x - e).sum()) / (2.0 * eps)
+    return grad
+
+
 class TestCoreBranchCoverage(unittest.TestCase):
     def test_ot_coupling_validation_unnormalized_costs_and_differentiable_plan(
         self,
@@ -69,15 +99,21 @@ class TestCoreBranchCoverage(unittest.TestCase):
         with self.assertRaises(TypeError):
             sinkhorn_plan(x0, x1, cost="manifold", manifold=None)
 
-        # Unnormalized euclidean, sq_euclidean, and manifold costs preserve doubly-stochastic marginals.
+        # Unnormalized euclidean, sq_euclidean, and manifold costs match independent
+        # float64 Sinkhorn plans (not just row sums).
         for cost_name in ("sq_euclidean", "euclidean"):
             plan = sinkhorn_plan(
-                x0, x1, reg=0.2, num_iters=15, cost=cost_name, normalize_cost=False
+                x0, x1, reg=0.2, num_iters=200, cost=cost_name, normalize_cost=False
             )
             self.assertEqual(plan.shape, (3, 3))
             torch.testing.assert_close(
                 plan.sum(dim=1), torch.full((3,), 1.0 / 3.0), rtol=1e-4, atol=1e-4
             )
+            dist = torch.cdist(x0.double(), x1.double())
+            ref = _reference_sinkhorn(
+                dist.square() if cost_name == "sq_euclidean" else dist, 0.2
+            )
+            torch.testing.assert_close(plan.double(), ref, rtol=0.0, atol=1e-4)
 
         sphere = Sphere()
         s0 = sphere.projx(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
@@ -87,7 +123,7 @@ class TestCoreBranchCoverage(unittest.TestCase):
                 s0,
                 s1,
                 reg=0.2,
-                num_iters=15,
+                num_iters=200,
                 cost=cost_name,
                 manifold=sphere,
                 normalize_cost=False,
@@ -96,6 +132,11 @@ class TestCoreBranchCoverage(unittest.TestCase):
             torch.testing.assert_close(
                 plan_m.sum(dim=1), torch.full((2,), 0.5), rtol=1e-4, atol=1e-4
             )
+            angle = torch.arccos((s0.double() @ s1.double().T).clamp(-1.0, 1.0))
+            ref_m = _reference_sinkhorn(
+                angle.square() if cost_name == "manifold_sq" else angle, 0.2
+            )
+            torch.testing.assert_close(plan_m.double(), ref_m, rtol=0.0, atol=1e-4)
 
         # Differentiable sinkhorn_plan path (requires_grad=True) propagates finite gradients.
         x0_g = x0.clone().requires_grad_(True)
@@ -289,56 +330,152 @@ class TestCoreBranchCoverage(unittest.TestCase):
             t_mixed = torch.tensor([0.25, 0.75], dtype=torch.float32)
             vel_mixed = c_p2v(logits_fp16, x_t, t_mixed)
             self.assertEqual(vel_mixed.dtype, torch.float32)
-            self.assertTrue(bool(torch.isfinite(vel_mixed).all()))
+            one_hot = torch.nn.functional.one_hot(x_t, 3).double()
+
+            def _ref_vel(lgt: Tensor, tt: Tensor, n: float = 1.0) -> Tensor:
+                td = tt.double()
+                scale = n * td ** (n - 1.0) / (1.0 - td**n)
+                return scale[:, None, None] * (
+                    torch.softmax(lgt.double(), dim=-1) - one_hot
+                )
+
+            torch.testing.assert_close(
+                vel_mixed.double(), _ref_vel(logits_fp16, t_mixed), rtol=1e-4, atol=1e-5
+            )
 
             logits_bf16 = logits_fp16.to(dtype=torch.bfloat16)
             t_bf16 = torch.tensor([0.25, 0.75], dtype=torch.bfloat16)
             vel_bf16 = c_p2v(logits_bf16, x_t, t_bf16)
             self.assertEqual(vel_bf16.dtype, torch.bfloat16)
-            self.assertTrue(bool(torch.isfinite(vel_bf16).all()))
+            torch.testing.assert_close(
+                vel_bf16.double(), _ref_vel(logits_bf16, t_bf16), rtol=2e-2, atol=2e-2
+            )
+
+            # Check non-empty fp16 PolynomialConvexScheduler(n=2.0) widened_fp16 branch
+            # whenever CPU float16 softmax is available (PyTorch 2.1.2 CPU raises
+            # "softmax_lastdim_kernel_impl" not implemented for 'Half').
+            try:
+                torch.softmax(torch.zeros(1, 2, dtype=torch.float16), dim=-1)
+                has_cpu_half_softmax = True
+            except RuntimeError as exc:
+                if "softmax_lastdim_kernel_impl" not in str(
+                    exc
+                ) and "not implemented for 'Half'" not in str(exc):
+                    raise
+                has_cpu_half_softmax = False
+            if has_cpu_half_softmax:
+                poly_path = MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(n=2.0)
+                )
+                c_poly = torch.compile(
+                    poly_path.posterior_to_velocity,
+                    backend="aot_eager",
+                    fullgraph=True,
+                )
+                t_fp16 = torch.tensor([0.25, 0.75], dtype=torch.float16)
+                vel_fp16 = c_poly(logits_fp16, x_t, t_fp16)
+                self.assertEqual(vel_fp16.dtype, torch.float16)
+                torch.testing.assert_close(
+                    vel_fp16.double(),
+                    _ref_vel(logits_fp16, t_fp16, n=2.0),
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
 
             logits_f32 = logits_fp16.float().requires_grad_(True)
             t_f32 = torch.tensor([0.25, 0.75], dtype=torch.float32, requires_grad=True)
             vel_f32 = c_p2v(logits_f32, x_t, t_f32)
+            torch.testing.assert_close(
+                vel_f32.double(),
+                _ref_vel(logits_f32.detach(), t_f32.detach()),
+                rtol=1e-5,
+                atol=1e-6,
+            )
             g_l, g_t = torch.autograd.grad(vel_f32.sum(), (logits_f32, t_f32))
             self.assertTrue(bool(torch.isfinite(g_l).all()))
             self.assertTrue(bool(torch.isfinite(g_t).all()))
         finally:
             torch._dynamo.reset()
 
-        # Compiled MixturePathGeneralizedKL with grad exercises _ZeroSafe*Fn (non-JVP) paths.
+        # Compiled MixturePathGeneralizedKL with grad exercises _ZeroSafe*Fn (non-JVP) paths
+        # and matches independent float64 central differences.
         try:
             c_kl = torch.compile(
                 lambda lg, tt: kl(logits=lg, x_1=x_1, x_t=x_t, t=tt),
                 backend="aot_eager",
                 fullgraph=True,
             )
-            lg = torch.zeros(2, 2, 3, dtype=torch.float32, requires_grad=True)
+            lg = torch.tensor(
+                [
+                    [[0.4, -0.3, 0.2], [-0.2, 0.5, -0.1]],
+                    [[-0.3, 0.1, 0.4], [0.2, -0.4, 0.3]],
+                ],
+                dtype=torch.float32,
+                requires_grad=True,
+            )
             tt = torch.tensor([0.25, 0.75], dtype=torch.float32, requires_grad=True)
             out_c = c_kl(lg, tt)
             out_e = kl(logits=lg.detach(), x_1=x_1, x_t=x_t, t=tt.detach())
             torch.testing.assert_close(out_c, out_e, rtol=1e-5, atol=1e-6)
             gl_c, gt_c = torch.autograd.grad(out_c.sum(), (lg, tt))
-            self.assertTrue(bool(torch.isfinite(gl_c).all()))
-            self.assertTrue(bool(torch.isfinite(gt_c).all()))
+            lg64, tt64 = lg.detach().double(), tt.detach().double()
+            torch.testing.assert_close(
+                gl_c.double(),
+                _central_diff(lambda z: kl(logits=z, x_1=x_1, x_t=x_t, t=tt64), lg64),
+                rtol=1e-3,
+                atol=1e-4,
+            )
+            torch.testing.assert_close(
+                gt_c.double(),
+                _central_diff(lambda z: kl(logits=lg64, x_1=x_1, x_t=x_t, t=z), tt64),
+                rtol=1e-3,
+                atol=1e-4,
+            )
         finally:
             torch._dynamo.reset()
 
-        # Forward-AD jvp on MixturePathGeneralizedKL with logits-only and t-only tangents.
-        lg_p = torch.zeros(2, 2, 3, dtype=torch.float64)
+        # Forward-AD jvp on MixturePathGeneralizedKL with non-constant logits tangent
+        # (a constant shift has zero derivative by softmax invariance) and t tangent,
+        # verified against independent central differences along the same directions.
+        lg_p = torch.tensor(
+            [
+                [[0.4, -0.3, 0.2], [-0.2, 0.5, -0.1]],
+                [[-0.3, 0.1, 0.4], [0.2, -0.4, 0.3]],
+            ],
+            dtype=torch.float64,
+        )
+        d_lg = torch.tensor(
+            [
+                [[1.0, -0.5, 0.25], [-0.25, 0.75, -0.5]],
+                [[0.5, -1.0, 0.5], [-0.5, 0.25, 0.75]],
+            ],
+            dtype=torch.float64,
+        )
         t_p = torch.tensor([0.25, 0.75], dtype=torch.float64)
+        d_t = torch.tensor([0.75, -1.25], dtype=torch.float64)
         jvp_lg_res = torch.func.jvp(
             lambda z: kl(logits=z, x_1=x_1, x_t=x_t, t=t_p),
             (lg_p,),
-            (torch.ones_like(lg_p),),
+            (d_lg,),
         )
         jvp_t_res = torch.func.jvp(
             lambda z: kl(logits=lg_p, x_1=x_1, x_t=x_t, t=z),
             (t_p,),
-            (torch.ones_like(t_p),),
+            (d_t,),
         )
-        self.assertTrue(bool(torch.isfinite(jvp_lg_res[1]).all()))
-        self.assertTrue(bool(torch.isfinite(jvp_t_res[1]).all()))
+        eps = 1e-6
+        fd_lg = (
+            kl(logits=lg_p + eps * d_lg, x_1=x_1, x_t=x_t, t=t_p)
+            - kl(logits=lg_p - eps * d_lg, x_1=x_1, x_t=x_t, t=t_p)
+        ) / (2.0 * eps)
+        fd_t = (
+            kl(logits=lg_p, x_1=x_1, x_t=x_t, t=t_p + eps * d_t)
+            - kl(logits=lg_p, x_1=x_1, x_t=x_t, t=t_p - eps * d_t)
+        ) / (2.0 * eps)
+        self.assertGreater(float(jvp_lg_res[1].abs().max()), 0.1)
+        self.assertGreater(float(jvp_t_res[1].abs().max()), 0.1)
+        torch.testing.assert_close(jvp_lg_res[1], fd_lg, rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(jvp_t_res[1], fd_t, rtol=1e-6, atol=1e-7)
 
     def test_polynomial_scheduler_fp16_scaled_second_derivative_avoids_overflow(
         self,
