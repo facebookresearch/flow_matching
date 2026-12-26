@@ -17,7 +17,7 @@ from flow_matching.path.affine import AffineProbPath
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import VPScheduler
 from flow_matching.utils import unsqueeze_to_match
-from flow_matching.utils.manifolds.manifold import Manifold
+from flow_matching.utils.manifolds.manifold import _is_compiling, Manifold
 from flow_matching.utils.manifolds.poincare import PoincareBall
 from flow_matching.utils.manifolds.product import ProductManifold
 from flow_matching.utils.manifolds.so3 import _autocast_disabled, SO3
@@ -575,6 +575,8 @@ class ConditionalFlowMatchingLoss(_Loss):
                 f"mask must be on the same device as prediction ({device}), "
                 f"got {mask.device}."
             )
+        if torch.is_grad_enabled() and not _is_compiling() and mask.is_inference():
+            mask = mask.clone()
         m = mask
         if m.ndim == 1 and len(target_shape) > 1 and m.shape[0] == target_shape[0]:
             m = unsqueeze_to_match(m, torch.empty(target_shape, device="meta"))
@@ -823,6 +825,15 @@ class ConditionalFlowMatchingLoss(_Loss):
             if self.manifold is None and mask is None and t_1d is None:
                 pred_acc = prediction.to(dtype=acc_dtype)
                 tgt_acc = target.to(dtype=acc_dtype)
+                # F.mse_loss saves tgt_acc directly for backward; clone inference-mode
+                # targets (e.g. frozen-encoder latents) when autograd is enabled so
+                # .backward() does not fail with "Inference tensors cannot be saved".
+                if (
+                    torch.is_grad_enabled()
+                    and not _is_compiling()
+                    and tgt_acc.is_inference()
+                ):
+                    tgt_acc = tgt_acc.clone()
                 if pred_acc.numel() == 0:
                     per_empty = (pred_acc * 0.0).sum(dim=tuple(range(1, pred_acc.ndim)))
                     if self.reduction == "none":
@@ -857,13 +868,17 @@ class ConditionalFlowMatchingLoss(_Loss):
                     self._prepare_mask(mask, mask_target, prediction.device, acc_dtype)
                 )
 
-            weights: Optional[Tensor] = (
-                self._compute_time_weight(
+            weights: Optional[Tensor] = None
+            if t_1d is not None:
+                if (
+                    torch.is_grad_enabled()
+                    and not _is_compiling()
+                    and t_1d.is_inference()
+                ):
+                    t_1d = t_1d.clone()
+                weights = self._compute_time_weight(
                     t_1d, batch_size, acc_dtype, sample_valid=sample_valid
                 )
-                if t_1d is not None
-                else None
-            )
 
             # Promote residual accumulation to match weights.dtype AND non-boolean
             # mask_w.dtype (e.g. float64 for min_snr_gamma=1e40, float64 t, or
@@ -880,9 +895,22 @@ class ConditionalFlowMatchingLoss(_Loss):
                 mask_w = mask_w.to(dtype=err_dtype)
             if denom is not None and denom.dtype != err_dtype:
                 denom = denom.to(dtype=err_dtype)
+            if (
+                torch.is_grad_enabled()
+                and not _is_compiling()
+                and weights is not None
+                and weights.is_inference()
+            ):
+                weights = weights.clone()
 
             pred_acc = prediction.to(dtype=err_dtype)
             tgt_acc = target.to(dtype=err_dtype)
+            if (
+                torch.is_grad_enabled()
+                and not _is_compiling()
+                and tgt_acc.is_inference()
+            ):
+                tgt_acc = tgt_acc.clone()
             diff = pred_acc - tgt_acc
 
             # Isolate non-finite residuals on exact zero-weight rows BEFORE squaring
@@ -927,7 +955,19 @@ class ConditionalFlowMatchingLoss(_Loss):
                     or sample_valid is None
                     or active_mask is None
                 ):
-                    riem_sq = _riemannian_norm_sq(self.manifold, path_sample.x_t, diff)
+                    riem_sq = _riemannian_norm_sq(
+                        self.manifold,
+                        (
+                            path_sample.x_t.clone()
+                            if (
+                                torch.is_grad_enabled()
+                                and not _is_compiling()
+                                and path_sample.x_t.is_inference()
+                            )
+                            else path_sample.x_t
+                        ),
+                        diff,
+                    )
                     if riem_sq.ndim == 1:
                         per_sample = riem_sq
                     elif riem_sq.numel() == 0:
@@ -944,6 +984,12 @@ class ConditionalFlowMatchingLoss(_Loss):
                     safe_x_t = torch.where(
                         active_exp, path_sample.x_t, torch.zeros_like(path_sample.x_t)
                     )
+                    if (
+                        torch.is_grad_enabled()
+                        and not _is_compiling()
+                        and safe_x_t.is_inference()
+                    ):
+                        safe_x_t = safe_x_t.clone()
                     riem_sq = _riemannian_norm_sq(self.manifold, safe_x_t, safe_diff)
                     num, denom = _masked_row_sums(riem_sq, mask_w, denom)
                     safe_denom = torch.where(

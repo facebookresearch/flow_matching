@@ -1886,6 +1886,48 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     loss_weight="velocity_equivalent",
                 )(o_vps, s_vps)
                 torch.testing.assert_close(l_vps_sub, l_vps_base, rtol=1e-12, atol=0.0)
+                # torch.inference_mode() path_sample / mask (frozen-encoder latent CFM)
+                # must backpropagate cleanly on default F.mse_loss, masked, weighted, and Riemannian!
+                with torch.inference_mode():
+                    x0_inf = torch.zeros(3, 4, device=dev)
+                    x1_inf = torch.ones(3, 4, device=dev)
+                    t_inf = torch.tensor([0.2, 0.5, 0.8], device=dev)
+                    s_inf = cond_ot.sample(x0_inf, x1_inf, t_inf)
+                    m_inf = torch.tensor([True, True, False], device=dev)
+                    x_pb_inf = PoincareBall().projx(torch.full((3, 4), 0.1, device=dev))
+                    s_pb_inf = PathSample(
+                        x_t=x_pb_inf,
+                        dx_t=x1_inf,
+                        x_0=x0_inf,
+                        x_1=x1_inf,
+                        t=t_inf,
+                    )
+                for cfg_inf, smp_inf, mk_inf in (
+                    (ConditionalFlowMatchingLoss(), s_inf, None),
+                    (ConditionalFlowMatchingLoss(reduction="sum"), s_inf, None),
+                    (ConditionalFlowMatchingLoss(), s_inf, m_inf),
+                    (
+                        ConditionalFlowMatchingLoss(
+                            path=cond_ot, loss_weight="min_snr"
+                        ),
+                        s_inf,
+                        m_inf,
+                    ),
+                    (
+                        ConditionalFlowMatchingLoss(manifold=PoincareBall()),
+                        s_pb_inf,
+                        None,
+                    ),
+                    (
+                        ConditionalFlowMatchingLoss(manifold=PoincareBall()),
+                        s_pb_inf,
+                        m_inf,
+                    ),
+                ):
+                    p_inf = torch.full((3, 4), 2.0, device=dev, requires_grad=True)
+                    loss_inf = cfg_inf(p_inf, smp_inf, mask=mk_inf)
+                    (g_inf,) = torch.autograd.grad(loss_inf, (p_inf,))
+                    self.assertTrue(torch.isfinite(g_inf).all().item())
                 # PoincareBall CFM origin Hessian is exact 16*I (both HVP and torch.func.hessian)!
                 x_orig = torch.zeros(1, 2, device=dev, requires_grad=True)
                 res_orig = torch.tensor([[1.0, 0.0]], device=dev)
