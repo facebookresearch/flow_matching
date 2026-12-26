@@ -104,6 +104,27 @@ For Euclidean states :math:`X_t = \alpha_t X_1 + \sigma_t X_0`, train a velocity
         x_1=generated, log_p0=log_p0, step_size=0.1, method="midpoint", exact_divergence=True
     )
 
+Minibatch Optimal Transport Coupling
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To straighten the learned marginal trajectories (multisample couplings, `arXiv:2412.06264 <https://arxiv.org/abs/2412.06264>`_ §4.9.2, motivated by §4.7),
+pair minibatches with :func:`~flow_matching.path.sample_ot_coupling` (backed by
+:func:`~flow_matching.path.sinkhorn_plan`) before calling ``path.sample(...)``.
+With ``replace=True`` (default), every source element ``x_0[i]`` is kept once and paired from row ``i`` of the plan;
+with ``replace=False``, ``B`` distinct **pairs** ``(i_k, j_k)`` are sampled without replacement from the flattened coupling (rather than a 1-to-1 permutation, so an individual source or target index may appear in more than one pair).
+Note that :func:`~flow_matching.solver.velocity_to_score` (used by ``SDESolver(scheduler=...)``) assumes an **independent** standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1` (Guide §4.8.3), so models trained with OT-coupled minibatches require an explicit ``score_model`` for nonzero SDE diffusion:
+
+.. code-block:: python
+
+    import torch
+    from flow_matching.path import CondOTProbPath, sample_ot_coupling, sinkhorn_plan
+
+    x_0 = torch.randn(16, 2)
+    x_1 = torch.randn(16, 2) + 2.0
+    plan = sinkhorn_plan(x_0, x_1, reg=0.05)  # shape (16, 16), marginals 1/16
+    x_0_ot, x_1_ot = sample_ot_coupling(x_0, x_1, reg=0.05, replace=True)
+    ot_sample = CondOTProbPath().sample(x_0=x_0_ot, x_1=x_1_ot, t=torch.rand(16))
+
 Discrete Flow Matching
 ----------------------
 
@@ -228,15 +249,15 @@ Keep these contracts in mind when writing custom models:
    * - ``ODESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape``
-     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
+     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Accumulates ``float16``/``bfloat16`` states in ``float32`` (with optional ``preserve_time_dtype``). Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
    * - ``SDESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape`` (plus optional score tensor)
-     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``), using either an explicit ``score_model`` or affine standard-Gaussian ``velocity_to_score`` via ``scheduler`` (zero diffusion needs no score).
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with optional ``preserve_time_dtype``), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion needs no score).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
-     - ``projx=True`` / ``proju=True`` project states and velocities onto the manifold and tangent space.
+     - Accumulates ``float16``/``bfloat16`` states in ``float32``; ``projx=True`` projects floating-point ``x_init`` before step 0 and states after each step; ``proju=True`` projects tangent velocities onto the tangent space.
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``

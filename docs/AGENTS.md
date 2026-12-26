@@ -5,9 +5,9 @@ Guide for building and updating the Sphinx documentation site (`https://facebook
 ## Files & Structure
 
 - `docs/Makefile` — `links` target creates symlinks under `docs/source/notebooks/` and `docs/source/_images/teaser.png`, then delegates to `sphinx-build`.
-- `docs/deps.yml` — Sphinx dependencies (`pandoc`, `sphinx`, `sphinxcontrib-katex`, `nbsphinx`, `sphinxcontrib.bibtex`, `pydata-sphinx-theme`); CI docs builds also install `ipython`, `coverage`, `coverage-badge`, and `setuptools<81`.
+- `docs/deps.yml` — Sphinx dependencies (`pandoc`, `ipython`, `requests`, `sphinx`, `sphinxcontrib-katex`, `nbsphinx`, `sphinxcontrib.bibtex`, `pydata-sphinx-theme`); CI docs builds also install `coverage`, `coverage-badge`, and `setuptools<81`.
 - `docs/source/conf.py` — Sphinx config (`pydata_sphinx_theme`, `autodoc`, `autosummary`, `napoleon`, `katex`, `nbsphinx`, `bibtex`, and `custom_directives`).
-- `docs/source/_templates/` — `classtemplate.rst` (`.. autoclass::` with `:special-members: __call__`), `inheritedclasstemplate.rst` (`.. autoclass::` with `:inherited-members: Module` for classes whose inherited public methods must render, such as `Manifold` subclasses and `CondOTProbPath`), and `functiontemplate.rst` (`.. autofunction::`).
+- `docs/source/_templates/` — `classtemplate.rst` (`.. autoclass::` with `:special-members: __call__`), `inheritedclasstemplate.rst` (`.. autoclass::` with `:inherited-members: Module, ABC` and `:special-members: __call__` for classes whose inherited public methods must render, such as `Manifold` subclasses, `CondOTProbPath`, `CondOTScheduler`, and `PolynomialConvexScheduler`), and `functiontemplate.rst` (`.. autofunction::`).
 - `docs/source/user_guide.rst` — Conceptual guide and minimal examples for continuous, discrete, and Riemannian Flow Matching plus solver/loss contracts.
 - `docs/source/modules.rst` — Top-level API reference toctree listing:
   - `flow_matching.loss.rst`
