@@ -1210,9 +1210,9 @@ class TestRiemannianDuplicateTimeGrid(unittest.TestCase):
                         s_cnt.sample(x_cnt, None, time_grid=g_strict)
                     with _CountOps() as cbf:
                         s_cnt.sample(x_cnt.to(torch.bfloat16), None, time_grid=g_strict)
-                    # Allow ~2 per-step fp32<->bf16 velocity casts over 50 steps
+                    # Allow ~3 per-step fp32<->bf16 casts (x, t, vt) over 50 steps
                     # while still catching per-step zero-width correction overhead.
-                    self.assertLess(cbf.n, c32.n + 150)
+                    self.assertLess(cbf.n, c32.n + 200)
 
                     # Mixed-dtype final-only sample traces cleanly under make_fx (fake, symbolic, real)
                     # with cross-grid replay, including when get_proxy_mode is absent (PyTorch 2.1).

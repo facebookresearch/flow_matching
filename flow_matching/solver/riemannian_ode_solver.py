@@ -131,7 +131,7 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
-            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Defaults to None.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_m.dtype`` (``x_init.dtype`` on Step 0, widening with ``x_m`` if ``widen_model_input=True`` and the velocity returns a wider dtype); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``True`` when high-precision stage times are required. Defaults to None.
             widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
@@ -198,15 +198,12 @@ class RiemannianODESolver(Solver):
                     x_m = x.to(dtype=state_dtype)
                     if projx:
                         x_m = _reproj_half_open_domain(self.manifold, x_m)
-                if preserve_time_dtype is False:
-                    t_m = t.to(dtype=state_dtype)
-                elif preserve_time_dtype is True and t.dtype in (
-                    torch.float16,
-                    torch.bfloat16,
-                ):
-                    t_m = t.to(dtype=torch.float32)
-                else:
+                if preserve_time_dtype is True:
                     t_m = t
+                elif preserve_time_dtype is False:
+                    t_m = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
+                else:
+                    t_m = t if t.dtype == x_m.dtype else t.to(dtype=x_m.dtype)
                 vt = self.velocity_model(x=x_m, t=t_m, **model_extras)
                 if isinstance(vt, Tensor):
                     if vt.dtype != state_dtype:
@@ -549,15 +546,17 @@ class RiemannianODESolver(Solver):
         ) or (bool(plan_zero_width) and all(plan_zero_width))
         with torch.set_grad_enabled(enable_grad):
             xt = x_init.to(dtype=torch.float32) if promote_half else x_init
-            if not xt.is_floating_point() and (projx or all_skipped_cpu):
-                if t_discretization.dtype.is_floating_point:
-                    promo_dt = (
-                        torch.float32
-                        if t_discretization.dtype in (torch.float16, torch.bfloat16)
-                        else t_discretization.dtype
-                    )
-                else:
-                    promo_dt = torch.get_default_dtype()
+            if not xt.is_floating_point():
+                base_dt = (
+                    t_discretization.dtype
+                    if t_discretization.dtype.is_floating_point
+                    else torch.get_default_dtype()
+                )
+                promo_dt = (
+                    torch.float32
+                    if base_dt in (torch.float16, torch.bfloat16)
+                    else base_dt
+                )
                 xt = xt.to(dtype=promo_dt)
             if projx:
                 xt = self.manifold.projx(xt)

@@ -256,13 +256,19 @@ def _validate_tolerances(
 _ADAPTIVE_METHODS = frozenset(
     {"dopri5", "dopri8", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
 )
+# Explicit fixed-grid solvers in torchdiffeq that completely ignore atol/rtol
+# (unlike implicit_adams/fixed_adams, which use rtol/atol for Adams-Moulton iteration).
+_TOLERANCE_FREE_METHODS = frozenset(
+    {"euler", "midpoint", "rk4", "heun2", "heun3", "explicit_adams"}
+)
 
 
 def _check_initial_adaptive_scale(
     atol_v: Any, rtol_v: Any, y_init: Tuple[Tensor, ...], method: str
 ) -> None:
     """Reject zero initial error scale ``atol + |y0| * rtol == 0`` on adaptive solvers."""
-    if method not in _ADAPTIVE_METHODS:
+    effective_method = "dopri5" if method is None else method
+    if effective_method not in _ADAPTIVE_METHODS:
         return
 
     def _unpack(tol_val: Any) -> Tuple[Any, ...]:
@@ -686,7 +692,7 @@ class ODESolver(Solver):
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` when ``widen_model_input=True`` and the velocity returns a wider dtype) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, widening with ``x_model`` if ``widen_model_input=True`` and the velocity returns a wider dtype); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
             widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
@@ -695,9 +701,9 @@ class ODESolver(Solver):
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, ``batched_divergence``, or ``widen_model_input`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
-                or ``rtol`` is empty, negative, non-finite, or both are zero,
+                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1), ``log_p0`` is provided with
                 ``x_init.ndim < 2``, or ``log_p0`` returns a shape that does not
@@ -749,9 +755,13 @@ class ODESolver(Solver):
             raise TypeError(
                 f"widen_model_input must be a bool, got {type(widen_model_input).__name__}."
             )
-        atol, rtol = _validate_tolerances(
-            atol, rtol, expected_tuple_len=2 if log_p0 is not None else None
-        )
+        effective_method = "dopri5" if method is None else method
+        if effective_method not in _TOLERANCE_FREE_METHODS:
+            atol, rtol = _validate_tolerances(
+                atol, rtol, expected_tuple_len=2 if log_p0 is not None else None
+            )
+        else:
+            atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
@@ -765,11 +775,11 @@ class ODESolver(Solver):
                     f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
                 )
             state_dtype = x_init.dtype
-            narrow_t = preserve_time_dtype is False
+            narrow_t = preserve_time_dtype is not True
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
                 step_size=step_size_val,
-                method=method,
+                method=effective_method,
                 atol=atol,
                 rtol=rtol,
                 time_grid=time_grid,
@@ -801,7 +811,7 @@ class ODESolver(Solver):
         )
 
         if x_init.numel() == 0:
-            _validate_method_for_empty(method)
+            _validate_method_for_empty(effective_method)
             with torch.set_grad_enabled(enable_grad):
                 x_empty = x_init
                 if enable_grad and (x_empty.requires_grad or time_grid.requires_grad):
@@ -863,13 +873,13 @@ class ODESolver(Solver):
                 if state_dtype != compute_dtype
                 else x_init
             )
-            _check_initial_adaptive_scale(atol, rtol, (x_start,), method)
+            _check_initial_adaptive_scale(atol, rtol, (x_start,), effective_method)
             # Approximate ODE solution with numerical ODE solver
             sol = odeint(
                 ode_func,
                 x_start,
                 _promote_ode_time_grid(time_grid, x_init.device),
-                method=method,
+                method=effective_method,
                 options=ode_opts,
                 atol=atol,
                 rtol=rtol,
@@ -915,7 +925,7 @@ class ODESolver(Solver):
             enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default) or ``True``, keeps ``t`` in the ``float32``/``float64`` integration dtype. Pass ``False`` to cast ``t`` to ``x_1.dtype`` (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``). Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default) or ``False``, casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``). Pass ``True`` to keep ``t`` in the ``float32``/``float64`` integration dtype. Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:
@@ -923,9 +933,9 @@ class ODESolver(Solver):
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
-                or ``rtol`` is empty, negative, non-finite, or both are zero,
+                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1), ``x_1.ndim < 2``, or ``log_p0``
                 returns a shape that does not match the batch size.
@@ -961,7 +971,11 @@ class ODESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
-        atol, rtol = _validate_tolerances(atol, rtol, expected_tuple_len=2)
+        effective_method = "dopri5" if method is None else method
+        if effective_method not in _TOLERANCE_FREE_METHODS:
+            atol, rtol = _validate_tolerances(atol, rtol, expected_tuple_len=2)
+        else:
+            atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_1.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
@@ -975,11 +989,11 @@ class ODESolver(Solver):
             )
 
         state_dtype = x_1.dtype
-        narrow_t = preserve_time_dtype is False
+        narrow_t = preserve_time_dtype is not True
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
             step_size=step_size_val,
-            method=method,
+            method=effective_method,
             atol=atol,
             rtol=rtol,
             time_grid=time_grid,
