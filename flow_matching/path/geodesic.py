@@ -133,8 +133,15 @@ class GeodesicProbPath(ProbPath[PathSample]):
                 )
             else:
                 is_coincident = dx_det == 0
+            bad_da_dx = (
+                bad_da
+                if bad_da.device == dx_det.device
+                else bad_da.to(device=dx_det.device)
+            )
             if dx_det.dtype.is_complex:
-                da_real = d_alpha_t.detach().to(dtype=dx_det.real.dtype)
+                da_real = d_alpha_t.detach().to(
+                    device=dx_det.device, dtype=dx_det.real.dtype
+                )
                 zero_mask = torch.isinf(da_real) & is_coincident
                 sing_r = torch.where(
                     zero_mask, torch.zeros_like(dx_det.real), da_real * dx_det.real
@@ -144,13 +151,13 @@ class GeodesicProbPath(ProbPath[PathSample]):
                 )
                 sing_dx = torch.complex(sing_r, sing_i)
             else:
-                da_det = d_alpha_t.detach().to(dtype=dx_det.dtype)
+                da_det = d_alpha_t.detach().to(device=dx_det.device, dtype=dx_det.dtype)
                 sing_dx = torch.where(
                     torch.isinf(da_det) & is_coincident,
                     torch.zeros_like(dx_det),
                     da_det * dx_det,
                 )
-            dx_t = torch.where(bad_da, sing_dx, dx_t)
+            dx_t = torch.where(bad_da_dx, sing_dx, dx_t)
         if x_t.shape == x_1_aligned.shape:
             x_t = x_t.reshape_as(x_1)
             dx_t = dx_t.reshape_as(x_1)

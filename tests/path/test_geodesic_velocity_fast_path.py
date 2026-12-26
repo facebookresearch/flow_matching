@@ -983,6 +983,24 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
                 self.assertTrue(torch.equal(torch.isnan(dx_n), torch.isnan(dx_t)))
                 self.assertTrue(torch.equal(torch.isinf(dx_n), torch.isinf(dx_t)))
 
+            # CPU time with CUDA SO3 / PoincareBall endpoints (manifolds move t to x.device)
+            if dev == "cuda":
+                t_cpu = torch.tensor([0.0, 0.5], device="cpu", dtype=torch.float64)
+                ps_so3_m = GeodesicProbPath(sched, so3).sample(
+                    eye9.expand(2, 9), eye9.expand(2, 9), t_cpu
+                )
+                self.assertEqual(ps_so3_m.dx_t.device.type, "cuda")
+                self.assertTrue(
+                    torch.equal(ps_so3_m.dx_t, torch.zeros_like(ps_so3_m.dx_t))
+                )
+                x_pb = torch.tensor(
+                    [[0.1, 0.2], [0.1, 0.2]], device="cuda", dtype=torch.float64
+                )
+                ps_pb_m = GeodesicProbPath(
+                    PolynomialConvexScheduler(2.0), PoincareBall()
+                ).sample(x_pb, x_pb, torch.tensor([0.25, 0.5], dtype=torch.float64))
+                self.assertEqual(ps_pb_m.dx_t.device.type, "cuda")
+
             gp_c = GeodesicProbPath(sched, _CustomDirectComplex())
             xc0 = torch.tensor(
                 [[1.0 + 2.0j, 3.0 + 4.0j]], device=dev, dtype=torch.complex64
