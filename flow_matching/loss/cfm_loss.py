@@ -58,7 +58,9 @@ def _poincare_norm_sq(
 ) -> Tensor:
     """Compute Poincare-ball squared tangent norm ``(2 / (1 - c*||x_t||^2))^2 * ||diff||^2``."""
     # Always accumulate in float64 off MPS so near-boundary FP32 points
-    # (e.g. ||x|| = 1 - 1e-7 even at c = 1.0) keep exact 1 - c*||x||^2 precision.
+    # (e.g. ||x|| = 1 - 1e-7 even at c = 1.0) keep exact 1 - c*||x||^2 precision,
+    # and avoid sqrt(||x||^2) so higher-order derivatives (HVP / Hessian) stay
+    # C^infinity-smooth at the origin x_t = 0.
     work_dtype = torch.float64 if x_t.device.type != "mps" else out_dtype
     x_w = x_t.to(dtype=work_dtype)
     d_w = diff.to(dtype=work_dtype)
@@ -66,17 +68,12 @@ def _poincare_norm_sq(
     if x_w.shape[-1] == 0:
         out_empty: Tensor = (4.0 * euclid_sq).to(dtype=out_dtype)
         return out_empty
-    # Detached L-inf scaling avoids ||x_t||^2 overflow/underflow at extreme curvatures.
-    scale = x_w.detach().abs().amax(dim=-1, keepdim=True)
     tiny = float(torch.finfo(work_dtype).tiny)
-    valid_s = (scale > 0.0) & torch.isfinite(scale)
-    safe_s = torch.where(valid_s, scale.clamp_min(tiny), x_w.new_ones(()))
-    x_norm = (x_w / safe_s).norm(dim=-1) * safe_s.squeeze(-1)
-    sqrt_c = math.sqrt(c_val)
-    r_c = sqrt_c * x_norm
-    # Cancellation-free (1 - r_c) * (1 + r_c), floored at tiny so legitimate
-    # near-boundary points retain exact hyperbolic norms.
-    denom = ((1.0 - r_c) * (1.0 + r_c)).clamp_min(tiny)
+    # Scaling by sqrt(c) before squaring keeps ||sqrt(c)*x_t|| < 1 inside the
+    # ball across extreme curvatures (e.g. c = 1e+-40) without overflow/underflow.
+    scaled_x = x_w * math.sqrt(c_val)
+    r_c_sq = (scaled_x * scaled_x).sum(dim=-1)
+    denom = (1.0 - r_c_sq).clamp_min(tiny)
     lam = 2.0 / denom
     out: Tensor = ((lam * lam) * euclid_sq).to(dtype=out_dtype)
     return out
@@ -428,8 +425,15 @@ class ConditionalFlowMatchingLoss(_Loss):
             denom = torch.maximum(a2 + s2, tiny_t)
             return torch.minimum(a2, gamma_t * s2) / denom
 
-        # Custom callable weight w(t)
-        w = lw(t_1d)
+        # Custom callable weight w(t) — sanitize wholly-masked rows' times to
+        # interior 0.5 before calling lw so singular endpoint times (e.g. t = 0
+        # in s / t) never leak NaN gradients into shared parameters or t.grad.
+        t_call = (
+            torch.where(sample_valid, t_1d, torch.full_like(t_1d, 0.5))
+            if sample_valid is not None
+            else t_1d
+        )
+        w = lw(t_call)
         if not isinstance(w, Tensor):
             raise TypeError(
                 f"loss_weight callable must return a Tensor, got {type(w).__name__}."
@@ -508,28 +512,40 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
             return mask_w, denom, denom > 0.0, row_bad
 
-        # Validate finiteness and non-negativity in mask's source dtype before any cast,
-        # then normalize in promote(source, acc_dtype) so narrow masks (e.g. fp16 or
-        # fp32 with fp64 pred) never underflow ratios before widening and autograd
-        # connections through differentiable masks stay intact!
-        bad_mask = (~torch.isfinite(m_exp)) | (m_exp < 0)
-        safe_src = torch.where(bad_mask, torch.zeros_like(m_exp), m_exp)
+        # Promote to at least max(mask.dtype, acc_dtype) BEFORE comparisons, where,
+        # and selective per-sample scaling so:
+        # - unsigned integer masks (uint16/uint32/uint64) convert cleanly before `< 0`,
+        # - narrow masks (e.g. fp16 [[2^-10, 32768]] or fp32 [[2^-80, 2^80]]) never
+        #   underflow ratios or overflow mask gradients before widening,
+        # - well-scaled rows (including large dynamic ranges like [[2^-80, 2^80]] in
+        #   fp32 or [[2^-550, 2^550]] in fp64) stay bitwise unscaled (scale = 1.0),
+        # - extreme-scale rows (sum overflow > acc_max / 2 or underflow < acc_tiny * 2^16,
+        #   e.g. 1e38, 1e-40, fp64 +-1e-100) normalize cleanly without overflow/underflow,
+        # - 1-D differentiable masks retain an intact autograd connection (zero grad).
         work_dtype = (
-            _promoted_float_dtype(safe_src.dtype, acc_dtype)
-            if safe_src.dtype.is_floating_point
+            _promoted_float_dtype(m_exp.dtype, acc_dtype)
+            if m_exp.dtype.is_floating_point
             else (torch.float64 if device.type != "mps" else acc_dtype)
         )
-        src_work = safe_src.to(dtype=work_dtype)
-        if m_exp.ndim == 1:
+        m_work = m_exp.to(dtype=work_dtype)
+        bad_mask = (~torch.isfinite(m_work)) | (m_work < 0.0)
+        src_work = torch.where(bad_mask, torch.zeros_like(m_work), m_work)
+        acc_finfo = torch.finfo(acc_dtype)
+        acc_lo = float(acc_finfo.tiny) * 65536.0
+        if m_work.ndim == 1:
             row_bad = bad_mask
-            pos = safe_src > 0
-            safe_max = torch.where(pos, src_work.detach(), torch.ones_like(src_work))
+            pos = src_work > 0.0
+            acc_hi_1d = float(acc_finfo.max) * 0.5
+            need_scale_1d = (src_work > acc_hi_1d) | (pos & (src_work < acc_lo))
+            safe_max = torch.where(
+                need_scale_1d, src_work.detach(), torch.ones_like(src_work)
+            )
             mask_w = (src_work / safe_max).to(dtype=acc_dtype)
             return mask_w, mask_w, pos & (~row_bad), row_bad
 
-        reduce_dims = tuple(range(1, m_exp.ndim))
+        reduce_dims = tuple(range(1, m_work.ndim))
         row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
-        if m_exp.numel() == 0:
+        if m_work.numel() == 0:
             empty_w = src_work.to(dtype=acc_dtype)
             zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
             false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
@@ -537,13 +553,19 @@ class ConditionalFlowMatchingLoss(_Loss):
 
         row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
         row_has_pos = row_max > 0.0
+        n_per_row: Any = 1
+        for dim_sz in m_work.shape[1:]:
+            n_per_row = n_per_row * dim_sz
+        n_t = torch.full((), n_per_row, device=device, dtype=work_dtype).clamp_min(1.0)
+        acc_hi = (float(acc_finfo.max) * 0.5) / n_t
+        need_scale = (row_max > acc_hi) | (row_has_pos & (row_max < acc_lo))
         safe_max = unsqueeze_to_match(
-            torch.where(row_has_pos, row_max, torch.ones_like(row_max)), src_work
+            torch.where(need_scale, row_max, torch.ones_like(row_max)), src_work
         )
         norm_m = src_work / safe_max
         mask_w = norm_m.to(dtype=acc_dtype)
         denom = mask_w.sum(dim=reduce_dims)
-        return mask_w, denom, (denom > 0.0) & (~row_bad), row_bad
+        return mask_w, denom, row_has_pos & (~row_bad), row_bad
 
     def forward(
         self,
@@ -562,10 +584,12 @@ class ConditionalFlowMatchingLoss(_Loss):
                 ``GeodesicProbPath.sample``.
             mask (Optional[Tensor]): Optional boolean or non-negative finite
                 real mask. For Euclidean losses (``manifold=None``), broadcasts
-                to ``prediction.shape`` (1-D ``(B,)`` sample masks are expanded
-                automatically). For Riemannian losses (``manifold`` set),
+                to ``prediction.shape``; for Riemannian losses (``manifold`` set),
                 broadcasts to ``prediction.shape[:-1]`` (all axes except the
-                manifold dimension). Masked-out elements contribute zero loss
+                manifold dimension). A 1-D mask of length ``B`` is always
+                interpreted as a per-sample batch mask ``(B, 1, ...)``; pass an
+                explicitly shaped tensor such as ``(1, L)`` to broadcast along
+                trailing axes instead. Masked-out elements contribute zero loss
                 and zero gradient even if their residual, ``x_t``, or weight is
                 non-finite. Rows containing negative or non-finite mask entries
                 return ``NaN`` consistently across CPU, CUDA, and
