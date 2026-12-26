@@ -112,11 +112,39 @@ def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Ten
     return (wide, narrow) if x.ndim > y.ndim else (narrow, wide)
 
 
-def _unsqueeze_to_rank(source: Tensor, target_ndim: int) -> Tensor:
+def _align_coef_to_rank(source: Tensor, target_shape: torch.Size) -> Tensor:
+    """Align schedule coefficient ``source`` to broadcast cleanly against ``target_shape``.
+
+    When ``source.ndim < len(target_shape)``, appends trailing singleton axes so
+    batch axis 0 stays aligned. When ``source.ndim > len(target_shape)``:
+    - If all trailing axes past ``len(target_shape)`` have size 1 (e.g. column
+      time ``(B, 1)`` paired with 1-D states ``(B,)``), squeezes those trailing
+      singletons when axis 0 matches ``target_shape[0]`` (or has size 1) so
+      ``(B, 1)`` + ``(B,)`` returns ``(B,)`` instead of cross-broadcasting to
+      ``(B, B)``, while preserving shared-state broadcasting such as ``t=(3, 1)``
+      with ``x=(4,)`` -> ``(3, 4)``.
+    - Raises ``ValueError`` if ``source`` has a non-singleton trailing axis
+      beyond ``len(target_shape)`` (matching ``MixtureDiscreteProbPath``).
+    """
+    target_ndim = len(target_shape)
     dim_diff = target_ndim - source.ndim
-    if dim_diff <= 0:
+    if dim_diff > 0:
+        return source.reshape(*source.shape, *([1] * dim_diff))
+    if dim_diff == 0:
         return source
-    return source.reshape(*source.shape, *([1] * dim_diff))
+    trailing = source.shape[target_ndim:]
+    if all(_guard_or_false(s == 1) for s in trailing):
+        if target_ndim > 0 and (
+            _guard_or_false(source.shape[0] == target_shape[0])
+            or _guard_or_false(source.shape[0] == 1)
+        ):
+            return source.reshape(*source.shape[:target_ndim])
+        return source
+    raise ValueError(
+        f"Time/coefficient shape {tuple(source.shape)} with {source.ndim} dimension(s) "
+        f"has non-singleton trailing axes beyond operand rank {target_ndim} "
+        f"(shape {tuple(target_shape)})."
+    )
 
 
 def _half_target_dtype(
@@ -187,9 +215,9 @@ def _combine(
     coefs_finite: bool = False,
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
-    target_ndim = max(x.ndim, y.ndim)
-    a_r = _unsqueeze_to_rank(a, target_ndim)
-    b_r = _unsqueeze_to_rank(b, target_ndim)
+    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    a_r = _align_coef_to_rank(a, target_shape)
+    b_r = _align_coef_to_rank(b, target_shape)
     if half_source is not None:
         out_dt = _half_target_dtype(half_source, half_source, x, y)
     else:
@@ -223,9 +251,9 @@ def _combine_div(
     num_coeff: Tensor, x: Tensor, y: Tensor, denom: Tensor, t: Tensor
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
-    target_ndim = max(x.ndim, y.ndim)
-    c_r = _unsqueeze_to_rank(num_coeff, target_ndim)
-    d_r = _unsqueeze_to_rank(denom, target_ndim)
+    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    c_r = _align_coef_to_rank(num_coeff, target_shape)
+    d_r = _align_coef_to_rank(denom, target_shape)
     out_dt = _half_target_dtype(c_r, x, y, d_r)
     if out_dt is not None:
         c_w = c_r.to(dtype=torch.float32)
@@ -267,8 +295,8 @@ def _condot_operands(
     x: Tensor, y: Tensor, coef: Tensor, t: Tensor, half_source: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, Optional[torch.dtype]]:
     x, y = _align_conversion_axes(x, y, t)
-    target_ndim = max(x.ndim, y.ndim)
-    c_r = _unsqueeze_to_rank(coef, target_ndim)
+    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    c_r = _align_coef_to_rank(coef, target_shape)
     out_dt = _half_target_dtype(half_source, half_source, x, y)
     if out_dt is not None:
         c_w = c_r.to(dtype=torch.float32) if c_r.dtype != torch.float32 else c_r
@@ -321,7 +349,9 @@ def _condot_convex_div(
 ) -> Tensor:
     """Fast path for CondOT ``(x - comp * base) / denom`` (2 full-size ops without grad)."""
     x_w, b_w, c_w, out_dt = _condot_operands(x, base, comp, t, half_source)
-    d_w = _unsqueeze_to_rank(denom, c_w.ndim).to(dtype=c_w.dtype)
+    d_w = _align_coef_to_rank(denom, torch.broadcast_shapes(x_w.shape, b_w.shape)).to(
+        dtype=c_w.dtype
+    )
     num = torch.addcmul(x_w, b_w, c_w, value=-1.0)
     if d_w.dtype.is_complex or not _needs_grad(x_w, b_w, c_w, d_w):
         res = num / d_w
@@ -354,9 +384,9 @@ def _combine_diff_div(
 ) -> Tensor:
     """Compute ``(num_scale * (x - y)) / denom`` with half promotion and singular-row isolation."""
     x, y = _align_conversion_axes(x, y, t)
-    target_ndim = max(x.ndim, y.ndim)
-    n_r = _unsqueeze_to_rank(num_scale, target_ndim)
-    d_r = _unsqueeze_to_rank(denom, target_ndim)
+    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    n_r = _align_coef_to_rank(num_scale, target_shape)
+    d_r = _align_coef_to_rank(denom, target_shape)
     if half_source is not None:
         out_dt = _half_target_dtype(half_source, half_source, x, y)
     else:
@@ -424,10 +454,50 @@ def _combine_diff_div(
         d2 = torch.where(use_ratio, one, d_w)
         raw_diff = x_w - y_w
         split = use_ratio & (scale_raw.abs() < 1.0)
-        res = (raw_diff * mult) / d2
-        res = torch.where(
-            raw_diff.isinf() & split, x_w * scale_raw - y_w * scale_raw, res
+        can_inplace = (
+            not _is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and not torch.jit.is_tracing()
         )
+        if can_inplace and raw_diff.device.type == "cpu":
+            # On eager CPU, checking small (B, 1) split and raw_diff.isinf() skips
+            # allocating x_w * scale_raw - y_w * scale_raw on normal finite inputs.
+            if bool(split.any()) and bool(raw_diff.isinf().any()):
+                ov = raw_diff.isinf() & split
+                res = (raw_diff * mult) / d2
+                res = torch.where(ov, x_w * scale_raw - y_w * scale_raw, res)
+            elif raw_diff.shape == torch.broadcast_shapes(
+                raw_diff.shape, mult.shape, d2.shape
+            ):
+                if bool(use_ratio.all()):
+                    raw_diff.mul_(scale_raw)
+                else:
+                    raw_diff.mul_(mult)
+                    raw_diff.div_(d2)
+                res = raw_diff
+            else:
+                res = (raw_diff * mult) / d2
+        elif can_inplace and raw_diff.shape == torch.broadcast_shapes(
+            raw_diff.shape, mult.shape, d2.shape
+        ):
+            # Zero-sync CUDA/MPS fast path: mutate owned raw_diff in place and fuse
+            # the overflow fallback via addcmul_ (cuts peak HBM ~2x with 0 host syncs).
+            ov = raw_diff.isinf() & split
+            raw_diff.mul_(mult)
+            raw_diff.div_(d2)
+            tmp = x_w * scale_raw
+            if tmp.shape == torch.broadcast_shapes(
+                tmp.shape, y_w.shape, scale_raw.shape
+            ):
+                tmp.addcmul_(y_w, scale_raw, value=-1.0)
+            else:
+                tmp = tmp - y_w * scale_raw
+            res = torch.where(ov, tmp, raw_diff)
+        else:
+            res = (raw_diff * mult) / d2
+            res = torch.where(
+                raw_diff.isinf() & split, x_w * scale_raw - y_w * scale_raw, res
+            )
     else:
         res = (n_w * (x_w - y_w)) / d_w
     return res.to(dtype=out_dt) if out_dt is not None else res
@@ -450,9 +520,9 @@ def _combine_convex_div(
     ``base`` and ``dt == 0`` when ``x == base`` and ``comp`` rounds to ``1``).
     """
     x, base = _align_conversion_axes(x, base, t)
-    target_ndim = max(x.ndim, base.ndim)
-    c_r = _unsqueeze_to_rank(comp, target_ndim)
-    d_r = _unsqueeze_to_rank(denom, target_ndim)
+    target_shape = torch.broadcast_shapes(x.shape, base.shape)
+    c_r = _align_coef_to_rank(comp, target_shape)
+    d_r = _align_coef_to_rank(denom, target_shape)
     if half_source is not None:
         out_dt = _half_target_dtype(half_source, half_source, x, base)
     else:
@@ -638,7 +708,22 @@ class AffineProbPath(ProbPath[PathSample]):
         d_alpha_t = expand_tensor_like(scheduler_output.d_alpha_t, x1)
         d_sigma_t = expand_tensor_like(scheduler_output.d_sigma_t, x1)
 
-        x_t = sigma_t * x0 + alpha_t * x1
+        can_inplace_sample = (
+            not _needs_grad(sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1)
+            and not _is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and not torch.jit.is_tracing()
+        )
+        if (
+            can_inplace_sample
+            and not x0.dtype.is_complex
+            and sigma_t.dtype == x0.dtype == alpha_t.dtype == x1.dtype
+            and x0.shape == x1.shape
+        ):
+            x_t = sigma_t * x0
+            x_t.addcmul_(alpha_t, x1)
+        else:
+            x_t = sigma_t * x0 + alpha_t * x1
         if (
             kind == "condot"
             or kind == "cosine"
@@ -647,8 +732,24 @@ class AffineProbPath(ProbPath[PathSample]):
                 and isinstance(sched, PolynomialConvexScheduler)
                 and float(sched.n) >= 1.0
             )
+            or (
+                kind == "vp"
+                and isinstance(sched, VPScheduler)
+                and sched.beta_min == 0.0
+            )
+            or x0.dtype.is_complex
+            or x1.dtype.is_complex
         ):
-            dx_t = d_sigma_t * x0 + d_alpha_t * x1
+            if (
+                can_inplace_sample
+                and not x0.dtype.is_complex
+                and d_sigma_t.dtype == x0.dtype == d_alpha_t.dtype == x1.dtype
+                and x0.shape == x1.shape
+            ):
+                dx_t = d_sigma_t * x0
+                dx_t.addcmul_(d_alpha_t, x1)
+            else:
+                dx_t = d_sigma_t * x0 + d_alpha_t * x1
         elif (
             kind == "poly"
             and isinstance(sched, PolynomialConvexScheduler)
@@ -690,8 +791,29 @@ class AffineProbPath(ProbPath[PathSample]):
             else:
                 is_sing = (t_exp == 0.0) | torch.isinf(d_alpha_t)
                 safe_da = torch.where(is_sing, torch.zeros_like(d_alpha_t), d_alpha_t)
-                safe_ds = torch.where(is_sing, torch.zeros_like(d_sigma_t), d_sigma_t)
-                finite_dx = safe_ds * x0 + safe_da * x1
+                diff_x = x1 - x0
+                finite_dx = safe_da * diff_x
+                ov_diff = diff_x.isinf() & (safe_da < 1.0)
+                if not _needs_grad(d_alpha_t, d_sigma_t, x0, x1):
+                    if (
+                        diff_x.device.type == "cpu"
+                        and not _is_compiling()
+                        and not torch._C._are_functorch_transforms_active()
+                    ):
+                        if bool(ov_diff.any()):
+                            safe_ds = torch.where(
+                                is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
+                            )
+                            finite_dx = torch.where(
+                                ov_diff, safe_ds * x0 + safe_da * x1, finite_dx
+                            )
+                    else:
+                        safe_ds = torch.where(
+                            is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
+                        )
+                        finite_dx = torch.where(
+                            ov_diff, safe_ds * x0 + safe_da * x1, finite_dx
+                        )
             inf_pos = torch.full_like(finite_dx, float("inf"))
             nan_val = torch.full_like(finite_dx, float("nan"))
             eq_fin = (x1 == x0) & torch.isfinite(x0)
@@ -729,17 +851,74 @@ class AffineProbPath(ProbPath[PathSample]):
                     bad_da, da_sing, da_live
                 )
             else:
-                inf_ds_zero = torch.isinf(d_sigma_t) & (x0 == 0)
-                inf_da_zero = torch.isinf(d_alpha_t) & (x1 == 0)
-                safe_ds = torch.where(
-                    inf_ds_zero, torch.zeros_like(d_sigma_t), d_sigma_t
+                is_vp_or_lvp = kind in ("vp", "linear_vp")
+                same_flat_dt = (
+                    can_inplace_sample
+                    and not x0.dtype.is_complex
+                    and d_sigma_t.dtype == x0.dtype == d_alpha_t.dtype == x1.dtype
+                    and x0.shape == x1.shape
                 )
-                safe_x0 = torch.where(inf_ds_zero, torch.zeros_like(x0), x0)
-                safe_da = torch.where(
-                    inf_da_zero, torch.zeros_like(d_alpha_t), d_alpha_t
-                )
-                safe_x1 = torch.where(inf_da_zero, torch.zeros_like(x1), x1)
-                dx_t = safe_ds * safe_x0 + safe_da * safe_x1
+                if can_inplace_sample and x0.device.type == "cpu":
+                    # On eager CPU, checking small (B, 1) derivatives skips all
+                    # full-size mask allocations on normal finite timesteps.
+                    has_inf_ds = bool(torch.isinf(d_sigma_t).any())
+                    has_inf_da = (
+                        False if is_vp_or_lvp else bool(torch.isinf(d_alpha_t).any())
+                    )
+                    if not has_inf_ds and not has_inf_da:
+                        if same_flat_dt:
+                            dx_t = d_sigma_t * x0
+                            dx_t.addcmul_(d_alpha_t, x1)
+                        else:
+                            dx_t = d_sigma_t * x0 + d_alpha_t * x1
+                    else:
+                        ds_term = d_sigma_t * x0
+                        if has_inf_ds:
+                            ds_term.masked_fill_(
+                                torch.isinf(d_sigma_t) & (x0 == 0), 0.0
+                            )
+                        if has_inf_da:
+                            da_term = d_alpha_t * x1
+                            da_term.masked_fill_(
+                                torch.isinf(d_alpha_t) & (x1 == 0), 0.0
+                            )
+                            dx_t = ds_term + da_term
+                        elif same_flat_dt:
+                            dx_t = ds_term.addcmul_(d_alpha_t, x1)
+                        else:
+                            dx_t = ds_term + d_alpha_t * x1
+                elif can_inplace_sample:
+                    # Zero-sync CUDA/MPS fast path: mask in place without
+                    # broadcasting (B, 1) derivatives into 4 (B, D) temporaries,
+                    # and skip d_alpha_t isinf for concrete VP/LinearVP.
+                    ds_term = d_sigma_t * x0
+                    ds_term.masked_fill_(torch.isinf(d_sigma_t) & (x0 == 0), 0.0)
+                    if is_vp_or_lvp:
+                        if same_flat_dt:
+                            dx_t = ds_term.addcmul_(d_alpha_t, x1)
+                        else:
+                            dx_t = ds_term + d_alpha_t * x1
+                    else:
+                        da_term = d_alpha_t * x1
+                        da_term.masked_fill_(torch.isinf(d_alpha_t) & (x1 == 0), 0.0)
+                        dx_t = ds_term + da_term
+                else:
+                    ds_raw = d_sigma_t * x0
+                    ds_term = torch.where(
+                        torch.isinf(d_sigma_t) & (x0 == 0),
+                        ds_raw.new_zeros(()),
+                        ds_raw,
+                    )
+                    if is_vp_or_lvp:
+                        dx_t = ds_term + d_alpha_t * x1
+                    else:
+                        da_raw = d_alpha_t * x1
+                        da_term = torch.where(
+                            torch.isinf(d_alpha_t) & (x1 == 0),
+                            da_raw.new_zeros(()),
+                            da_raw,
+                        )
+                        dx_t = ds_term + da_term
 
         return PathSample(x_t=x_t, dx_t=dx_t, x_1=x_1, x_0=x_0, t=t)
 
