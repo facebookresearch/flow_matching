@@ -223,3 +223,38 @@ def get_nearest_times(time_grid: Tensor, t_discretization: Tensor) -> Tensor:
             dtype=t_discretization.dtype
         )
     return t_discretization[nearest_indices]
+
+
+_TORCH_MAJOR_MINOR = tuple(
+    int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
+def _is_differentiable_wider_time(t: Tensor) -> bool:
+    """Return True if ``t`` is a differentiable floating tensor wider than half precision."""
+    if t.dtype in (torch.float16, torch.bfloat16) or not t.dtype.is_floating_point:
+        return False
+    if t.requires_grad:
+        return True
+    if not _is_compiling():
+        if torch._C._are_functorch_transforms_active():
+            probe = t
+            while torch._C._functorch.is_batchedtensor(probe):
+                probe = torch._C._functorch.get_unwrapped(probe)
+            if probe.requires_grad or torch._C._functorch.is_gradtrackingtensor(probe):
+                return True
+            if torch.autograd.forward_ad._current_level < 0:
+                return False
+            return torch.autograd.forward_ad.unpack_dual(probe).tangent is not None
+        if torch.autograd.forward_ad._current_level < 0:
+            return False
+        return torch.autograd.forward_ad.unpack_dual(t).tangent is not None
+    if torch.autograd.forward_ad._current_level < 0:
+        return False
+    if _TORCH_MAJOR_MINOR < (2, 8):
+        # PyTorch < 2.8 Dynamo cannot trace is_batchedtensor to guard aten::_unpack_dual
+        # (which lacks a vmap batching rule), so avoid dual probing under compile there.
+        return False
+    if torch._C._functorch.is_batchedtensor(t):
+        return False
+    return torch.autograd.forward_ad.unpack_dual(t).tangent is not None
