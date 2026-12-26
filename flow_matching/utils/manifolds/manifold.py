@@ -349,7 +349,9 @@ class Manifold(nn.Module, metaclass=abc.ABCMeta):
         Note:
             Raises ``ValueError`` if ``alpha_t`` or ``d_alpha_t`` is not a
             scalar per manifold point or does not broadcast cleanly to the
-            point batch shape.
+            point batch shape. Calling the default ``torch.func.vmap`` + ``jvp``
+            fallback under ``torch.compile`` requires PyTorch ``>= 2.4``
+            (``>= 2.8`` inside ``torch.inference_mode()``).
         """
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not _is_compiling() and torch.is_inference_mode_enabled():
@@ -605,11 +607,40 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
             acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
             u = _exact_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
             x_0_base = x_0.to(dtype=acc_dtype)
+            x_t = x_0_base + alpha_t * u
+            dx_t = d_alpha_t * u
+        elif x_0.dtype in (torch.float16, torch.bfloat16) or x_1.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            # Promote half-precision endpoints to float32 before subtracting x_1 - x_0
+            # so fp16 opposite-sign spans (e.g. -60000 -> +60000) never overflow u to inf
+            # and bf16 keeps full float32 mantissa precision, while matching exact PyTorch
+            # scalar-tensor dtype promotion rules.
+            pt_dtype = _promoted_float_dtype(x_0, x_1)
+            out_x_dtype = (
+                _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), alpha_t)
+                if alpha_t.ndim > 0 or pt_dtype == torch.float64
+                else pt_dtype
+            )
+            out_dx_dtype = (
+                _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), d_alpha_t)
+                if d_alpha_t.ndim > 0 or pt_dtype == torch.float64
+                else pt_dtype
+            )
+            work_dtype = (
+                torch.float64
+                if (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
+                else torch.float32
+            )
+            x_0_f = x_0.to(dtype=work_dtype)
+            u_f = x_1.to(dtype=work_dtype) - x_0_f
+            x_t = (x_0_f + alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_x_dtype)
+            dx_t = (d_alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_dx_dtype)
         else:
             u = x_1 - x_0
-            x_0_base = x_0
-        x_t = x_0_base + alpha_t * u
-        dx_t = d_alpha_t * u
+            x_t = x_0 + alpha_t * u
+            dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t
