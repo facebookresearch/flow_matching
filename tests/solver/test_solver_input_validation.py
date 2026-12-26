@@ -6,6 +6,7 @@
 
 import math
 import unittest
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -915,7 +916,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                         torch.tensor([1e-5, 1e-5, 1e-5], device=dev),
                     ),
                     ((0.0, 1e-5), (0.0, 1e-5)),
-                    ((torch.tensor([1e-5]), torch.tensor([1e-5])), 1e-5),
+                    ((torch.tensor([1e-5, 1e-5]), torch.tensor([1e-5, 1e-5])), 1e-5),
                 ):
                     with self.assertRaises(ValueError):
                         zero_solver.sample(
@@ -957,6 +958,22 @@ class TestODESolverInputValidation(unittest.TestCase):
                     atol=(torch.tensor([1e-5, 1e-5, 1e-5], device=dev),),
                 )
                 self.assertEqual(tuple(ok_1t.shape), (2, 3))
+                for st_atol in (
+                    (torch.tensor(1e-5, device=dev), torch.tensor(2e-5, device=dev)),
+                    (
+                        torch.tensor([1e-5], device=dev),
+                        torch.tensor([2e-5], device=dev),
+                    ),
+                ):
+                    ok_st = ODESolver(lambda x, t: x).sample(
+                        torch.ones((3, 2), device=dev),
+                        step_size=None,
+                        method="dopri5",
+                        atol=st_atol,
+                    )
+                    torch.testing.assert_close(
+                        ok_st, ok_coord_ref, rtol=1e-5, atol=1e-5
+                    )
                 # Likelihood (2 state tensors) rejects length-1 or length-3 tuples and slot-0 both-zero
                 for bad_la, bad_lr in (
                     ((0.0, 1e-5), (0.0, 1e-5)),
@@ -1030,8 +1047,6 @@ class TestODESolverInputValidation(unittest.TestCase):
                     )
 
             # 6. Unrelated half metadata buffer & unhashable @dataclass nn.Module keep fp32 widening
-            from dataclasses import dataclass
-
             class _BufModule(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()

@@ -154,13 +154,34 @@ def _check_tolerance_pair_nonzero(a_item: Any, r_item: Any) -> None:
         raise ValueError("atol and rtol cannot both be zero at the same coordinate.")
 
 
+def _is_scalar_tol_elem(elem: Any) -> bool:
+    if isinstance(elem, float):
+        return True
+    if isinstance(elem, Tensor):
+        return elem.numel() == 1
+    if isinstance(elem, np.ndarray):
+        return elem.size == 1
+    return False
+
+
 def _normalize_single_state_tol(val: Any, name: str) -> Any:
     if not isinstance(val, tuple):
         return val
     if len(val) == 1:
         return val[0]
-    if all(isinstance(elem, float) for elem in val):
-        return torch.tensor(val, dtype=torch.float64)
+    if all(_is_scalar_tol_elem(elem) for elem in val):
+        items = [
+            (
+                elem.detach().to(device="cpu", dtype=torch.float64).reshape(())
+                if isinstance(elem, Tensor)
+                else torch.tensor(
+                    float(elem.item()) if isinstance(elem, np.ndarray) else elem,
+                    dtype=torch.float64,
+                )
+            )
+            for elem in val
+        ]
+        return torch.stack(items)
     raise ValueError(
         f"{name} tuple for single-tensor state must contain scalar values or have length 1."
     )
