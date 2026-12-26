@@ -460,6 +460,27 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     )
                     torch.testing.assert_close(gu_v, g_big, rtol=1e-5, atol=0.0)
                     torch.testing.assert_close(gx_v, g_big, rtol=1e-5, atol=0.0)
+                    # Opposite-sign s = -x must cancel to exact 0.0 (no FMA noise or 2*0.75*fmax overflow!).
+                    for vp_c, x_c_val in (
+                        (
+                            VPScheduler(beta_min=4.0, beta_max=4.0),
+                            0.75 * float(torch.finfo(dt_b).max),
+                        ),
+                        (VPScheduler(beta_min=1e10, beta_max=1e10), 1.234567),
+                        (VPScheduler(beta_min=1e40, beta_max=1e40), 1.234567),
+                    ):
+                        xc_t = torch.tensor([[x_c_val]], dtype=dt_b, device=dev)
+                        torch.testing.assert_close(
+                            score_to_velocity(
+                                -xc_t,
+                                xc_t,
+                                torch.tensor([0.5], dtype=dt_b, device=dev),
+                                vp_c,
+                            ),
+                            torch.zeros_like(xc_t),
+                            rtol=0.0,
+                            atol=0.0,
+                        )
                     # Poly(0.5) score_to_velocity at t=0.5, x=0.75*fmax must return x (not inf)!
                     x_p5 = torch.full(
                         (1, 1),
@@ -478,6 +499,26 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=0.0,
                     )
+                # CondOT/Poly(0.5) at subnormal t = 2^-132 must not overflow n / t -> inf/NaN!
+                t_132 = torch.tensor([2.0**-132], dtype=torch.float32, device=dev)
+                z_132 = torch.zeros((1, 1), dtype=torch.float32, device=dev)
+                torch.testing.assert_close(
+                    score_to_velocity(z_132, z_132, t_132, CondOTScheduler()),
+                    z_132,
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    score_to_velocity(
+                        z_132,
+                        torch.tensor([[2.0**-131]], dtype=torch.float32, device=dev),
+                        t_132,
+                        PolynomialConvexScheduler(0.5),
+                    ),
+                    torch.ones((1, 1), dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
                 # VP(2^124) with subnormal x=s=2^-149 -> 2^-25 (no 0.5*subnormal flush!),
                 # and ultra-tiny Poly(1e-40) with x=u=0 & Poly(2^-128) SDESolver.sample stay finite!
                 x_s149 = torch.tensor([[2.0**-149]], dtype=torch.float32, device=dev)
@@ -607,7 +648,7 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         lambda xx: s_neg.sample(
                             xx,
                             step_size=None,
-                            diffusion_coeff=lambda t: t.new_tensor(-0.5),
+                            diffusion_coeff=lambda t: t * 0.0 - 0.5,
                             enable_grad=True,
                         ).sum()
                     )(torch.ones((1, 1), dtype=torch.float32, device=dev))
@@ -627,7 +668,7 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     lambda xx: s_fg0.sample(
                         xx,
                         step_size=None,
-                        diffusion_coeff=lambda t: t.new_zeros(()),
+                        diffusion_coeff=lambda t: t * 0.0,
                         time_grid=torch.tensor(
                             [0.0, 0.5], dtype=torch.float32, device=dev
                         ),

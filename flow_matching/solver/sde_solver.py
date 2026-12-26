@@ -241,6 +241,11 @@ def _bool_flags_cpu(flags: Tensor) -> Optional[List[bool]]:
     """
     if _is_compiling():
         return None
+    if not torch._C._are_functorch_transforms_active():
+        primal, tangent = torch.autograd.forward_ad.unpack_dual(flags.detach())
+        if tangent is None:
+            return [bool(f) for f in primal.cpu().tolist()]
+        return [bool(flags[i].item()) for i in range(flags.shape[0])]
     t = flags.detach()
     while True:
         if torch._C._functorch.is_batchedtensor(t):
@@ -253,7 +258,10 @@ def _bool_flags_cpu(flags: Tensor) -> Optional[List[bool]]:
             t = primal
             continue
         break
-    return [bool(f) for f in t.detach().cpu().tolist()]
+    # Inside active functorch grad/jvp on PyTorch 2.1-2.5, calling .cpu() re-enters
+    # the dispatcher and re-wraps the tensor without storage; per-element .item()
+    # unwraps cleanly in C++ on every PyTorch version without re-wrapping.
+    return [bool(flags[i].item()) for i in range(flags.shape[0])]
 
 
 def _poly_direct_numer(
@@ -667,9 +675,23 @@ def score_to_velocity(
         if half_beta.dtype != acc_dtype:
             x_w = x.to(dtype=half_beta.dtype)
             s_w = s.to(dtype=half_beta.dtype)
-            vel_vp = torch.addcmul(half_beta * x_w, half_beta, s_w).to(dtype=acc_dtype)
+            vel_vp = (half_beta * (x_w + s_w)).to(dtype=acc_dtype)
         else:
-            vel_vp = torch.addcmul(half_beta * x, half_beta, s)
+            # Sum x + s first whenever opposite-signed or |x| + |s| <= 0.5 * fmax
+            # (so s = -x cancels to exact 0.0 without FMA rounding noise or
+            # half_beta * x overflow); only distribute half_beta * x + half_beta * s
+            # when same-signed large x + s would overflow finfo.max.
+            fmax_vp = float(torch.finfo(acc_dtype).max)
+            x_d, s_d = x.detach(), s.detach()
+            dist_sum = (x_d * s_d > 0.0) & ((x_d.abs() + s_d.abs()) > 0.5 * fmax_vp)
+            zero_v = x.new_zeros(())
+            x_c = torch.where(dist_sum, zero_v, x)
+            s_c = torch.where(dist_sum, zero_v, s)
+            x_p = torch.where(dist_sum, x, zero_v)
+            s_p = torch.where(dist_sum, s, zero_v)
+            vel_sum = half_beta * (x_c + s_c)
+            vel_dist = half_beta * x_p + half_beta * s_p
+            vel_vp = torch.where(dist_sum, vel_dist, vel_sum)
         vel_vp = torch.where(non_fin, vel_vp.new_full((), float("nan")), vel_vp)
         return vel_vp.to(dtype=out_dtype)
 
@@ -719,9 +741,17 @@ def score_to_velocity(
             vel_poly = torch.where(use_split, vel_split, vel_unsplit)
         else:
             numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
-            # For n <= 1.0, compute (n / t) * numer so numer / t never overflows finfo.max
-            # when n < 1 and t < 1 (e.g. Poly(0.5), t = 0.5, x = 0.75 * finfo.max).
-            vel_poly = (n / t_safe) * numer
+            # Use (n / t) * numer when n <= t (so numer / t never overflows for
+            # n < 1, e.g. Poly(0.5) at t = 0.5, x = 0.75 * fmax), and n * (numer / t)
+            # when n > t (so n / t never overflows for subnormal t = 2^-132!).
+            div_first = n > t_safe.detach()
+            one_t = t_safe.new_ones(())
+            zero_n = numer.new_zeros(())
+            t_df = torch.where(div_first, t_safe, one_t)
+            num_df = torch.where(div_first, numer, zero_n)
+            t_nf = torch.where(div_first, one_t, t_safe)
+            num_nf = torch.where(div_first, zero_n, numer)
+            vel_poly = torch.where(div_first, n * (num_df / t_df), (n / t_nf) * num_nf)
         vel_poly = torch.where(is_zero, vel_poly.new_full((), float("nan")), vel_poly)
         return vel_poly.to(dtype=out_dtype)
 
