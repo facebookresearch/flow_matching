@@ -2117,6 +2117,54 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 _DynSO3().geodesic_and_velocity(r0, r1, a_t, da_t)
                 self.assertGreater(dyn_calls, 0)
 
+    def test_so3_geodesic_honors_logmap_and_instance_overrides(self) -> None:
+        """Ensure logmap-only subclass overrides, instance overrides, and delattr cleanup are respected."""
+        so3 = SO3()
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(405)
+            q = torch.linalg.qr(torch.randn(8, 3, 3, dtype=torch.float64)).Q
+        r = (q * torch.linalg.det(q).sign()[:, None, None]).reshape(8, 9)
+        x0, x1 = r[:4], r[4:]
+        a_t = torch.full((4, 1), 0.3, dtype=torch.float64)
+        da_t = torch.ones_like(a_t)
+        xt_ref, dxt_ref = so3.geodesic_and_velocity(x0, x1, a_t, da_t)
+
+        # 1. A subclass that overrides only logmap must leave the closed form.
+        log_calls = 0
+
+        class _CustomLogSO3(SO3):
+            def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                nonlocal log_calls
+                log_calls += 1
+                return super().logmap(x, y)
+
+        xt_log, dxt_log = _CustomLogSO3().geodesic_and_velocity(x0, x1, a_t, da_t)
+        self.assertGreater(log_calls, 0)
+        torch.testing.assert_close(xt_log, xt_ref, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(dxt_log, dxt_ref, rtol=1e-8, atol=1e-8)
+
+        # 2. Instance overrides of expmap / logmap must leave the closed form too,
+        #    and deleting them must remove the tracking flag so ProductManifold batching resumes.
+        for attr in ("expmap", "logmap"):
+            with self.subTest(attr=attr):
+                inst = SO3()
+                inst_calls = [0]
+                orig = getattr(inst, attr)
+
+                def _counting(
+                    a: torch.Tensor, b: torch.Tensor, _orig=orig, _calls=inst_calls
+                ) -> torch.Tensor:
+                    _calls[0] += 1
+                    return _orig(a, b)
+
+                setattr(inst, attr, _counting)
+                xt, dxt = inst.geodesic_and_velocity(x0, x1, a_t, da_t)
+                self.assertGreater(inst_calls[0], 0)
+                torch.testing.assert_close(xt, xt_ref, rtol=1e-10, atol=1e-10)
+                torch.testing.assert_close(dxt, dxt_ref, rtol=1e-8, atol=1e-8)
+                delattr(inst, attr)
+                self.assertNotIn(f"_has_instance_{attr}", inst.__dict__)
+
 
 if __name__ == "__main__":
     unittest.main()

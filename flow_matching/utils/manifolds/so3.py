@@ -83,6 +83,17 @@ def _matmul3x3(a: Tensor, b: Tensor) -> Tensor:
     return (a.unsqueeze(-1) * b.unsqueeze(-3)).sum(dim=-2)
 
 
+def _matmul4x4(a: Tensor, b: Tensor) -> Tensor:
+    """Multiply 4x4 matrices (eager CPU uses ``torch.matmul``; CUDA/compile/functorch use broadcast multiply-sum to avoid slow large-tile batched float64 GEMM kernels on CUDA)."""
+    if (
+        a.device.type == "cpu"
+        and not _is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+    ):
+        return torch.matmul(a, b)
+    return (a.unsqueeze(-1) * b.unsqueeze(-3)).sum(dim=-2)
+
+
 def _as_flat_so3(x: Tensor, name: str = "x") -> Tensor:
     if x.ndim < 1 or x.shape[-1] != 9:
         raise ValueError(
@@ -264,8 +275,9 @@ def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Ten
     z = torch.zeros_like(k00)
     tiny = 1e-30 if use_f64 else 1e-18
 
-    # Each sweep applies all 6 Givens pairs in 3 disjoint-pair stages via 4x4 matmul.
-    for _ in range(5):
+    # Each sweep applies all 6 Givens pairs in 3 disjoint-pair stages via _matmul4x4
+    # (4 sweeps reach float64 rounding precision while avoiding large-tile CUDA dgemm).
+    for _ in range(4):
         for stage in range(3):
             if stage == 0:
                 pp = torch.stack((k_mat[..., 0, 0], k_mat[..., 2, 2]), dim=-1)
@@ -300,8 +312,8 @@ def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Ten
                 g_mat = torch.stack(
                     (c0, z, z, s0, z, c1, s1, z, z, -s1, c1, z, -s0, z, z, c0), dim=-1
                 ).unflatten(-1, (4, 4))
-            k_mat = torch.matmul(g_mat.transpose(-2, -1), torch.matmul(k_mat, g_mat))
-            v_mat = torch.matmul(v_mat, g_mat)
+            k_mat = _matmul4x4(g_mat.transpose(-2, -1), _matmul4x4(k_mat, g_mat))
+            v_mat = _matmul4x4(v_mat, g_mat)
 
     diag = torch.diagonal(k_mat, dim1=-2, dim2=-1)
     top = diag.argmax(dim=-1, keepdim=True).unsqueeze(-2).expand(*batch_shape, 4, 1)
@@ -517,7 +529,7 @@ class SO3(_TrackedOverrideMixin, Manifold):
 
         with _autocast_disabled(mat.device.type):
             # Skip Sylvester-Newton only on eager non-differentiated paths (e.g.
-            # RiemannianODESolver inference sampling): 5 sweeps of float64
+            # RiemannianODESolver inference sampling): 4 sweeps of float64
             # block-Jacobi achieve < 1e-12 accuracy on well-conditioned inputs
             # with R^T R = I and det(R) = +1 identically. Keep Newton enabled
             # under torch.compile, torch.jit.trace, reverse AD, functorch
