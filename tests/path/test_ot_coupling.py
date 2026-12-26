@@ -1133,8 +1133,8 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 manifold=_BadShapeManifold(),
             )
 
-        # 5. c_cross extreme scale separation (1e-200 vs 1e200: c_diff loses x_0 completely)
-        #    and log_f_cap overflow guard (sa * sb / reg > exp(700) in float64).
+        # 5. Extreme float64 scale separation (1e-200 vs 1e200) and log_f_cap overflow
+        #    guard (sa * sb / reg > exp(700) in float64).
         p_cc = sinkhorn_plan(
             torch.tensor([[1e-200], [0.0]], dtype=torch.float64),
             torch.tensor([[1e200], [0.0]], dtype=torch.float64),
@@ -1161,6 +1161,56 @@ class TestMinibatchOTCoupling(unittest.TestCase):
             rtol=1e-5,
             atol=1e-5,
         )
+
+    def test_unnormalized_fallback_and_large_chunk_boundary_dispatch(self) -> None:
+        """Verify whole-matrix c_cross / log_orth fallback (>8 chunks) and >4M element dispatch."""
+        # B=100, D=1601 needs 9 feature chunks (>8), exercising the whole-matrix path:
+        # (a) scale mismatch needs c_cross; (b) equal-scale orthogonal offsets need log_orth.
+        batch, dim = 100, 1601
+        sign = torch.tensor([-1.0, 1.0], dtype=torch.float64).repeat(batch // 2)
+        x_a = torch.zeros(batch, dim, dtype=torch.float64)
+        y_a = torch.zeros(batch, dim, dtype=torch.float64)
+        x_a[:, 0], x_a[:, 1], y_a[:, 1] = 1e14 * sign, sign, sign
+        x_b = torch.zeros(batch, dim, dtype=torch.float64)
+        y_b = torch.zeros(batch, dim, dtype=torch.float64)
+        x_b[:, 0], x_b[:, 1], y_b[:, 1], y_b[:, 2] = (
+            1e9 * sign,
+            sign,
+            sign,
+            1e9 * sign,
+        )
+        same = (sign[:, None] == sign[None, :]).to(torch.float64)
+        for x_0, x_1 in ((x_a, y_a), (x_b, y_b)):
+            plan = sinkhorn_plan(x_0, x_1, reg=0.1, num_iters=50, normalize_cost=False)
+            torch.testing.assert_close(
+                plan, same * (2.0 / batch**2), rtol=1e-6, atol=1e-9
+            )
+        # Also exercise the differentiable whole-matrix row-chunk branch (>8 chunks, requires_grad)
+        # and the >4M-element default dispatch (cdist for no_grad, 4M row chunks for requires_grad).
+        p_fb_g = sinkhorn_plan(
+            x_a.clone().requires_grad_(True),
+            y_a,
+            reg=0.1,
+            num_iters=5,
+            normalize_cost=False,
+        )
+        self.assertTrue(torch.isfinite(p_fb_g).all())
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(77)
+            xl = torch.randn(65, 960, dtype=torch.float32)  # 65*65*960 = 4,056,000 > 4M
+            yl = torch.randn(65, 960, dtype=torch.float32)
+        for cost_name in ("sq_euclidean", "euclidean"):
+            with torch.no_grad():
+                p_cd = sinkhorn_plan(xl, yl, reg=0.5, num_iters=3, cost=cost_name)
+            p_ch = sinkhorn_plan(
+                xl.clone().requires_grad_(True),
+                yl,
+                reg=0.5,
+                num_iters=3,
+                cost=cost_name,
+            )
+            torch.testing.assert_close(p_cd, p_ch.detach(), rtol=1e-4, atol=1e-5)
 
     def test_replace_false_above_2_pow_24_is_random_distinct_and_seeded(self) -> None:
         """Verify Gumbel-top-k without-replacement sampling for B > 4096 (B^2 > 2^24)."""

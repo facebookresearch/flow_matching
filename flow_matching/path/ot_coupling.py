@@ -160,7 +160,14 @@ def _pairwise_cost_matrix(
     # non-negative uc_shifted with deferred log-scales (log_sa, log_sb).
     one_a = x0_flat.new_ones(())
     if cost == "sq_euclidean" and not normalize_cost:
-        work_dtype = torch.float32 if x_0.device.type == "mps" else torch.float64
+        feat_all = x_0[0].numel() if batch_size > 0 else 0
+        d_chunk_all = max(1, 2_000_000 // max(1, batch_size * batch_size))
+        small_work = -(-feat_all // d_chunk_all) <= 8
+        work_dtype = (
+            torch.float32
+            if x_0.device.type == "mps"
+            else (torch.float64 if small_work else acc_dtype)
+        )
         x0_w = x_0.reshape(batch_size, -1).to(dtype=work_dtype)
         x1_w = x_1.reshape(batch_size, -1).to(dtype=work_dtype)
         one_w = x0_w.new_ones(())
@@ -191,9 +198,8 @@ def _pairwise_cost_matrix(
         # near-coincident cancellation like [0, 1e15, 1e15+1] where ||a||^2 + ||b||^2
         # - 2 a.b would lose 30 digits) and centered unit cross-cost (exact at
         # large scale mismatch like x=[-1e14,-1], y=[0,-1] or y=1e38*x).
-        tail = 1e-2 * torch.sigmoid(2.0 * (abs_delta - 8.0))
-        w_a = torch.exp(delta - sp) + tail
-        w_b = torch.exp(-delta - sp) + tail
+        w_a = torch.exp(delta - sp)
+        w_b = torch.exp(-delta - sp)
         a_sq = (a_u * a_u).sum(dim=-1)
         b_sq = (b_u * b_u).sum(dim=-1)
         a_sq_c = a_sq - a_sq.mean()
@@ -215,17 +221,27 @@ def _pairwise_cost_matrix(
         # coordinates even inside multi-block batches, with identical no_grad and
         # requires_grad values and bounded chunk memory.
         feat_w = x0_w.shape[1]
-        d_chunk = max(1, 2_000_000 // max(1, batch_size * batch_size))
-        if -(-feat_w // d_chunk) <= 8:
+        if small_work:
             c_diff = x0_w.new_zeros((batch_size, batch_size))
-            for d0 in range(0, feat_w, d_chunk):
-                d1 = min(feat_w, d0 + d_chunk)
+            for d0 in range(0, feat_w, d_chunk_all):
+                d1 = min(feat_w, d0 + d_chunk_all)
                 r_ch = (
                     a_w[:, d0:d1].unsqueeze(1) - b_w[:, d0:d1].unsqueeze(0)
                 ).square()
                 r_ch = r_ch - r_ch.amin(dim=1, keepdim=True)
                 r_ch = r_ch - r_ch.amin(dim=0, keepdim=True)
                 c_diff = c_diff + r_ch.sum(dim=-1)
+        elif (
+            not (a_w.requires_grad or b_w.requires_grad)
+            and not _is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and torch.autograd.forward_ad.unpack_dual(a_w).tangent is None
+            and torch.autograd.forward_ad.unpack_dual(b_w).tangent is None
+        ):
+            # Many feature chunks, eager without grad: one exact non-MM cdist (as on main).
+            c_diff = torch.cdist(
+                a_w, b_w, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+            ).square()
         else:
             # Many feature chunks (e.g. B=1024, D=3072): use 4M-element row-chunked
             # direct squared differences in work_dtype with whole-matrix minima to
@@ -333,10 +349,11 @@ def _pairwise_cost_matrix(
         and not _is_compiling()
         and not in_functorch
     ):
-        dist_n = torch.cdist(
+        unit_cost = torch.cdist(
             a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
         )
-        unit_cost = dist_n.square() if cost == "sq_euclidean" else dist_n
+        if cost == "sq_euclidean":
+            unit_cost = unit_cost.square()
     else:
         row_chunk = max(1, chunk_budget // max(1, batch_size * feat_dim))
         sq_dist_n = torch.cat(
@@ -447,9 +464,13 @@ def sinkhorn_plan(
         normalize_cost (bool): If ``True``, divide the pairwise cost matrix by
             its mean (when positive, keeping normalization differentiable) so
             ``reg`` is scale-invariant across data scales. With ``False`` and
-            ``cost="sq_euclidean"``, the cost is built in float64 (float32 on
-            MPS); plans after a finite ``num_iters`` can differ from earlier
-            versions, while converged plans are the same. Defaults to ``True``.
+            ``cost="sq_euclidean"``, row and column minima are removed per
+            feature in float64 (float32 on MPS) when this needs at most 8
+            chunks of ``2_000_000 // B**2`` features; larger inputs use
+            whole-matrix minima in the input precision, as in earlier
+            versions. On the per-feature path, plans after a finite
+            ``num_iters`` can differ from earlier versions; converged plans
+            are the same. Defaults to ``True``.
 
     Raises:
         TypeError: If arguments have invalid types.
