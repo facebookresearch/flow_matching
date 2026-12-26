@@ -290,10 +290,8 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             #   (saving 1.50x HBM and ~1.17x CUDA time with 0 CUDA host syncs).
             if (
                 x.dtype == torch.float32
-                and (
-                    (x.device.type == "cpu" and x.shape[-1] >= 32)
-                    or x.numel() > 16_000_000
-                )
+                and x.shape[-1] >= 32
+                and (x.device.type == "cpu" or x.numel() > 16_000_000)
                 and not _is_compiling()
                 and not torch.jit.is_tracing()
                 and not _are_functorch_transforms_active()
@@ -301,7 +299,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 and not (torch.is_grad_enabled() and x.requires_grad)
                 and torch.autograd.forward_ad.unpack_dual(x).tangent is None
             ):
-                if x.device.type == "cpu" and x.shape[-1] >= 32:
+                if x.device.type == "cpu":
                     if not bool(
                         ((n64 < 1e-30) | (n64 > 1e38) | (~torch.isfinite(n64)))
                         .any()
