@@ -37,4 +37,18 @@ Corresponds to an instance of a sample drawn from the probability path.
 
    path_sample.PathSample
    path_sample.DiscretePathSample
+
+
+Optimal Transport Coupling
+--------------------------------
+
+Entropic minibatch optimal transport plans and coupled sampling (multisample couplings, arXiv:2412.06264 §4.9.2).
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: functiontemplate.rst
+
+   sinkhorn_plan
+   sample_ot_coupling
    

@@ -373,7 +373,7 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Type</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
@@ -381,14 +381,49 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">Manifold</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">_exact_diff_to_float64</span><span class="p">,</span>
+    <span class="n">_is_compiling</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
 <span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.so3</span><span class="w"> </span><span class="kn">import</span> <span class="n">_mark_dynamo_constant</span>
 
 
 <div class="viewcode-block" id="FlatTorus">
 <a class="viewcode-back" href="../../../../generated/flow_matching.utils.manifolds.FlatTorus.html#flow_matching.utils.manifolds.FlatTorus">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">FlatTorus</span><span class="p">(</span><span class="n">Manifold</span><span class="p">):</span>
-<span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres."""</span>
+<span class="w">    </span><span class="sa">r</span><span class="sd">"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres.</span>
+
+<span class="sd">    Note:</span>
+<span class="sd">        On PyTorch 2.1–2.3, instantiate :class:`FlatTorus` outside functions</span>
+<span class="sd">        compiled with ``torch.compile`` (``__setattr__`` instance-override</span>
+<span class="sd">        tracking is traced cleanly from outside the graph).</span>
+<span class="sd">    """</span>
+
+    <span class="n">_has_instance_expmap</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="n">_has_instance_logmap</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"expmap"</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_has_instance_expmap"</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"logmap"</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_has_instance_logmap"</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__delattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__delattr__</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"expmap"</span> <span class="ow">and</span> <span class="s2">"_has_instance_expmap"</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__delattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_has_instance_expmap"</span><span class="p">)</span>
+        <span class="k">elif</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"logmap"</span> <span class="ow">and</span> <span class="s2">"_has_instance_logmap"</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">:</span>
+            <span class="nb">object</span><span class="o">.</span><span class="fm">__delattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"_has_instance_logmap"</span><span class="p">)</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="nd">@_mark_dynamo_constant</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_class_uses_default_logmap</span><span class="p">(</span><span class="bp">cls</span><span class="p">:</span> <span class="n">Type</span><span class="p">[</span><span class="s2">"FlatTorus"</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">logmap</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="nd">@_mark_dynamo_constant</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_class_uses_default_exp_log</span><span class="p">(</span><span class="bp">cls</span><span class="p">:</span> <span class="n">Type</span><span class="p">[</span><span class="s2">"FlatTorus"</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">expmap</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">expmap</span> <span class="ow">and</span> <span class="bp">cls</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">logmap</span>
 
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_wrap_to_half_open</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
@@ -439,7 +474,23 @@
             <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="n">diff</span> <span class="o">=</span> <span class="n">_exact_diff_to_float64</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">diff</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">diff</span><span class="p">))</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">y</span> <span class="o">-</span> <span class="n">x</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">y</span> <span class="o">-</span> <span class="n">x</span><span class="p">))</span></div>
+        <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">out_dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">):</span>
+            <span class="c1"># Promote half-precision operands to float32 BEFORE subtracting so</span>
+            <span class="c1"># seam displacements (e.g. x=0.05, y=6.25 in bf16) do not lose</span>
+            <span class="c1"># precision before sin/cos/atan2; release temporaries early for HBM.</span>
+            <span class="n">diff</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="o">-</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+            <span class="n">sin_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+            <span class="n">cos_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+            <span class="k">del</span> <span class="n">diff</span>
+            <span class="n">out</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">sin_d</span><span class="p">,</span> <span class="n">cos_d</span><span class="p">)</span>
+            <span class="k">del</span> <span class="n">sin_d</span><span class="p">,</span> <span class="n">cos_d</span>
+            <span class="k">return</span> <span class="n">out</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+        <span class="n">diff</span> <span class="o">=</span> <span class="n">y</span> <span class="o">-</span> <span class="n">x</span>
+        <span class="n">sin_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+        <span class="n">cos_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+        <span class="k">del</span> <span class="n">diff</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">sin_d</span><span class="p">,</span> <span class="n">cos_d</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="FlatTorus.projx">
@@ -480,6 +531,26 @@
             <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">both_float</span><span class="p">:</span>
+            <span class="n">needs_grad_path</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_is_compiling</span><span class="p">()</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">jit</span><span class="o">.</span><span class="n">is_tracing</span><span class="p">()</span>
+                <span class="ow">or</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span> <span class="ow">and</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">or</span> <span class="n">y</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">))</span>
+                <span class="ow">or</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_are_functorch_transforms_active</span><span class="p">()</span>
+                <span class="ow">or</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">unpack_dual</span><span class="p">(</span><span class="n">y</span><span class="p">)</span><span class="o">.</span><span class="n">tangent</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">needs_grad_path</span>
+                <span class="ow">and</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">_class_uses_default_logmap</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">))</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_instance_logmap</span>
+            <span class="p">):</span>
+                <span class="c1"># Eager non-differentiated fast path: skip broadcast copies and</span>
+                <span class="c1"># non-finite masking (atan2(sin(d), cos(d)) propagates NaN/inf).</span>
+                <span class="n">diff</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span> <span class="o">-</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                <span class="n">sin_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+                <span class="n">cos_d</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">diff</span><span class="p">)</span>
+                <span class="k">del</span> <span class="n">diff</span>
+                <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">sin_d</span><span class="p">,</span> <span class="n">cos_d</span><span class="p">)</span>
             <span class="n">x_acc</span><span class="p">,</span> <span class="n">y_acc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span>
                 <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">),</span> <span class="n">y</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="p">)</span>
@@ -527,7 +598,9 @@
 
 <span class="sd">        Evaluates :math:`x_t = (x_0 + \alpha_t u) \bmod 2\pi` and</span>
 <span class="sd">        :math:`\dot{x}_t = \dot{\alpha}_t u` where :math:`u = \log_{x_0}(x_1)`</span>
-<span class="sd">        (falling back to ``super().geodesic_and_velocity`` for subclasses).</span>
+<span class="sd">        (falling back to ``super().geodesic_and_velocity`` for subclasses that</span>
+<span class="sd">        override ``expmap`` or ``logmap`` and for instances that override</span>
+<span class="sd">        ``expmap``).</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x_0 (Tensor): Source point on the flat torus.</span>
@@ -544,9 +617,57 @@
 <span class="sd">            manifold point or does not broadcast cleanly to the point batch</span>
 <span class="sd">            shape.</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="n">FlatTorus</span><span class="p">:</span>
+        <span class="c1"># Only expmap enters the time derivative: x_t is affine in u for the</span>
+        <span class="c1"># default expmap, so the closed form is exact for any logmap override.</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">_class_uses_default_exp_log</span><span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="p">))</span>
+            <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_instance_expmap</span>
+        <span class="p">):</span>
             <span class="k">return</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">geodesic_and_velocity</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_validate_geodesic_coefficients</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">d_alpha_t</span><span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_has_instance_logmap</span>
+            <span class="ow">and</span> <span class="n">x_0</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+            <span class="ow">and</span> <span class="n">x_1</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+            <span class="ow">and</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+        <span class="p">):</span>
+            <span class="c1"># Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and</span>
+            <span class="c1"># ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).</span>
+            <span class="n">xt_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">else</span> <span class="n">x_0</span><span class="o">.</span><span class="n">dtype</span>
+            <span class="p">)</span>
+            <span class="n">out_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">else</span> <span class="n">x_0</span><span class="o">.</span><span class="n">dtype</span>
+            <span class="p">)</span>
+            <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">in</span> <span class="p">(</span><span class="n">xt_dtype</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span>
+                <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+            <span class="p">)</span>
+            <span class="n">x0_w</span> <span class="o">=</span> <span class="n">x_0</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">x1_w</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">diff_w</span> <span class="o">=</span> <span class="n">x1_w</span> <span class="o">-</span> <span class="n">x0_w</span>
+            <span class="n">sin_w</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">diff_w</span><span class="p">)</span>
+            <span class="n">cos_w</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">diff_w</span><span class="p">)</span>
+            <span class="k">del</span> <span class="n">diff_w</span>
+            <span class="n">u_w</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">sin_w</span><span class="p">,</span> <span class="n">cos_w</span><span class="p">)</span>
+            <span class="k">del</span> <span class="n">sin_w</span><span class="p">,</span> <span class="n">cos_w</span>
+            <span class="n">a_w</span> <span class="o">=</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">da_w</span> <span class="o">=</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="n">x_t_w</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">x0_w</span> <span class="o">+</span> <span class="n">a_w</span> <span class="o">*</span> <span class="n">u_w</span><span class="p">)</span>
+            <span class="n">x_t</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">x_t_w</span>
+                <span class="k">if</span> <span class="n">xt_dtype</span> <span class="o">==</span> <span class="n">acc_dtype</span>
+                <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">x_t_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">xt_dtype</span><span class="p">))</span>
+            <span class="p">)</span>
+            <span class="n">dx_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">da_w</span> <span class="o">*</span> <span class="n">u_w</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
+                <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_t</span>
+            <span class="k">return</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">dx_t</span>
         <span class="n">u</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
         <span class="n">x_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span><span class="p">)</span>
         <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">u</span>

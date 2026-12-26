@@ -390,13 +390,15 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.sphere</span><span class="w"> </span><span class="kn">import</span> <span class="n">Sphere</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.torus</span><span class="w"> </span><span class="kn">import</span> <span class="n">FlatTorus</span>
 
-<span class="n">_BATCHABLE_BUILTINS</span> <span class="o">=</span> <span class="p">(</span><span class="n">Euclidean</span><span class="p">,</span> <span class="n">FlatTorus</span><span class="p">,</span> <span class="n">Sphere</span><span class="p">)</span>
-<span class="n">_MAX_SPHERE_RUN_COUNT</span> <span class="o">=</span> <span class="mi">8</span>
+<span class="n">_BATCHABLE_BUILTINS</span> <span class="o">=</span> <span class="p">(</span><span class="n">Euclidean</span><span class="p">,</span> <span class="n">FlatTorus</span><span class="p">,</span> <span class="n">Sphere</span><span class="p">,</span> <span class="n">SO3</span><span class="p">,</span> <span class="n">PoincareBall</span><span class="p">)</span>
+<span class="n">_MAX_BATCHED_RUN_COUNT</span> <span class="o">=</span> <span class="mi">8</span>
+<span class="n">_INSTANCE_STATE_ATTRS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">((</span><span class="s2">"_c"</span><span class="p">,</span> <span class="s2">"_sqrt_c"</span><span class="p">))</span>
 <span class="n">_MANIFOLD_ATTRS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
     <span class="n">name</span>
     <span class="k">for</span> <span class="bp">cls</span> <span class="ow">in</span> <span class="p">(</span><span class="o">*</span><span class="n">_BATCHABLE_BUILTINS</span><span class="p">,</span> <span class="n">Manifold</span><span class="p">)</span>
     <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">cls</span><span class="o">.</span><span class="vm">__dict__</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"__"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">name</span><span class="o">.</span><span class="n">endswith</span><span class="p">(</span><span class="s2">"__"</span><span class="p">))</span>
+    <span class="ow">and</span> <span class="n">name</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_INSTANCE_STATE_ATTRS</span>
 <span class="p">)</span>
 
 
@@ -502,7 +504,21 @@
                     <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_batchable_builtin</span><span class="p">(</span><span class="n">m</span><span class="p">)</span>
                 <span class="p">):</span>
                     <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">m</span><span class="p">)</span> <span class="ow">is</span> <span class="n">Sphere</span><span class="p">:</span>
-                        <span class="k">if</span> <span class="n">prev_dim</span> <span class="o">==</span> <span class="n">d</span> <span class="ow">and</span> <span class="n">prev_count</span> <span class="o">&lt;</span> <span class="n">_MAX_SPHERE_RUN_COUNT</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="n">prev_dim</span> <span class="o">==</span> <span class="n">d</span> <span class="ow">and</span> <span class="n">prev_count</span> <span class="o">&lt;</span> <span class="n">_MAX_BATCHED_RUN_COUNT</span><span class="p">:</span>
+                            <span class="n">runs</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="n">prev_m</span><span class="p">,</span> <span class="n">prev_width</span> <span class="o">+</span> <span class="n">d</span><span class="p">,</span> <span class="n">prev_count</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">d</span><span class="p">)</span>
+                            <span class="k">continue</span>
+                    <span class="k">elif</span> <span class="nb">type</span><span class="p">(</span><span class="n">m</span><span class="p">)</span> <span class="ow">is</span> <span class="n">SO3</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="n">prev_dim</span> <span class="o">==</span> <span class="n">d</span> <span class="o">==</span> <span class="mi">9</span> <span class="ow">and</span> <span class="n">prev_count</span> <span class="o">&lt;</span> <span class="n">_MAX_BATCHED_RUN_COUNT</span><span class="p">:</span>
+                            <span class="n">runs</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="n">prev_m</span><span class="p">,</span> <span class="n">prev_width</span> <span class="o">+</span> <span class="n">d</span><span class="p">,</span> <span class="n">prev_count</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">d</span><span class="p">)</span>
+                            <span class="k">continue</span>
+                    <span class="k">elif</span> <span class="nb">type</span><span class="p">(</span><span class="n">m</span><span class="p">)</span> <span class="ow">is</span> <span class="n">PoincareBall</span><span class="p">:</span>
+                        <span class="k">if</span> <span class="p">(</span>
+                            <span class="n">prev_dim</span> <span class="o">==</span> <span class="n">d</span>
+                            <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">prev_m</span><span class="p">,</span> <span class="n">PoincareBall</span><span class="p">)</span>
+                            <span class="ow">and</span> <span class="n">prev_m</span><span class="o">.</span><span class="n">_c</span> <span class="o">==</span> <span class="n">m</span><span class="o">.</span><span class="n">_c</span>
+                            <span class="ow">and</span> <span class="n">prev_m</span><span class="o">.</span><span class="n">_sqrt_c</span> <span class="o">==</span> <span class="n">m</span><span class="o">.</span><span class="n">_sqrt_c</span>
+                            <span class="ow">and</span> <span class="n">prev_count</span> <span class="o">&lt;</span> <span class="n">_MAX_BATCHED_RUN_COUNT</span>
+                        <span class="p">):</span>
                             <span class="n">runs</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="n">prev_m</span><span class="p">,</span> <span class="n">prev_width</span> <span class="o">+</span> <span class="n">d</span><span class="p">,</span> <span class="n">prev_count</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">d</span><span class="p">)</span>
                             <span class="k">continue</span>
                     <span class="k">else</span><span class="p">:</span>

@@ -392,6 +392,11 @@
 <span class="n">ShapeLike</span> <span class="o">=</span> <span class="n">Union</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_finite_real</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""</span>
+    <span class="k">return</span> <span class="n">val</span> <span class="o">==</span> <span class="n">val</span> <span class="ow">and</span> <span class="nb">abs</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_normalize_shape</span><span class="p">(</span><span class="n">shape</span><span class="p">:</span> <span class="n">ShapeLike</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
         <span class="k">if</span> <span class="n">shape</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
@@ -420,7 +425,7 @@
         <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
     <span class="k">except</span> <span class="ne">OverflowError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">out</span><span class="p">):</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">out</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">out</span>
 
@@ -446,12 +451,15 @@
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"dtype must be a floating-point torch.dtype, got </span><span class="si">{</span><span class="n">out_dtype</span><span class="si">!r}</span><span class="s2">."</span>
         <span class="p">)</span>
-    <span class="k">return</span> <span class="n">out_dtype</span>
+    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+        <span class="sa">f</span><span class="s2">"Unsupported floating-point dtype </span><span class="si">{</span><span class="n">out_dtype</span><span class="si">}</span><span class="s2">; supported dtypes are "</span>
+        <span class="s2">"float16, bfloat16, float32, and float64."</span>
+    <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Pure-Python IEEE round-to-nearest-even matching PyTorch casts (Dynamo-safe on PyTorch 2.1+)."""</span>
-    <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">value</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">value</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">value</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">value</span><span class="p">):</span>
         <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">:</span>
         <span class="n">prec</span><span class="p">,</span> <span class="n">emin</span> <span class="o">=</span> <span class="mi">11</span><span class="p">,</span> <span class="o">-</span><span class="mi">14</span>
@@ -471,7 +479,7 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">_round_up_to_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Return the smallest representable ``dtype`` value ``&gt;= value``."""</span>
     <span class="n">v</span> <span class="o">=</span> <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">v</span> <span class="o">&gt;=</span> <span class="n">value</span> <span class="ow">or</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">v</span> <span class="o">&gt;=</span> <span class="n">value</span> <span class="ow">or</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
         <span class="k">return</span> <span class="n">v</span>
     <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">:</span>
         <span class="n">prec</span><span class="p">,</span> <span class="n">emin</span> <span class="o">=</span> <span class="mi">11</span><span class="p">,</span> <span class="o">-</span><span class="mi">14</span>
@@ -489,7 +497,7 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">_round_down_to_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Return the largest representable ``dtype`` value ``&lt;= value``."""</span>
     <span class="n">v</span> <span class="o">=</span> <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">v</span> <span class="o">&lt;=</span> <span class="n">value</span> <span class="ow">or</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">v</span> <span class="o">&lt;=</span> <span class="n">value</span> <span class="ow">or</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
         <span class="k">return</span> <span class="n">v</span>
     <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">:</span>
         <span class="n">prec</span><span class="p">,</span> <span class="n">emin</span> <span class="o">=</span> <span class="mi">11</span><span class="p">,</span> <span class="o">-</span><span class="mi">14</span>
@@ -547,11 +555,26 @@
     <span class="n">eps64</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span><span class="o">.</span><span class="n">eps</span><span class="p">)</span>
     <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">raw</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">values</span><span class="p">):</span>
         <span class="n">v</span> <span class="o">=</span> <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">raw</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">v</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> produced non-finite grid point in </span><span class="si">{</span><span class="n">out_dtype</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
         <span class="n">tol</span> <span class="o">=</span> <span class="n">ulp_margin</span> <span class="o">*</span> <span class="n">eps64</span> <span class="o">*</span> <span class="nb">max</span><span class="p">(</span><span class="nb">abs</span><span class="p">(</span><span class="n">raw</span><span class="p">),</span> <span class="mf">2.0</span><span class="o">**-</span><span class="mi">1074</span><span class="p">)</span>
         <span class="n">v_lo</span> <span class="o">=</span> <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">raw</span> <span class="o">-</span> <span class="n">tol</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span>
         <span class="n">v_hi</span> <span class="o">=</span> <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">raw</span> <span class="o">+</span> <span class="n">tol</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span>
+        <span class="c1"># Older PyTorch backends (2.1-2.5) double-round float64 -&gt; float32 -&gt; bf16/fp16;</span>
+        <span class="c1"># include the double-rounded enclosure so grids stay strictly increasing on all versions!</span>
+        <span class="k">if</span> <span class="n">out_dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">):</span>
+            <span class="n">v_lo</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span>
+                <span class="n">v_lo</span><span class="p">,</span>
+                <span class="n">_round_py_float_to_dtype</span><span class="p">(</span>
+                    <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">raw</span> <span class="o">-</span> <span class="n">tol</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">out_dtype</span>
+                <span class="p">),</span>
+            <span class="p">)</span>
+            <span class="n">v_hi</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span>
+                <span class="n">v_hi</span><span class="p">,</span>
+                <span class="n">_round_py_float_to_dtype</span><span class="p">(</span>
+                    <span class="n">_round_py_float_to_dtype</span><span class="p">(</span><span class="n">raw</span> <span class="o">+</span> <span class="n">tol</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">),</span> <span class="n">out_dtype</span>
+                <span class="p">),</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="n">require_positive_start</span> <span class="ow">and</span> <span class="n">idx</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">v_lo</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> first grid point underflowed to 0.0 in </span><span class="si">{</span><span class="n">out_dtype</span><span class="si">}</span><span class="s2"> "</span>
@@ -645,7 +668,9 @@
     <span class="p">):</span>
         <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">_py_softplus</span><span class="p">(</span><span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnr</span><span class="p">)</span> <span class="o">/</span> <span class="n">sched</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
-        <span class="n">half</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="o">-</span><span class="mf">700.0</span><span class="p">,</span> <span class="nb">min</span><span class="p">(</span><span class="mf">700.0</span><span class="p">,</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnr</span><span class="p">))</span>
+        <span class="c1"># Only clamp the upper side (+700) to avoid exp overflow; negative values</span>
+        <span class="c1"># down to -744 remain representable in float64 (avoiding 148x error at -1410).</span>
+        <span class="n">half</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="mf">700.0</span><span class="p">,</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnr</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">/</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span><span class="p">)</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">atan</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">half</span><span class="p">))</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">_py_softplus</span><span class="p">(</span><span class="o">-</span><span class="n">logsnr</span><span class="p">))</span>
@@ -681,7 +706,7 @@
     <span class="p">):</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">(</span><span class="n">zeros</span><span class="p">,</span> <span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">)</span> <span class="o">/</span> <span class="n">sched</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
-        <span class="n">half</span> <span class="o">=</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=-</span><span class="mf">700.0</span><span class="p">,</span> <span class="nb">max</span><span class="o">=</span><span class="mf">700.0</span><span class="p">)</span>
+        <span class="n">half</span> <span class="o">=</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="mf">700.0</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">/</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span><span class="p">)</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">half</span><span class="p">))</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">(</span><span class="n">zeros</span><span class="p">,</span> <span class="o">-</span><span class="n">logsnrs</span><span class="p">))</span>
@@ -692,6 +717,29 @@
         <span class="n">denom</span> <span class="o">=</span> <span class="n">b</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">b</span> <span class="o">*</span> <span class="n">b</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">*</span> <span class="n">T</span><span class="p">)</span>
         <span class="k">return</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
     <span class="k">return</span> <span class="n">sched</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_randn</span><span class="p">(</span>
+    <span class="n">shape</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
+    <span class="n">generator</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Generator</span><span class="p">],</span>
+    <span class="n">device</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="nb">str</span><span class="p">]],</span>
+    <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="c1"># Omit generator kwarg when None so PyTorch dispatches to the SymInt-capable overload under dynamic=True.</span>
+    <span class="k">if</span> <span class="n">generator</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">dtype</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">dtype</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_rand</span><span class="p">(</span>
+    <span class="n">shape</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span>
+    <span class="n">generator</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Generator</span><span class="p">],</span>
+    <span class="n">device</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="nb">str</span><span class="p">]],</span>
+    <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">generator</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">dtype</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">dtype</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="sample_logit_normal">
@@ -729,7 +777,9 @@
 <span class="sd">        eps (float): Boundary clamp margin in ``[0, 0.5)``. When ``eps &gt; 0``,</span>
 <span class="sd">            samples are clamped strictly inside ``(0, 1)`` at representable</span>
 <span class="sd">            ``dtype`` bounds (at least ``eps`` inward where representable).</span>
-<span class="sd">            Defaults to ``1e-5``.</span>
+<span class="sd">            Passing ``eps=0.0`` disables clamping and allows finite-precision</span>
+<span class="sd">            tail draws to round to exact ``0.0`` or ``1.0``. Defaults to</span>
+<span class="sd">            ``1e-5``.</span>
 <span class="sd">        generator (Optional[torch.Generator]): Optional RNG for deterministic</span>
 <span class="sd">            sampling. Defaults to ``None``.</span>
 
@@ -756,7 +806,7 @@
         <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
     <span class="p">)</span>
 
-    <span class="n">z</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span><span class="p">)</span>
+    <span class="n">z</span> <span class="o">=</span> <span class="n">_randn</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span>
     <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">z</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">+</span> <span class="n">mean_f</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">_clamp_open_unit_interval</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">eps_f</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span></div>
 
@@ -802,8 +852,9 @@
 <span class="sd">            ``None``.</span>
 <span class="sd">        dtype (Optional[torch.dtype]): Target floating-point dtype. Defaults to</span>
 <span class="sd">            ``torch.get_default_dtype()``.</span>
-<span class="sd">        eps (float): Boundary clamp margin in ``[0, 0.5)``. Defaults to</span>
-<span class="sd">            ``1e-5``.</span>
+<span class="sd">        eps (float): Boundary clamp margin in ``[0, 0.5)``. Passing ``eps=0.0``</span>
+<span class="sd">            disables clamping and allows tail draws to round to exact ``0.0``</span>
+<span class="sd">            or ``1.0`` (common for small ``alpha``). Defaults to ``1e-5``.</span>
 <span class="sd">        generator (Optional[torch.Generator]): Optional RNG for deterministic</span>
 <span class="sd">            sampling. Defaults to ``None``.</span>
 
@@ -829,9 +880,9 @@
     <span class="p">)</span>
 
     <span class="k">if</span> <span class="n">alpha_f</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">:</span>
-        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span><span class="p">)</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="n">_rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span>
     <span class="k">elif</span> <span class="n">alpha_f</span> <span class="o">==</span> <span class="mf">0.5</span><span class="p">:</span>
-        <span class="n">u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span><span class="p">)</span>
+        <span class="n">u</span> <span class="o">=</span> <span class="n">_rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span>
         <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span> <span class="o">*</span> <span class="n">u</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">()</span>
     <span class="k">elif</span> <span class="n">alpha_f</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
         <span class="c1"># Exact log-space Gamma(alpha + 1) shape boost:</span>
@@ -840,12 +891,8 @@
         <span class="n">conc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">alpha_f</span> <span class="o">+</span> <span class="mf">1.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span><span class="p">)</span>
         <span class="n">g1</span><span class="p">,</span> <span class="n">g2</span> <span class="o">=</span> <span class="n">_sample_standard_gamma_pair</span><span class="p">(</span><span class="n">conc</span><span class="p">,</span> <span class="n">generator</span><span class="p">)</span>
         <span class="n">tiny</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">work_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span>
-        <span class="n">u1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span>
-            <span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span>
-        <span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">)</span>
-        <span class="n">u2</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">rand</span><span class="p">(</span>
-            <span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">work_dtype</span>
-        <span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">)</span>
+        <span class="n">u1</span> <span class="o">=</span> <span class="n">_rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">)</span>
+        <span class="n">u2</span> <span class="o">=</span> <span class="n">_rand</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">)</span>
         <span class="n">log_ratio</span> <span class="o">=</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">g1</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">))</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">g2</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">)))</span> <span class="o">+</span> <span class="p">(</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u1</span><span class="p">)</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">u2</span><span class="p">)</span>
         <span class="p">)</span> <span class="o">/</span> <span class="n">alpha_f</span>
@@ -869,7 +916,21 @@
     <span class="n">out</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
     <span class="k">for</span> <span class="n">lam</span> <span class="ow">in</span> <span class="n">logsnrs</span><span class="p">:</span>
         <span class="n">tv</span> <span class="o">=</span> <span class="n">_builtin_logsnr_inverse_py</span><span class="p">(</span><span class="n">sched</span><span class="p">,</span> <span class="n">lam</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">tv</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">tv</span><span class="p">)</span> <span class="ow">and</span> <span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">tv</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">tv</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_finite_real</span><span class="p">(</span><span class="n">tv</span><span class="p">)</span> <span class="ow">and</span> <span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">tv</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">):</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">sched</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="n">sched</span><span class="o">.</span><span class="vm">__class__</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+                <span class="n">t0</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">sched</span><span class="o">.</span><span class="n">beta_min</span><span class="p">)</span> <span class="o">+</span> <span class="nb">float</span><span class="p">(</span><span class="n">sched</span><span class="o">.</span><span class="n">beta_max</span><span class="p">))</span>
+                <span class="k">if</span> <span class="n">t0</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">:</span>
+                    <span class="n">min_logsnr</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="o">-</span><span class="p">(</span><span class="n">t0</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="o">-</span><span class="n">math</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">t0</span><span class="p">)))</span>
+                        <span class="k">if</span> <span class="n">t0</span> <span class="o">&gt;</span> <span class="mf">1.0</span>
+                        <span class="k">else</span> <span class="o">-</span><span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="n">t0</span><span class="p">))</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">lam</span> <span class="o">&lt;</span> <span class="n">min_logsnr</span><span class="p">:</span>
+                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                            <span class="sa">f</span><span class="s2">"VPScheduler(beta_min=</span><span class="si">{</span><span class="n">sched</span><span class="o">.</span><span class="n">beta_min</span><span class="si">}</span><span class="s2">, beta_max=</span><span class="si">{</span><span class="n">sched</span><span class="o">.</span><span class="n">beta_max</span><span class="si">}</span><span class="s2">) "</span>
+                            <span class="sa">f</span><span class="s2">"reaches minimum log-SNR </span><span class="si">{</span><span class="n">min_logsnr</span><span class="si">:</span><span class="s2">.6g</span><span class="si">}</span><span class="s2"> at t=0; requested </span><span class="si">{</span><span class="n">context</span><span class="si">}</span><span class="s2"> "</span>
+                            <span class="sa">f</span><span class="s2">"is outside [0, 1] (produced t=</span><span class="si">{</span><span class="n">tv</span><span class="si">}</span><span class="s2">). Use logsnr_min &gt; </span><span class="si">{</span><span class="n">min_logsnr</span><span class="si">:</span><span class="s2">.6g</span><span class="si">}</span><span class="s2">."</span>
+                        <span class="p">)</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"scheduler.snr_inverse produced invalid time </span><span class="si">{</span><span class="n">tv</span><span class="si">}</span><span class="s2"> for </span><span class="si">{</span><span class="n">context</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
@@ -890,7 +951,7 @@
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"edm_time_grid parameters overflowed float64 (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">)."</span>
         <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">s_max_inv</span><span class="p">)</span> <span class="ow">and</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">s_min_inv</span><span class="p">)):</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_finite_real</span><span class="p">(</span><span class="n">s_max_inv</span><span class="p">)</span> <span class="ow">and</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">s_min_inv</span><span class="p">)):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"edm_time_grid parameters overflowed float64 (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">)."</span>
         <span class="p">)</span>
@@ -901,7 +962,7 @@
         <span class="c1"># Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling</span>
         <span class="c1"># s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).</span>
         <span class="n">base</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">frac</span><span class="p">)</span> <span class="o">*</span> <span class="n">s_max_inv</span> <span class="o">+</span> <span class="n">frac</span> <span class="o">*</span> <span class="n">s_min_inv</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">base</span><span class="p">)</span> <span class="ow">and</span> <span class="n">base</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_finite_real</span><span class="p">(</span><span class="n">base</span><span class="p">)</span> <span class="ow">and</span> <span class="n">base</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"edm_time_grid produced invalid noise scale at step </span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2"> (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">)."</span>
             <span class="p">)</span>
@@ -929,7 +990,7 @@
             <span class="sa">f</span><span class="s2">"EDM schedule parameters (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">) "</span>
             <span class="s2">"overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."</span>
         <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">s_max_inv</span><span class="p">)</span> <span class="ow">and</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">s_min_inv</span><span class="p">)):</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_finite_real</span><span class="p">(</span><span class="n">s_max_inv</span><span class="p">)</span> <span class="ow">and</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">s_min_inv</span><span class="p">)):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"EDM schedule parameters (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">) "</span>
             <span class="s2">"overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."</span>
@@ -973,7 +1034,10 @@
 
 <span class="sd">    Args:</span>
 <span class="sd">        num_steps (int): Number of solver intervals :math:`N` (must be</span>
-<span class="sd">            ``&gt;= 1``). Output has length ``num_steps + 1``.</span>
+<span class="sd">            ``&gt;= 1``). Output has length ``num_steps + 1``. Under</span>
+<span class="sd">            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``</span>
+<span class="sd">            requires PyTorch ``&gt;= 2.6`` (older builds require static</span>
+<span class="sd">            ``num_steps``).</span>
 <span class="sd">        scheduler (Optional[Scheduler]): Scheduler mapping SNR</span>
 <span class="sd">            :math:`\alpha_t / \sigma_t = 1 / \sigma_i` to time ``t``. Defaults</span>
 <span class="sd">            to ``CondOTScheduler()``.</span>
@@ -1168,7 +1232,10 @@
 
 <span class="sd">    Args:</span>
 <span class="sd">        num_steps (int): Number of solver intervals (must be ``&gt;= 1``). Output</span>
-<span class="sd">            has length ``num_steps + 1``.</span>
+<span class="sd">            has length ``num_steps + 1``. Under</span>
+<span class="sd">            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``</span>
+<span class="sd">            requires PyTorch ``&gt;= 2.6`` (older builds require static</span>
+<span class="sd">            ``num_steps``).</span>
 <span class="sd">        scheduler (Optional[Scheduler]): Scheduler providing ``snr_inverse``.</span>
 <span class="sd">            Defaults to ``CondOTScheduler()``.</span>
 <span class="sd">        logsnr_min (float): Minimum log-SNR :math:`\lambda_{\min}`. Defaults to</span>

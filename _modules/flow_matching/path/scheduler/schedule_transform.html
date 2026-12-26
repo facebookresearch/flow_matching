@@ -372,7 +372,9 @@
 <span class="c1"># This source code is licensed under the CC-by-NC license found in the</span>
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">cast</span><span class="p">,</span> <span class="n">Optional</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">fractions</span><span class="w"> </span><span class="kn">import</span> <span class="n">Fraction</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">cast</span><span class="p">,</span> <span class="n">Optional</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
@@ -389,17 +391,150 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_is_identical_builtin_scheduler</span><span class="p">(</span><span class="n">orig</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">new</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
-    <span class="n">orig_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">orig</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">type</span><span class="p">(</span><span class="n">new</span><span class="p">):</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_exact_builtin_kind</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return a string tag for exact built-in scheduler classes (empty for subclasses)."""</span>
+    <span class="n">sched_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"vp"</span>
+    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"linear_vp"</span>
+    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"poly"</span>
+    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"condot"</span>
+    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"cosine"</span>
+    <span class="k">return</span> <span class="s2">""</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_new_power_kind</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return ``"condot"`` or ``"poly"`` if ``scheduler`` inherits their ``__call__``."""</span>
+    <span class="n">sched_call</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span><span class="o">.</span><span class="fm">__call__</span>
+    <span class="k">if</span> <span class="n">sched_call</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="o">.</span><span class="fm">__call__</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">"condot"</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="n">sched_call</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="o">.</span><span class="fm">__call__</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="s2">"poly"</span>
+    <span class="k">return</span> <span class="s2">""</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_uses_default_convex_snr_inverse</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True when ``scheduler`` uses the unmodified ``ConvexScheduler.snr_inverse``."""</span>
+    <span class="k">return</span> <span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="n">ConvexScheduler</span><span class="p">)</span>
+        <span class="ow">and</span> <span class="s2">"snr_inverse"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">scheduler</span><span class="o">.</span><span class="vm">__dict__</span>
+        <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">snr_inverse</span> <span class="ow">is</span> <span class="n">ConvexScheduler</span><span class="o">.</span><span class="n">snr_inverse</span>
+    <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_finite_real</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True if scalar ``val`` is finite without calling ``math.isfinite`` (SymFloat-safe)."""</span>
+    <span class="k">return</span> <span class="nb">bool</span><span class="p">(</span><span class="n">val</span> <span class="o">==</span> <span class="n">val</span> <span class="ow">and</span> <span class="nb">abs</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">))</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_two_prod_float</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Error-free Veltkamp-Dekker float64 product ``a * b == hi + lo`` (pure float, Dynamo-safe)."""</span>
+    <span class="n">hi</span> <span class="o">=</span> <span class="n">a</span> <span class="o">*</span> <span class="n">b</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">hi</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">hi</span><span class="p">,</span> <span class="mf">0.0</span>
+    <span class="n">split</span> <span class="o">=</span> <span class="mf">134217729.0</span>  <span class="c1"># 2^27 + 1</span>
+    <span class="n">ca</span> <span class="o">=</span> <span class="n">split</span> <span class="o">*</span> <span class="n">a</span>
+    <span class="n">cb</span> <span class="o">=</span> <span class="n">split</span> <span class="o">*</span> <span class="n">b</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">ca</span><span class="p">)</span> <span class="ow">and</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">cb</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="n">hi</span><span class="p">,</span> <span class="mf">0.0</span>
+    <span class="n">a_hi</span> <span class="o">=</span> <span class="n">ca</span> <span class="o">-</span> <span class="p">(</span><span class="n">ca</span> <span class="o">-</span> <span class="n">a</span><span class="p">)</span>
+    <span class="n">a_lo</span> <span class="o">=</span> <span class="n">a</span> <span class="o">-</span> <span class="n">a_hi</span>
+    <span class="n">b_hi</span> <span class="o">=</span> <span class="n">cb</span> <span class="o">-</span> <span class="p">(</span><span class="n">cb</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>
+    <span class="n">b_lo</span> <span class="o">=</span> <span class="n">b</span> <span class="o">-</span> <span class="n">b_hi</span>
+    <span class="n">lo</span> <span class="o">=</span> <span class="p">((</span><span class="n">a_hi</span> <span class="o">*</span> <span class="n">b_hi</span> <span class="o">-</span> <span class="n">hi</span><span class="p">)</span> <span class="o">+</span> <span class="n">a_hi</span> <span class="o">*</span> <span class="n">b_lo</span> <span class="o">+</span> <span class="n">a_lo</span> <span class="o">*</span> <span class="n">b_hi</span><span class="p">)</span> <span class="o">+</span> <span class="n">a_lo</span> <span class="o">*</span> <span class="n">b_lo</span>
+    <span class="k">return</span> <span class="n">hi</span><span class="p">,</span> <span class="n">lo</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_two_sum_float</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Error-free Knuth float64 sum ``a + b == s + e`` (pure float, Dynamo-safe)."""</span>
+    <span class="n">s</span> <span class="o">=</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span>
+    <span class="n">v</span> <span class="o">=</span> <span class="n">s</span> <span class="o">-</span> <span class="n">a</span>
+    <span class="n">e</span> <span class="o">=</span> <span class="p">(</span><span class="n">a</span> <span class="o">-</span> <span class="p">(</span><span class="n">s</span> <span class="o">-</span> <span class="n">v</span><span class="p">))</span> <span class="o">+</span> <span class="p">(</span><span class="n">b</span> <span class="o">-</span> <span class="n">v</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">s</span><span class="p">,</span> <span class="n">e</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_declining_vp_disc_0_s_float</span><span class="p">(</span>
+    <span class="n">b_o</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">B_o</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">b_n</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">B_n</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">s_o</span><span class="p">:</span> <span class="nb">float</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Compute exact ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2`` via Shewchuk expansion (Dynamo-safe)."""</span>
+    <span class="c1"># Normalize by exact power-of-two 2^-e (zero mantissa rounding even for</span>
+    <span class="c1"># non-power-of-two scales like s_o = 3.0), run the exact 5-product Shewchuk</span>
+    <span class="c1"># expansion, and divide by s_o_p2^2 only after cancellation.</span>
+    <span class="n">s_o_p2</span><span class="p">,</span> <span class="n">e</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">frexp</span><span class="p">(</span><span class="n">s_o</span><span class="p">)</span>
+    <span class="n">b_o_p2</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ldexp</span><span class="p">(</span><span class="n">b_o</span><span class="p">,</span> <span class="o">-</span><span class="n">e</span><span class="p">)</span>
+    <span class="n">B_o_p2</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ldexp</span><span class="p">(</span><span class="n">B_o</span><span class="p">,</span> <span class="o">-</span><span class="n">e</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">b_n_p2</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ldexp</span><span class="p">(</span><span class="n">b_n</span><span class="p">,</span> <span class="o">-</span><span class="n">e</span><span class="p">)</span>
+        <span class="n">B_n_p2</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">ldexp</span><span class="p">(</span><span class="n">B_n</span><span class="p">,</span> <span class="o">-</span><span class="n">e</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OverflowError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">b_n_p2</span><span class="p">)</span> <span class="ow">and</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">B_n_p2</span><span class="p">)):</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)</span>
+    <span class="n">terms</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">x_f</span><span class="p">,</span> <span class="n">y_f</span> <span class="ow">in</span> <span class="p">(</span>
+        <span class="p">(</span><span class="n">b_o_p2</span><span class="p">,</span> <span class="n">b_o_p2</span><span class="p">),</span>
+        <span class="p">(</span><span class="n">B_o_p2</span><span class="p">,</span> <span class="n">b_n_p2</span><span class="p">),</span>
+        <span class="p">(</span><span class="n">B_o_p2</span><span class="p">,</span> <span class="n">B_n_p2</span><span class="p">),</span>
+        <span class="p">(</span><span class="o">-</span><span class="n">b_o_p2</span><span class="p">,</span> <span class="n">b_n_p2</span><span class="p">),</span>
+        <span class="p">(</span><span class="o">-</span><span class="n">b_o_p2</span><span class="p">,</span> <span class="n">B_n_p2</span><span class="p">),</span>
+    <span class="p">):</span>
+        <span class="n">hi</span><span class="p">,</span> <span class="n">lo</span> <span class="o">=</span> <span class="n">_two_prod_float</span><span class="p">(</span><span class="n">x_f</span><span class="p">,</span> <span class="n">y_f</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">hi</span><span class="p">):</span>
+            <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">hi</span> <span class="o">!=</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="n">terms</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">hi</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">lo</span> <span class="o">!=</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="n">terms</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">lo</span><span class="p">)</span>
+    <span class="n">exp</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="k">for</span> <span class="n">val</span> <span class="ow">in</span> <span class="n">terms</span><span class="p">:</span>
+        <span class="n">q</span> <span class="o">=</span> <span class="n">val</span>
+        <span class="n">new_exp</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">for</span> <span class="n">comp</span> <span class="ow">in</span> <span class="n">exp</span><span class="p">:</span>
+            <span class="n">q</span><span class="p">,</span> <span class="n">err</span> <span class="o">=</span> <span class="n">_two_sum_float</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">comp</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">err</span> <span class="o">!=</span> <span class="mf">0.0</span><span class="p">:</span>
+                <span class="n">new_exp</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">err</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">q</span> <span class="o">!=</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="n">new_exp</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">q</span><span class="p">)</span>
+        <span class="n">exp</span> <span class="o">=</span> <span class="n">new_exp</span>
+    <span class="n">num</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">fsum</span><span class="p">(</span><span class="n">exp</span><span class="p">)</span> <span class="k">if</span> <span class="n">exp</span> <span class="k">else</span> <span class="mf">0.0</span>
+    <span class="k">return</span> <span class="n">num</span> <span class="o">/</span> <span class="p">(</span><span class="n">s_o_p2</span> <span class="o">*</span> <span class="n">s_o_p2</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_declining_vp_disc_0_s</span><span class="p">(</span>
+    <span class="n">b_o</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">B_o</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">b_n</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">B_n</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">s_o</span><span class="p">:</span> <span class="nb">float</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Compute exact ``(b_o^2 + (B_o - b_o)*(b_n + B_n)) / s_o^2``, returning ``+-inf`` on overflow."""</span>
+    <span class="n">f_bo</span> <span class="o">=</span> <span class="n">Fraction</span><span class="p">(</span><span class="n">b_o</span><span class="p">)</span>
+    <span class="n">f_Bo</span> <span class="o">=</span> <span class="n">Fraction</span><span class="p">(</span><span class="n">B_o</span><span class="p">)</span>
+    <span class="n">f_bn</span> <span class="o">=</span> <span class="n">Fraction</span><span class="p">(</span><span class="n">b_n</span><span class="p">)</span>
+    <span class="n">f_Bn</span> <span class="o">=</span> <span class="n">Fraction</span><span class="p">(</span><span class="n">B_n</span><span class="p">)</span>
+    <span class="n">f_so</span> <span class="o">=</span> <span class="n">Fraction</span><span class="p">(</span><span class="n">s_o</span><span class="p">)</span>
+    <span class="n">frac</span> <span class="o">=</span> <span class="p">(</span><span class="n">f_bo</span> <span class="o">*</span> <span class="n">f_bo</span> <span class="o">+</span> <span class="p">(</span><span class="n">f_Bo</span> <span class="o">-</span> <span class="n">f_bo</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">f_bn</span> <span class="o">+</span> <span class="n">f_Bn</span><span class="p">))</span> <span class="o">/</span> <span class="p">(</span><span class="n">f_so</span> <span class="o">*</span> <span class="n">f_so</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">frac</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OverflowError</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)</span> <span class="k">if</span> <span class="n">frac</span><span class="o">.</span><span class="n">numerator</span> <span class="o">&lt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_identical_builtin_scheduler</span><span class="p">(</span>
+    <span class="n">orig</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">new</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">orig_kind</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">new_kind</span><span class="p">:</span> <span class="nb">str</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">orig_kind</span> <span class="ow">or</span> <span class="n">orig_kind</span> <span class="o">!=</span> <span class="n">new_kind</span><span class="p">:</span>
         <span class="k">return</span> <span class="kc">False</span>
-    <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CondOTScheduler</span><span class="p">,</span> <span class="n">CosineScheduler</span><span class="p">,</span> <span class="n">LinearVPScheduler</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">orig_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"condot"</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear_vp"</span><span class="p">):</span>
         <span class="k">return</span> <span class="kc">True</span>
-    <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"poly"</span><span class="p">:</span>
         <span class="n">orig_poly</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="n">orig</span><span class="p">)</span>
         <span class="n">new_poly</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="n">new</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">orig_poly</span><span class="o">.</span><span class="n">n</span> <span class="o">==</span> <span class="n">new_poly</span><span class="o">.</span><span class="n">n</span>
-    <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"vp"</span><span class="p">:</span>
         <span class="n">orig_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">orig</span><span class="p">)</span>
         <span class="n">new_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">new</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span>
@@ -409,9 +544,9 @@
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_eval_new_scheduler</span><span class="p">(</span>
-    <span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">r_val</span><span class="p">:</span> <span class="n">Tensor</span>
+    <span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">r_val</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">new_kind</span><span class="p">:</span> <span class="nb">str</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]]:</span>
-    <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">r_val</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"linear_vp"</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">r_val</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
         <span class="n">at_end</span> <span class="o">=</span> <span class="p">(</span><span class="n">r_val</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">)</span> <span class="o">|</span> <span class="p">(</span><span class="n">r_val</span> <span class="o">==</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">)</span>
         <span class="n">safe_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">at_end</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">r_val</span><span class="p">),</span> <span class="n">r_val</span><span class="p">)</span>
         <span class="n">out</span> <span class="o">=</span> <span class="n">scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">safe_r</span><span class="p">)</span>
@@ -419,8 +554,8 @@
         <span class="n">sigma_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">at_end</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">),</span> <span class="n">out</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">alpha_r</span><span class="p">,</span> <span class="n">sigma_r</span><span class="p">,</span> <span class="n">out</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">out</span><span class="o">.</span><span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">at_end</span>
     <span class="k">if</span> <span class="p">(</span>
-        <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span> <span class="ow">is</span> <span class="n">VPScheduler</span>
-        <span class="ow">and</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">beta_min</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
+        <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"vp"</span>
+        <span class="ow">and</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">beta_min</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
         <span class="ow">and</span> <span class="ow">not</span> <span class="n">r_val</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
     <span class="p">):</span>
         <span class="n">at_end</span> <span class="o">=</span> <span class="n">r_val</span> <span class="o">==</span> <span class="mf">1.0</span>
@@ -430,7 +565,7 @@
         <span class="n">sigma_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">at_end</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">),</span> <span class="n">out</span><span class="o">.</span><span class="n">sigma_t</span><span class="p">)</span>
         <span class="n">d_alpha_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">at_end</span><span class="p">,</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">scheduler</span><span class="o">.</span><span class="n">beta_min</span><span class="p">),</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">beta_min</span><span class="p">),</span>
             <span class="n">out</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="p">,</span>
         <span class="p">)</span>
         <span class="k">return</span> <span class="n">alpha_r</span><span class="p">,</span> <span class="n">sigma_r</span><span class="p">,</span> <span class="n">d_alpha_r</span><span class="p">,</span> <span class="n">out</span><span class="o">.</span><span class="n">d_sigma_t</span><span class="p">,</span> <span class="n">at_end</span>
@@ -529,31 +664,91 @@
         <span class="n">new_scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span>
     <span class="p">):</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">velocity_model</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span> <span class="o">=</span> <span class="n">original_scheduler</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span> <span class="o">=</span> <span class="n">new_scheduler</span>
-        <span class="c1"># Precompute once in __init__ so PyTorch 2.1-2.4 TorchDynamo does not</span>
-        <span class="c1"># mis-evaluate class-attribute inspection inside forward().</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="nb">isinstance</span><span class="p">(</span><span class="n">original_scheduler</span><span class="p">,</span> <span class="n">ConvexScheduler</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="s2">"snr_inverse"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">original_scheduler</span><span class="o">.</span><span class="vm">__dict__</span>
-            <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">original_scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">snr_inverse</span> <span class="ow">is</span> <span class="n">ConvexScheduler</span><span class="o">.</span><span class="n">snr_inverse</span>
-        <span class="p">)</span>
-        <span class="c1"># New schedulers inheriting the built-in CondOT/Polynomial __call__ have</span>
-        <span class="c1"># a known power order at r = 0, so the exact r^(m/n) closed form applies.</span>
-        <span class="n">new_call</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">new_scheduler</span><span class="p">)</span><span class="o">.</span><span class="fm">__call__</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_new_is_condot_call</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">new_call</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="o">.</span><span class="fm">__call__</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_new_is_poly_call</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="nb">isinstance</span><span class="p">(</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">PolynomialConvexScheduler</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="n">new_call</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="o">.</span><span class="fm">__call__</span>
-        <span class="p">)</span>
-
+        <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_vp_declining_disc_0_s</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_vp_cached_betas</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span>
-            <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">,</span> <span class="s2">"snr_inverse"</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="nb">callable</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">)</span>
+            <span class="nb">hasattr</span><span class="p">(</span><span class="n">original_scheduler</span><span class="p">,</span> <span class="s2">"snr_inverse"</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="nb">callable</span><span class="p">(</span><span class="n">original_scheduler</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
                 <span class="s2">"The original scheduler must have a callable 'snr_inverse' method."</span>
             <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span> <span class="o">=</span> <span class="n">original_scheduler</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span> <span class="o">=</span> <span class="n">new_scheduler</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_refresh_vp_pair_cache</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">orig_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"original_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">new_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"new_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">==</span> <span class="s2">"vp"</span>
+            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">==</span> <span class="s2">"vp"</span>
+            <span class="ow">and</span> <span class="n">orig_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+            <span class="ow">and</span> <span class="n">new_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="p">):</span>
+            <span class="n">orig_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">orig_sched</span><span class="p">)</span>
+            <span class="n">new_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="n">new_sched</span><span class="p">)</span>
+            <span class="n">b_o</span> <span class="o">=</span> <span class="n">orig_vp</span><span class="o">.</span><span class="n">beta_min</span>
+            <span class="n">B_o</span> <span class="o">=</span> <span class="n">orig_vp</span><span class="o">.</span><span class="n">beta_max</span>
+            <span class="n">b_n</span> <span class="o">=</span> <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_min</span>
+            <span class="n">B_n</span> <span class="o">=</span> <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_max</span>
+            <span class="k">if</span> <span class="n">B_o</span> <span class="o">&lt;</span> <span class="n">b_o</span><span class="p">:</span>
+                <span class="n">s_o</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b_o</span><span class="p">,</span> <span class="n">B_o</span><span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_vp_declining_disc_0_s</span> <span class="o">=</span> <span class="n">_declining_vp_disc_0_s</span><span class="p">(</span>
+                    <span class="n">b_o</span><span class="p">,</span> <span class="n">B_o</span><span class="p">,</span> <span class="n">b_n</span><span class="p">,</span> <span class="n">B_n</span><span class="p">,</span> <span class="n">s_o</span>
+                <span class="p">)</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_vp_cached_betas</span> <span class="o">=</span> <span class="p">(</span><span class="n">b_o</span><span class="p">,</span> <span class="n">B_o</span><span class="p">,</span> <span class="n">b_n</span><span class="p">,</span> <span class="n">B_n</span><span class="p">)</span>
+                <span class="k">return</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_vp_declining_disc_0_s</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_vp_cached_betas</span> <span class="o">=</span> <span class="kc">None</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"original_scheduler"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="nb">hasattr</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="s2">"snr_inverse"</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">callable</span><span class="p">(</span><span class="n">value</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">)):</span>
+                <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
+                    <span class="s2">"The original scheduler must have a callable 'snr_inverse' method."</span>
+                <span class="p">)</span>
+            <span class="c1"># Clear any stale module/dict entry when switching between plain</span>
+            <span class="c1"># Scheduler objects and nn.Module-backed custom schedulers.</span>
+            <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_modules</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+                <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="n">_modules</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+            <span class="k">elif</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+                <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+            <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span> <span class="o">=</span> <span class="n">_uses_default_convex_snr_inverse</span><span class="p">(</span>
+                <span class="n">value</span>
+            <span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_refresh_vp_pair_cache</span><span class="p">()</span>
+            <span class="k">return</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"new_scheduler"</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_modules</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+                <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="n">_modules</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+            <span class="k">elif</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+                <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
+            <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="o">=</span> <span class="n">_new_power_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_refresh_vp_pair_cache</span><span class="p">()</span>
+            <span class="k">return</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">__setstate__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">state</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="n">__setstate__</span><span class="p">(</span><span class="n">state</span><span class="p">)</span>
+        <span class="n">orig_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"original_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="n">new_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"new_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">orig_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">orig_sched</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span> <span class="o">=</span> <span class="n">_uses_default_convex_snr_inverse</span><span class="p">(</span>
+                <span class="n">orig_sched</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="n">new_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">new_sched</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="o">=</span> <span class="n">_new_power_kind</span><span class="p">(</span><span class="n">new_sched</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_refresh_vp_pair_cache</span><span class="p">()</span>
 
 <div class="viewcode-block" id="ScheduleTransformedModel.forward">
 <a class="viewcode-back" href="../../../../generated/flow_matching.path.scheduler.ScheduleTransformedModel.html#flow_matching.path.scheduler.ScheduleTransformedModel.forward">[docs]</a>
@@ -596,10 +791,13 @@
 <span class="sd">        ``float32`` to avoid reduced-precision cancellation and overflow during</span>
 <span class="sd">        backward reductions. Floating-point ``t`` is passed to the wrapped model in</span>
 <span class="sd">        ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per</span>
-<span class="sd">        ``torch.get_default_dtype()``)</span>
-<span class="sd">        for compatibility with half-precision model weights; when a model's own</span>
-<span class="sd">        internal gradient w.r.t. ``t`` exceeds ``float16`` range (for example,</span>
-<span class="sd">        an unscaled sum over large spatial tensors), pass ``t`` in ``float32``.</span>
+<span class="sd">        ``torch.get_default_dtype()``) and ``x`` is passed in the promoted dtype of</span>
+<span class="sd">        ``(x.dtype, t.dtype)``. A half-precision model therefore expects ``t`` in</span>
+<span class="sd">        the same half dtype; passing ``t`` in ``float32`` promotes ``x`` to</span>
+<span class="sd">        ``float32`` and should only be used with models that accept ``float32``</span>
+<span class="sd">        inputs. The direct identity pass-through applies when</span>
+<span class="sd">        ``original_scheduler is new_scheduler`` or both are equal built-in</span>
+<span class="sd">        schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch &gt;= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).</span>
 
 <span class="sd">        Args:</span>
 <span class="sd">            x (Tensor): :math:`x_t`, the input tensor.</span>
@@ -623,13 +821,13 @@
             <span class="p">)</span>
         <span class="n">r</span> <span class="o">=</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
 
-        <span class="n">orig_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">)</span>
+        <span class="n">orig_kind</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span>
         <span class="n">lvp_sing</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">new_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span>
+        <span class="n">new_kind</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span>
         <span class="n">is_identity</span> <span class="o">=</span> <span class="p">(</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span> <span class="ow">is</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span>
             <span class="ow">or</span> <span class="n">_is_identical_builtin_scheduler</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">orig_kind</span><span class="p">,</span> <span class="n">new_kind</span>
             <span class="p">)</span>
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">is_identity</span><span class="p">:</span>
@@ -666,11 +864,13 @@
                 <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">u_out</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
                 <span class="n">u_out</span><span class="p">,</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span> <span class="ow">and</span> <span class="n">new_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"vp"</span> <span class="ow">and</span> <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"vp"</span><span class="p">:</span>
             <span class="c1"># Both schedules are unit-norm VP, so matching SNR is equivalent to</span>
             <span class="c1"># matching integrated rates T_orig(t) = T_new(r) with s_r == 1 and</span>
-            <span class="c1"># d_log_s_r == 0 identically (avoiding float32 cancellation near r = 1</span>
-            <span class="c1"># and preserving exact finite values and derivatives at r = 1).</span>
+            <span class="c1"># d_log_s_r == 0 identically. Normalize by s_o = max(b_o, B_o) and</span>
+            <span class="c1"># s_n = max(b_n, B_n) so extreme scales (1e-200 to 1e+155) never</span>
+            <span class="c1"># overflow/underflow b_o^2, and anchor declining discriminants at</span>
+            <span class="c1"># r = 0 using exact Fraction arithmetic to avoid cancellation.</span>
             <span class="n">orig_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">)</span>
             <span class="n">new_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span>
             <span class="n">vp_acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
@@ -681,68 +881,213 @@
             <span class="n">B_o</span> <span class="o">=</span> <span class="n">orig_vp</span><span class="o">.</span><span class="n">beta_max</span>
             <span class="n">b_n</span> <span class="o">=</span> <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_min</span>
             <span class="n">B_n</span> <span class="o">=</span> <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_max</span>
+            <span class="n">s_o</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b_o</span><span class="p">,</span> <span class="n">B_o</span><span class="p">)</span>
+            <span class="n">s_n</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b_n</span><span class="p">,</span> <span class="n">B_n</span><span class="p">)</span>
+            <span class="n">b_os</span> <span class="o">=</span> <span class="n">b_o</span> <span class="o">/</span> <span class="n">s_o</span>
+            <span class="n">B_os</span> <span class="o">=</span> <span class="n">B_o</span> <span class="o">/</span> <span class="n">s_o</span>
+            <span class="n">b_ns</span> <span class="o">=</span> <span class="n">b_n</span> <span class="o">/</span> <span class="n">s_n</span>
+            <span class="n">B_ns</span> <span class="o">=</span> <span class="n">B_n</span> <span class="o">/</span> <span class="n">s_n</span>
+            <span class="n">ratio</span> <span class="o">=</span> <span class="n">s_n</span> <span class="o">/</span> <span class="n">s_o</span>
             <span class="n">one_minus_r</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">r_vp</span>
-            <span class="n">T_new</span> <span class="o">=</span> <span class="n">b_n</span> <span class="o">*</span> <span class="n">one_minus_r</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_n</span> <span class="o">-</span> <span class="n">b_n</span><span class="p">)</span> <span class="o">*</span> <span class="n">one_minus_r</span> <span class="o">*</span> <span class="n">one_minus_r</span>
-            <span class="n">dT_new</span> <span class="o">=</span> <span class="n">b_n</span> <span class="o">+</span> <span class="p">(</span><span class="n">B_n</span> <span class="o">-</span> <span class="n">b_n</span><span class="p">)</span> <span class="o">*</span> <span class="n">one_minus_r</span>
+            <span class="n">dT_new_s</span> <span class="o">=</span> <span class="n">b_ns</span> <span class="o">*</span> <span class="n">r_vp</span> <span class="o">+</span> <span class="n">B_ns</span> <span class="o">*</span> <span class="n">one_minus_r</span>
+            <span class="n">T_new_s</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">one_minus_r</span> <span class="o">*</span> <span class="p">(</span><span class="n">b_ns</span> <span class="o">+</span> <span class="n">dT_new_s</span><span class="p">)</span>
+            <span class="n">bn_so</span> <span class="o">=</span> <span class="n">b_n</span> <span class="o">/</span> <span class="n">s_o</span>
+            <span class="n">Bn_so</span> <span class="o">=</span> <span class="n">B_n</span> <span class="o">/</span> <span class="n">s_o</span>
+            <span class="c1"># Compute dT_new / s_o and T_new / s_o directly from (b_n/s_o, B_n/s_o)</span>
+            <span class="c1"># when finite (masking non-finite Bn_so at one_minus_r == 0) so</span>
+            <span class="c1"># disparate new betas (e.g. B_n &gt;&gt; b_n or s_n/s_o &gt; float64 max)</span>
+            <span class="c1"># never lose b_n / s_o at r = 1.0 to b_n / s_n underflow or inf * 0.</span>
+            <span class="k">if</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">bn_so</span><span class="p">)</span> <span class="ow">and</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">Bn_so</span><span class="p">):</span>
+                <span class="n">dT_new_scaled</span> <span class="o">=</span> <span class="n">bn_so</span> <span class="o">*</span> <span class="n">r_vp</span> <span class="o">+</span> <span class="n">Bn_so</span> <span class="o">*</span> <span class="n">one_minus_r</span>
+                <span class="n">T_new_scaled</span> <span class="o">=</span> <span class="n">one_minus_r</span> <span class="o">*</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">bn_so</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">dT_new_scaled</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">bn_so</span><span class="p">):</span>
+                <span class="n">zero_omr</span> <span class="o">=</span> <span class="n">one_minus_r</span> <span class="o">==</span> <span class="mi">0</span>
+                <span class="n">Bn_term</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">zero_omr</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">one_minus_r</span><span class="p">),</span> <span class="n">Bn_so</span> <span class="o">*</span> <span class="n">one_minus_r</span>
+                <span class="p">)</span>
+                <span class="n">dT_new_scaled</span> <span class="o">=</span> <span class="n">bn_so</span> <span class="o">*</span> <span class="n">r_vp</span> <span class="o">+</span> <span class="n">Bn_term</span>
+                <span class="n">T_new_scaled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">zero_omr</span><span class="p">,</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">one_minus_r</span><span class="p">),</span>
+                    <span class="n">one_minus_r</span> <span class="o">*</span> <span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">bn_so</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">dT_new_scaled</span><span class="p">),</span>
+                <span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">T_new_scaled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">T_new_s</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">),</span> <span class="n">ratio</span> <span class="o">*</span> <span class="n">T_new_s</span>
+                <span class="p">)</span>
+                <span class="n">dT_new_scaled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">dT_new_s</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">dT_new_s</span><span class="p">),</span> <span class="n">ratio</span> <span class="o">*</span> <span class="n">dT_new_s</span>
+                <span class="p">)</span>
             <span class="n">zero_r</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">r_vp</span>
             <span class="k">if</span> <span class="n">b_o</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">B_o</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="k">if</span> <span class="n">b_n</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">B_n</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                    <span class="n">ratio_sqrt</span> <span class="o">=</span> <span class="p">(</span><span class="n">B_n</span> <span class="o">/</span> <span class="n">B_o</span><span class="p">)</span> <span class="o">**</span> <span class="mf">0.5</span>
+                    <span class="n">ratio_sqrt</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">B_n</span><span class="p">)</span> <span class="o">/</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">B_o</span><span class="p">)</span>
                     <span class="n">q_vp</span> <span class="o">=</span> <span class="n">ratio_sqrt</span> <span class="o">*</span> <span class="n">one_minus_r</span>
                     <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">ratio_sqrt</span> <span class="o">+</span> <span class="n">zero_r</span>
                 <span class="k">else</span><span class="p">:</span>
-                    <span class="n">t_nonpos</span> <span class="o">=</span> <span class="n">T_new</span> <span class="o">&lt;=</span> <span class="mi">0</span>
-                    <span class="n">t_neg</span> <span class="o">=</span> <span class="n">T_new</span> <span class="o">&lt;</span> <span class="mi">0</span>
-                    <span class="n">safe_T_new</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">T_new</span><span class="p">),</span> <span class="n">T_new</span><span class="p">)</span>
-                    <span class="n">q_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">safe_T_new</span> <span class="o">/</span> <span class="n">B_o</span><span class="p">)</span>
+                    <span class="n">t_nonpos</span> <span class="o">=</span> <span class="n">T_new_scaled</span> <span class="o">&lt;=</span> <span class="mi">0</span>
+                    <span class="n">t_neg</span> <span class="o">=</span> <span class="n">T_new_scaled</span> <span class="o">&lt;</span> <span class="mi">0</span>
+                    <span class="n">safe_T_new</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">t_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">),</span> <span class="n">T_new_scaled</span>
+                    <span class="p">)</span>
+                    <span class="n">q_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">safe_T_new</span><span class="p">)</span>
                     <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                         <span class="n">t_neg</span><span class="p">,</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">T_new</span><span class="p">),</span> <span class="n">q_pos</span><span class="p">),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">),</span> <span class="n">q_pos</span><span class="p">),</span>
                     <span class="p">)</span>
                     <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                         <span class="n">t_neg</span><span class="p">,</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
                         <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                             <span class="n">t_nonpos</span><span class="p">,</span>
                             <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span>
-                                <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="n">dT_new</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                                <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
+                                <span class="n">dT_new_scaled</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
                             <span class="p">),</span>
-                            <span class="n">dT_new</span> <span class="o">/</span> <span class="p">(</span><span class="n">B_o</span> <span class="o">*</span> <span class="n">q_pos</span><span class="p">),</span>
+                            <span class="n">dT_new_scaled</span> <span class="o">/</span> <span class="n">q_pos</span><span class="p">,</span>
                         <span class="p">),</span>
                     <span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="n">disc</span> <span class="o">=</span> <span class="n">b_o</span> <span class="o">*</span> <span class="n">b_o</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_o</span> <span class="o">-</span> <span class="n">b_o</span><span class="p">)</span> <span class="o">*</span> <span class="n">T_new</span>
-                <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;=</span> <span class="mi">0</span>
-                <span class="n">disc_neg</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;</span> <span class="mi">0</span>
-                <span class="n">safe_disc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">disc</span><span class="p">),</span> <span class="n">disc</span><span class="p">)</span>
-                <span class="n">sqrt_disc_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_disc</span><span class="p">)</span>
-                <span class="n">denom_q</span> <span class="o">=</span> <span class="n">b_o</span> <span class="o">+</span> <span class="n">sqrt_disc_pos</span>
-                <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                    <span class="n">disc_neg</span><span class="p">,</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                        <span class="n">disc_nonpos</span><span class="p">,</span>
-                        <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_new</span> <span class="o">/</span> <span class="n">b_o</span><span class="p">,</span>
-                        <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_new</span> <span class="o">/</span> <span class="n">denom_q</span><span class="p">,</span>
-                    <span class="p">),</span>
-                <span class="p">)</span>
-                <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                    <span class="n">disc_neg</span><span class="p">,</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                        <span class="n">disc_nonpos</span><span class="p">,</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span>
-                            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="n">dT_new</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">B_o</span> <span class="o">&lt;</span> <span class="n">b_o</span> <span class="ow">or</span> <span class="n">b_os</span> <span class="o">&gt;=</span> <span class="mf">1e-75</span><span class="p">:</span>
+                    <span class="n">disc_near1</span> <span class="o">=</span> <span class="n">b_os</span> <span class="o">*</span> <span class="n">b_os</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_os</span> <span class="o">-</span> <span class="n">b_os</span><span class="p">)</span> <span class="o">*</span> <span class="n">T_new_scaled</span>
+                    <span class="k">if</span> <span class="n">B_o</span> <span class="o">&lt;</span> <span class="n">b_o</span><span class="p">:</span>
+                        <span class="c1"># Use precomputed exact rational disc(0) / s_o^2 to eliminate</span>
+                        <span class="c1"># catastrophic b_o^2 + (B_o - b_o)*(b_n + B_n) cancellation near r = 0.</span>
+                        <span class="k">if</span> <span class="p">(</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">_vp_declining_disc_0_s</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_vp_cached_betas</span> <span class="o">==</span> <span class="p">(</span><span class="n">b_o</span><span class="p">,</span> <span class="n">B_o</span><span class="p">,</span> <span class="n">b_n</span><span class="p">,</span> <span class="n">B_n</span><span class="p">)</span>
+                        <span class="p">):</span>
+                            <span class="n">disc_0_s</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_vp_declining_disc_0_s</span>
+                        <span class="k">elif</span> <span class="p">(</span>
+                            <span class="nb">type</span><span class="p">(</span><span class="n">b_o</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">float</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span>
+                            <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">B_o</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">float</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span>
+                            <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">b_n</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">float</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span>
+                            <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">B_n</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="nb">float</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span>
+                        <span class="p">):</span>
+                            <span class="n">disc_0_s</span> <span class="o">=</span> <span class="n">_declining_vp_disc_0_s_float</span><span class="p">(</span>
+                                <span class="nb">float</span><span class="p">(</span><span class="n">b_o</span><span class="p">),</span>
+                                <span class="nb">float</span><span class="p">(</span><span class="n">B_o</span><span class="p">),</span>
+                                <span class="nb">float</span><span class="p">(</span><span class="n">b_n</span><span class="p">),</span>
+                                <span class="nb">float</span><span class="p">(</span><span class="n">B_n</span><span class="p">),</span>
+                                <span class="nb">float</span><span class="p">(</span><span class="n">s_o</span><span class="p">),</span>
+                            <span class="p">)</span>
+                        <span class="k">else</span><span class="p">:</span>
+                            <span class="n">disc_0_s</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)</span>
+                        <span class="k">if</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">disc_0_s</span><span class="p">):</span>
+                            <span class="n">delta_T_s</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">r_vp</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_ns</span> <span class="o">+</span> <span class="n">dT_new_s</span><span class="p">)</span>
+                            <span class="n">disc_near0</span> <span class="o">=</span> <span class="n">disc_0_s</span> <span class="o">-</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_os</span> <span class="o">-</span> <span class="n">b_os</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span>
+                                <span class="n">ratio</span> <span class="o">*</span> <span class="n">delta_T_s</span>
+                            <span class="p">)</span>
+                            <span class="n">disc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">r_vp</span> <span class="o">&lt;</span> <span class="mf">0.5</span><span class="p">,</span> <span class="n">disc_near0</span><span class="p">,</span> <span class="n">disc_near1</span><span class="p">)</span>
+                        <span class="k">else</span><span class="p">:</span>
+                            <span class="n">disc</span> <span class="o">=</span> <span class="n">disc_near1</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">disc</span> <span class="o">=</span> <span class="n">disc_near1</span>
+                    <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;=</span> <span class="mi">0</span>
+                    <span class="n">disc_neg</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;</span> <span class="mi">0</span>
+                    <span class="n">safe_disc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">disc</span><span class="p">),</span> <span class="n">disc</span><span class="p">)</span>
+                    <span class="n">sqrt_disc_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_disc</span><span class="p">)</span>
+                    <span class="n">denom_q</span> <span class="o">=</span> <span class="n">b_os</span> <span class="o">+</span> <span class="n">sqrt_disc_pos</span>
+                    <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">disc_neg</span><span class="p">,</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_nonpos</span><span class="p">,</span>
+                            <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_new_scaled</span> <span class="o">/</span> <span class="n">b_os</span><span class="p">,</span>
+                            <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_new_scaled</span> <span class="o">/</span> <span class="n">denom_q</span><span class="p">,</span>
                         <span class="p">),</span>
-                        <span class="n">dT_new</span> <span class="o">/</span> <span class="n">sqrt_disc_pos</span><span class="p">,</span>
-                    <span class="p">),</span>
-                <span class="p">)</span>
+                    <span class="p">)</span>
+                    <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">disc_neg</span><span class="p">,</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_nonpos</span><span class="p">,</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span>
+                                <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_scaled</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
+                                <span class="n">dT_new_scaled</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
+                            <span class="p">),</span>
+                            <span class="n">dT_new_scaled</span> <span class="o">/</span> <span class="n">sqrt_disc_pos</span><span class="p">,</span>
+                        <span class="p">),</span>
+                    <span class="p">)</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="c1"># Disparate non-declining betas (B_o &gt; 1e75 * b_o):</span>
+                    <span class="c1"># - For large T_new where 2*(B_o - b_o)*T_new &gt; 1e20 * b_o^2,</span>
+                    <span class="c1">#   b_o^2 is below ulp(1)^2 relative to 2*(B_o - b_o)*T_new, so</span>
+                    <span class="c1">#   scale by sqrt(s_n) / sqrt(s_o) without ever forming s_n / b_o.</span>
+                    <span class="c1"># - Near T_new == 0 (including r = 1.0), keep base scale b_o and</span>
+                    <span class="c1">#   compute ((B_o - b_o) * T_over_bo) / b_o so both values and</span>
+                    <span class="c1">#   derivatives at r = 1.0 stay exact even when (B_o - b_o)/b_o &gt; float64 max.</span>
+                    <span class="n">ratio_sqrt</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">s_n</span><span class="p">)</span> <span class="o">/</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">s_o</span><span class="p">)</span>
+                    <span class="n">t_pos</span> <span class="o">=</span> <span class="n">T_new_s</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="n">safe_T_s_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_pos</span><span class="p">,</span> <span class="n">T_new_s</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">))</span>
+                    <span class="n">denom_big</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_os</span> <span class="o">-</span> <span class="n">b_os</span><span class="p">)</span> <span class="o">*</span> <span class="n">safe_T_s_pos</span><span class="p">)</span>
+                    <span class="n">w_over_so_sqrt</span> <span class="o">=</span> <span class="n">denom_big</span> <span class="o">*</span> <span class="n">ratio_sqrt</span>
+                    <span class="n">is_big</span> <span class="o">=</span> <span class="n">t_pos</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">w_over_so_sqrt</span> <span class="o">&gt;</span> <span class="p">(</span><span class="mf">1e10</span> <span class="o">*</span> <span class="n">b_os</span><span class="p">))</span>
+                    <span class="n">q_big</span> <span class="o">=</span> <span class="p">(</span><span class="n">denom_big</span> <span class="o">/</span> <span class="p">(</span><span class="n">B_os</span> <span class="o">-</span> <span class="n">b_os</span><span class="p">))</span> <span class="o">*</span> <span class="n">ratio_sqrt</span>
+                    <span class="n">dt_big</span> <span class="o">=</span> <span class="p">(</span><span class="n">dT_new_s</span> <span class="o">/</span> <span class="n">denom_big</span><span class="p">)</span> <span class="o">*</span> <span class="n">ratio_sqrt</span>
+
+                    <span class="n">bn_over_bo</span> <span class="o">=</span> <span class="n">b_n</span> <span class="o">/</span> <span class="n">b_o</span>
+                    <span class="k">if</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">bn_over_bo</span><span class="p">):</span>
+                        <span class="n">safe_omr</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">is_big</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">one_minus_r</span><span class="p">),</span> <span class="n">one_minus_r</span>
+                        <span class="p">)</span>
+                        <span class="n">dT_over_bo</span> <span class="o">=</span> <span class="n">bn_over_bo</span> <span class="o">*</span> <span class="n">r_vp</span> <span class="o">+</span> <span class="p">(</span><span class="n">B_n</span> <span class="o">*</span> <span class="n">safe_omr</span><span class="p">)</span> <span class="o">/</span> <span class="n">b_o</span>
+                        <span class="n">T_over_bo</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span>
+                            <span class="n">bn_over_bo</span> <span class="o">*</span> <span class="n">safe_omr</span> <span class="o">+</span> <span class="n">safe_omr</span> <span class="o">*</span> <span class="n">dT_over_bo</span>
+                        <span class="p">)</span>
+                        <span class="c1"># Note: on ~is_big, 2*(B_o - b_o)*T_new &lt;= 1e20 * b_o^2, so</span>
+                        <span class="c1"># ((B_o - b_o) * T_over_bo) / b_o &lt;= 0.5e20 (never overflows!).</span>
+                        <span class="n">inner</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(((</span><span class="n">B_o</span> <span class="o">-</span> <span class="n">b_o</span><span class="p">)</span> <span class="o">*</span> <span class="n">T_over_bo</span><span class="p">)</span> <span class="o">/</span> <span class="n">b_o</span><span class="p">)</span>
+                        <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">is_big</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">inner</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">)</span>
+                        <span class="n">disc_neg</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">is_big</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">inner</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span>
+                        <span class="n">safe_inner</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">inner</span><span class="p">),</span> <span class="n">inner</span>
+                        <span class="p">)</span>
+                        <span class="n">sqrt_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_inner</span><span class="p">)</span>
+                        <span class="n">q_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_neg</span><span class="p">,</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_over_bo</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                <span class="n">disc_nonpos</span><span class="p">,</span>
+                                <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_over_bo</span><span class="p">,</span>
+                                <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_over_bo</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">sqrt_small</span><span class="p">),</span>
+                            <span class="p">),</span>
+                        <span class="p">)</span>
+                        <span class="n">dt_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_neg</span><span class="p">,</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_over_bo</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                <span class="n">disc_nonpos</span><span class="p">,</span>
+                                <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span>
+                                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_over_bo</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
+                                    <span class="n">dT_over_bo</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
+                                <span class="p">),</span>
+                                <span class="n">dT_over_bo</span> <span class="o">/</span> <span class="n">sqrt_small</span><span class="p">,</span>
+                            <span class="p">),</span>
+                        <span class="p">)</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">t_neg</span> <span class="o">=</span> <span class="n">T_new_s</span> <span class="o">&lt;</span> <span class="mi">0</span>
+                        <span class="n">q_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">t_neg</span><span class="p">,</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">),</span>
+                        <span class="p">)</span>
+                        <span class="n">dt_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">t_neg</span><span class="p">,</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                            <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span>
+                                <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_new_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
+                                <span class="n">dT_new_s</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
+                            <span class="p">),</span>
+                        <span class="p">)</span>
+                    <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">q_big</span><span class="p">,</span> <span class="n">q_small</span><span class="p">)</span>
+                    <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">dt_big</span><span class="p">,</span> <span class="n">dt_small</span><span class="p">)</span>
             <span class="n">t_acc</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">q_vp</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">s_r</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">zero_r</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">dt_r</span> <span class="o">=</span> <span class="n">dt_vp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">d_log_s_r</span> <span class="o">=</span> <span class="n">zero_r</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+        <span class="k">elif</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"vp"</span><span class="p">:</span>
             <span class="c1"># For VP, alpha_t = exp(-T/2) and sigma_t = sqrt(1 - exp(-T)) satisfy</span>
             <span class="c1"># alpha_t^2 + sigma_t^2 = 1. Evaluate the scalar time transform in</span>
             <span class="c1"># float64 (where supported) so decreasing-rate discriminants</span>
@@ -752,15 +1097,10 @@
                 <span class="n">torch</span><span class="o">.</span><span class="n">float32</span> <span class="k">if</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
             <span class="p">)</span>
             <span class="n">lvp_sing_vp</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="k">if</span> <span class="n">new_type</span> <span class="ow">in</span> <span class="p">(</span>
-                <span class="n">CondOTScheduler</span><span class="p">,</span>
-                <span class="n">PolynomialConvexScheduler</span><span class="p">,</span>
-                <span class="n">CosineScheduler</span><span class="p">,</span>
-                <span class="n">LinearVPScheduler</span><span class="p">,</span>
-            <span class="p">):</span>
+            <span class="k">if</span> <span class="n">new_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"condot"</span><span class="p">,</span> <span class="s2">"poly"</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear_vp"</span><span class="p">):</span>
                 <span class="n">r_vp</span> <span class="o">=</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">vp_acc_dtype</span><span class="p">)</span>
                 <span class="n">alpha_r</span><span class="p">,</span> <span class="n">sigma_r</span><span class="p">,</span> <span class="n">d_alpha_r</span><span class="p">,</span> <span class="n">d_sigma_r</span><span class="p">,</span> <span class="n">lvp_sing_vp</span> <span class="o">=</span> <span class="p">(</span>
-                    <span class="n">_eval_new_scheduler</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r_vp</span><span class="p">)</span>
+                    <span class="n">_eval_new_scheduler</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r_vp</span><span class="p">,</span> <span class="n">new_kind</span><span class="p">)</span>
                 <span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">r_vp_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">r</span><span class="p">)</span>
@@ -770,7 +1110,7 @@
                 <span class="n">d_sigma_r</span> <span class="o">=</span> <span class="n">r_vp_out</span><span class="o">.</span><span class="n">d_sigma_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">vp_acc_dtype</span><span class="p">)</span>
             <span class="n">b</span> <span class="o">=</span> <span class="n">orig_vp</span><span class="o">.</span><span class="n">beta_min</span>
             <span class="n">B</span> <span class="o">=</span> <span class="n">orig_vp</span><span class="o">.</span><span class="n">beta_max</span>
-            <span class="n">unit_norm_new</span> <span class="o">=</span> <span class="n">new_type</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CosineScheduler</span><span class="p">,</span> <span class="n">LinearVPScheduler</span><span class="p">)</span>
+            <span class="n">unit_norm_new</span> <span class="o">=</span> <span class="n">new_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear_vp"</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">unit_norm_new</span><span class="p">:</span>
                 <span class="n">zero_vp</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_r</span>
                 <span class="n">s_vp</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="n">zero_vp</span>
@@ -783,7 +1123,7 @@
             <span class="n">near_one</span> <span class="o">=</span> <span class="n">alpha_r</span> <span class="o">&gt;=</span> <span class="n">sigma_r</span>
             <span class="n">zero_a0</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">near_one</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">alpha_r</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
             <span class="n">safe_a1</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">alpha_r</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">alpha_r</span><span class="p">))</span>
-            <span class="k">if</span> <span class="n">new_type</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">B</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">):</span>
+            <span class="k">if</span> <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"linear_vp"</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">B</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">):</span>
                 <span class="c1"># For LinearVP on near_one, T(t_r) = -2 * log(r) avoids</span>
                 <span class="c1"># LinearVP's singular d(sigma_r)/dr at r = 1; r = 0 is outside</span>
                 <span class="c1"># the finite VP inverse domain and masked to NaN without leaking</span>
@@ -831,33 +1171,66 @@
                 <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">q_near1</span><span class="p">,</span> <span class="n">q_near0</span><span class="p">)</span>
                 <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">dt_near1</span><span class="p">,</span> <span class="n">dt_near0</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
-                <span class="n">disc</span> <span class="o">=</span> <span class="n">b</span> <span class="o">*</span> <span class="n">b</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">*</span> <span class="n">T</span>
-                <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;=</span> <span class="mi">0</span>
-                <span class="n">disc_neg</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;</span> <span class="mi">0</span>
-                <span class="n">safe_disc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">disc</span><span class="p">),</span> <span class="n">disc</span><span class="p">)</span>
-                <span class="n">sqrt_disc_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_disc</span><span class="p">)</span>
-                <span class="n">q_fin</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span> <span class="o">/</span> <span class="p">(</span><span class="n">b</span> <span class="o">+</span> <span class="n">sqrt_disc_pos</span><span class="p">)</span>
-                <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                    <span class="n">disc_neg</span><span class="p">,</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span> <span class="o">/</span> <span class="n">b</span><span class="p">,</span> <span class="n">q_fin</span><span class="p">),</span>
-                <span class="p">)</span>
+                <span class="n">scale</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">B</span><span class="p">)</span>
+                <span class="n">b_s</span> <span class="o">=</span> <span class="n">b</span> <span class="o">/</span> <span class="n">scale</span>
+                <span class="n">B_s</span> <span class="o">=</span> <span class="n">B</span> <span class="o">/</span> <span class="n">scale</span>
+                <span class="n">T_s</span> <span class="o">=</span> <span class="n">T</span> <span class="o">/</span> <span class="n">scale</span>
+                <span class="k">if</span> <span class="n">B</span> <span class="o">&lt;</span> <span class="n">b</span> <span class="ow">or</span> <span class="n">b_s</span> <span class="o">&gt;=</span> <span class="mf">1e-75</span><span class="p">:</span>
+                    <span class="n">disc</span> <span class="o">=</span> <span class="n">b_s</span> <span class="o">*</span> <span class="n">b_s</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B_s</span> <span class="o">-</span> <span class="n">b_s</span><span class="p">)</span> <span class="o">*</span> <span class="n">T_s</span>
+                    <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;=</span> <span class="mi">0</span>
+                    <span class="n">disc_neg</span> <span class="o">=</span> <span class="n">disc</span> <span class="o">&lt;</span> <span class="mi">0</span>
+                    <span class="n">safe_disc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">disc</span><span class="p">),</span> <span class="n">disc</span><span class="p">)</span>
+                    <span class="n">sqrt_disc_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_disc</span><span class="p">)</span>
+                    <span class="n">q_fin</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_s</span> <span class="o">/</span> <span class="p">(</span><span class="n">b_s</span> <span class="o">+</span> <span class="n">sqrt_disc_pos</span><span class="p">)</span>
+                    <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">disc_neg</span><span class="p">,</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_s</span> <span class="o">/</span> <span class="n">b_s</span><span class="p">,</span> <span class="n">q_fin</span><span class="p">),</span>
+                    <span class="p">)</span>
+                    <span class="n">sqrt_disc_unscaled</span> <span class="o">=</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">sqrt_disc_pos</span>
+                <span class="k">else</span><span class="p">:</span>
+                    <span class="c1"># Disparate non-declining betas (B &gt; 1e75 * b): compute large-T</span>
+                    <span class="c1"># sqrt(2 * (B - b) * T) at unscaled magnitude (never forming T / b,</span>
+                    <span class="c1"># which overflows for b = 1e-200) and keep base-b scaling only for</span>
+                    <span class="c1"># small T near 0 where b^2 is comparable to 2 * (B - b) * T.</span>
+                    <span class="n">t_pos</span> <span class="o">=</span> <span class="n">T</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                    <span class="n">safe_T_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_pos</span><span class="p">,</span> <span class="n">T</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">T</span><span class="p">))</span>
+                    <span class="n">w_sqrt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">safe_T_pos</span><span class="p">)</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>
+                    <span class="n">is_big</span> <span class="o">=</span> <span class="n">t_pos</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">w_sqrt</span> <span class="o">&gt;</span> <span class="p">(</span><span class="mf">1e10</span> <span class="o">*</span> <span class="n">b</span><span class="p">))</span>
+                    <span class="n">safe_T_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">T</span><span class="p">),</span> <span class="n">T</span><span class="p">)</span>
+                    <span class="n">inner</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(((</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_T_small</span> <span class="o">/</span> <span class="n">b</span><span class="p">))</span> <span class="o">/</span> <span class="n">b</span><span class="p">)</span>
+                    <span class="n">disc_nonpos</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">is_big</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">inner</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">)</span>
+                    <span class="n">disc_neg</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">is_big</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">inner</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">)</span>
+                    <span class="n">safe_inner</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">disc_nonpos</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">inner</span><span class="p">),</span> <span class="n">inner</span><span class="p">)</span>
+                    <span class="n">sqrt_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">safe_inner</span><span class="p">)</span>
+                    <span class="n">sqrt_disc_unscaled</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">w_sqrt</span><span class="p">,</span> <span class="n">b</span> <span class="o">*</span> <span class="n">sqrt_small</span><span class="p">)</span>
+                    <span class="n">q_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">disc_neg</span><span class="p">,</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">disc_nonpos</span><span class="p">,</span>
+                            <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_T_small</span> <span class="o">/</span> <span class="n">b</span><span class="p">),</span>
+                            <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_T_small</span> <span class="o">/</span> <span class="n">b</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">sqrt_small</span><span class="p">),</span>
+                        <span class="p">),</span>
+                    <span class="p">)</span>
+                    <span class="n">q_big</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span> <span class="o">/</span> <span class="p">(</span><span class="n">b</span> <span class="o">+</span> <span class="n">w_sqrt</span><span class="p">)</span>
+                    <span class="n">q_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">q_big</span><span class="p">,</span> <span class="n">q_small</span><span class="p">)</span>
                 <span class="n">safe_a</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">alpha_r</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">alpha_r</span><span class="p">),</span> <span class="n">alpha_r</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">unit_norm_new</span><span class="p">:</span>
-                    <span class="n">dt_fin</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">d_alpha_r</span> <span class="o">/</span> <span class="p">(</span><span class="n">safe_a</span> <span class="o">*</span> <span class="n">sqrt_disc_pos</span><span class="p">)</span>
+                    <span class="n">dt_fin</span> <span class="o">=</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">d_alpha_r</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">safe_a</span> <span class="o">*</span> <span class="n">sqrt_disc_unscaled</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">dt_fin</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="mf">2.0</span>
                         <span class="o">*</span> <span class="n">sigma_r</span>
                         <span class="o">*</span> <span class="p">(</span><span class="n">sigma_r</span> <span class="o">*</span> <span class="n">d_alpha_r</span> <span class="o">-</span> <span class="n">alpha_r</span> <span class="o">*</span> <span class="n">d_sigma_r</span><span class="p">)</span>
-                        <span class="o">/</span> <span class="p">(</span><span class="n">safe_a</span> <span class="o">*</span> <span class="n">s_vp_sq</span> <span class="o">*</span> <span class="n">sqrt_disc_pos</span><span class="p">)</span>
+                        <span class="o">/</span> <span class="p">(</span><span class="n">safe_a</span> <span class="o">*</span> <span class="n">s_vp_sq</span> <span class="o">*</span> <span class="n">sqrt_disc_unscaled</span><span class="p">)</span>
                     <span class="p">)</span>
                 <span class="n">dt_vp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                     <span class="n">disc_neg</span><span class="p">,</span>
-                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
                     <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                         <span class="n">disc_nonpos</span><span class="p">,</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">disc</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_s</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span>
                         <span class="n">dt_fin</span><span class="p">,</span>
                     <span class="p">),</span>
                 <span class="p">)</span>
@@ -877,7 +1250,7 @@
             <span class="n">s_r</span> <span class="o">=</span> <span class="n">s_vp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">dt_r</span> <span class="o">=</span> <span class="n">dt_vp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="n">d_log_s_r</span> <span class="o">=</span> <span class="n">d_log_s_vp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span> <span class="ow">and</span> <span class="n">new_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
+        <span class="k">elif</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"linear_vp"</span> <span class="ow">and</span> <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"vp"</span><span class="p">:</span>
             <span class="c1"># LinearVP and VP are both unit-norm (alpha^2 + sigma^2 = 1) with</span>
             <span class="c1"># matching sqrt(1 - r) noise cusps at r = 1: s_r == 1, d_log_s_r == 0,</span>
             <span class="c1"># t_r = alpha_r, dt_r = d_alpha_r is smooth and finite at r = 1.</span>
@@ -889,17 +1262,17 @@
             <span class="n">d_log_s_r</span> <span class="o">=</span> <span class="n">zero_r</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">alpha_r</span><span class="p">,</span> <span class="n">sigma_r</span><span class="p">,</span> <span class="n">d_alpha_r</span><span class="p">,</span> <span class="n">d_sigma_r</span><span class="p">,</span> <span class="n">lvp_sing</span> <span class="o">=</span> <span class="n">_eval_new_scheduler</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r</span><span class="p">,</span> <span class="n">new_kind</span>
             <span class="p">)</span>
 
             <span class="c1"># Restrict closed-form inverses to exact built-in scheduler types so</span>
             <span class="c1"># user subclasses overriding __call__/snr_inverse are never bypassed.</span>
-            <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"linear_vp"</span><span class="p">:</span>
                 <span class="c1"># For LinearVP, alpha_t = t and sigma_t = sqrt(1 - t^2) satisfy</span>
                 <span class="c1"># alpha_t^2 + sigma_t^2 = 1, so s_r, t, dt_r, and d_log_s_r follow</span>
                 <span class="c1"># directly from (alpha_r, sigma_r) without calling LinearVP's</span>
                 <span class="c1"># singular d_sigma_t = -t / sqrt(1 - t^2) near t = 1.</span>
-                <span class="k">if</span> <span class="n">new_type</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CosineScheduler</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">):</span>
+                <span class="k">if</span> <span class="n">new_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"vp"</span><span class="p">):</span>
                     <span class="n">zero_r</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">r</span>
                     <span class="n">s_r</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">+</span> <span class="n">zero_r</span>
                     <span class="n">t_acc</span> <span class="o">=</span> <span class="n">alpha_r</span>
@@ -915,17 +1288,17 @@
                         <span class="o">/</span> <span class="p">(</span><span class="n">s_r_sq</span> <span class="o">*</span> <span class="n">s_r</span><span class="p">)</span>
                     <span class="p">)</span>
                     <span class="n">d_log_s_r</span> <span class="o">=</span> <span class="p">(</span><span class="n">alpha_r</span> <span class="o">*</span> <span class="n">d_alpha_r</span> <span class="o">+</span> <span class="n">sigma_r</span> <span class="o">*</span> <span class="n">d_sigma_r</span><span class="p">)</span> <span class="o">/</span> <span class="n">s_r_sq</span>
-            <span class="k">elif</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="p">:</span>
+            <span class="k">elif</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"poly"</span><span class="p">:</span>
                 <span class="c1"># Closed-form PolynomialConvexScheduler (kappa_t = t^n) avoids 0 / 0</span>
                 <span class="c1"># and inf / inf removable singularities at r = 0.0 in dt_r. When the</span>
                 <span class="c1"># derivative exponent lies in (0, 1), mask zero bases before pow so</span>
                 <span class="c1"># unselected-row backward and zero-at-origin models do not leak NaN.</span>
                 <span class="n">orig_poly</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">)</span>
                 <span class="n">n_orig</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">orig_poly</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_is_condot_call</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_is_poly_call</span><span class="p">:</span>
+                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"condot"</span><span class="p">,</span> <span class="s2">"poly"</span><span class="p">):</span>
                     <span class="n">m_new</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="mf">1.0</span>
-                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_is_condot_call</span>
+                        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="o">==</span> <span class="s2">"condot"</span>
                         <span class="k">else</span> <span class="nb">float</span><span class="p">(</span>
                             <span class="n">cast</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">n</span>
                         <span class="p">)</span>
@@ -968,10 +1341,12 @@
                     <span class="n">poly_acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
                         <span class="n">torch</span><span class="o">.</span><span class="n">float32</span> <span class="k">if</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
                     <span class="p">)</span>
-                    <span class="k">if</span> <span class="n">new_type</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CosineScheduler</span><span class="p">,</span> <span class="n">LinearVPScheduler</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">):</span>
+                    <span class="n">r_p_vp</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+                    <span class="k">if</span> <span class="n">new_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"cosine"</span><span class="p">,</span> <span class="s2">"linear_vp"</span><span class="p">,</span> <span class="s2">"vp"</span><span class="p">):</span>
                         <span class="n">r_p</span> <span class="o">=</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">poly_acc_dtype</span><span class="p">)</span>
+                        <span class="n">r_p_vp</span> <span class="o">=</span> <span class="n">r_p</span>
                         <span class="n">a_p</span><span class="p">,</span> <span class="n">sg_p</span><span class="p">,</span> <span class="n">da_p</span><span class="p">,</span> <span class="n">dsg_p</span><span class="p">,</span> <span class="n">lvp_sing_p</span> <span class="o">=</span> <span class="n">_eval_new_scheduler</span><span class="p">(</span>
-                            <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r_p</span>
+                            <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">,</span> <span class="n">r_p</span><span class="p">,</span> <span class="n">new_kind</span>
                         <span class="p">)</span>
                         <span class="k">if</span> <span class="n">lvp_sing_p</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                             <span class="n">lvp_sing</span> <span class="o">=</span> <span class="n">lvp_sing_p</span>
@@ -985,6 +1360,43 @@
                     <span class="n">kappa_p</span> <span class="o">=</span> <span class="n">a_p</span> <span class="o">/</span> <span class="n">s_p</span>
                     <span class="n">d_kappa_p</span> <span class="o">=</span> <span class="p">(</span><span class="n">sg_p</span> <span class="o">*</span> <span class="n">da_p</span> <span class="o">-</span> <span class="n">a_p</span> <span class="o">*</span> <span class="n">dsg_p</span><span class="p">)</span> <span class="o">/</span> <span class="p">(</span><span class="n">s_p</span> <span class="o">*</span> <span class="n">s_p</span><span class="p">)</span>
                     <span class="n">inv_n</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="n">n_orig</span>
+                    <span class="n">large_T</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+                    <span class="n">t_large</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+                    <span class="n">dt_large</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+                    <span class="k">if</span> <span class="p">(</span>
+                        <span class="n">new_kind</span> <span class="o">==</span> <span class="s2">"vp"</span>
+                        <span class="ow">and</span> <span class="n">r_p_vp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">r_p_vp</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+                        <span class="ow">and</span> <span class="mf">0.5</span>
+                        <span class="o">*</span> <span class="p">(</span>
+                            <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">beta_min</span>
+                            <span class="o">+</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">beta_max</span>
+                        <span class="p">)</span>
+                        <span class="o">&gt;</span> <span class="mf">30.0</span>
+                    <span class="p">):</span>
+                        <span class="c1"># When integrated VP rate T is large (e.g. Poly(128) -&gt;</span>
+                        <span class="c1"># VP(2048, 2048)), alpha_r = exp(-T/2) underflows to 0</span>
+                        <span class="c1"># or subnormal even though kappa^(1/n) = exp(-T/(2n)) is</span>
+                        <span class="c1"># finite. Evaluate large-T rows directly in log space and</span>
+                        <span class="c1"># mask them out of the raw kappa division below.</span>
+                        <span class="n">new_vp</span> <span class="o">=</span> <span class="n">cast</span><span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">new_scheduler</span><span class="p">)</span>
+                        <span class="n">one_minus_r_p</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">r_p_vp</span>
+                        <span class="n">beta_p</span> <span class="o">=</span> <span class="p">(</span>
+                            <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_min</span> <span class="o">*</span> <span class="n">r_p_vp</span> <span class="o">+</span> <span class="n">new_vp</span><span class="o">.</span><span class="n">beta_max</span> <span class="o">*</span> <span class="n">one_minus_r_p</span>
+                        <span class="p">)</span>
+                        <span class="n">T_p</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">one_minus_r_p</span> <span class="o">*</span> <span class="p">(</span><span class="n">new_vp</span><span class="o">.</span><span class="n">beta_min</span> <span class="o">+</span> <span class="n">beta_p</span><span class="p">)</span>
+                        <span class="n">large_T</span> <span class="o">=</span> <span class="n">T_p</span> <span class="o">&gt;</span> <span class="mf">30.0</span>
+                        <span class="n">safe_large_T</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                            <span class="n">large_T</span><span class="p">,</span> <span class="n">T_p</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">T_p</span><span class="p">,</span> <span class="mf">30.0</span><span class="p">)</span>
+                        <span class="p">)</span>
+                        <span class="n">var_large</span> <span class="o">=</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">safe_large_T</span><span class="p">)</span>
+                        <span class="n">log_ratio</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_large_T</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">var_large</span><span class="p">))</span>
+                        <span class="n">log_kappa</span> <span class="o">=</span> <span class="o">-</span><span class="p">(</span><span class="n">log_ratio</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">log1p</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">log_ratio</span><span class="p">)))</span>
+                        <span class="n">t_large</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">log_kappa</span> <span class="o">*</span> <span class="n">inv_n</span><span class="p">)</span>
+                        <span class="n">d_log_kappa</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">log_ratio</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span>
+                            <span class="mf">0.5</span> <span class="o">*</span> <span class="n">beta_p</span> <span class="o">/</span> <span class="n">var_large</span>
+                        <span class="p">)</span>
+                        <span class="n">dt_large</span> <span class="o">=</span> <span class="n">inv_n</span> <span class="o">*</span> <span class="n">t_large</span> <span class="o">*</span> <span class="n">d_log_kappa</span>
                     <span class="k">if</span> <span class="n">inv_n</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">:</span>
                         <span class="n">t_p</span> <span class="o">=</span> <span class="n">kappa_p</span>
                         <span class="n">dt_p</span> <span class="o">=</span> <span class="n">d_kappa_p</span>
@@ -992,16 +1404,17 @@
                         <span class="n">dt_exp</span> <span class="o">=</span> <span class="n">inv_n</span> <span class="o">-</span> <span class="mf">1.0</span>
                         <span class="k">if</span> <span class="mf">0.0</span> <span class="o">&lt;</span> <span class="n">inv_n</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
                             <span class="n">k_zero</span> <span class="o">=</span> <span class="n">kappa_p</span> <span class="o">==</span> <span class="mi">0</span>
+                            <span class="n">k_mask</span> <span class="o">=</span> <span class="n">k_zero</span> <span class="o">|</span> <span class="n">large_T</span> <span class="k">if</span> <span class="n">large_T</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">k_zero</span>
                             <span class="n">safe_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                                <span class="n">k_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span> <span class="n">kappa_p</span>
+                                <span class="n">k_mask</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span> <span class="n">kappa_p</span>
                             <span class="p">)</span>
                             <span class="n">t_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                                <span class="n">k_zero</span><span class="p">,</span>
+                                <span class="n">k_mask</span><span class="p">,</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_k</span><span class="p">,</span> <span class="n">inv_n</span><span class="p">),</span>
                             <span class="p">)</span>
                             <span class="n">dt_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                                <span class="n">k_zero</span><span class="p">,</span>
+                                <span class="n">k_mask</span><span class="p">,</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                                     <span class="n">d_kappa_p</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span>
                                     <span class="c1"># 0 * inf: limit depends on the unknown order</span>
@@ -1016,18 +1429,26 @@
                             <span class="p">)</span>
                         <span class="k">elif</span> <span class="mf">0.0</span> <span class="o">&lt;</span> <span class="n">dt_exp</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
                             <span class="n">k_zero</span> <span class="o">=</span> <span class="n">kappa_p</span> <span class="o">==</span> <span class="mi">0</span>
+                            <span class="n">k_mask</span> <span class="o">=</span> <span class="n">k_zero</span> <span class="o">|</span> <span class="n">large_T</span> <span class="k">if</span> <span class="n">large_T</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">k_zero</span>
                             <span class="n">safe_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                                <span class="n">k_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span> <span class="n">kappa_p</span>
+                                <span class="n">k_mask</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span> <span class="n">kappa_p</span>
                             <span class="p">)</span>
                             <span class="n">t_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">,</span> <span class="n">inv_n</span><span class="p">)</span>
                             <span class="n">dt_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
-                                <span class="n">k_zero</span><span class="p">,</span>
+                                <span class="n">k_mask</span><span class="p">,</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span>
                                 <span class="n">inv_n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_k</span><span class="p">,</span> <span class="n">dt_exp</span><span class="p">)</span> <span class="o">*</span> <span class="n">d_kappa_p</span><span class="p">,</span>
                             <span class="p">)</span>
                         <span class="k">else</span><span class="p">:</span>
                             <span class="n">t_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">,</span> <span class="n">inv_n</span><span class="p">)</span>
                             <span class="n">dt_p</span> <span class="o">=</span> <span class="n">inv_n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">,</span> <span class="n">dt_exp</span><span class="p">)</span> <span class="o">*</span> <span class="n">d_kappa_p</span>
+                    <span class="k">if</span> <span class="p">(</span>
+                        <span class="n">large_T</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="ow">and</span> <span class="n">t_large</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                        <span class="ow">and</span> <span class="n">dt_large</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="p">):</span>
+                        <span class="n">t_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">large_T</span><span class="p">,</span> <span class="n">t_large</span><span class="p">,</span> <span class="n">t_p</span><span class="p">)</span>
+                        <span class="n">dt_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">large_T</span><span class="p">,</span> <span class="n">dt_large</span><span class="p">,</span> <span class="n">dt_p</span><span class="p">)</span>
                     <span class="n">t_acc</span> <span class="o">=</span> <span class="n">t_p</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
                     <span class="n">s_r</span> <span class="o">=</span> <span class="n">s_p</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
                     <span class="n">dt_r</span> <span class="o">=</span> <span class="n">dt_p</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
@@ -1040,7 +1461,7 @@
                     <span class="n">t_acc</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="o">.</span><span class="n">kappa_inverse</span><span class="p">(</span>
                         <span class="n">kappa</span><span class="o">=</span><span class="n">alpha_r</span> <span class="o">/</span> <span class="p">(</span><span class="n">alpha_r</span> <span class="o">+</span> <span class="n">sigma_r</span><span class="p">)</span>
                     <span class="p">)</span>
-                <span class="k">elif</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
+                <span class="k">elif</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
                     <span class="n">t_acc</span> <span class="o">=</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">/</span> <span class="n">torch</span><span class="o">.</span><span class="n">pi</span><span class="p">)</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">alpha_r</span><span class="p">,</span> <span class="n">sigma_r</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
                     <span class="n">t_acc</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">(</span><span class="n">alpha_r</span> <span class="o">/</span> <span class="n">sigma_r</span><span class="p">)</span>
@@ -1082,7 +1503,7 @@
                 <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">d_log_s_r</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="o">-</span><span class="n">r</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
             <span class="p">)</span>
             <span class="n">sing_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">dt_r</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)),</span> <span class="n">r</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
-            <span class="k">if</span> <span class="n">orig_type</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"cosine"</span><span class="p">:</span>
                 <span class="c1"># Cosine and LinearVP are both unit-norm (alpha^2 + sigma^2 = 1),</span>
                 <span class="c1"># so s_r == 1 and d_log_s_r == 0 identically at r = +-1.</span>
                 <span class="n">d_log_s_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
@@ -1130,10 +1551,25 @@
         <span class="n">safe_dlog_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">nonfin</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">dlog_u</span><span class="p">),</span> <span class="n">dlog_u</span><span class="p">)</span>
         <span class="n">safe_dt_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">nonfin</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">dt_u</span><span class="p">),</span> <span class="n">dt_u</span><span class="p">)</span>
         <span class="n">u_r</span> <span class="o">=</span> <span class="n">safe_dlog_u</span> <span class="o">*</span> <span class="n">x_u</span> <span class="o">+</span> <span class="n">safe_dt_u</span> <span class="o">*</span> <span class="n">safe_s</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">u_comb_dtype</span><span class="p">)</span> <span class="o">*</span> <span class="n">u_u</span>
+        <span class="n">raw_nonfin</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">dlog_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="n">x_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="p">(</span><span class="n">dt_u</span> <span class="o">*</span> <span class="n">s_u</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="n">u_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="n">lvp_sing</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">orig_kind</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"condot"</span><span class="p">,</span> <span class="s2">"poly"</span><span class="p">):</span>
+            <span class="c1"># As r -&gt; 1- on LinearVP or VP(b &gt; 0), d_log_s_r ~ d_sigma_r (-inf)</span>
+            <span class="c1"># and s_r * dt_r ~ -d_sigma_r / n (+inf / n), so the combined limit</span>
+            <span class="c1"># factors as d_sigma_r * (x - u / n) instead of (-inf) + (+inf) = NaN.</span>
+            <span class="n">n_sing</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="mf">1.0</span>
+                <span class="k">if</span> <span class="n">orig_kind</span> <span class="o">==</span> <span class="s2">"condot"</span>
+                <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">original_scheduler</span><span class="p">)</span><span class="o">.</span><span class="n">n</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="n">at_r_one</span> <span class="o">=</span> <span class="n">unsqueeze_to_match</span><span class="p">(</span><span class="n">lvp_sing</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">r</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">),</span> <span class="n">x</span><span class="p">)</span>
+            <span class="n">factored_r1</span> <span class="o">=</span> <span class="n">dlog_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="p">(</span><span class="n">x_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">-</span> <span class="n">u_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">/</span> <span class="n">n_sing</span><span class="p">)</span>
+            <span class="n">raw_nonfin</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">at_r_one</span><span class="p">,</span> <span class="n">factored_r1</span><span class="p">,</span> <span class="n">raw_nonfin</span><span class="p">)</span>
         <span class="n">nonfin_val</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">invalid_t_x</span><span class="p">,</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">dt_u</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
-            <span class="n">dlog_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="n">x_u</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">+</span> <span class="p">(</span><span class="n">dt_u</span> <span class="o">*</span> <span class="n">s_u</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">*</span> <span class="n">u_u</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span>
+            <span class="n">raw_nonfin</span><span class="p">,</span>
         <span class="p">)</span>
         <span class="n">u_r</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">nonfin</span><span class="p">,</span> <span class="n">nonfin_val</span><span class="p">,</span> <span class="n">u_r</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">u_r</span></div>

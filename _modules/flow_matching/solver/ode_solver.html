@@ -381,6 +381,13 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torchdiffeq</span><span class="w"> </span><span class="kn">import</span> <span class="n">odeint</span>  <span class="c1"># type: ignore[import-untyped]</span>
 
+<span class="k">try</span><span class="p">:</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">torchdiffeq._impl.odeint</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>  <span class="c1"># type: ignore[import-untyped]</span>
+        <span class="n">SOLVERS</span> <span class="k">as</span> <span class="n">_ODEINT_SOLVERS</span><span class="p">,</span>
+    <span class="p">)</span>
+<span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>
+    <span class="n">_ODEINT_SOLVERS</span> <span class="o">=</span> <span class="kc">None</span>
+
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">Solver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_in_transform</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">gradient</span><span class="p">,</span> <span class="n">ModelWrapper</span>
@@ -484,12 +491,203 @@
     <span class="k">return</span> <span class="n">val</span><span class="p">,</span> <span class="n">val</span> <span class="o">==</span> <span class="mf">0.0</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_validate_tolerances</span><span class="p">(</span><span class="n">atol</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">rtol</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
-    <span class="n">atol_v</span><span class="p">,</span> <span class="n">atol_zero</span> <span class="o">=</span> <span class="n">_validate_one_tolerance</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="s2">"atol"</span><span class="p">)</span>
-    <span class="n">rtol_v</span><span class="p">,</span> <span class="n">rtol_zero</span> <span class="o">=</span> <span class="n">_validate_one_tolerance</span><span class="p">(</span><span class="n">rtol</span><span class="p">,</span> <span class="s2">"rtol"</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">atol_zero</span> <span class="ow">and</span> <span class="n">rtol_zero</span><span class="p">:</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"atol and rtol cannot both be zero."</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_tolerance_zero_mask</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">bool</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">value</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">return</span> <span class="n">value</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span><span class="n">value</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span> <span class="o">==</span> <span class="mf">0.0</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_check_tolerance_pair_nonzero</span><span class="p">(</span><span class="n">a_item</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">r_item</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">a_mask</span> <span class="o">=</span> <span class="n">_tolerance_zero_mask</span><span class="p">(</span><span class="n">a_item</span><span class="p">)</span>
+    <span class="n">r_mask</span> <span class="o">=</span> <span class="n">_tolerance_zero_mask</span><span class="p">(</span><span class="n">r_item</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">a_mask</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">r_mask</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">return</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">a_mask</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">r_mask</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">a_mask</span> <span class="ow">and</span> <span class="n">r_mask</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"atol and rtol cannot both be zero."</span><span class="p">)</span>
+        <span class="k">return</span>
+    <span class="n">a_t</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">a_mask</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">a_mask</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">a_mask</span>
+    <span class="p">)</span>
+    <span class="n">r_t</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">r_mask</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">r_mask</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span>
+        <span class="k">else</span> <span class="n">r_mask</span>
+    <span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">both_zero</span> <span class="o">=</span> <span class="n">a_t</span> <span class="o">&amp;</span> <span class="n">r_t</span>
+    <span class="k">except</span> <span class="ne">RuntimeError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"atol and rtol shapes are not broadcast-compatible: </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">a_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> vs </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">r_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
+    <span class="k">if</span> <span class="nb">bool</span><span class="p">(</span><span class="n">both_zero</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"atol and rtol cannot both be zero at the same coordinate."</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_scalar_tol_elem</span><span class="p">(</span><span class="n">elem</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="nb">float</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">elem</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">1</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">elem</span><span class="o">.</span><span class="n">size</span> <span class="o">==</span> <span class="mi">1</span>
+    <span class="k">return</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_normalize_single_state_tol</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">val</span>
+    <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">val</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+    <span class="k">if</span> <span class="nb">all</span><span class="p">(</span><span class="n">_is_scalar_tol_elem</span><span class="p">(</span><span class="n">elem</span><span class="p">)</span> <span class="k">for</span> <span class="n">elem</span> <span class="ow">in</span> <span class="n">val</span><span class="p">):</span>
+        <span class="k">if</span> <span class="nb">all</span><span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">)</span> <span class="k">for</span> <span class="n">elem</span> <span class="ow">in</span> <span class="n">val</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">as_tensor</span><span class="p">(</span>
+                <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span>
+            <span class="p">)</span>
+        <span class="n">items</span> <span class="o">=</span> <span class="p">[</span>
+            <span class="p">(</span>
+                <span class="n">elem</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(())</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span>
+                <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span>
+                    <span class="nb">float</span><span class="p">(</span><span class="n">elem</span><span class="o">.</span><span class="n">item</span><span class="p">())</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">elem</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">)</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">elem</span><span class="p">),</span>
+                    <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">,</span>
+                    <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">,</span>
+                <span class="p">)</span>
+            <span class="p">)</span>
+            <span class="k">for</span> <span class="n">elem</span> <span class="ow">in</span> <span class="n">val</span>
+        <span class="p">]</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">items</span><span class="p">)</span>
+    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> tuple for single-tensor state must contain scalar values or have length 1."</span>
+    <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_tolerances</span><span class="p">(</span>
+    <span class="n">atol</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">rtol</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">expected_tuple_len</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+    <span class="n">atol_v</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_validate_one_tolerance</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="s2">"atol"</span><span class="p">)</span>
+    <span class="n">rtol_v</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_validate_one_tolerance</span><span class="p">(</span><span class="n">rtol</span><span class="p">,</span> <span class="s2">"rtol"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">expected_tuple_len</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">atol_v</span> <span class="o">=</span> <span class="n">_normalize_single_state_tol</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="s2">"atol"</span><span class="p">)</span>
+        <span class="n">rtol_v</span> <span class="o">=</span> <span class="n">_normalize_single_state_tol</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">,</span> <span class="s2">"rtol"</span><span class="p">)</span>
+        <span class="n">_check_tolerance_pair_nonzero</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="n">rtol_v</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">atol_v</span><span class="p">,</span> <span class="n">rtol_v</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">atol_v</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_tuple_len</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"atol tuple must have length </span><span class="si">{</span><span class="n">expected_tuple_len</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">atol_v</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_tuple_len</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"rtol tuple must have length </span><span class="si">{</span><span class="n">expected_tuple_len</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_as_state_seq</span><span class="p">(</span><span class="n">tol_val</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">tol_val</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span>
+            <span class="ow">and</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span>
+            <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span> <span class="o">==</span> <span class="n">expected_tuple_len</span>
+        <span class="p">):</span>
+            <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">tol_val</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">expected_tuple_len</span><span class="p">))</span>
+        <span class="k">return</span> <span class="p">(</span><span class="n">tol_val</span><span class="p">,)</span> <span class="o">*</span> <span class="n">expected_tuple_len</span>
+
+    <span class="k">for</span> <span class="n">tol_name</span><span class="p">,</span> <span class="n">tol_val</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">"atol"</span><span class="p">,</span> <span class="n">atol_v</span><span class="p">),</span> <span class="p">(</span><span class="s2">"rtol"</span><span class="p">,</span> <span class="n">rtol_v</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span>
+            <span class="ow">and</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span>
+            <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_tuple_len</span>
+        <span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tol_name</span><span class="si">}</span><span class="s2"> iterable for augmented state must have length "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">expected_tuple_len</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+    <span class="k">if</span> <span class="p">(</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span> <span class="ow">and</span> <span class="n">atol_v</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="ow">or</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span> <span class="ow">and</span> <span class="n">rtol_v</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="p">):</span>
+        <span class="k">for</span> <span class="n">a_i</span><span class="p">,</span> <span class="n">r_i</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">_as_state_seq</span><span class="p">(</span><span class="n">atol_v</span><span class="p">),</span> <span class="n">_as_state_seq</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">)):</span>
+            <span class="n">_check_tolerance_pair_nonzero</span><span class="p">(</span><span class="n">a_i</span><span class="p">,</span> <span class="n">r_i</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">_check_tolerance_pair_nonzero</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="n">rtol_v</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">atol_v</span><span class="p">,</span> <span class="n">rtol_v</span>
+
+
+<span class="n">_ADAPTIVE_METHODS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span><span class="s2">"dopri5"</span><span class="p">,</span> <span class="s2">"dopri8"</span><span class="p">,</span> <span class="s2">"bosh3"</span><span class="p">,</span> <span class="s2">"fehlberg2"</span><span class="p">,</span> <span class="s2">"adaptive_heun"</span><span class="p">,</span> <span class="s2">"scipy_solver"</span><span class="p">}</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_check_initial_adaptive_scale</span><span class="p">(</span>
+    <span class="n">atol_v</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">rtol_v</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">y_init</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">method</span><span class="p">:</span> <span class="nb">str</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Reject zero initial error scale ``atol + |y0| * rtol == 0`` on adaptive solvers."""</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_ADAPTIVE_METHODS</span><span class="p">:</span>
+        <span class="k">return</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_unpack</span><span class="p">(</span><span class="n">tol_val</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+            <span class="k">return</span> <span class="n">tol_val</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">len</span><span class="p">(</span><span class="n">y_init</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span>
+            <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span>
+            <span class="ow">and</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span>
+            <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span> <span class="o">==</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_init</span><span class="p">)</span>
+        <span class="p">):</span>
+            <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">tol_val</span><span class="p">[</span><span class="n">i</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">y_init</span><span class="p">)))</span>
+        <span class="k">return</span> <span class="p">(</span><span class="n">tol_val</span><span class="p">,)</span> <span class="o">*</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_init</span><span class="p">)</span>
+
+    <span class="n">a_seq</span> <span class="o">=</span> <span class="n">_unpack</span><span class="p">(</span><span class="n">atol_v</span><span class="p">)</span>
+    <span class="n">r_seq</span> <span class="o">=</span> <span class="n">_unpack</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">)</span>
+    <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="p">(</span><span class="n">a_i</span><span class="p">,</span> <span class="n">r_i</span><span class="p">,</span> <span class="n">y_i</span><span class="p">)</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="nb">zip</span><span class="p">(</span><span class="n">a_seq</span><span class="p">,</span> <span class="n">r_seq</span><span class="p">,</span> <span class="n">y_init</span><span class="p">)):</span>
+        <span class="k">if</span> <span class="n">y_i</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">y_i</span><span class="p">):</span>
+            <span class="k">continue</span>
+        <span class="n">a_m</span> <span class="o">=</span> <span class="n">_tolerance_zero_mask</span><span class="p">(</span><span class="n">a_i</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">a_m</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">a_m</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">a_m</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">a_m</span><span class="o">.</span><span class="n">any</span><span class="p">()):</span>
+            <span class="k">continue</span>
+        <span class="n">y_zero</span> <span class="o">=</span> <span class="n">y_i</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span>
+        <span class="k">if</span> <span class="n">a_m</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">:</span>
+            <span class="n">has_zero</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">y_zero</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">a_dev</span> <span class="o">=</span> <span class="n">a_m</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">y_i</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
+            <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_init</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">a_dev</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">a_dev</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="n">y_zero</span><span class="o">.</span><span class="n">numel</span><span class="p">():</span>
+                <span class="n">has_zero</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">((</span><span class="n">a_dev</span> <span class="o">&amp;</span> <span class="n">y_zero</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="k">try</span><span class="p">:</span>
+                    <span class="n">has_zero</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">((</span><span class="n">a_dev</span> <span class="o">&amp;</span> <span class="n">y_zero</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+                <span class="k">except</span> <span class="ne">RuntimeError</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">a_dev</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="n">y_zero</span><span class="o">.</span><span class="n">numel</span><span class="p">():</span>
+                        <span class="n">has_zero</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">((</span><span class="n">a_dev</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">y_zero</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">())</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="k">continue</span>
+        <span class="k">if</span> <span class="n">has_zero</span><span class="p">:</span>
+            <span class="n">part</span> <span class="o">=</span> <span class="s2">"augmented log_det"</span> <span class="k">if</span> <span class="n">idx</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="s2">"state"</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Adaptive solver </span><span class="si">{</span><span class="n">method</span><span class="si">!r}</span><span class="s2"> requires positive initial error scale "</span>
+                <span class="sa">f</span><span class="s2">"(atol + |y0| * rtol &gt; 0) for </span><span class="si">{</span><span class="n">part</span><span class="si">}</span><span class="s2">; got atol == 0 where y0 == 0."</span>
+            <span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="n">t_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">promote_types</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">t_dtype</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_method_for_empty</span><span class="p">(</span><span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">if</span> <span class="n">_ODEINT_SOLVERS</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">method</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">_ODEINT_SOLVERS</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"Invalid method </span><span class="si">{</span><span class="n">method</span><span class="si">!r}</span><span class="s2">. Must be one of </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">_ODEINT_SOLVERS</span><span class="o">.</span><span class="n">keys</span><span class="p">())</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -558,6 +756,38 @@
             <span class="k">if</span> <span class="n">state_dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
             <span class="k">else</span> <span class="n">state_dtype</span>
         <span class="p">)</span>
+
+        <span class="k">if</span> <span class="n">x_start</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="n">_validate_method_for_empty</span><span class="p">(</span><span class="n">method</span><span class="p">)</span>
+            <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
+                <span class="n">x_init_compute</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">x_start</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span>
+                    <span class="k">else</span> <span class="n">x_start</span>
+                <span class="p">)</span>
+                <span class="k">if</span> <span class="n">enable_grad</span> <span class="ow">and</span> <span class="p">(</span>
+                    <span class="n">x_init_compute</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">requires_grad</span>
+                <span class="p">):</span>
+                    <span class="n">t_zero</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+                        <span class="o">*</span> <span class="mf">0.0</span>
+                        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">requires_grad</span>
+                        <span class="k">else</span> <span class="mf">0.0</span>
+                    <span class="p">)</span>
+                    <span class="n">x_init_compute</span> <span class="o">=</span> <span class="n">x_init_compute</span> <span class="o">+</span> <span class="n">t_zero</span>
+                <span class="k">elif</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
+                    <span class="n">x_init_compute</span> <span class="o">=</span> <span class="n">x_init_compute</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                <span class="n">sol</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">x_init_compute</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+                    <span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">(),</span> <span class="o">*</span><span class="n">x_start</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                    <span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+                <span class="p">)</span>
+                <span class="n">log_det</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+                    <span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">(),</span> <span class="n">x_start</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span>
+                    <span class="n">device</span><span class="o">=</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                    <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">,</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span><span class="p">,</span> <span class="n">compute_dtype</span>
 
         <span class="c1"># Fix the random projection for the Hutchinson divergence estimator</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">exact_divergence</span><span class="p">:</span>
@@ -666,10 +896,11 @@
                     <span class="n">x_start</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span>
                 <span class="p">),</span>
             <span class="p">)</span>
+            <span class="n">_check_initial_adaptive_scale</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="n">y_init</span><span class="p">,</span> <span class="n">method</span><span class="p">)</span>
             <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
                 <span class="n">dynamics_func</span><span class="p">,</span>
                 <span class="n">y_init</span><span class="p">,</span>
-                <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
+                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
@@ -683,7 +914,7 @@
         <span class="k">if</span> <span class="n">source_log_p</span><span class="o">.</span><span class="n">shape</span> <span class="o">==</span> <span class="p">(</span><span class="n">batch_size</span><span class="p">,):</span>
             <span class="k">return</span> <span class="n">source_log_p</span>
         <span class="k">if</span> <span class="n">batch_size</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">source_log_p</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">source_log_p</span>
+            <span class="k">return</span> <span class="n">source_log_p</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"log_p0 must return shape </span><span class="si">{</span><span class="p">(</span><span class="n">batch_size</span><span class="p">,)</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">source_log_p</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
@@ -704,6 +935,7 @@
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">widen_model_input</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span> <span class="o">...</span>
 
@@ -724,6 +956,7 @@
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">widen_model_input</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span> <span class="o">...</span>
 
@@ -743,6 +976,7 @@
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">widen_model_input</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span> <span class="o">...</span>
 
@@ -762,6 +996,7 @@
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">widen_model_input</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span> <span class="o">...</span>
 
@@ -782,6 +1017,7 @@
         <span class="n">allow_unused_x</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">batched_divergence</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">widen_model_input</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Union</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Solve the ODE with the velocity field.</span>
@@ -822,13 +1058,14 @@
 <span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</span>
 <span class="sd">            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.</span>
 <span class="sd">            batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</span>
-<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` if the velocity returns a wider dtype) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.</span>
+<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` when ``widen_model_input=True`` and the velocity returns a wider dtype) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.</span>
+<span class="sd">            widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),</span>
 <span class="sd">                ``return_intermediates``, ``enable_grad``, ``exact_divergence``,</span>
-<span class="sd">                ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,</span>
+<span class="sd">                ``allow_unused_x``, ``batched_divergence``, or ``widen_model_input`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,</span>
 <span class="sd">                ``step_size`` is a ``bool``, non-real value, or empty/multi-element</span>
 <span class="sd">                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.</span>
 <span class="sd">            ValueError: If ``step_size`` is non-positive or non-finite, ``atol``</span>
@@ -880,7 +1117,13 @@
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"preserve_time_dtype must be a bool or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="n">_validate_tolerances</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">widen_model_input</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"widen_model_input must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">widen_model_input</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="n">_validate_tolerances</span><span class="p">(</span>
+            <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="n">expected_tuple_len</span><span class="o">=</span><span class="mi">2</span> <span class="k">if</span> <span class="n">log_p0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
@@ -929,12 +1172,38 @@
             <span class="k">else</span> <span class="n">state_dtype</span>
         <span class="p">)</span>
 
+        <span class="k">if</span> <span class="n">x_init</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="n">_validate_method_for_empty</span><span class="p">(</span><span class="n">method</span><span class="p">)</span>
+            <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
+                <span class="n">x_empty</span> <span class="o">=</span> <span class="n">x_init</span>
+                <span class="k">if</span> <span class="n">enable_grad</span> <span class="ow">and</span> <span class="p">(</span><span class="n">x_empty</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">):</span>
+                    <span class="n">t_zero</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span>
+                        <span class="o">*</span> <span class="mf">0.0</span>
+                        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">requires_grad</span>
+                        <span class="k">else</span> <span class="mf">0.0</span>
+                    <span class="p">)</span>
+                    <span class="n">x_empty</span> <span class="o">=</span> <span class="n">x_empty</span> <span class="o">+</span> <span class="n">t_zero</span>
+                <span class="k">elif</span> <span class="ow">not</span> <span class="n">enable_grad</span><span class="p">:</span>
+                    <span class="n">x_empty</span> <span class="o">=</span> <span class="n">x_empty</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                <span class="k">if</span> <span class="n">return_intermediates</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="p">(</span>
+                        <span class="n">x_empty</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+                        <span class="o">.</span><span class="n">expand</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">(),</span> <span class="o">*</span><span class="n">x_init</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                        <span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+                    <span class="p">)</span>
+                <span class="k">return</span> <span class="n">x_empty</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+
         <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span><span class="p">:</span>
             <span class="n">saw_wider_velocity</span> <span class="o">=</span> <span class="kc">False</span>
 
             <span class="k">def</span><span class="w"> </span><span class="nf">ode_func</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
                 <span class="k">nonlocal</span> <span class="n">saw_wider_velocity</span>
-                <span class="n">x_model</span> <span class="o">=</span> <span class="n">x</span> <span class="k">if</span> <span class="n">saw_wider_velocity</span> <span class="k">else</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
+                <span class="n">x_model</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">x</span>
+                    <span class="k">if</span> <span class="p">(</span><span class="n">saw_wider_velocity</span> <span class="ow">and</span> <span class="n">widen_model_input</span><span class="p">)</span>
+                    <span class="k">else</span> <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
+                <span class="p">)</span>
                 <span class="k">if</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">:</span>
                     <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span>
                 <span class="k">elif</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
@@ -947,7 +1216,7 @@
                     <span class="o">**</span><span class="n">model_extras</span><span class="p">,</span>
                 <span class="p">)</span>
                 <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">ut</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
-                    <span class="k">if</span> <span class="n">ut</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">state_dtype</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="n">widen_model_input</span> <span class="ow">and</span> <span class="n">ut</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">state_dtype</span><span class="p">:</span>
                         <span class="n">saw_wider_velocity</span> <span class="o">=</span> <span class="kc">True</span>
                     <span class="k">if</span> <span class="n">ut</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">):</span>
                         <span class="k">return</span> <span class="n">ut</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">compute_dtype</span><span class="p">)</span>
@@ -966,11 +1235,12 @@
                 <span class="k">if</span> <span class="n">state_dtype</span> <span class="o">!=</span> <span class="n">compute_dtype</span>
                 <span class="k">else</span> <span class="n">x_init</span>
             <span class="p">)</span>
+            <span class="n">_check_initial_adaptive_scale</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="p">(</span><span class="n">x_start</span><span class="p">,),</span> <span class="n">method</span><span class="p">)</span>
             <span class="c1"># Approximate ODE solution with numerical ODE solver</span>
             <span class="n">sol</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
                 <span class="n">ode_func</span><span class="p">,</span>
                 <span class="n">x_start</span><span class="p">,</span>
-                <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
+                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
@@ -1066,7 +1336,7 @@
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"preserve_time_dtype must be a bool or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="n">_validate_tolerances</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">)</span>
+        <span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span> <span class="o">=</span> <span class="n">_validate_tolerances</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="n">expected_tuple_len</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">step_size_val</span> <span class="o">=</span> <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">x_1</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
