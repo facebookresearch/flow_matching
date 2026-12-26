@@ -833,8 +833,8 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         torch.default_generator.manual_seed(0)
                     else:
                         torch.cuda.manual_seed(0)
-                    lin32 = torch.nn.Linear(
-                        4, 4, bias=False, device=dev, dtype=torch.float32
+                    lin_bf = torch.nn.Linear(
+                        4, 4, bias=False, device=dev, dtype=torch.bfloat16
                     )
 
                 class _LinModel(ModelWrapper):
@@ -846,13 +846,13 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
                 for sched_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
                     stm_u = ScheduleTransformedModel(
-                        _LinModel(lin32), CondOTScheduler(), sched_new
+                        _LinModel(lin_bf), CondOTScheduler(), sched_new
                     )
                     ou = stm_u(
                         x=xb,
                         t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32),
                     )
-                    self.assertEqual(ou.dtype, torch.float32)
+                    self.assertEqual(ou.dtype, torch.bfloat16)
                     self.assertTrue(torch.isfinite(ou).all())
 
                 class _ConstNegZero(ModelWrapper):
@@ -1671,3 +1671,150 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         self.assertEqual(o_neg.item(), float("-inf"))
                         self.assertEqual(o_pos.item(), float("inf"))
                         self.assertTrue(torch.isnan(o_ind).all())
+
+    def test_v2_half_model_with_fp32_time_solvers_and_builtin_subclasses(self) -> None:
+        """Verify half-precision models keep x.dtype under fp32 t (incl. solvers) and trivial built-in subclasses avoid endpoint NaNs."""
+        from flow_matching.solver import ODESolver, RiemannianODESolver
+        from flow_matching.utils.manifolds import Euclidean
+
+        class _MyVP(VPScheduler):
+            pass
+
+        class _MyPoly(PolynomialConvexScheduler):
+            pass
+
+        class _MyCondOT(CondOTScheduler):
+            pass
+
+        class _MyLinearVP(LinearVPScheduler):
+            pass
+
+        class _MyCosine(CosineScheduler):
+            pass
+
+        class _HalfLinWrapper(ModelWrapper):
+            def __init__(self, dtype: torch.dtype, device: str) -> None:
+                with torch.random.fork_rng(
+                    devices=[] if device == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if device == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    lin = torch.nn.Linear(3, 3, bias=False, device=device, dtype=dtype)
+                with torch.no_grad():
+                    lin.weight.copy_(
+                        torch.eye(3, device=device, dtype=torch.float32).to(dtype) * 0.5
+                    )
+                super().__init__(lin)
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return self.model(x)
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for h_dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and h_dt == torch.float16:
+                    continue
+                with self.subTest(
+                    device=dev, case="half_linear_in_solvers", dtype=h_dt
+                ):
+                    for s_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                        stm_h = ScheduleTransformedModel(
+                            _HalfLinWrapper(h_dt, dev), CondOTScheduler(), s_new
+                        )
+                        x_h = torch.ones((2, 3), device=dev, dtype=h_dt)
+                        y_ode = ODESolver(stm_h).sample(
+                            x_h,
+                            step_size=0.5,
+                            method="euler",
+                            preserve_time_dtype=True,
+                        )
+                        self.assertEqual(y_ode.dtype, h_dt)
+                        self.assertTrue(torch.isfinite(y_ode).all())
+                        x0_ll, ll_h = ODESolver(stm_h).compute_likelihood(
+                            x_h,
+                            log_p0=lambda z: -0.5 * z.square().sum(dim=1),
+                            step_size=0.5,
+                            method="euler",
+                            exact_divergence=True,
+                        )
+                        self.assertEqual(x0_ll.dtype, h_dt)
+                        self.assertTrue(
+                            torch.isfinite(x0_ll).all() and torch.isfinite(ll_h).all()
+                        )
+                        y_riem = RiemannianODESolver(Euclidean(), stm_h).sample(
+                            x_h,
+                            step_size=0.5,
+                            method="euler",
+                            preserve_time_dtype=True,
+                        )
+                        self.assertEqual(y_riem.dtype, h_dt)
+                        self.assertTrue(torch.isfinite(y_riem).all())
+
+            with self.subTest(device=dev, case="trivial_builtin_subclasses_endpoints"):
+                x64 = torch.tensor([[0.5, -0.25]], device=dev, dtype=torch.float64)
+                pairs = (
+                    (
+                        VPScheduler(0.1, 20.0),
+                        _MyVP(0.1, 10.0),
+                        VPScheduler(0.1, 20.0),
+                        VPScheduler(0.1, 10.0),
+                        [0.0, 0.5, 1.0],
+                    ),
+                    (
+                        _MyVP(0.1, 20.0),
+                        VPScheduler(0.1, 10.0),
+                        VPScheduler(0.1, 20.0),
+                        VPScheduler(0.1, 10.0),
+                        [0.0, 0.5, 1.0],
+                    ),
+                    (
+                        _MyPoly(0.5),
+                        CondOTScheduler(),
+                        PolynomialConvexScheduler(0.5),
+                        CondOTScheduler(),
+                        [0.0, 0.5, 1.0],
+                    ),
+                    (
+                        _MyCondOT(),
+                        _MyLinearVP(),
+                        CondOTScheduler(),
+                        LinearVPScheduler(),
+                        [0.0, 0.5, 1.0],
+                    ),
+                    (
+                        _MyCosine(),
+                        _MyVP(0.1, 20.0),
+                        CosineScheduler(),
+                        VPScheduler(0.1, 20.0),
+                        [0.0, 0.5, 1.0],
+                    ),
+                    (
+                        VPScheduler(0.1, 20.0),
+                        _MyVP(0.1, 20.0),
+                        VPScheduler(0.1, 20.0),
+                        VPScheduler(0.1, 20.0),
+                        [0.0, 0.5, 1.0],
+                    ),
+                )
+                for s_o, s_n, ref_o, ref_n, r_vals in pairs:
+                    r_t = torch.tensor(r_vals, device=dev, dtype=torch.float64)
+                    x_b = x64.expand(len(r_vals), 2)
+                    got = ScheduleTransformedModel(_XPlusT(), s_o, s_n)(x=x_b, t=r_t)
+                    ref = ScheduleTransformedModel(_XPlusT(), ref_o, ref_n)(
+                        x=x_b, t=r_t
+                    )
+                    torch.testing.assert_close(
+                        got, ref, rtol=0.0, atol=0.0, equal_nan=True
+                    )
+                out_vp_r1 = ScheduleTransformedModel(
+                    _XPlusT(), VPScheduler(0.1, 20.0), _MyVP(0.1, 10.0)
+                )(x=x64, t=torch.tensor([1.0], device=dev, dtype=torch.float64))
+                self.assertTrue(torch.isfinite(out_vp_r1).all())
+                out_poly_r0 = ScheduleTransformedModel(
+                    _XPlusT(), _MyPoly(0.5), CondOTScheduler()
+                )(x=x64, t=torch.tensor([0.0], device=dev, dtype=torch.float64))
+                self.assertTrue(torch.isfinite(out_poly_r0).all())
