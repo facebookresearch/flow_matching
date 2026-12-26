@@ -2085,7 +2085,7 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 ).epsilon_to_velocity(e_nf, x_nf, t_nf)
                 (gt_nf,) = torch.autograd.grad(z_nf[0, 0], (t_nf,))
                 torch.testing.assert_close(gt_nf.item(), -1.5, rtol=1e-5, atol=1e-5)
-                # grad vs no_grad bitwise parity when inputs require grad
+                # grad vs no_grad bitwise parity across all 4 conversions in both operand-grad & time-grad modes
                 x_bp = torch.linspace(-1.0, 1.0, 32, device=dev).reshape(8, 4)
                 y_bp = torch.linspace(0.5, 1.5, 32, device=dev).reshape(8, 4)
                 t_bp = torch.linspace(0.1, 0.9, 8, device=dev)
@@ -2093,12 +2093,22 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     CondOTProbPath(),
                     AffineProbPath(PolynomialConvexScheduler(2.0)),
                 ):
-                    with torch.no_grad():
-                        ref_bp = p_bp.target_to_epsilon(y_bp, x_bp, t_bp)
-                    out_bp = p_bp.target_to_epsilon(
-                        y_bp.clone().requires_grad_(True), x_bp, t_bp
-                    )
-                    self.assertTrue(torch.equal(out_bp.detach(), ref_bp))
+                    for name_bp in (
+                        "target_to_velocity",
+                        "epsilon_to_velocity",
+                        "target_to_epsilon",
+                        "epsilon_to_target",
+                    ):
+                        fn_bp = getattr(p_bp, name_bp)
+                        with torch.no_grad():
+                            ref_bp = fn_bp(y_bp, x_bp, t_bp)
+                        for y_in, t_in in (
+                            (y_bp.clone().requires_grad_(True), t_bp),
+                            (y_bp, t_bp.clone().requires_grad_(True)),
+                        ):
+                            self.assertTrue(
+                                torch.equal(fn_bp(y_in, x_bp, t_in).detach(), ref_bp)
+                            )
                 # x = t * finfo.max stays finite when t.requires_grad=True across all 4 CondOT ops
                 for dt_m, num_m in ((torch.float32, 2039), (torch.float64, 3403)):
                     tm = torch.tensor(

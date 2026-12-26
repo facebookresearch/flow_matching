@@ -184,6 +184,7 @@ def _combine(
     t: Tensor,
     *,
     half_source: Optional[Tensor] = None,
+    coefs_finite: bool = False,
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
     target_ndim = max(x.ndim, y.ndim)
@@ -200,8 +201,12 @@ def _combine(
         y_w = y.to(dtype=torch.float32)
     else:
         a_w, x_w, b_w, y_w = a_r, x, b_r, y
-    if _needs_grad(a_w, x_w, b_w, y_w) and not (
-        a_w.dtype.is_complex or b_w.dtype.is_complex
+    # coefs_finite: closed forms whose a, b are finite for every finite t have no
+    # singular row to isolate, keeping default CondOT grad speed at main's 5 kernels.
+    if (
+        not coefs_finite
+        and _needs_grad(a_w, x_w, b_w, y_w)
+        and not (a_w.dtype.is_complex or b_w.dtype.is_complex)
     ):
         bad = (~torch.isfinite(a_w)) | (~torch.isfinite(b_w))
         safe_a = torch.where(bad, torch.zeros_like(a_w), a_w)
@@ -418,15 +423,11 @@ def _combine_diff_div(
         mult = torch.where(use_ratio, scale_raw, n_w)
         d2 = torch.where(use_ratio, one, d_w)
         raw_diff = x_w - y_w
-        diff_ovf = (
-            (~torch.isfinite(raw_diff))
-            & torch.isfinite(x_w)
-            & torch.isfinite(y_w)
-            & use_ratio
-            & (scale_raw.abs() < 1.0)
-        )
+        split = use_ratio & (scale_raw.abs() < 1.0)
         res = (raw_diff * mult) / d2
-        res = torch.where(diff_ovf, x_w * scale_raw - y_w * scale_raw, res)
+        res = torch.where(
+            raw_diff.isinf() & split, x_w * scale_raw - y_w * scale_raw, res
+        )
     else:
         res = (n_w * (x_w - y_w)) / d_w
     return res.to(dtype=out_dt) if out_dt is not None else res
@@ -935,7 +936,9 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             a_t = t_w
             b_t = (1.0 - t_w) * (1.0 + t_w)
-            return _combine(a_t, x_t, b_t, velocity, t, half_source=t_f)
+            return _combine(
+                a_t, x_t, b_t, velocity, t, half_source=t_f, coefs_finite=True
+            )
 
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = -d_sigma_t = n * t^(n - 1),
@@ -1021,7 +1024,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     )
                 else:
                     b_t = sg_o / da_o
-            return _combine(a_t, x_t, b_t, velocity, t)
+            return _combine(a_t, x_t, b_t, velocity, t, coefs_finite=(n <= 1.0))
 
         scheduler_output = sched(t)
 
@@ -1215,7 +1218,7 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             a_t = torch.ones_like(t_f)
             b_t = -t_f / n
-            return _combine(a_t, x_t, b_t, velocity, t)
+            return _combine(a_t, x_t, b_t, velocity, t, coefs_finite=True)
 
         scheduler_output = sched(t)
 
