@@ -475,11 +475,12 @@ class _SubnormalHalfSquareMulFn(torch.autograd.Function):
             grad_x = gx
         if ctx.needs_input_grad[1]:
             mid = x * half
-            el_ok = use_row & torch.isfinite(mid) & torch.isfinite(mid * half)
+            el_ok = torch.isfinite(mid)
+            el_ok &= torch.isfinite(mid * half)
+            el_ok &= use_row
+            zero = mid.new_zeros(())
             term = torch.where(
-                el_ok,
-                (2.0 * grad_out) * torch.where(el_ok, mid, torch.zeros_like(mid)),
-                torch.zeros_like(grad_out),
+                el_ok, (2.0 * grad_out) * torch.where(el_ok, mid, zero), zero
             )
             dims = tuple(
                 i for i in range(term.ndim) if half.shape[i] == 1 and term.shape[i] != 1
@@ -1060,6 +1061,17 @@ class AffineProbPath(ProbPath[PathSample]):
                 )
             )
 
+        def _can_sync_skip_subnormal() -> bool:
+            # Eager CPU only: a host check that no row needs the subnormal recovery is
+            # free and skips it (values and gradients are identical when no row does).
+            return (
+                not _is_compiling()
+                and not torch._C._are_functorch_transforms_active()
+                and not torch.jit.is_tracing()
+                and not _is_proxy_or_fake(x0, x1, t)
+                and not _has_forward_ad_tangent(x0, x1, t)
+            )
+
         x_t = sigma_t * x0 + alpha_t * x1
         if (
             kind == "condot"
@@ -1173,9 +1185,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     finite_dx_w,
                     n_poly,
                     allow_cpu_skip=(
-                        not _needs_grad(t_w, x0, x1)
-                        and _can_inplace_sample()
-                        and diff_w.device.type == "cpu"
+                        diff_w.device.type == "cpu" and _can_sync_skip_subnormal()
                     ),
                 )
                 finite_dx = finite_dx_w.to(dtype=out_dx_dt)
@@ -1257,9 +1267,7 @@ class AffineProbPath(ProbPath[PathSample]):
                         finite_dx,
                         n_poly,
                         allow_cpu_skip=(
-                            not _needs_grad(t_r_p, x0, x1)
-                            and _can_inplace_sample()
-                            and diff_x.device.type == "cpu"
+                            diff_x.device.type == "cpu" and _can_sync_skip_subnormal()
                         ),
                     )
             inf_pos = torch.full_like(finite_dx, float("inf"))

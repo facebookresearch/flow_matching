@@ -3313,6 +3313,23 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 torch.testing.assert_close(
                     gt_sib64[0].item(), -4.9158e303, rtol=1e-3, atol=0.0
                 )
+                # Same isolation under torch.func (non-eager fallback path)
+                p01_fg = AffineProbPath(PolynomialConvexScheduler(0.01))
+                t_fg = torch.tensor([2.0**-149, 0.5], device=dev)
+                x_fg = torch.tensor([[2.0**64], [1.0]], device=dev)
+                g_sh_fg = torch.func.grad(
+                    lambda s: p01_fg.sample(torch.zeros_like(x_fg), x_fg, t_fg + s)
+                    .dx_t[1]
+                    .sum()
+                )(torch.zeros((), device=dev))
+                self.assertTrue(torch.isfinite(g_sh_fg).all())
+                x_fs = torch.tensor([[1e20, 2.0**-149]], device=dev)
+                g_sib_fg = torch.func.grad(
+                    lambda c: p01_fg.sample(torch.zeros_like(x_fs), x_fs, c).dx_t[0, 1]
+                )(torch.tensor([2.0**-140], device=dev))
+                torch.testing.assert_close(
+                    g_sib_fg.item(), -1.02122781e37, rtol=1e-4, atol=0.0
+                )
 
 
 if __name__ == "__main__":
