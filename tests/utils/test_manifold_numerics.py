@@ -1749,6 +1749,94 @@ class TestManifoldNumerics(unittest.TestCase):
                             gm_u(x_fx, x_fx), torch.zeros_like(x_fx)
                         )
 
+                # 6. CUDA peak HBM regression check (4096x1024 float32, no_grad):
+                #    fused out= avoids the extra float64 quotient/difference buffer
+                #    (projx <= 2.3x single_buf vs 3.0x; proju <= 3.3x vs 4.0x).
+                if dev == "cuda":
+                    x_mem = torch.ones((4096, 1024), dtype=torch.float32, device=dev)
+                    u_mem = torch.ones((4096, 1024), dtype=torch.float32, device=dev)
+                    single_bytes = x_mem.numel() * x_mem.element_size()
+                    with torch.no_grad():
+                        _ = sp.projx(x_mem)
+                        _ = sp.proju(x_mem, u_mem)
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats(dev)
+                        b0 = torch.cuda.memory_allocated(dev)
+                        _ = sp.projx(x_mem)
+                        torch.cuda.synchronize()
+                        peak_projx = torch.cuda.max_memory_allocated(dev) - b0
+
+                        torch.cuda.reset_peak_memory_stats(dev)
+                        b1 = torch.cuda.memory_allocated(dev)
+                        _ = sp.proju(x_mem, u_mem)
+                        torch.cuda.synchronize()
+                        peak_proju = torch.cuda.max_memory_allocated(dev) - b1
+                    self.assertLess(peak_projx, int(2.3 * single_bytes))
+                    self.assertLess(peak_proju, int(3.3 * single_bytes))
+
+    def test_sphere_projx_float32_correctly_rounded_and_dynamic_compile_no_recompiles(
+        self,
+    ) -> None:
+        """float32 Sphere.projx is correctly rounded (<=0.5 ULP) on every path, and dynamic compile builds 1 graph across 1M."""
+        sp = Sphere()
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for B, D in (
+                (4096, 3),
+                (2048, 31),
+                (2048, 32),
+                (512, 64),
+                (16, 2048),
+                (262_144, 64),
+            ):
+                with self.subTest(device=dev, B=B, D=D):
+                    with torch.random.fork_rng(
+                        devices=[torch.cuda.current_device()] if dev == "cuda" else []
+                    ):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(7)
+                        else:
+                            torch.default_generator.manual_seed(7)
+                        x = torch.randn(B, D, device=dev) * 3.0
+                    with torch.no_grad():
+                        out = sp.projx(x)
+                    x64 = x.double()
+                    exact = x64 / torch.linalg.vector_norm(x64, dim=-1, keepdim=True)
+                    self.assertTrue(torch.equal(out, exact.to(torch.float32)))
+
+            # Dynamic-shape torch.compile must not guard on the 1M numel threshold!
+            with self.subTest(device=dev, case="dynamic_compile_single_graph"):
+                counts = [0]
+
+                def _counting_backend(gm: torch.fx.GraphModule, _ex: object) -> object:
+                    counts[0] += 1
+                    return gm.forward
+
+                try:
+                    c_projx = torch.compile(
+                        lambda a: sp.projx(a),
+                        fullgraph=True,
+                        dynamic=True,
+                        backend=_counting_backend,
+                    )
+                    for b_sz in (1024, 4096, 30_000):
+                        _ = c_projx(torch.ones((b_sz, 64), device=dev))
+                    self.assertEqual(counts[0], 1)
+
+                    counts[0] = 0
+                    c_proju = torch.compile(
+                        lambda a, b: sp.proju(a, b),
+                        fullgraph=True,
+                        dynamic=True,
+                        backend=_counting_backend,
+                    )
+                    for b_sz in (1024, 4096, 400_000):
+                        a_t = torch.ones((b_sz, 3), device=dev)
+                        _ = c_proju(a_t, a_t)
+                    self.assertEqual(counts[0], 1)
+                finally:
+                    torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()

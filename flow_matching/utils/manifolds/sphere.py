@@ -31,6 +31,19 @@ def _is_fake_or_proxy(tensor: Tensor) -> bool:
     return get_mode is not None and get_mode() is not None
 
 
+def _is_eager_no_grad(*tensors: Tensor) -> bool:
+    """Return True for eager, untraced calls on concrete tensors that build no autograd graph."""
+    if _is_compiling() or torch.jit.is_tracing() or _are_functorch_transforms_active():
+        return False
+    if any(_is_fake_or_proxy(t) for t in tensors):
+        return False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return False
+    return all(
+        torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in tensors
+    )
+
+
 class Sphere(_TrackedOverrideMixin, Manifold):
     r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`.
 
@@ -279,48 +292,15 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             return (x32 / x32.norm(dim=-1, keepdim=True)).to(dtype=torch.float16)
         if x.device.type != "mps" and x.dtype in (torch.bfloat16, torch.float32):
             n64 = torch.linalg.vector_norm(x, dim=-1, keepdim=True, dtype=torch.float64)
-            # Always accumulate the norm in float64 (preserving wide-D and non-contiguous
-            # accuracy across all PyTorch versions 2.1.2+), then avoid allocating a full
-            # (B, D) float64 quotient buffer on eager non-differentiated float32 inputs:
-            # - On CPU (D >= 32, no host-sync penalty): divide in float32 whenever every
-            #   row norm is normal (1e-30 <= n64 <= 1e38), saving ~2.3-2.7x CPU time and
-            #   half the temporary memory while falling back to float64 on extreme rows.
-            # - On large tensors (>16M elements, bandwidth-bound on CUDA): divide in
-            #   float32 with exact power-of-2 scalar scaling on overflowing/subnormal rows
-            #   (saving 1.50x HBM and ~1.17x CUDA time with 0 CUDA host syncs).
             if (
-                x.dtype == torch.float32
-                and x.shape[-1] >= 32
-                and (x.device.type == "cpu" or x.numel() > 16_000_000)
+                x.device.type == "cuda"
                 and not _is_compiling()
-                and not torch.jit.is_tracing()
-                and not _are_functorch_transforms_active()
-                and not _is_fake_or_proxy(x)
-                and not (torch.is_grad_enabled() and x.requires_grad)
-                and torch.autograd.forward_ad.unpack_dual(x).tangent is None
+                and x.numel() >= 1 << 20
+                and _is_eager_no_grad(x)
             ):
-                if x.device.type == "cpu":
-                    if not bool(
-                        ((n64 < 1e-30) | (n64 > 1e38) | (~torch.isfinite(n64)))
-                        .any()
-                        .item()
-                    ):
-                        return x / n64.to(dtype=torch.float32)
-                if x.numel() > 16_000_000:
-                    hi = (n64 > 1e38) & torch.isfinite(n64)
-                    lo = (n64 > 0.0) & (n64 < 1e-30)
-                    s64 = torch.where(
-                        hi,
-                        n64.new_full((), 2.0**-32),
-                        torch.where(
-                            lo,
-                            n64.new_full((), 2.0**64),
-                            n64.new_ones(()),
-                        ),
-                    )
-                    out = x * s64.to(dtype=torch.float32)
-                    out.div_((n64 * s64).to(dtype=torch.float32))
-                    return out
+                # Same float64 division as below, rounded once into the float32/bfloat16
+                # output inside the kernel: avoids a full (B, D) float64 quotient buffer.
+                return torch.div(x, n64, out=torch.empty_like(x))
             return (x / n64).to(dtype=x.dtype)
         if x.dtype == torch.float64:
             return x / x.norm(dim=-1, keepdim=True)
@@ -357,28 +337,20 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             x32 = x if x.dtype == torch.float32 else x.to(dtype=torch.float32)
             u32 = u if u.dtype == torch.float32 else u.to(dtype=torch.float32)
             dot64 = (x32 * u32).sum(dim=-1, keepdim=True, dtype=torch.float64)
-            # Keep both dot and subtraction in float64 to prevent catastrophic
-            # cancellation (e.g. u = [2^25+4, 2^25, 2^25, 2^25] at x = [0.5]*4).
-            # On eager non-differentiated same-shape tensors >= 1M elements, reuse the
-            # single float64 intermediate in place (bitwise identical, 25% less HBM
-            # on CUDA and ~1.5x faster on CPU with 0 CUDA syncs).
             if (
-                x32.shape == u32.shape
-                and x32.numel() >= 1_000_000
+                x32.device.type == "cuda"
                 and not _is_compiling()
-                and not torch.jit.is_tracing()
-                and not _are_functorch_transforms_active()
-                and not _is_fake_or_proxy(x32)
-                and not _is_fake_or_proxy(u32)
-                and not (
-                    torch.is_grad_enabled() and (x32.requires_grad or u32.requires_grad)
-                )
-                and torch.autograd.forward_ad.unpack_dual(x32).tangent is None
-                and torch.autograd.forward_ad.unpack_dual(u32).tangent is None
+                and max(x32.numel(), u32.numel()) >= 1 << 20
+                and _is_eager_no_grad(x32, u32)
             ):
-                t64 = (-dot64) * x32
-                t64.add_(u32)
-                return t64.to(dtype=out_dtype)
+                # Same float64 product and subtraction as below, rounded once into the
+                # output dtype inside the kernel (avoids one full float64 buffer).
+                out = torch.empty(
+                    torch.broadcast_shapes(u32.shape, x32.shape),
+                    dtype=out_dtype,
+                    device=u32.device,
+                )
+                return torch.sub(u32, dot64 * x32, out=out)
             return (u32 - dot64 * x32).to(dtype=out_dtype)
         if out_dtype == torch.float64:
             return u - (x * u).sum(dim=-1, keepdim=True) * x
