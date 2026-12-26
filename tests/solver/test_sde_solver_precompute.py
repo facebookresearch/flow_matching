@@ -1195,6 +1195,35 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
             ).detach()
             self.assertTrue(torch.equal(s_ng, s_rg))
 
+        # 6. Tiny-n (2^-64, 2^-80 fp32 and 2^-512, 2^-550 fp64) time_grid.grad stays finite
+        #    for both standalone velocity_to_score(0, 0, t) and Euler SDESolver.sample!
+        for dt_t, exps in ((torch.float32, (64, 80)), (torch.float64, (512, 550))):
+            for exp_n in exps:
+                p_tn = PolynomialConvexScheduler(2.0 ** (-exp_n))
+                t_tn = torch.tensor([0.75, 0.875], dtype=dt_t, requires_grad=True)
+                z_tn = torch.zeros((2, 1), dtype=dt_t)
+                sc_tn = velocity_to_score(z_tn, z_tn, t_tn, p_tn)
+                (gt_sc,) = torch.autograd.grad(sc_tn.sum(), (t_tn,))
+                torch.testing.assert_close(
+                    gt_sc, torch.zeros_like(t_tn), rtol=0.0, atol=0.0
+                )
+                t_eu = torch.tensor([0.75, 0.875], dtype=dt_t, requires_grad=True)
+                y_eu = SDESolver(
+                    lambda x, t, **kw: torch.zeros_like(x), scheduler=p_tn
+                ).sample(
+                    z_tn[:1],
+                    step_size=None,
+                    diffusion_coeff=0.125,
+                    time_grid=t_eu,
+                    enable_grad=True,
+                    generator=torch.Generator().manual_seed(321),
+                )
+                (gt_eu,) = torch.autograd.grad(y_eu.sum(), (t_eu,))
+                exp_g = torch.stack(
+                    (-4.0 * y_eu.detach().reshape(()), 4.0 * y_eu.detach().reshape(()))
+                )
+                torch.testing.assert_close(gt_eu, exp_g, rtol=1e-4, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

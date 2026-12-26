@@ -215,8 +215,13 @@ def _poly_one_minus_t_over_omt(t_c: Tensor, omt_c: Tensor, n: float) -> Tensor:
     use_ez = torch.isfinite(nz.detach()) & (nz.detach().abs() < 60.0)
     z_s = torch.where(use_ez, z, z.new_zeros(()))
     nz_s = torch.where(use_ez, nz, nz.new_zeros(()))
-    ez_ratio = _expm1_over_z(z_s) / (n * _expm1_over_z(nz_s))
-    return torch.where(use_ez, ez_ratio, (1.0 - t_c) / omt_c)
+    # Divide by scalar n OUTSIDE E(z) / E(n*z) so (n * E(nz))^2 never underflows
+    # to 0 in backward for tiny n (e.g. 2^-80 in fp32 or 2^-550 in fp64), and
+    # mask unselected fallback operands so omt_c^2 never underflows to 0 either.
+    ez_ratio = (_expm1_over_z(z_s) / _expm1_over_z(nz_s)) / n
+    t_fb = torch.where(use_ez, t_c.new_full((), 0.5), t_c)
+    omt_fb = torch.where(use_ez, omt_c.new_ones(()), omt_c)
+    return torch.where(use_ez, ez_ratio, (1.0 - t_fb) / omt_fb)
 
 
 def _exact_poly_exponent(scheduler: Scheduler) -> Optional[float]:
@@ -333,33 +338,37 @@ def _poly_score_from_precomputed(
 
     t_safe = torch.where(skip, t_b.new_full((), 0.5), t_b)
     omt_safe = torch.where(skip, one_minus_t_pow.new_full((), 0.5), one_minus_t_pow)
+    t_d = t_safe.detach()
+    omt_d = omt_safe.detach()
+    n_omt_d = n * omt_d
+    # Require n * omt_d > finfo.tiny (not merely > 0) so neither 1 / (n * omt)
+    # nor its backward square overflows/underflows for tiny n (e.g. 2^-64 fp32, 2^-512 fp64).
+    scalar_ok = (t_d > 0.5) & (n_omt_d > float(finfo.tiny)) & torch.isfinite(n_omt_d)
     if n == 1.0:
         ratio = omt_safe  # (1 - t) / (1 - t) is not used for n == 1
     elif one_m_t_over_omt_pre is not None:
         ratio = one_m_t_over_omt_pre
     else:
-        # Evaluate (1 - t) / (1 - t^n) at t = 0.75 where t <= 0.5 so log1p(t - 1)
-        # at t = 0 cannot leak 0 * inf = NaN into time_grid.grad.
-        near = t_safe.detach() > 0.5
-        t_rt = torch.where(near, t_safe, t_safe.new_full((), 0.75))
-        omt_rt = torch.where(near, omt_safe, omt_safe.new_full((), 1.0 - 0.75**n))
+        # Evaluate (1 - t) / (1 - t^n) at t = 0.75 where scalar_ok is False so
+        # log1p(t - 1) at t = 0 or subnormal omt at tiny n cannot leak NaN grads.
+        t_rt = torch.where(scalar_ok, t_safe, t_safe.new_full((), 0.75))
+        omt_rt = torch.where(
+            scalar_ok,
+            omt_safe,
+            omt_safe.new_full((), max(1.0 - 0.75**n, float(finfo.tiny))),
+        )
         ratio = _poly_one_minus_t_over_omt(t_rt, omt_rt, n)
 
     # Use cancellation-free (t*(u - n*x))/(n*(1 - t^n)) - ((1 - t)/(1 - t^n))*x
     # near t = 1 when u is close to n*x AND neither n*x nor the quotient can
     # overflow finfo.max; otherwise use direct ((t/n)*u - x)/(1 - t^n).
-    t_d = t_safe.detach()
     u_d = u.detach()
     x_d = x.detach()
     nx_d = x_d if n == 1.0 else (n * x_d)
     diff_d = (u_d - nx_d).abs()
-    omt_d = omt_safe.detach()
-    n_omt_d = n * omt_d
-    # Divide diff_d * t_d by n rather than multiplying 0.25 * fmax by n so n > 4 never overflows,
-    # and require positive finite n * omt_d so tiny n (e.g. 1e-25 in fp32) avoids 0 / 0 = NaN.
+    # Divide diff_d * t_d by n rather than multiplying 0.25 * fmax by n so n > 4 never overflows.
     # inf / NaN in n * x or u - n * x fail the finite overflow bound below, so no
     # separate isfinite() masks are needed on the full state.
-    scalar_ok = (t_d > 0.5) & (n_omt_d > 0.0) & torch.isfinite(n_omt_d)
     use_cancel = (
         scalar_ok
         & (diff_d <= 0.25 * (nx_d.abs() + u_d.abs()))
