@@ -280,11 +280,12 @@ def _pairwise_cost_matrix(
     b_n = b / safe_pre
     total_scale = torch.where(raw_ok, safe_pre, safe_si * safe_pre)
 
-    # Eager non-grad, non-functorch exact non-MM cdist avoids O(B^2 * D)
-    # intermediate tensors (1.3x-3.0x faster on CPU and ~6.6x less CUDA HBM at
-    # B=256, D=32), while functorch (preserving 2nd-order vmap+grad on PyTorch
-    # 2.1-2.5 where _cdist_backward lacks double backward), small L2-resident
-    # CUDA tensors, grad/jvp, and compiled paths use direct/chunked differences.
+    # For cost="euclidean" on eager non-grad, non-functorch calls, exact non-MM
+    # cdist avoids O(B^2 * D) intermediate tensors without extra rounding. For
+    # cost="sq_euclidean", avoid cdist().square() (whose sqrt-then-square double
+    # rounding perturbs ULP-scale ties vs direct squared differences) and instead
+    # use small row chunks (<= 500k elements = ~2 MiB peak HBM) for exact parity
+    # between no_grad and requires_grad at ~5x lower peak HBM.
     in_functorch = not _is_compiling() and torch._C._are_functorch_transforms_active()
     has_fwd_ad = (
         not _is_compiling()
@@ -298,22 +299,25 @@ def _pairwise_cost_matrix(
     feat_dim = x0_flat.shape[1]
     elem_count = batch_size * batch_size * feat_dim
     use_cdist = (
-        not needs_grad
+        cost == "euclidean"
+        and not needs_grad
         and not _is_compiling()
         and not in_functorch
         and (x_0.device.type == "cpu" or elem_count > 500_000)
     )
     if use_cdist:
-        dist_n = torch.cdist(
+        unit_cost = torch.cdist(
             a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
         )
-        unit_cost = dist_n.square() if cost == "sq_euclidean" else dist_n
     else:
-        if elem_count <= 4_000_000:
+        chunk_budget = (
+            500_000 if (not needs_grad and not _is_compiling()) else 4_000_000
+        )
+        if elem_count <= chunk_budget:
             diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
             sq_dist_n = (diff_n * diff_n).sum(dim=-1)
         else:
-            row_chunk = max(1, 4_000_000 // max(1, batch_size * feat_dim))
+            row_chunk = max(1, chunk_budget // max(1, batch_size * feat_dim))
             sq_dist_n = torch.cat(
                 [
                     (a_n[i0 : i0 + row_chunk].unsqueeze(1) - b_n.unsqueeze(0))
@@ -464,7 +468,13 @@ def sinkhorn_plan(
             zero_x = x_0.new_zeros(())
             safe_x0 = torch.where(finite, x_0, zero_x)
             safe_x1 = torch.where(finite, x_1, zero_x)
-            one = one + (safe_x0.sum() + safe_x1.sum()).to(dtype=out_dtype) * 0.0
+            # Zero each element BEFORE summing so large finite singletons (e.g.
+            # 40000 in fp16 or 2e38 in fp32) never overflow sum() * 0 -> NaN.
+            one = (
+                one
+                + (safe_x0 * 0.0).sum().to(dtype=out_dtype)
+                + (safe_x1 * 0.0).sum().to(dtype=out_dtype)
+            )
         return torch.where(
             finite,
             one,

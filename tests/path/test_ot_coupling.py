@@ -982,6 +982,51 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 torch.testing.assert_close(gx1, torch.zeros_like(x1_g))
                 torch.testing.assert_close(gy1, torch.zeros_like(y1_g))
 
+                # Singleton large-value fp16/fp32/fp64 requires_grad must not overflow sum()*0 -> NaN,
+                # and normalized sq_euclidean ULP tie must match exact requires_grad/main (no cdist().square() drift).
+                for dt_s1, val_s1 in (
+                    (torch.float16, 40000.0),
+                    (torch.float32, 2e38),
+                    (torch.float64, 1e308),
+                ):
+                    xs1 = torch.tensor(
+                        [[val_s1]], device=dev, dtype=dt_s1, requires_grad=True
+                    )
+                    ps1 = sinkhorn_plan(xs1, xs1)
+                    torch.testing.assert_close(
+                        ps1, torch.ones((1, 1), device=dev, dtype=dt_s1)
+                    )
+                    (gs1,) = torch.autograd.grad(ps1.sum(), (xs1,))
+                    torch.testing.assert_close(gs1, torch.zeros_like(xs1))
+                x_ulp = torch.tensor(
+                    [[-1.0, 0.0], [1.0, 0.0]], device=dev, dtype=torch.float32
+                )
+                y_ulp = torch.tensor(
+                    [[-(2.0**-23), -1.0], [2.0**-23, 1.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                with torch.no_grad():
+                    p_ulp_ng = sinkhorn_plan(
+                        x_ulp, y_ulp, reg=2.0**-22, num_iters=5, normalize_cost=True
+                    )
+                p_ulp_rg = sinkhorn_plan(
+                    x_ulp.clone().requires_grad_(True),
+                    y_ulp,
+                    reg=2.0**-22,
+                    num_iters=5,
+                    normalize_cost=True,
+                )
+                torch.testing.assert_close(
+                    p_ulp_ng[0, 0],
+                    torch.tensor(0.36552930, device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    p_ulp_ng, p_ulp_rg.detach(), rtol=0.0, atol=1e-7
+                )
+
                 x1_vm = x1_g.detach().unsqueeze(0).clone().requires_grad_(True)
                 y1_vm = y1_g.detach().unsqueeze(0).clone().requires_grad_(True)
                 p1_vm = torch.vmap(sinkhorn_plan)(x1_vm, y1_vm)
