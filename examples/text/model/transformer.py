@@ -23,7 +23,14 @@ from omegaconf.dictconfig import DictConfig
 from torch import nn, Tensor
 
 from . import rotary
-from .timestep_embedder import TimestepEmbedder
+from .timestep_embedder import (
+    _cleanup_temp_handles,
+    _has_user_pre_hooks_in_subtree,
+    _is_swap_module_params_enabled,
+    _restore_module_after_failed_load,
+    _snapshot_module_for_rollback,
+    TimestepEmbedder,
+)
 
 
 def bias_dropout_add_scale(
@@ -52,7 +59,7 @@ class LayerNorm(nn.Module):
         autocast_dev = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
         with torch.amp.autocast(device_type=autocast_dev, enabled=False):
             x_norm = F.layer_norm(x.to(dtype=norm_dtype), [self.dim])
-            out = x_norm * self.weight.to(dtype=norm_dtype)[None, None, :]
+            out = x_norm * self.weight.to(dtype=norm_dtype)
 
         return out.to(dtype=orig_dtype)
 
@@ -201,6 +208,19 @@ class Transformer(nn.Module):
         self.time_embedding = TimestepEmbedder(
             hidden_size=config.cond_dim, time_factor=time_factor
         )
+        if type(config.n_heads) is not int or config.n_heads <= 0:
+            raise ValueError(
+                f"config.n_heads must be a positive integer, got {config.n_heads!r}."
+            )
+        if type(config.n_blocks) is not int or config.n_blocks < 0:
+            raise ValueError(
+                f"config.n_blocks must be a non-negative integer, got {config.n_blocks!r}."
+            )
+        if config.hidden_size % config.n_heads != 0:
+            raise ValueError(
+                f"config.hidden_size ({config.hidden_size}) must be divisible by "
+                f"config.n_heads ({config.n_heads})."
+            )
         self.rotary_emb = rotary.Rotary(dim=config.hidden_size // config.n_heads)
 
         self.blocks = nn.ModuleList(
@@ -227,10 +247,29 @@ class Transformer(nn.Module):
         )
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
-        self.time_embedding._check_time_factor_state_dict(
-            state_dict, "time_embedding.", strict=strict
+        own_hooks = (
+            type(self)._validate_time_factor_pre_hook,
+            type(self.time_embedding)._validate_time_factor_pre_hook,
         )
-        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        has_user_hooks = _has_user_pre_hooks_in_subtree(
+            self, own_hooks, include_root=True
+        )
+        self.time_embedding._check_time_factor_state_dict(
+            state_dict, "time_embedding.", strict=(strict and not has_user_hooks)
+        )
+        if not has_user_hooks:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        swap_active = bool(assign and _is_swap_module_params_enabled())
+        snapshot = _snapshot_module_for_rollback(self, state_dict, swap_active)
+        try:
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+        except BaseException:
+            _restore_module_after_failed_load(self, snapshot, swap_active)
+            raise
+        finally:
+            _cleanup_temp_handles(self.time_embedding)
+            if hasattr(self.time_embedding, "_pending_tf_load"):
+                delattr(self.time_embedding, "_pending_tf_load")
 
     @staticmethod
     def _validate_time_factor_pre_hook(
@@ -244,8 +283,7 @@ class Transformer(nn.Module):
         error_msgs,
     ):
         # PyTorch always passes strict=True into _load_from_state_dict hooks;
-        # validate malformed/mismatched metadata here and enforce strict missing
-        # legacy keys in load_state_dict() where the caller's strict flag is known.
+        # validate explicit metadata early without replaying user pre-hooks.
         module.time_embedding._check_time_factor_state_dict(
             state_dict, prefix + "time_embedding.", strict=False
         )

@@ -216,7 +216,7 @@ def _two_rank_gloo_worker(rank: int, world_size: int, tmpdir: str) -> None:
                 def log_metric(self, **_kw: Any) -> None:
                     pass
 
-                def finish(self) -> None:
+                def finish(self, exit_code: Any = None) -> None:
                     pass
 
             class _FakeSampler:

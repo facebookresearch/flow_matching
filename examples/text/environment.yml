@@ -16,4 +16,4 @@ dependencies:
     - transformers
     - wandb
     - einops
-    - flow_matching
+    - -e ../..

@@ -8,9 +8,11 @@ import datetime
 import math
 import os
 import pickle
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+import omegaconf as _omegaconf
 import torch
 import torch.distributed as dist
 from data import data
@@ -24,6 +26,25 @@ from torch import optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from transformers import GPT2TokenizerFast
 from utils import checkpointing, logging
+
+_MIN_FP32_EPS = float(torch.finfo(torch.float32).tiny)
+
+
+def _is_valid_optim_eps(val: Any) -> bool:
+    return (
+        type(val) in (int, float) and math.isfinite(val) and float(val) >= _MIN_FP32_EPS
+    )
+
+
+def _open_cfg_dict(cfg: Any):
+    open_dict_fn = getattr(_omegaconf, "open_dict", None)
+    if (
+        callable(open_dict_fn)
+        and hasattr(OmegaConf, "is_config")
+        and OmegaConf.is_config(cfg)
+    ):
+        return open_dict_fn(cfg)
+    return nullcontext()
 
 
 def _is_valid_schedule_value(key: str, val: Any) -> bool:
@@ -63,47 +84,63 @@ def _resolve_effective_optim_cfg(cfg: Any, ckpt_path: Any) -> None:
         return
     saved_schedule = loaded.get("optim_schedule")
     explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
-    if isinstance(saved_schedule, dict):
-        for key in ("lr", "warmup", "eta_min_ratio", "n_iters", "grad_clip", "fused"):
-            if key not in explicit_optim_overrides and key in saved_schedule:
-                val = saved_schedule[key]
-                if _is_valid_schedule_value(key, val):
-                    cfg.optim[key] = val
-
-    # Resolve persisted optimizer hyperparameters (weight_decay, eps, beta1, beta2)
-    # and, for 3-field v2 checkpoints whose optim_schedule omitted `fused`, derive
-    # effective `fused` from the saved optimizer param_groups[0].
-    saved_opt = loaded.get("optimizer")
-    if isinstance(saved_opt, dict):
-        groups = saved_opt.get("param_groups")
-        if isinstance(groups, list) and groups and isinstance(groups[0], dict):
-            g0 = groups[0]
-            if "fused" not in explicit_optim_overrides and (
-                not isinstance(saved_schedule, dict) or "fused" not in saved_schedule
+    with _open_cfg_dict(cfg.optim):
+        if isinstance(saved_schedule, dict):
+            for key in (
+                "lr",
+                "warmup",
+                "eta_min_ratio",
+                "n_iters",
+                "grad_clip",
+                "fused",
             ):
-                opt_fused = g0.get("fused")
-                if type(opt_fused) is bool:
-                    cfg.optim["fused"] = opt_fused
-            for field in ("weight_decay", "eps"):
-                if field not in explicit_optim_overrides and field in g0:
-                    val = g0[field]
-                    if type(val) in (int, float) and math.isfinite(val) and val >= 0.0:
-                        cfg.optim[field] = float(val)
-            betas = g0.get("betas")
-            if isinstance(betas, (tuple, list)) and len(betas) == 2:
-                for idx, bname in enumerate(("beta1", "beta2")):
-                    if bname not in explicit_optim_overrides:
-                        bval = betas[idx]
-                        if (
-                            type(bval) in (int, float)
-                            and math.isfinite(bval)
-                            and 0.0 <= bval < 1.0
+                if key not in explicit_optim_overrides and key in saved_schedule:
+                    val = saved_schedule[key]
+                    if _is_valid_schedule_value(key, val):
+                        cfg.optim[key] = val
+
+        # Resolve persisted optimizer hyperparameters (weight_decay, eps, beta1, beta2)
+        # and, for 3-field v2 checkpoints whose optim_schedule omitted `fused`, derive
+        # effective `fused` from the saved optimizer param_groups[0].
+        saved_opt = loaded.get("optimizer")
+        if isinstance(saved_opt, dict):
+            groups = saved_opt.get("param_groups")
+            if isinstance(groups, list) and groups and isinstance(groups[0], dict):
+                g0 = groups[0]
+                if "fused" not in explicit_optim_overrides and (
+                    not isinstance(saved_schedule, dict)
+                    or "fused" not in saved_schedule
+                ):
+                    opt_fused = g0.get("fused")
+                    if type(opt_fused) is bool:
+                        cfg.optim["fused"] = opt_fused
+                for field in ("weight_decay", "eps"):
+                    if field not in explicit_optim_overrides and field in g0:
+                        val = g0[field]
+                        if field == "eps":
+                            if _is_valid_optim_eps(val):
+                                cfg.optim[field] = float(val)
+                        elif (
+                            type(val) in (int, float)
+                            and math.isfinite(val)
+                            and val >= 0.0
                         ):
-                            cfg.optim[bname] = float(bval)
+                            cfg.optim[field] = float(val)
+                betas = g0.get("betas")
+                if isinstance(betas, (tuple, list)) and len(betas) == 2:
+                    for idx, bname in enumerate(("beta1", "beta2")):
+                        if bname not in explicit_optim_overrides:
+                            bval = betas[idx]
+                            if (
+                                type(bval) in (int, float)
+                                and math.isfinite(bval)
+                                and 0.0 <= bval < 1.0
+                            ):
+                                cfg.optim[bname] = float(bval)
 
 
 def _validate_and_normalize_optim_betas(cfg: Any) -> None:
-    """Validate beta1/beta2 types and range before logging/model setup, then normalize to float."""
+    """Validate beta1/beta2 and eps types/ranges before setup, then normalize to float."""
     for bname in ("beta1", "beta2"):
         val = cfg.optim[bname]
         if (
@@ -115,6 +152,13 @@ def _validate_and_normalize_optim_betas(cfg: Any) -> None:
                 f"optim.{bname} must be a finite number in [0.0, 1.0), got {val!r}."
             )
         cfg.optim[bname] = float(val)
+    eps_val = cfg.optim["eps"]
+    if not _is_valid_optim_eps(eps_val):
+        raise ValueError(
+            "optim.eps must be a finite number representable as a positive normal "
+            f"float32 (>= {_MIN_FP32_EPS:g}), got {eps_val!r}."
+        )
+    cfg.optim["eps"] = float(eps_val)
 
 
 def _build_optim_schedule_snapshot(cfg: Any) -> dict:
@@ -137,20 +181,23 @@ def _apply_resume_optim_state(
     """Restore persisted schedule/control fields unless overridden, then apply explicit optim overrides."""
     explicit_optim_overrides = set(cfg.get("_resume_optim_overrides", ()))
     if state.optim_schedule is not None:
-        for sched_key in (
-            "lr",
-            "warmup",
-            "eta_min_ratio",
-            "n_iters",
-            "grad_clip",
-            "fused",
-        ):
-            if (
-                sched_key not in explicit_optim_overrides
-                and sched_key in state.optim_schedule
-                and _is_valid_schedule_value(sched_key, state.optim_schedule[sched_key])
+        with _open_cfg_dict(cfg.optim):
+            for sched_key in (
+                "lr",
+                "warmup",
+                "eta_min_ratio",
+                "n_iters",
+                "grad_clip",
+                "fused",
             ):
-                cfg.optim[sched_key] = state.optim_schedule[sched_key]
+                if (
+                    sched_key not in explicit_optim_overrides
+                    and sched_key in state.optim_schedule
+                    and _is_valid_schedule_value(
+                        sched_key, state.optim_schedule[sched_key]
+                    )
+                ):
+                    cfg.optim[sched_key] = state.optim_schedule[sched_key]
         state.optim_schedule = _build_optim_schedule_snapshot(cfg)
     if explicit_optim_overrides:
         for g, hparams in zip(optimizer.param_groups, orig_opt_hparams):
@@ -173,6 +220,14 @@ def _apply_resume_optim_state(
                     else cur_b2
                 )
                 g["betas"] = (new_b1, new_b2)
+    for g in optimizer.param_groups:
+        if "eps" in g:
+            g_eps = g["eps"]
+            if not _is_valid_optim_eps(g_eps):
+                raise ValueError(
+                    "Restored optimizer param_group eps must be a positive normal "
+                    f"float32 number (>= {_MIN_FP32_EPS:g}), got {g_eps!r}."
+                )
 
 
 def run_train(rank: int, cfg: OmegaConf) -> None:
@@ -261,7 +316,10 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             fused=cfg.optim.fused,
         )
         logger.info(f"Optimizer: {optimizer}")
-        scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+        # Transformer uses CUDA bfloat16 autocast (same dynamic range as float32),
+        # so GradScaler must stay disabled to avoid silently skipped optimizer
+        # steps when scaled gradients overflow at high scale (up to 2**127).
+        scaler = torch.amp.GradScaler("cuda", enabled=False)
         logger.info(f"Scaler: {scaler}")
 
         data_state = data.get_data_state(config=cfg)
@@ -343,7 +401,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                     torch.tensor(train_loss_values, device=device).mean()
                 )
                 logger.log_metric(
-                    value=agg_train_loss_values,
+                    value=agg_train_loss_values.item(),
                     name="Loss",
                     stage="Train",
                     step=state.step,
@@ -405,7 +463,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                     )
                 )
                 logger.log_metric(
-                    value=perplexity,
+                    value=perplexity.item(),
                     name="Perplexity",
                     stage="Evaluation",
                     step=state.step,
@@ -414,7 +472,10 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 entropy = _all_reduce_mean(evaluate.compute_entropy(samples=samples))
 
                 logger.log_metric(
-                    value=entropy, name="Entropy", stage="Evaluation", step=state.step
+                    value=entropy.item(),
+                    name="Entropy",
+                    stage="Evaluation",
+                    step=state.step,
                 )
 
                 dist.barrier()
@@ -435,10 +496,7 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
 
             state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
     except BaseException:
-        try:
-            logger.finish(exit_code=1)
-        except TypeError:
-            logger.finish()
+        logger.finish(exit_code=1)
         raise
     logger.finish()
 
@@ -449,7 +507,7 @@ def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
 
     use_cuda = torch.cuda.is_available()
@@ -466,9 +524,26 @@ def cleanup() -> None:
         dist.destroy_process_group()
 
 
+def _restore_master_env(prev_addr: Any, prev_port: Any) -> None:
+    if prev_addr is None:
+        os.environ.pop("MASTER_ADDR", None)
+    else:
+        os.environ["MASTER_ADDR"] = prev_addr
+    if prev_port is None:
+        os.environ.pop("MASTER_PORT", None)
+    else:
+        os.environ["MASTER_PORT"] = prev_port
+
+
 def run_mp_training(rank: int, world_size: int, cfg: OmegaConf, port: int) -> None:
-    setup(rank=rank, world_size=world_size, port=port)
+    prev_addr = os.environ.get("MASTER_ADDR")
+    prev_port = os.environ.get("MASTER_PORT")
+    initialized_here = False
     try:
+        setup(rank=rank, world_size=world_size, port=port)
+        initialized_here = True
         run_train(rank=rank, cfg=cfg)
     finally:
-        cleanup()
+        if initialized_here:
+            cleanup()
+        _restore_master_env(prev_addr, prev_port)

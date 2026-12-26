@@ -28,6 +28,8 @@ def _get_hf_dataset(
     block_size: int = 1024,
     num_proc: int = 8,
 ) -> DatasetDict:
+    if type(block_size) is not int or block_size <= 0:
+        raise ValueError(f"block_size must be a positive integer, got {block_size!r}.")
     detokenizer = None
 
     if name == "wikitext103":

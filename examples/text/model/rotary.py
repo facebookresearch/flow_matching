@@ -225,10 +225,12 @@ class Rotary(torch.nn.Module):
         return self.cos_cached, self.sin_cached
 
 
-def rotate_half(x: Tensor) -> Tensor:
-    x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
-
-    return torch.cat((-x2, x1), dim=-1)
+def rotate_half(x: Tensor, interleaved: bool = False) -> Tensor:
+    if not interleaved:
+        x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
+        return torch.cat((-x2, x1), dim=-1)
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
 def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
@@ -239,7 +241,10 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
     sin = sin[0, :, 0, 0, : sin.shape[-1] // 2]
 
     ro_dim = cos.shape[-1] * 2
-    assert ro_dim <= x.shape[-1]
+    if ro_dim > x.shape[-1]:
+        raise ValueError(
+            f"Rotary dimension {ro_dim} exceeds input head dimension {x.shape[-1]}."
+        )
     cos = repeat(
         cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)"
     )
@@ -247,4 +252,8 @@ def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
         sin, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)"
     )
 
-    return x[..., :ro_dim] * cos + rotate_half(x[..., :ro_dim]) * sin
+    x_rot = x[..., :ro_dim]
+    rotated = x_rot * cos + rotate_half(x_rot, interleaved=interleaved) * sin
+    if ro_dim == x.shape[-1]:
+        return rotated
+    return torch.cat((rotated, x[..., ro_dim:]), dim=-1)

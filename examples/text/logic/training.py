@@ -128,12 +128,37 @@ def step(
         logits = state.model(x_t=path_sample.x_t, time=path_sample.t)
 
         if isinstance(loss_fn, nn.CrossEntropyLoss):
-            loss = loss_fn(logits.flatten(0, 1), x_1.flatten(0, 1))
+            # Upcast low-precision (float16/bfloat16) logits and optional weight
+            # buffer to float32 while still invoking loss_fn directly so registered
+            # forward hooks and subclasses are preserved and float64 is untouched.
+            if logits.dtype in (torch.float16, torch.bfloat16):
+                orig_weight = loss_fn._buffers.get("weight")
+                if orig_weight is not None and orig_weight.dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    loss_fn._buffers["weight"] = orig_weight.float()
+                    try:
+                        loss = loss_fn(logits.float().flatten(0, 1), x_1.flatten(0, 1))
+                    finally:
+                        loss_fn._buffers["weight"] = orig_weight
+                else:
+                    loss = loss_fn(logits.float().flatten(0, 1), x_1.flatten(0, 1))
+            else:
+                loss = loss_fn(logits.flatten(0, 1), x_1.flatten(0, 1))
         elif isinstance(loss_fn, MixturePathGeneralizedKL):
-            # Upcast logits to float32 so bfloat16 autocast does not round near-one
-            # probabilities to 1.0 and hide 1 / (1 - t) penalties.
+            # Upcast low-precision logits to float32 so bfloat16 autocast does not
+            # round near-one probabilities to 1.0 and hide 1 / (1 - t) penalties.
+            # Pass the copy as a temporary so it is not kept alive through backward.
             loss = loss_fn(
-                logits=logits.float(), x_1=x_1, x_t=path_sample.x_t, t=path_sample.t
+                logits=(
+                    logits.float()
+                    if logits.dtype in (torch.float16, torch.bfloat16)
+                    else logits
+                ),
+                x_1=x_1,
+                x_t=path_sample.x_t,
+                t=path_sample.t,
             )
         else:
             raise ValueError("Invalid loss function")
