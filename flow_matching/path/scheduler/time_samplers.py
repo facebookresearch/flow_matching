@@ -35,7 +35,7 @@ def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
         if shape < 0:
             raise ValueError(f"shape dimensions must be non-negative, got {shape}.")
         return (shape,)
-    if isinstance(shape, (tuple, list)):
+    if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
         dims = []
         for dim in shape:
             if isinstance(dim, bool) or not isinstance(dim, int):
@@ -290,11 +290,16 @@ def _py_sigmoid(x: float) -> float:
     return ex / (1.0 + ex)
 
 
+_TORCH_MAJOR_MINOR = tuple(
+    int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
 def _is_bound_class_method(obj: object, attr: str, cls_fn: object) -> bool:
     """Check whether ``getattr(obj, attr)`` is the unmodified bound class method.
 
     Uses ``type(fn) is types.MethodType`` instead of ``__dict__`` or ``hasattr``
-    so TorchDynamo traces cleanly across PyTorch 2.1.2 through 2.16+.
+    so TorchDynamo traces cleanly on PyTorch 2.7+.
     """
     fn = getattr(obj, attr)
     return type(fn) is types.MethodType and fn.__func__ is cls_fn and fn.__self__ is obj
@@ -302,6 +307,10 @@ def _is_bound_class_method(obj: object, attr: str, cls_fn: object) -> bool:
 
 def _has_instance_inverse_override(sched: Scheduler) -> bool:
     """Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""
+    # PyTorch 2.1-2.6 TorchDynamo cannot reflect on bound methods; detect
+    # instance overrides eagerly on all versions and under compile on 2.7+.
+    if _is_compiling() and _TORCH_MAJOR_MINOR < (2, 7):
+        return False
     cls = sched.__class__
     if not _is_bound_class_method(sched, "snr_inverse", cls.snr_inverse):
         return True

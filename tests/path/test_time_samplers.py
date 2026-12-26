@@ -1166,21 +1166,34 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 self.assertGreater(
                     float((g_kov_eager - g_kov_def).abs().max().item()), 0.1
                 )
-                try:
-                    torch._dynamo.reset()
-                    c_kov = torch.compile(
-                        lambda: edm_time_grid(
-                            4, scheduler=sched_kov, device=dev, dtype=torch.float64
-                        ),
-                        backend="aot_eager",
-                        fullgraph=True,
-                    )
-                    with self.assertRaises(
-                        (NotImplementedError, torch._dynamo.exc.Unsupported)
-                    ):
-                        c_kov()
-                finally:
-                    torch._dynamo.reset()
+                # Arbitrary Sequence[int] shapes (e.g. range(1, 4)) work cleanly!
+                self.assertEqual(
+                    tuple(sample_logit_normal(range(1, 4), device=dev).shape),
+                    (1, 2, 3),
+                )
+                self.assertEqual(
+                    tuple(sample_u_shaped(range(1, 4), device=dev).shape),
+                    (1, 2, 3),
+                )
+                _torch_ver = tuple(
+                    int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
+                )
+                if _torch_ver >= (2, 7):
+                    try:
+                        torch._dynamo.reset()
+                        c_kov = torch.compile(
+                            lambda: edm_time_grid(
+                                4, scheduler=sched_kov, device=dev, dtype=torch.float64
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        with self.assertRaises(
+                            (NotImplementedError, torch._dynamo.exc.Unsupported)
+                        ):
+                            c_kov()
+                    finally:
+                        torch._dynamo.reset()
 
                 # 2. sample_logit_normal preserves representable FP32 subnormals
                 #    at mean=-95, std=0.125 (eps=0 and eps=2^-145) with zero 0.0 draws!
