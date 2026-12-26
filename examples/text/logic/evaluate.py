@@ -29,7 +29,9 @@ class WrappedModel(ModelWrapper):
         self.mask_token = mask_token
 
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
-        logits = self.model(x_t=x, time=t).float()
+        logits = self.model(x_t=x, time=t)
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
         if self.mask_token is not None:
             logits = logits.clone()
             logits[..., self.mask_token] = float("-inf")
@@ -85,8 +87,10 @@ def _sample_entropy(sample: List) -> float:
 
 
 def compute_entropy(samples: Tensor) -> Tensor:
-    if samples.shape[0] == 0:
-        raise ValueError("samples must contain at least one sequence.")
+    if samples.ndim != 2 or samples.shape[0] == 0 or samples.shape[1] == 0:
+        raise ValueError(
+            f"samples must be a non-empty 2-D tensor of token IDs, got shape {tuple(samples.shape)}."
+        )
     entropies = [_sample_entropy(sample.tolist()) for sample in samples]
     entropy = sum(entropies) / len(entropies)
 

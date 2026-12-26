@@ -297,11 +297,22 @@ class TestTextTrainReliability(unittest.TestCase):
             def parse_overrides(self, _items: Any) -> List[Any]:
                 return []
 
+        real_dist_utils = importlib.util.spec_from_file_location(
+            "utils.dist_utils",
+            pathlib.Path(_TEXT_DIR) / "utils" / "dist_utils.py",
+        )
+        assert real_dist_utils is not None and real_dist_utils.loader is not None
+        dist_utils_mod = importlib.util.module_from_spec(real_dist_utils)
+        real_dist_utils.loader.exec_module(dist_utils_mod)
+
         stubs: Dict[str, types.ModuleType] = {
             "train": _make_stub_module(
                 "train", {"run_mp_training": lambda *a, **kw: None}
             ),
-            "utils": _make_stub_module("utils", {"checkpointing": object()}),
+            "utils": _make_stub_module(
+                "utils", {"checkpointing": object(), "dist_utils": dist_utils_mod}
+            ),
+            "utils.dist_utils": dist_utils_mod,
             "hydra": _make_stub_module(
                 "hydra", {"main": lambda **_kw: (lambda fn: fn)}
             ),

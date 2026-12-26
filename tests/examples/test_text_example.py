@@ -1454,7 +1454,7 @@ class TestTextExampleFixes(unittest.TestCase):
             def log_metric(self, *args: Any, **kwargs: Any) -> None:
                 pass
 
-            def finish(self) -> None:
+            def finish(self, exit_code: Optional[int] = None) -> None:
                 pass
 
         data_utils = _load_module_from_file(
@@ -1529,9 +1529,12 @@ class TestTextExampleFixes(unittest.TestCase):
             return _WorkDirs(root=root, checkpoint=ckpt, samples=samples)
 
         ckpt_stub.get_work_dirs = _get_work_dirs  # type: ignore[attr-defined]
+        dist_utils_stub = types.ModuleType("utils.dist_utils")
+        dist_utils_stub.find_free_port = lambda: 29500  # type: ignore[attr-defined]
         utils_stub = types.ModuleType("utils")
         utils_stub.logging = log_stub  # type: ignore[attr-defined]
         utils_stub.checkpointing = ckpt_stub  # type: ignore[attr-defined]
+        utils_stub.dist_utils = dist_utils_stub  # type: ignore[attr-defined]
 
         rng_devices = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
@@ -1548,6 +1551,7 @@ class TestTextExampleFixes(unittest.TestCase):
                 "utils": utils_stub,
                 "utils.logging": log_stub,
                 "utils.checkpointing": ckpt_stub,
+                "utils.dist_utils": dist_utils_stub,
             }
         ), torch.random.fork_rng(
             devices=rng_devices

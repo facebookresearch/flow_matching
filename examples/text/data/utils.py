@@ -132,7 +132,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
-        if self._YIELDED not in state_dict:
+        if not isinstance(state_dict, Mapping) or self._YIELDED not in state_dict:
             raise ValueError("Invalid state_dict")
         raw = state_dict[self._YIELDED]
         if type(raw) is not int:

@@ -4,7 +4,6 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import inspect
 import logging
 import os
 import secrets
@@ -105,7 +104,7 @@ def get_logger(log_path: Union[str, os.PathLike], rank: int):
         "%(levelname)s | %(asctime)s | %(message)s", "%Y-%m-%d %H:%M:%S"
     )
 
-    info_file_handler = logging.FileHandler(log_path, mode="a")
+    info_file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
     info_file_handler.setLevel(default_level)
     info_file_handler.setFormatter(formatter)
     setattr(info_file_handler, _OWNED_HANDLER_ATTR, True)
@@ -138,7 +137,7 @@ class TrainLogger:
         if self.enable_wandb:
             try:
                 self._init_wandb()
-            except Exception:
+            except BaseException:
                 self.enable_wandb = False
                 self.finish()
                 raise
@@ -189,6 +188,8 @@ class TrainLogger:
             )
         else:
             wandb_config = _to_plain_container(self.cfg)
+        if isinstance(wandb_config, dict):
+            wandb_config.pop("_resume_optim_overrides", None)
 
         self.wandb_logger = wandb.init(
             id=wandb_run_id,
@@ -200,7 +201,7 @@ class TrainLogger:
             config=wandb_config,
         )
 
-    def log_metric(self, value: float, name: str, stage: bool, step: int) -> None:
+    def log_metric(self, value: float, name: str, stage: str, step: int) -> None:
         self._logger.info(f"[{step}] {stage} {name}: {value:.3f}")
 
         if self.enable_wandb:
@@ -227,19 +228,11 @@ class TrainLogger:
         self._owned_handlers.clear()
 
         if self.enable_wandb:
+            self.enable_wandb = False
             if exit_code is not None:
-                try:
-                    sig = inspect.signature(wandb.finish)
-                    accepts_exit_code = "exit_code" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_exit_code = True
-                if accepts_exit_code:
-                    wandb.finish(exit_code=exit_code)
-                    return
-            wandb.finish()
+                wandb.finish(exit_code=exit_code)
+            else:
+                wandb.finish()
 
     @staticmethod
     def log_devices(device: torch.device, logger: Logger) -> None:

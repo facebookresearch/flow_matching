@@ -935,7 +935,7 @@ class TestTextR3Fixes(unittest.TestCase):
         ds_mod.load_dataset = lambda *a, **kw: None  # type: ignore[attr-defined]
         wandb_stub = types.ModuleType("wandb")
         wandb_stub.init = lambda **kw: None  # type: ignore[attr-defined]
-        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda exit_code=None: None  # type: ignore[attr-defined]
 
         stubs = {
             "transformers": tf_mod,

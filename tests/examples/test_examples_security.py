@@ -296,7 +296,7 @@ class TestExamplesSecurity(unittest.TestCase):
         wandb_stub = types.ModuleType("wandb")
         wandb_stub.util = SimpleNamespace(generate_id=lambda: "run123")  # type: ignore[attr-defined]
         wandb_stub.init = lambda **kwargs: recorded_wandb_init.append(kwargs)  # type: ignore[attr-defined]
-        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda exit_code=None: None  # type: ignore[attr-defined]
 
         prev_wandb = sys.modules.get("wandb")
         prev_oc = sys.modules.get("omegaconf")
@@ -438,7 +438,7 @@ class TestExamplesSecurity(unittest.TestCase):
         wandb_stub = types.ModuleType("wandb")
         wandb_stub.util = SimpleNamespace(generate_id=lambda: "run456")  # type: ignore[attr-defined]
         wandb_stub.init = lambda **kwargs: recorded.update(kwargs)  # type: ignore[attr-defined]
-        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda exit_code=None: None  # type: ignore[attr-defined]
 
         prev_wandb = sys.modules.get("wandb")
         root_logger = logging.getLogger()

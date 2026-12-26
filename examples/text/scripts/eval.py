@@ -116,7 +116,7 @@ def run_eval(
         # Write all generated samples for this rank once so batches do not overwrite each other.
         file_name = work_dirs.samples / "iter_0" / f"sample_{rank}.txt"
         file_name.parent.mkdir(exist_ok=True, parents=True)
-        with open(file_name, "w") as file:
+        with open(file_name, "w", encoding="utf-8") as file:
             for sentence in tokenizer.batch_decode(samples):
                 file.write(f"{sentence}\n{'=' * 20} New sample {'=' * 20}\n")
 
@@ -185,7 +185,7 @@ def run_eval(
 
 
 def setup(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
 
     use_cuda = torch.cuda.is_available()
@@ -202,6 +202,17 @@ def cleanup() -> None:
         dist.destroy_process_group()
 
 
+def _restore_master_env(prev_addr: object, prev_port: object) -> None:
+    if prev_addr is None:
+        os.environ.pop("MASTER_ADDR", None)
+    else:
+        os.environ["MASTER_ADDR"] = str(prev_addr)
+    if prev_port is None:
+        os.environ.pop("MASTER_PORT", None)
+    else:
+        os.environ["MASTER_PORT"] = str(prev_port)
+
+
 def run_mp_eval(
     rank: int,
     world_size: int,
@@ -215,8 +226,12 @@ def run_mp_eval(
     perplexity_n_samples: int,
     port: int,
 ) -> None:
-    setup(rank=rank, world_size=world_size, port=port)
+    prev_addr = os.environ.get("MASTER_ADDR")
+    prev_port = os.environ.get("MASTER_PORT")
+    initialized_here = False
     try:
+        setup(rank=rank, world_size=world_size, port=port)
+        initialized_here = True
         run_eval(
             rank=rank,
             seed=seed,
@@ -230,4 +245,6 @@ def run_mp_eval(
             perplexity_n_samples=perplexity_n_samples,
         )
     finally:
-        cleanup()
+        if initialized_here:
+            cleanup()
+        _restore_master_env(prev_addr, prev_port)

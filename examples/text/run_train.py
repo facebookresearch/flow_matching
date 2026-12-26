@@ -21,20 +21,7 @@ from omegaconf import OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 from train import run_mp_training
 from utils import checkpointing
-
-try:
-    from utils.dist_utils import find_free_port as _find_free_port
-except ModuleNotFoundError:
-    import importlib.util as _importlib_util
-
-    _dist_spec = _importlib_util.spec_from_file_location(
-        "_fm_text_dist_utils",
-        Path(__file__).resolve().parent / "utils" / "dist_utils.py",
-    )
-    assert _dist_spec is not None and _dist_spec.loader is not None
-    _dist_mod = _importlib_util.module_from_spec(_dist_spec)
-    _dist_spec.loader.exec_module(_dist_mod)
-    _find_free_port = _dist_mod.find_free_port
+from utils.dist_utils import find_free_port as _find_free_port
 
 
 def _snapshot_struct_flags(
@@ -74,7 +61,7 @@ def _restore_struct_flags(
 
 
 def _delete_dotted_key(cfg: DictConfig, spec: str) -> None:
-    key_path, has_val, expected_raw = spec.partition("=")
+    key_path, has_val, _ = spec.partition("=")
     parts = key_path.split(".")
     node: Any = cfg
     for part in parts[:-1]:
@@ -85,7 +72,8 @@ def _delete_dotted_key(cfg: DictConfig, spec: str) -> None:
     if not isinstance(node, DictConfig) or leaf not in node:
         return
     if has_val:
-        expected = OmegaConf.from_dotlist([f"v={expected_raw}"]).v
+        parsed_del = OverridesParser.create().parse_overrides([f"~{spec}"])[0]
+        expected = parsed_del.value()
         if node[leaf] != expected:
             return
     del node[leaf]
@@ -105,6 +93,9 @@ _OPTIM_OVERRIDE_FIELDS = (
 )
 
 
+_MIN_FP32_EPS = 1.1754943508222875e-38
+
+
 def _is_valid_optim_override_value(field: str, val: Any) -> bool:
     if field == "fused":
         return type(val) is bool
@@ -113,7 +104,9 @@ def _is_valid_optim_override_value(field: str, val: Any) -> bool:
     if field in ("lr", "eta_min_ratio", "grad_clip", "weight_decay", "eps"):
         if type(val) not in (int, float) or not math.isfinite(val):
             return False
-        if field in ("lr", "weight_decay", "eps"):
+        if field == "eps":
+            return val >= _MIN_FP32_EPS
+        if field in ("lr", "weight_decay"):
             return val >= 0.0
         if field == "eta_min_ratio":
             return 0.0 <= val <= 1.0
@@ -183,33 +176,47 @@ def _validate_and_record_resume_override(
 
 
 def _parse_resume_override_cfg(item: str) -> DictConfig:
-    """Parse a single non-delete Hydra override into a DictConfig, supporting compact dicts."""
+    """Parse a single non-delete Hydra override into a DictConfig using Hydra's parser."""
     parsed = OverridesParser.create().parse_overrides([str(item)])[0]
-    val = parsed.value()
-    if isinstance(val, dict):
-        nested: Any = val
-        for part in reversed(parsed.key_or_group.split(".")):
-            nested = {part: nested}
-        return OmegaConf.create(nested)
-    return OmegaConf.from_dotlist([item.lstrip("+")])
+    nested: Any = parsed.value()
+    for part in reversed(parsed.key_or_group.split(".")):
+        nested = {part: nested}
+    return OmegaConf.create(nested)
+
+
+def _validate_compute_config(cfg: Any) -> int:
+    ngpus = cfg.compute.ngpus
+    if type(ngpus) is not int or ngpus <= 0:
+        raise ValueError(f"compute.ngpus must be a positive integer, got {ngpus!r}.")
+    nodes = (
+        cfg.compute.get("nodes", 1)
+        if hasattr(cfg.compute, "get")
+        else getattr(cfg.compute, "nodes", 1)
+    )
+    if type(nodes) is not int or nodes != 1:
+        raise ValueError(
+            f"Multi-node training is not supported by run_train.py "
+            f"(compute.nodes must be 1, got {nodes!r})."
+        )
+    return ngpus
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(exist_ok=True, parents=True)
-    tmp_path: Optional[Path] = (
-        path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    )
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    created_tmp: Optional[Path] = None
     try:
         with open(tmp_path, "x", encoding="utf-8") as tmp_file:
+            created_tmp = tmp_path
             tmp_file.write(text)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.replace(tmp_path, path)
-        tmp_path = None
+        created_tmp = None
     finally:
-        if tmp_path is not None and tmp_path.exists():
+        if created_tmp is not None and created_tmp.exists():
             try:
-                tmp_path.unlink()
+                created_tmp.unlink()
             except OSError:
                 pass
 
@@ -573,11 +580,7 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                 raise ValueError(
                     f"cfg.optim must be a mapping config, got {type(cfg.optim).__name__}."
                 )
-            ngpus = cfg.compute.ngpus
-            if type(ngpus) is not int or ngpus <= 0:
-                raise ValueError(
-                    f"compute.ngpus must be a positive integer, got {ngpus!r}."
-                )
+            _validate_compute_config(cfg)
             cli_optim_overrides = _extract_cli_optim_overrides(hydra_cfg.overrides.task)
             for opt_field in cli_optim_overrides:
                 opt_val = cfg.optim[opt_field]
@@ -588,21 +591,24 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                 cfg.optim[opt_field] = (
                     float(opt_val) if opt_field in ("beta1", "beta2") else opt_val
                 )
+            if "optim" in cfg and "eps" in cfg.optim:
+                if not _is_valid_optim_override_value("eps", cfg.optim.eps):
+                    raise ValueError(
+                        f"Invalid value {cfg.optim.eps!r} for optim.eps (must be > 0)."
+                    )
             if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
                 frozen_snapshot = _freeze_protected_sections_for_snapshot(cfg)
                 _write_text_atomic(
                     saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
                 )
 
-    ngpus = cfg.compute.ngpus
-    if type(ngpus) is not int or ngpus <= 0:
-        raise ValueError(f"compute.ngpus must be a positive integer, got {ngpus!r}.")
+    ngpus = _validate_compute_config(cfg)
 
     with open_dict(cfg):
         cfg.work_dir = work_dir
         if is_resume:
             cfg.require_resume_checkpoint = True
-        elif cli_optim_overrides:
+        elif cli_optim_overrides and existing_ckpt.is_file():
             cfg._resume_optim_overrides = cli_optim_overrides
 
     port = _find_free_port()

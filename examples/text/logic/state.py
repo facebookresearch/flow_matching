@@ -188,7 +188,7 @@ class TrainState:
             ckpt_path.parent.mkdir(exist_ok=True, parents=True)
 
             if rank == 0:
-                logging.warning(
+                logging.getLogger(__name__).warning(
                     f"No checkpoint found at {ckpt_path}. Returned the same state as input"
                 )
 
@@ -239,19 +239,21 @@ class TrainState:
             ckpt_path.parent
             / f".{ckpt_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         )
+        created_tmp: Optional[Path] = None
         try:
             # Exclusive create ("xb") applies the process umask (matching torch.save
             # default permissions instead of 0o600) while preventing races.
             with open(tmp_path, "xb") as tmp_file:
+                created_tmp = tmp_path
                 torch.save(saved_state, tmp_file)
                 tmp_file.flush()
                 os.fsync(tmp_file.fileno())
             os.replace(tmp_path, ckpt_path)
-            tmp_path = None
+            created_tmp = None
         finally:
-            if tmp_path is not None and tmp_path.exists():
+            if created_tmp is not None and created_tmp.exists():
                 try:
-                    tmp_path.unlink()
+                    created_tmp.unlink()
                 except OSError:
                     pass
 

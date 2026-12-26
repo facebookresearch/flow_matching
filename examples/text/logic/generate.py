@@ -114,7 +114,7 @@ def generate_samples(
         file_name = sample_dir / f"iter_{step}" / f"sample_{rank}.txt"
         file_name.parents[0].mkdir(exist_ok=True, parents=True)
 
-        with open(file_name, "w") as file:
+        with open(file_name, "w", encoding="utf-8") as file:
             for sentence in sentences:
                 file.write(f"{sentence}\n{'=' * 20} New sample {'=' * 20}\n")
 

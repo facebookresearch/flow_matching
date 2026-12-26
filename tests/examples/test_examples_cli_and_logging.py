@@ -183,7 +183,7 @@ class TestExamplesCLIAndLogging(unittest.TestCase):
         wandb_stub = types.ModuleType("wandb")
         wandb_stub.util = SimpleNamespace(generate_id=lambda: "run1")  # type: ignore[attr-defined]
         wandb_stub.init = lambda **kwargs: None  # type: ignore[attr-defined]
-        wandb_stub.finish = lambda: None  # type: ignore[attr-defined]
+        wandb_stub.finish = lambda exit_code=None: None  # type: ignore[attr-defined]
 
         prev_wandb = sys.modules.get("wandb")
         prev_oc = sys.modules.get("omegaconf")
