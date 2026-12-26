@@ -1202,8 +1202,27 @@ class TestCFGModelWrapper(unittest.TestCase):
                     torch.zeros_like(y_eq), torch.tensor(0.5, device=dev), y=y_eq
                 )
                 self.assertTrue(torch.equal(out_eq, y_eq))
-                # Equal endpoints keep independent gradients (1 - w, w), while unequal
-                # near-1 endpoints stay strictly inside the convex hull!
+                # Large finite guidance_scale (1e37) on dominating tokens must center
+                # log-probs before multiplying so softmax returns [0, 1, 0], not NaN!
+                cfg_dom_big = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.0, 0.0, 1.0]], device=dev)},
+                    guidance_scale=1e37,
+                    mode="log_prob",
+                )
+                torch.testing.assert_close(
+                    cfg_dom_big(
+                        torch.zeros(1, 3, device=dev),
+                        torch.tensor(0.5, device=dev),
+                        y=torch.tensor([[1e-40, 2e-40, 1.0]], device=dev),
+                    ),
+                    torch.tensor([[0.0, 1.0, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # Equal endpoints keep independent gradients (1 - w, w) even at
+                # w = 1 - 2^-27 (near 1.0), while unequal near-1 endpoints stay
+                # strictly inside the convex hull!
                 u_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
                 c_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
                 b_eq_g = _blend_cfg(c_eq_g, u_eq_g, 0.3, "linear")
@@ -1214,6 +1233,14 @@ class TestCFGModelWrapper(unittest.TestCase):
                 )
                 torch.testing.assert_close(
                     gu_eq, torch.full_like(u_eq_g, 0.7), rtol=1e-6, atol=1e-6
+                )
+                u_near1 = torch.tensor([[0.5]], device=dev, requires_grad=True)
+                c_near1 = torch.tensor([[0.5]], device=dev, requires_grad=True)
+                b_near1 = _blend_cfg(c_near1, u_near1, 1.0 - 2.0**-27, "linear")
+                self.assertTrue(torch.equal(b_near1, c_near1))
+                gu_near1 = torch.autograd.grad(b_near1.sum() * (2.0**27), u_near1)[0]
+                torch.testing.assert_close(
+                    gu_near1, torch.ones_like(u_near1), rtol=1e-6, atol=1e-6
                 )
                 for uu_v, uc_v, w_v, exp_v in (
                     ([[1e8, 1e8]], [[1.0, 0.0]], 1.0 - 1e-8, [[2.0, 1.0]]),

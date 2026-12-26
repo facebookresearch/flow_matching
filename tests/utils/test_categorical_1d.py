@@ -179,10 +179,12 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                             categorical(w_neg)
 
                 # 4. Ordinary FP16 probability simplexes stay bitwise unscaled and
-                #    match torch.multinomial fixed-seed draws identically (where supported)!
+                #    match torch.multinomial fixed-seed draws identically (where supported;
+                #    CPU PyTorch 2.1.x raises RuntimeError/NotImplementedError for half).
                 p_h = torch.tensor(
                     [0.1, 0.2, 0.3, 0.4], dtype=torch.float16, device=dev
                 ).expand(4096, 4)
+                ref_h = None
                 try:
                     with torch.random.fork_rng(devices=fork_devs):
                         if dev == "cuda":
@@ -190,6 +192,12 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                         else:
                             torch.default_generator.manual_seed(213)
                         ref_h = torch.multinomial(p_h, 1, replacement=True).squeeze(-1)
+                except NotImplementedError:
+                    pass
+                except RuntimeError as exc:
+                    if "not implemented" not in str(exc).lower():
+                        raise
+                if ref_h is not None:
                     with torch.random.fork_rng(devices=fork_devs):
                         if dev == "cuda":
                             torch.cuda.manual_seed(213)
@@ -197,8 +205,6 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                             torch.default_generator.manual_seed(213)
                         got_h = categorical(p_h)
                     self.assertTrue(torch.equal(got_h, ref_h))
-                except NotImplementedError:
-                    pass
 
 
 if __name__ == "__main__":

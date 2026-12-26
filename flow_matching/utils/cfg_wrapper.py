@@ -103,15 +103,33 @@ def _blend_cfg(
         # Exact dtype-independent power-product limit when an extrapolated zero
         # denominator creates infinite relative ratio (p_u == 0 < p_c for w > 1, or
         # p_c == 0 < p_u for w < 0), while still propagating genuine NaN rows.
+        # Center log probabilities by the per-row max over dominating tokens
+        # before multiplying by scale so large finite guidance_scale (e.g. 1e37)
+        # cannot overflow all dominating logits to -inf -> NaN after softmax.
         if scale > 1.0 or scale < 0.0:
             row_has_nan = any_nan.any(dim=-1, keepdim=True)
             if scale > 1.0:
                 dom = (uu == 0.0) & (uc > 0.0) & (~any_nan)
-                dom_logits = torch.where(dom, scale * log_c, neg_inf)
+                row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
+                dom_max = (
+                    torch.where(dom, log_c, neg_inf).detach().amax(dim=-1, keepdim=True)
+                )
+                safe_dom_max = torch.where(
+                    row_has_dom, dom_max, torch.zeros_like(dom_max)
+                )
+                dom_logits = torch.where(dom, scale * (log_c - safe_dom_max), neg_inf)
             else:
                 dom = (uc == 0.0) & (uu > 0.0) & (~any_nan)
-                dom_logits = torch.where(dom, (1.0 - scale) * log_u, neg_inf)
-            row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
+                row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
+                dom_max = (
+                    torch.where(dom, log_u, neg_inf).detach().amax(dim=-1, keepdim=True)
+                )
+                safe_dom_max = torch.where(
+                    row_has_dom, dom_max, torch.zeros_like(dom_max)
+                )
+                dom_logits = torch.where(
+                    dom, (1.0 - scale) * (log_u - safe_dom_max), neg_inf
+                )
             guided_logits = torch.where(row_has_dom, dom_logits, guided_logits)
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
     # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
@@ -128,14 +146,20 @@ def _blend_cfg(
     # For convex weights 0 <= w <= 1, use (1 - w)*uu + w*uc on distinct endpoints
     # (preserving exact convex-hull bounds near w = 1, e.g. uu = 1e8, uc = 1,
     # w = 1 - 1e-8 -> 2.0, and preventing +/-3e38 subtraction overflow), while
-    # computing uu + w * (uc - uu) where uu == uc so equal endpoints stay bitwise
-    # exact with exact independent gradients (1 - w, w).
+    # anchoring equal endpoints at the nearer side (uu + w*(uc - uu) for w <= 0.5,
+    # uc + (1 - w)*(uu - uc) for w > 0.5) so equal endpoints stay bitwise exact
+    # AND preserve exact independent gradients (1 - w, w) even near w = 1.
     if 0.0 <= scale <= 1.0:
         eq = safe_uu == safe_uc
-        eq_diff = torch.where(eq, safe_uc - safe_uu, torch.zeros_like(safe_uu))
+        if scale <= 0.5:
+            eq_diff = torch.where(eq, safe_uc - safe_uu, torch.zeros_like(safe_uu))
+            eq_val = safe_uu + scale * eq_diff
+        else:
+            eq_diff = torch.where(eq, safe_uu - safe_uc, torch.zeros_like(safe_uc))
+            eq_val = safe_uc + (1.0 - scale) * eq_diff
         blended = torch.where(
             eq,
-            safe_uu + scale * eq_diff,
+            eq_val,
             (1.0 - scale) * safe_uu + scale * safe_uc,
         )
     else:
