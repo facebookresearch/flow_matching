@@ -459,8 +459,8 @@ def _euclidean_interp(x_0: Tensor, x_1: Tensor, alpha: Tensor, u: Tensor) -> Ten
     u_fin = torch.isfinite(u)
     safe_u = torch.where(u_fin, u, torch.zeros_like(u))
     anchored = torch.where(a > 0.5, x_1 - one_minus_a * safe_u, x_0 + a * safe_u)
-    need_convex = (~u_fin) & (a >= 0.0) & (a <= 1.0)
-    return torch.where(need_convex, one_minus_a * x_0 + a * x_1, anchored)
+    need_weighted = (~u_fin) & torch.isfinite(x_0) & torch.isfinite(x_1)
+    return torch.where(need_weighted, one_minus_a * x_0 + a * x_1, anchored)
 
 
 def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, u: Tensor) -> Tensor:

@@ -1415,6 +1415,33 @@ class TestManifoldNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=1e-5,
                     )
+                # Extrapolation beyond [0, 1] with overflowing u stays accurate, and
+                # late logmap override on integer geodesic() is observed dynamically!
+                fmax32 = float(torch.finfo(torch.float32).max)
+                g_ext = geodesic(
+                    euc,
+                    torch.tensor([0.75 * fmax32], device=dev),
+                    torch.tensor([-0.375 * fmax32], device=dev),
+                )(torch.tensor([0.5, 1.0, 1.25], device=dev))
+                torch.testing.assert_close(
+                    g_ext.flatten() / fmax32,
+                    torch.tensor([0.1875, -0.375, -0.65625], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                m_late_log = Euclidean()
+                g_late_int = geodesic(
+                    m_late_log,
+                    torch.tensor([1], device=dev),
+                    torch.tensor([5], device=dev),
+                )
+                setattr(m_late_log, "logmap", lambda x, y: 2.0 * (y - x))
+                torch.testing.assert_close(
+                    g_late_int(torch.tensor(0.25, device=dev)),
+                    torch.tensor([3.0], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))

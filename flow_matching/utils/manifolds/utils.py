@@ -157,10 +157,13 @@ def geodesic(
 
         out_dtype = None
         if is_plain_euclidean:
-            # An instance override (e.g. manifold.expmap = ...) was attached AFTER
-            # geodesic() created this closure; fall back to manifold.logmap / expmap,
-            # preserving half-precision promotion when endpoints are fp16/bf16.
-            if deferred_disp is not None:
+            # An instance override (e.g. manifold.expmap/logmap = ...) was attached
+            # AFTER geodesic() created this closure; fall back to manifold.logmap /
+            # expmap, preserving half-precision promotion when endpoints are fp16/bf16.
+            has_default_log = (
+                isinstance(manifold, Euclidean) and manifold._has_default_logmap()
+            )
+            if deferred_disp is not None and has_default_log:
                 acc_dtype = (
                     _promoted_float_dtype(t, t)
                     if both_int
