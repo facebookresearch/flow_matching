@@ -974,6 +974,37 @@ class TestODESolverInputValidation(unittest.TestCase):
                     torch.testing.assert_close(
                         ok_st, ok_coord_ref, rtol=1e-5, atol=1e-5
                     )
+                # Zero initial adaptive error scale (atol=0 where x0=0, or augmented log_det atol=0) raises ValueError
+                with self.assertRaises(ValueError):
+                    ODESolver(lambda x, t: x).sample(
+                        torch.tensor([[0.0, 1.0]], device=dev),
+                        step_size=None,
+                        method="dopri5",
+                        atol=(0.0, 1e-5),
+                        rtol=(1e-5, 0.0),
+                    )
+                with self.assertRaises(ValueError):
+                    ODESolver(lambda x, t: x).compute_likelihood(
+                        torch.ones((3, 2), device=dev),
+                        lambda z: z.sum(dim=-1),
+                        step_size=None,
+                        method="dopri5",
+                        atol=(1e-5, 0.0),
+                        rtol=(1e-5, 1e-5),
+                        exact_divergence=True,
+                    )
+                if dev == "cuda":
+                    with torch.device("cuda"):
+                        x_cd = torch.ones((3, 2))
+                        for cd_atol in (
+                            (1e-5, 2e-5),
+                            torch.full((2,), 1e-5),
+                            (1e-5, x_cd.new_tensor(2e-5)),
+                        ):
+                            out_cd = ODESolver(lambda x, t: x).sample(
+                                x_cd, step_size=None, method="dopri5", atol=cd_atol
+                            )
+                            self.assertEqual(out_cd.device.type, "cuda")
                 # Likelihood (2 state tensors) rejects length-1 or length-3 tuples and slot-0 both-zero
                 for bad_la, bad_lr in (
                     ((0.0, 1e-5), (0.0, 1e-5)),
@@ -1076,6 +1107,70 @@ class TestODESolverInputValidation(unittest.TestCase):
                     rtol=1e-4,
                     atol=1e-4,
                 )
+
+            # 7. BF16 scalar-parameter model that upcasts via .float() keeps fp32 state/time precision,
+            #    empty-batch keeps time_grid gradient live, and likelihood/tuple shapes match torchdiffeq.
+            class _Bf16ScalarParamField(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.scale = torch.nn.Parameter(
+                        torch.tensor(1.0, device=dev, dtype=torch.bfloat16)
+                    )
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    return 0.0 * x.float() + self.scale.float() / (1.0 - t.float())
+
+            f_sp = _Bf16ScalarParamField()
+            y_sp = ODESolver(f_sp).sample(
+                torch.zeros((1, 1), device=dev, dtype=torch.bfloat16),
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor(
+                    [0.0, 1.0 - 2.0**-10, 1.0], device=dev, dtype=torch.float32
+                ),
+                enable_grad=True,
+            )
+            torch.testing.assert_close(y_sp.float().item(), 2.0, rtol=1e-2, atol=1e-2)
+            (g_sp,) = torch.autograd.grad(y_sp.float().sum(), (f_sp.scale,))
+            self.assertTrue(torch.isfinite(g_sp).all())
+
+            tg_eg = torch.tensor([0.0, 1.0], device=dev, requires_grad=True)
+            out_eg = zero_solver.sample(
+                torch.empty((0, 4), device=dev),
+                step_size=0.5,
+                method="euler",
+                time_grid=tg_eg,
+                enable_grad=True,
+            )
+            (g_tg_e,) = torch.autograd.grad(out_eg.sum(), (tg_eg,), allow_unused=True)
+            self.assertIsNotNone(g_tg_e)
+
+            # compute_likelihood per-state rtol tensor paired with tuple atol
+            _, ll_pt = ODESolver(lambda x, t: x).compute_likelihood(
+                torch.ones((2, 3), device=dev, dtype=torch.float64),
+                lambda z: torch.zeros(z.shape[0], device=z.device, dtype=torch.float64),
+                step_size=None,
+                method="dopri5",
+                atol=(0.0, 1e-5),
+                rtol=torch.tensor([1e-5, 0.0], device=dev, dtype=torch.float64),
+                exact_divergence=True,
+            )
+            self.assertTrue(torch.isfinite(ll_pt).all())
+
+            # Plain sample preserves (2, 1) shape of tuple of 1-element ndarrays
+            w_u = torch.tensor(
+                [[0.0, 4.0], [0.0, 0.0]], device=dev, dtype=torch.float64
+            )
+            out_21 = ODESolver(lambda x, t: x * w_u).sample(
+                torch.ones((2, 2), device=dev, dtype=torch.float64),
+                step_size=None,
+                method="dopri5",
+                atol=(np.array([1e-5]), np.array([1.0])),
+                rtol=0.0,
+            )
+            torch.testing.assert_close(
+                out_21[0, 1].item(), math.exp(4.0), rtol=1e-3, atol=1e-3
+            )
 
 
 if __name__ == "__main__":

@@ -129,7 +129,7 @@ def _tolerance_zero_mask(value: Any) -> Optional[Union[bool, Tensor]]:
             return None
         return value.detach().cpu() == 0
     if isinstance(value, np.ndarray):
-        return torch.as_tensor(value == 0)
+        return torch.as_tensor(value == 0, device="cpu")
     return float(value) == 0.0
 
 
@@ -142,8 +142,16 @@ def _check_tolerance_pair_nonzero(a_item: Any, r_item: Any) -> None:
         if a_mask and r_mask:
             raise ValueError("atol and rtol cannot both be zero.")
         return
-    a_t = torch.tensor(a_mask, dtype=torch.bool) if isinstance(a_mask, bool) else a_mask
-    r_t = torch.tensor(r_mask, dtype=torch.bool) if isinstance(r_mask, bool) else r_mask
+    a_t = (
+        torch.tensor(a_mask, dtype=torch.bool, device="cpu")
+        if isinstance(a_mask, bool)
+        else a_mask
+    )
+    r_t = (
+        torch.tensor(r_mask, dtype=torch.bool, device="cpu")
+        if isinstance(r_mask, bool)
+        else r_mask
+    )
     try:
         both_zero = a_t & r_t
     except RuntimeError as exc:
@@ -170,13 +178,18 @@ def _normalize_single_state_tol(val: Any, name: str) -> Any:
     if len(val) == 1:
         return val[0]
     if all(_is_scalar_tol_elem(elem) for elem in val):
+        if all(isinstance(elem, np.ndarray) for elem in val):
+            return torch.as_tensor(
+                np.asarray(val, dtype=np.float64), dtype=torch.float64, device="cpu"
+            )
         items = [
             (
                 elem.detach().to(device="cpu", dtype=torch.float64).reshape(())
                 if isinstance(elem, Tensor)
                 else torch.tensor(
-                    float(elem.item()) if isinstance(elem, np.ndarray) else elem,
+                    float(elem.item()) if isinstance(elem, np.ndarray) else float(elem),
                     dtype=torch.float64,
+                    device="cpu",
                 )
             )
             for elem in val
@@ -205,14 +218,88 @@ def _validate_tolerances(
         raise ValueError(
             f"rtol tuple must have length {expected_tuple_len}, got {len(rtol_v)}."
         )
-    if isinstance(atol_v, tuple) or isinstance(rtol_v, tuple):
-        a_seq = atol_v if isinstance(atol_v, tuple) else (atol_v,) * expected_tuple_len
-        r_seq = rtol_v if isinstance(rtol_v, tuple) else (rtol_v,) * expected_tuple_len
-        for a_i, r_i in zip(a_seq, r_seq):
+
+    def _as_state_seq(tol_val: Any) -> Tuple[Any, ...]:
+        if isinstance(tol_val, tuple):
+            return tol_val
+        if (
+            isinstance(tol_val, (Tensor, np.ndarray))
+            and tol_val.ndim >= 1
+            and len(tol_val) == expected_tuple_len
+        ):
+            return tuple(tol_val[i] for i in range(expected_tuple_len))
+        return (tol_val,) * expected_tuple_len
+
+    if (
+        isinstance(atol_v, tuple)
+        or isinstance(rtol_v, tuple)
+        or (
+            isinstance(atol_v, (Tensor, np.ndarray))
+            and atol_v.ndim >= 1
+            and len(atol_v) == expected_tuple_len
+        )
+        or (
+            isinstance(rtol_v, (Tensor, np.ndarray))
+            and rtol_v.ndim >= 1
+            and len(rtol_v) == expected_tuple_len
+        )
+    ):
+        for a_i, r_i in zip(_as_state_seq(atol_v), _as_state_seq(rtol_v)):
             _check_tolerance_pair_nonzero(a_i, r_i)
     else:
         _check_tolerance_pair_nonzero(atol_v, rtol_v)
     return atol_v, rtol_v
+
+
+_ADAPTIVE_METHODS = frozenset(
+    {"dopri5", "dopri8", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
+)
+
+
+def _check_initial_adaptive_scale(
+    atol_v: Any, rtol_v: Any, y_init: Tuple[Tensor, ...], method: str
+) -> None:
+    """Reject zero initial error scale ``atol + |y0| * rtol == 0`` on adaptive solvers."""
+    if method not in _ADAPTIVE_METHODS:
+        return
+
+    def _unpack(tol_val: Any) -> Tuple[Any, ...]:
+        if isinstance(tol_val, tuple):
+            return tol_val
+        if (
+            len(y_init) > 1
+            and isinstance(tol_val, (Tensor, np.ndarray))
+            and tol_val.ndim >= 1
+            and len(tol_val) == len(y_init)
+        ):
+            return tuple(tol_val[i] for i in range(len(y_init)))
+        return (tol_val,) * len(y_init)
+
+    a_seq = _unpack(atol_v)
+    r_seq = _unpack(rtol_v)
+    for idx, (a_i, r_i, y_i) in enumerate(zip(a_seq, r_seq, y_init)):
+        if y_i.numel() == 0 or _is_in_transform(y_i):
+            continue
+        a_m = _tolerance_zero_mask(a_i)
+        r_m = _tolerance_zero_mask(r_i)
+        if a_m is None or r_m is None:
+            continue
+        a_t = (
+            torch.tensor(a_m, dtype=torch.bool, device="cpu")
+            if isinstance(a_m, bool)
+            else a_m
+        )
+        y_zero = y_i.detach().to(device="cpu") == 0
+        try:
+            zero_scale = a_t & y_zero
+        except RuntimeError:
+            continue
+        if bool(zero_scale.any()):
+            part = "augmented log_det" if idx == 1 else "state"
+            raise ValueError(
+                f"Adaptive solver {method!r} requires positive initial error scale "
+                f"(atol + |y0| * rtol > 0) for {part}; got atol == 0 where y0 == 0."
+            )
 
 
 def _promote_ode_time_grid(time_grid: Tensor, device: torch.device) -> Tensor:
@@ -220,27 +307,14 @@ def _promote_ode_time_grid(time_grid: Tensor, device: torch.device) -> Tensor:
     return time_grid.to(device=device, dtype=t_dtype)
 
 
-def _has_dtype_weights(model: Any, dtype: torch.dtype) -> bool:
-    if not isinstance(model, torch.nn.Module):
-        return False
-    # Walk _parameters/_modules via id() rather than model.parameters() so
-    # unhashable @dataclass nn.Module subclasses work and unrelated metadata
-    # buffers do not suppress fp32 accumulator widening.
-    visited: set[int] = set()
-    stack: list[torch.nn.Module] = [model]
-    while stack:
-        mod = stack.pop()
-        mod_id = id(mod)
-        if mod_id in visited:
-            continue
-        visited.add(mod_id)
-        for param in mod._parameters.values():
-            if param is not None and param.dtype == dtype:
-                return True
-        for child in mod._modules.values():
-            if child is not None:
-                stack.append(child)
-    return False
+def _is_dtype_mismatch_error(exc: RuntimeError) -> bool:
+    msg = str(exc).lower()
+    return (
+        "same dtype" in msg
+        or "expected scalar type" in msg
+        or "expected mat1 and mat2" in msg
+        or "expected type" in msg
+    )
 
 
 def _validate_method_for_empty(method: str) -> None:
@@ -323,8 +397,16 @@ class ODESolver(Solver):
                     if state_dtype != compute_dtype
                     else x_start
                 )
-                if enable_grad and x_init_compute.requires_grad:
-                    x_init_compute = x_init_compute + 0
+                if enable_grad and (
+                    x_init_compute.requires_grad or time_grid.requires_grad
+                ):
+                    t_zero = (
+                        time_grid.to(device=x_start.device, dtype=compute_dtype).sum()
+                        * 0.0
+                        if time_grid.requires_grad
+                        else 0.0
+                    )
+                    x_init_compute = x_init_compute + t_zero
                 elif not enable_grad:
                     x_init_compute = x_init_compute.detach()
                 sol = (
@@ -446,6 +528,7 @@ class ODESolver(Solver):
                     x_start.shape[0], device=x_start.device, dtype=compute_dtype
                 ),
             )
+            _check_initial_adaptive_scale(atol, rtol, y_init, method)
             sol, log_det = odeint(
                 dynamics_func,
                 y_init,
@@ -713,8 +796,14 @@ class ODESolver(Solver):
             _validate_method_for_empty(method)
             with torch.set_grad_enabled(enable_grad):
                 x_empty = x_init
-                if enable_grad and x_empty.requires_grad:
-                    x_empty = x_empty + 0
+                if enable_grad and (x_empty.requires_grad or time_grid.requires_grad):
+                    t_zero = (
+                        time_grid.to(device=x_init.device, dtype=x_init.dtype).sum()
+                        * 0.0
+                        if time_grid.requires_grad
+                        else 0.0
+                    )
+                    x_empty = x_empty + t_zero
                 elif not enable_grad:
                     x_empty = x_empty.detach()
                 if return_intermediates:
@@ -726,23 +815,41 @@ class ODESolver(Solver):
                 return x_empty.clone()
 
         if state_dtype != compute_dtype:
-            can_widen_input = not _has_dtype_weights(self.velocity_model, state_dtype)
+            can_widen_input = True
             saw_wider_velocity = False
 
             def ode_func(t, x):
-                nonlocal saw_wider_velocity
-                x_model = x if saw_wider_velocity else x.to(dtype=state_dtype)
+                nonlocal can_widen_input, saw_wider_velocity
+                use_wide = saw_wider_velocity and can_widen_input
+                x_model = x if use_wide else x.to(dtype=state_dtype)
                 if preserve_time_dtype is True:
                     t_model = t
                 elif preserve_time_dtype is False:
                     t_model = t.to(dtype=state_dtype)
                 else:
                     t_model = t.to(dtype=x_model.dtype)
-                ut = self.velocity_model(
-                    x=x_model,
-                    t=t_model,
-                    **model_extras,
-                )
+                try:
+                    ut = self.velocity_model(
+                        x=x_model,
+                        t=t_model,
+                        **model_extras,
+                    )
+                except RuntimeError as exc:
+                    if not (use_wide and _is_dtype_mismatch_error(exc)):
+                        raise
+                    # Model has half-precision layers despite returning float32;
+                    # keep feeding state_dtype inputs for this and remaining steps.
+                    can_widen_input = False
+                    saw_wider_velocity = False
+                    x_model = x.to(dtype=state_dtype)
+                    t_model = (
+                        t if preserve_time_dtype is True else t.to(dtype=state_dtype)
+                    )
+                    ut = self.velocity_model(
+                        x=x_model,
+                        t=t_model,
+                        **model_extras,
+                    )
                 if isinstance(ut, Tensor):
                     if can_widen_input and ut.dtype != state_dtype:
                         saw_wider_velocity = True
@@ -763,6 +870,7 @@ class ODESolver(Solver):
                 if state_dtype != compute_dtype
                 else x_init
             )
+            _check_initial_adaptive_scale(atol, rtol, (x_start,), method)
             # Approximate ODE solution with numerical ODE solver
             sol = odeint(
                 ode_func,
