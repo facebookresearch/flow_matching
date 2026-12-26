@@ -5,12 +5,13 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
-from typing import Any, Callable, ContextManager, Optional, Tuple, TypeVar
+from typing import Any, Callable, ContextManager, Optional, Tuple, Type, TypeVar
 
 import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds.manifold import (
+    _is_compiling,
     _promoted_float_dtype,
     _safe_l2_norm,
     _TrackedOverrideMixin,
@@ -72,7 +73,24 @@ def _broadcast_pair(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
 
 
 def _matmul3x3(a: Tensor, b: Tensor) -> Tensor:
-    """Multiply 3x3 matrices via broadcast multiply-sum (avoids PyTorch 2.4-2.16 vmap(jvp) matmul compile crash)."""
+    """Multiply 3x3 matrices (eager CPU uses ``torch.matmul``; CUDA/compile/functorch use broadcast multiply-sum to avoid PyTorch 2.4-2.16 vmap(jvp) matmul crashes)."""
+    if (
+        a.device.type == "cpu"
+        and not _is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+    ):
+        return torch.matmul(a, b)
+    return (a.unsqueeze(-1) * b.unsqueeze(-3)).sum(dim=-2)
+
+
+def _matmul4x4(a: Tensor, b: Tensor) -> Tensor:
+    """Multiply 4x4 matrices (eager CPU uses ``torch.matmul``; CUDA/compile/functorch use broadcast multiply-sum to avoid slow large-tile batched float64 GEMM kernels on CUDA)."""
+    if (
+        a.device.type == "cpu"
+        and not _is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+    ):
+        return torch.matmul(a, b)
     return (a.unsqueeze(-1) * b.unsqueeze(-3)).sum(dim=-2)
 
 
@@ -101,64 +119,119 @@ def _vee(skew: Tensor) -> Tensor:
 
 
 def _solve_sym_3x3_safe(m: Tensor, rhs: Tensor) -> Tensor:
-    """Solve symmetric 3x3 linear system ``m @ omega = rhs`` via scale-normalized adjugate.
+    """Solve symmetric PSD 3x3 system ``m @ omega = rhs`` via pivoted 1+2 Schur complement.
 
-    Normalizes ``m`` and ``rhs`` by ``max|m|`` before computing cofactors so
-    well-conditioned scaled matrices (e.g. ``1e-5 * I``) never trip an absolute
-    determinant cutoff, while truly singular/zero systems cleanly return 0.
+    Normalizes ``m`` and ``rhs`` by ``max|m|``, pivots on the largest diagonal
+    entry ``p_kk``, forms the 2x2 Schur complement ``S = A_sub - v v^T / p_kk``,
+    and solves ``S`` only when Sylvester's positive-definiteness criterion holds
+    with safe conditioning margin. Pivoting eliminates the O(1) cofactor
+    cancellation that corrupts Cramer's rule on rotated near-reflections
+    (e.g. ``diag(1, 1, -1 + 1e-9) @ V.T``), while singular/indefinite systems
+    cleanly return 0.
     """
     scale = m.detach().abs().flatten(-2).amax(dim=-1)
     non_zero = scale > 0.0
-    safe_scale = torch.where(non_zero, scale, torch.ones_like(scale))
+    one_s = scale.new_ones(())
+    safe_scale = torch.where(non_zero, scale, one_s)
     mn = m / safe_scale.unsqueeze(-1).unsqueeze(-1)
     rhsn = rhs / safe_scale.unsqueeze(-1)
 
-    m00, m01, m02 = mn[..., 0, 0], mn[..., 0, 1], mn[..., 0, 2]
-    m10, m11, m12 = mn[..., 1, 0], mn[..., 1, 1], mn[..., 1, 2]
-    m20, m21, m22 = mn[..., 2, 0], mn[..., 2, 1], mn[..., 2, 2]
-
-    c00 = m11 * m22 - m12 * m21
-    c01 = m12 * m20 - m10 * m22
-    c02 = m10 * m21 - m11 * m20
-    c10 = m02 * m21 - m01 * m22
-    c11 = m00 * m22 - m02 * m20
-    c12 = m01 * m20 - m00 * m21
-    c20 = m01 * m12 - m02 * m11
-    c21 = m02 * m10 - m00 * m12
-    c22 = m00 * m11 - m01 * m10
-
-    det = m00 * c00 + m01 * c01 + m02 * c02
-    well_cond = non_zero & (det.abs() > 1e-12)
-    safe_det = torch.where(well_cond, det, torch.ones_like(det))
-
+    a00, a11, a22 = mn[..., 0, 0], mn[..., 1, 1], mn[..., 2, 2]
+    a01 = 0.5 * (mn[..., 0, 1] + mn[..., 1, 0])
+    a02 = 0.5 * (mn[..., 0, 2] + mn[..., 2, 0])
+    a12 = 0.5 * (mn[..., 1, 2] + mn[..., 2, 1])
     r0, r1, r2 = rhsn[..., 0], rhsn[..., 1], rhsn[..., 2]
-    o0 = (c00 * r0 + c10 * r1 + c20 * r2) / safe_det
-    o1 = (c01 * r0 + c11 * r1 + c21 * r2) / safe_det
-    o2 = (c02 * r0 + c12 * r1 + c22 * r2) / safe_det
+
+    # Branchless involution pivot: (0,1,2), (1,0,2), or (2,0,1) putting max diag first.
+    use_0 = (a00 >= a11) & (a00 >= a22)
+    use_1 = (~use_0) & (a11 >= a22)
+
+    p_kk = torch.where(use_0, a00, torch.where(use_1, a11, a22))
+    p_ki = torch.where(use_0, a01, torch.where(use_1, a01, a02))
+    p_kj = torch.where(use_0, a02, torch.where(use_1, a12, a12))
+    p_ii = torch.where(use_0, a11, torch.where(use_1, a00, a00))
+    p_ij = torch.where(use_0, a12, torch.where(use_1, a02, a01))
+    p_jj = torch.where(use_0, a22, torch.where(use_1, a22, a11))
+    b_k = torch.where(use_0, r0, torch.where(use_1, r1, r2))
+    b_i = torch.where(use_0, r1, torch.where(use_1, r0, r0))
+    b_j = torch.where(use_0, r2, torch.where(use_1, r2, r1))
+
+    is_f64 = m.dtype == torch.float64
+    piv_tol = 1e-12 if is_f64 else 1e-5
+    piv_ok = non_zero & (p_kk > piv_tol)
+    safe_p = torch.where(piv_ok, p_kk, one_s)
+    l_i = p_ki / safe_p
+    l_j = p_kj / safe_p
+
+    s00 = p_ii - l_i * p_ki
+    s11 = p_jj - l_j * p_kj
+    s01 = p_ij - l_i * p_kj
+    ri = b_i - l_i * b_k
+    rj = b_j - l_j * b_k
+
+    det2 = s00 * s11 - s01 * s01
+    s_max = torch.maximum(torch.maximum(s00.abs(), s11.abs()), s01.abs())
+    if is_f64:
+        # Sylvester PSD + scale-invariant angle (det2 > 1e-12 * s00 * s11) AND
+        # normalized min-eigenvalue floor (det2 > 1e-12 * (s00 + s11)): admits
+        # rotated eps >= 1e-11 near-reflections (5-7+ digits accurate, strictly
+        # positive sensitivity) and diag(1e8, 1, 1), while gating left-only /
+        # right-only / two-sided Q diag(2, 1, -1) and rank-1 singulars to 0.
+        well_cond = (
+            piv_ok
+            & (s00 > 0.0)
+            & (s11 > 0.0)
+            & (s_max > 1e-12)
+            & (det2 > 1e-12 * (s00 * s11))
+            & (det2 > 1e-12 * (s00 + s11))
+        )
+    else:
+        well_cond = (
+            piv_ok
+            & (s00 > 0.0)
+            & (s11 > 0.0)
+            & (s_max > 1e-6)
+            & (det2 > 1e-5 * (s00 * s11))
+            & (det2 > 1e-6 * (s00 + s11))
+        )
+    safe_det2 = torch.where(well_cond, det2, one_s)
+
+    y_i = (s11 * ri - s01 * rj) / safe_det2
+    y_j = (-s01 * ri + s00 * rj) / safe_det2
+    y_k = (b_k - p_ki * y_i - p_kj * y_j) / safe_p
+
+    # Invert the involution permutation back to (0, 1, 2).
+    o0 = torch.where(use_0, y_k, torch.where(use_1, y_i, y_i))
+    o1 = torch.where(use_0, y_i, torch.where(use_1, y_k, y_j))
+    o2 = torch.where(use_0, y_j, torch.where(use_1, y_j, y_k))
     out = torch.stack((o0, o1, o2), dim=-1)
-    return torch.where(well_cond.unsqueeze(-1), out, torch.zeros_like(out))
+    return torch.where(well_cond.unsqueeze(-1), out, out.new_zeros(()))
 
 
-def _davenport_jacobi_so3_r0(m: Tensor) -> Tensor:
-    """Zero-sync globally optimal SO(3) polar projection via 4x4 Davenport cyclic Jacobi.
+def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Tensor:
+    """Zero-sync globally optimal SO(3) polar projection via 4x4 Davenport block-Jacobi.
 
     Maximizes :math:`\\operatorname{tr}(R^T M) = q^T K(M) q` over unit
     quaternions :math:`q \\in S^3` by diagonalizing Davenport's 4x4 symmetric
-    matrix :math:`K(M)` with 5 sweeps of branchless scalar cyclic Jacobi
-    rotations in ``float64`` (``float32`` on MPS). Because :math:`R(q)` is
-    constructed directly from the normalized top eigenvector :math:`q`,
-    :math:`R^T R = I` and :math:`\\det(R) = +1` hold identically for every
-    finite input, including nearly tied reflections, tiny singular pairs,
-    rank-deficient matrices, and zero, with zero CUDA host synchronizations.
+    matrix :math:`K(M)` with 5 sweeps of batched disjoint-pair Givens rotations
+    ``((0,1),(2,3))``, ``((0,2),(1,3))``, ``((0,3),(1,2))`` in ``float64``
+    (``float32`` on MPS). Because :math:`R(q)` is constructed directly from the
+    normalized top eigenvector :math:`q`, :math:`R^T R = I` and
+    :math:`\\det(R) = +1` hold identically for every finite input, including
+    nearly tied reflections, tiny singular pairs, rank-deficient matrices, and
+    zero, with zero CUDA host synchronizations.
     """
     orig_dtype = m.dtype
     use_f64 = m.device.type != "mps"
     work_dtype = torch.float64 if use_f64 else torch.float32
     mw = m.to(dtype=work_dtype)
+    batch_shape = mw.shape[:-2]
 
     scale = mw.abs().flatten(-2).amax(dim=-1)
     nz = scale > 0.0
-    safe_s = torch.where(nz, scale, torch.ones_like(scale))
+    one_s = scale.new_ones(())
+    zero_s = scale.new_zeros(())
+    safe_s = torch.where(nz, scale, one_s)
     a = mw / safe_s.unsqueeze(-1).unsqueeze(-1)
 
     m00, m01, m02 = a[..., 0, 0], a[..., 0, 1], a[..., 0, 2]
@@ -177,225 +250,95 @@ def _davenport_jacobi_so3_r0(m: Tensor) -> Tensor:
     k13 = m02 + m20
     k23 = m12 + m21
 
+    k_mat = torch.stack(
+        (
+            k00,
+            k01,
+            k02,
+            k03,
+            k01,
+            k11,
+            k12,
+            k13,
+            k02,
+            k12,
+            k22,
+            k23,
+            k03,
+            k13,
+            k23,
+            k33,
+        ),
+        dim=-1,
+    ).unflatten(-1, (4, 4))
+    v_mat = torch.eye(4, device=m.device, dtype=work_dtype).expand(*batch_shape, 4, 4)
     z = torch.zeros_like(k00)
-    o = torch.ones_like(k00)
-    v00, v01, v02, v03 = o, z, z, z
-    v10, v11, v12, v13 = z, o, z, z
-    v20, v21, v22, v23 = z, z, o, z
-    v30, v31, v32, v33 = z, z, z, o
     tiny = 1e-30 if use_f64 else 1e-18
 
-    def _rot(
-        pp: Tensor,
-        qq: Tensor,
-        pq: Tensor,
-        pr1: Tensor,
-        qr1: Tensor,
-        pr2: Tensor,
-        qr2: Tensor,
-        vp0: Tensor,
-        vq0: Tensor,
-        vp1: Tensor,
-        vq1: Tensor,
-        vp2: Tensor,
-        vq2: Tensor,
-        vp3: Tensor,
-        vq3: Tensor,
-    ) -> Tuple[Tensor, ...]:
-        off = pq.abs() > tiny
-        safe_pq = torch.where(off, pq, o)
-        tau = (qq - pp) / (2.0 * safe_pq)
-        sgn = torch.where(tau >= 0.0, o, -o)
-        t = torch.where(off, sgn / (tau.abs() + torch.hypot(o, tau)), z)
-        c = torch.rsqrt(1.0 + t * t)
-        s = t * c
-        tpq = t * pq
-        return (
-            pp - tpq,
-            qq + tpq,
-            z,
-            c * pr1 - s * qr1,
-            s * pr1 + c * qr1,
-            c * pr2 - s * qr2,
-            s * pr2 + c * qr2,
-            c * vp0 - s * vq0,
-            s * vp0 + c * vq0,
-            c * vp1 - s * vq1,
-            s * vp1 + c * vq1,
-            c * vp2 - s * vq2,
-            s * vp2 + c * vq2,
-            c * vp3 - s * vq3,
-            s * vp3 + c * vq3,
-        )
+    # Each sweep applies all 6 Givens pairs in 3 disjoint-pair stages via _matmul4x4.
+    # 4 sweeps are below float32 resolution; float64 inputs need a 5th sweep to reach
+    # float64 rounding precision when eager no-grad calls skip the Newton steps.
+    for _ in range(5 if orig_dtype == torch.float64 else 4):
+        for stage in range(3):
+            if stage == 0:
+                pp = torch.stack((k_mat[..., 0, 0], k_mat[..., 2, 2]), dim=-1)
+                qq = torch.stack((k_mat[..., 1, 1], k_mat[..., 3, 3]), dim=-1)
+                pq = torch.stack((k_mat[..., 0, 1], k_mat[..., 2, 3]), dim=-1)
+            elif stage == 1:
+                pp = torch.stack((k_mat[..., 0, 0], k_mat[..., 1, 1]), dim=-1)
+                qq = torch.stack((k_mat[..., 2, 2], k_mat[..., 3, 3]), dim=-1)
+                pq = torch.stack((k_mat[..., 0, 2], k_mat[..., 1, 3]), dim=-1)
+            else:
+                pp = torch.stack((k_mat[..., 0, 0], k_mat[..., 1, 1]), dim=-1)
+                qq = torch.stack((k_mat[..., 3, 3], k_mat[..., 2, 2]), dim=-1)
+                pq = torch.stack((k_mat[..., 0, 3], k_mat[..., 1, 2]), dim=-1)
+            off = pq.abs() > tiny
+            safe_pq = torch.where(off, pq, one_s)
+            tau = (qq - pp) / (2.0 * safe_pq)
+            sgn = torch.where(tau >= 0.0, one_s, -one_s)
+            t = torch.where(off, sgn / (tau.abs() + torch.hypot(one_s, tau)), zero_s)
+            c = torch.rsqrt(1.0 + t * t)
+            s = t * c
+            c0, c1 = c[..., 0], c[..., 1]
+            s0, s1 = s[..., 0], s[..., 1]
+            if stage == 0:
+                g_mat = torch.stack(
+                    (c0, s0, z, z, -s0, c0, z, z, z, z, c1, s1, z, z, -s1, c1), dim=-1
+                ).unflatten(-1, (4, 4))
+            elif stage == 1:
+                g_mat = torch.stack(
+                    (c0, z, s0, z, z, c1, z, s1, -s0, z, c0, z, z, -s1, z, c1), dim=-1
+                ).unflatten(-1, (4, 4))
+            else:
+                g_mat = torch.stack(
+                    (c0, z, z, s0, z, c1, s1, z, z, -s1, c1, z, -s0, z, z, c0), dim=-1
+                ).unflatten(-1, (4, 4))
+            k_mat = _matmul4x4(g_mat.transpose(-2, -1), _matmul4x4(k_mat, g_mat))
+            v_mat = _matmul4x4(v_mat, g_mat)
 
-    for _ in range(5):
-        (
-            k00,
-            k11,
-            k01,
-            k02,
-            k12,
-            k03,
-            k13,
-            v00,
-            v01,
-            v10,
-            v11,
-            v20,
-            v21,
-            v30,
-            v31,
-        ) = _rot(
-            k00, k11, k01, k02, k12, k03, k13, v00, v01, v10, v11, v20, v21, v30, v31
-        )
-        (
-            k22,
-            k33,
-            k23,
-            k02,
-            k03,
-            k12,
-            k13,
-            v02,
-            v03,
-            v12,
-            v13,
-            v22,
-            v23,
-            v32,
-            v33,
-        ) = _rot(
-            k22, k33, k23, k02, k03, k12, k13, v02, v03, v12, v13, v22, v23, v32, v33
-        )
-        (
-            k00,
-            k22,
-            k02,
-            k01,
-            k12,
-            k03,
-            k23,
-            v00,
-            v02,
-            v10,
-            v12,
-            v20,
-            v22,
-            v30,
-            v32,
-        ) = _rot(
-            k00, k22, k02, k01, k12, k03, k23, v00, v02, v10, v12, v20, v22, v30, v32
-        )
-        (
-            k11,
-            k33,
-            k13,
-            k01,
-            k03,
-            k12,
-            k23,
-            v01,
-            v03,
-            v11,
-            v13,
-            v21,
-            v23,
-            v31,
-            v33,
-        ) = _rot(
-            k11, k33, k13, k01, k03, k12, k23, v01, v03, v11, v13, v21, v23, v31, v33
-        )
-        (
-            k00,
-            k33,
-            k03,
-            k01,
-            k13,
-            k02,
-            k23,
-            v00,
-            v03,
-            v10,
-            v13,
-            v20,
-            v23,
-            v30,
-            v33,
-        ) = _rot(
-            k00, k33, k03, k01, k13, k02, k23, v00, v03, v10, v13, v20, v23, v30, v33
-        )
-        (
-            k11,
-            k22,
-            k12,
-            k01,
-            k02,
-            k13,
-            k23,
-            v01,
-            v02,
-            v11,
-            v12,
-            v21,
-            v22,
-            v31,
-            v32,
-        ) = _rot(
-            k11, k22, k12, k01, k02, k13, k23, v01, v02, v11, v12, v21, v22, v31, v32
-        )
-
-    c01 = k11 > k00
-    b01 = torch.where(c01, k11, k00)
-    w01 = torch.where(c01, v01, v00)
-    x01 = torch.where(c01, v11, v10)
-    y01 = torch.where(c01, v21, v20)
-    z01 = torch.where(c01, v31, v30)
-    c23 = k33 > k22
-    b23 = torch.where(c23, k33, k22)
-    w23 = torch.where(c23, v03, v02)
-    x23 = torch.where(c23, v13, v12)
-    y23 = torch.where(c23, v23, v22)
-    z23 = torch.where(c23, v33, v32)
-    c_top = b23 > b01
-    w = torch.where(c_top, w23, w01)
-    qx = torch.where(c_top, x23, x01)
-    qy = torch.where(c_top, y23, y01)
-    qz = torch.where(c_top, z23, z01)
-
-    inv_n = torch.rsqrt((w * w + qx * qx + qy * qy + qz * qz).clamp_min(tiny))
-    w, qx, qy, qz = w * inv_n, qx * inv_n, qy * inv_n, qz * inv_n
+    diag = torch.diagonal(k_mat, dim1=-2, dim2=-1)
+    top = diag.argmax(dim=-1, keepdim=True).unsqueeze(-2).expand(*batch_shape, 4, 1)
+    q = v_mat.gather(dim=-1, index=top).squeeze(-1)
+    inv_n = torch.rsqrt((q * q).sum(dim=-1, keepdim=True).clamp_min(tiny))
+    q = q * inv_n
+    w, qx, qy, qz = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
     r = torch.stack(
         (
-            torch.stack(
-                (
-                    w * w + qx * qx - qy * qy - qz * qz,
-                    2.0 * (qx * qy - w * qz),
-                    2.0 * (qx * qz + w * qy),
-                ),
-                dim=-1,
-            ),
-            torch.stack(
-                (
-                    2.0 * (qx * qy + w * qz),
-                    w * w - qx * qx + qy * qy - qz * qz,
-                    2.0 * (qy * qz - w * qx),
-                ),
-                dim=-1,
-            ),
-            torch.stack(
-                (
-                    2.0 * (qx * qz - w * qy),
-                    2.0 * (qy * qz + w * qx),
-                    w * w - qx * qx - qy * qy + qz * qz,
-                ),
-                dim=-1,
-            ),
+            w * w + qx * qx - qy * qy - qz * qz,
+            2.0 * (qx * qy - w * qz),
+            2.0 * (qx * qz + w * qy),
+            2.0 * (qx * qy + w * qz),
+            w * w - qx * qx + qy * qy - qz * qz,
+            2.0 * (qy * qz - w * qx),
+            2.0 * (qx * qz - w * qy),
+            2.0 * (qy * qz + w * qx),
+            w * w - qx * qx - qy * qy + qz * qz,
         ),
-        dim=-2,
-    )
+        dim=-1,
+    ).unflatten(-1, (3, 3))
     eye = torch.eye(3, device=m.device, dtype=work_dtype).expand_as(mw)
     out = torch.where(nz.unsqueeze(-1).unsqueeze(-1), r, eye)
-    return out.to(dtype=orig_dtype)
+    return out if keep_work_dtype else out.to(dtype=orig_dtype)
 
 
 def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
@@ -503,6 +446,27 @@ class SO3(_TrackedOverrideMixin, Manifold):
     _TRACKED_VERSION = "_dist_override_version"
     _custom_dist: Optional[Callable[..., Tensor]] = None
     _dist_override_version: int = 0
+    _has_instance_expmap: bool = False
+    _has_instance_logmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+        elif name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
+        elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
+
+    @staticmethod
+    @_mark_dynamo_constant
+    def _class_uses_default_exp_log(cls: Type["SO3"]) -> bool:
+        return cls.expmap is SO3.expmap and cls.logmap is SO3.logmap
 
     @staticmethod
     def from_matrix(rot: Tensor) -> Tensor:
@@ -538,15 +502,22 @@ class SO3(_TrackedOverrideMixin, Manifold):
     def projx(self, x: Tensor) -> Tensor:
         """Project ambient matrices onto :math:`SO(3)` via zero-sync Davenport polar decomposition.
 
-        Uses 5 sweeps of branchless 4x4 cyclic Jacobi diagonalization on
-        Davenport's symmetric quaternion matrix in the forward pass (eliminating
-        cuSOLVER CUDA host synchronizations while guaranteeing :math:`R^T R = I`,
-        :math:`\\det(R) = +1`, and global maximization of :math:`\\operatorname{tr}(R^T X)`)
-        and exact Sylvester implicit differentiation
+        Uses 4 (float32/half) or 5 (float64) sweeps of batched disjoint-pair 4x4
+        block-Jacobi diagonalization on Davenport's symmetric quaternion matrix
+        in the forward pass (eliminating cuSOLVER CUDA host synchronizations
+        while guaranteeing :math:`R^T R = I`, :math:`\\det(R) = +1`, and global
+        maximization of :math:`\\operatorname{tr}(R^T X)`) and exact Sylvester
+        implicit differentiation
         (:math:`(\\operatorname{tr}(S) I - S)\\omega = \\operatorname{vee}(R^T dX - dX^T R)`)
         so both reverse-mode autograd and forward-mode ``torch.func.jvp`` stay
         exact and finite even at equal singular values (including all of
-        :math:`SO(3)` and the identity).
+        :math:`SO(3)` and the identity). Eager non-differentiated calls skip the
+        two attached Sylvester-Newton refinement steps (4 Jacobi sweeps for
+        float32 and lower-precision inputs and 5 for float64 inputs reach
+        rounding precision). On eager CUDA, launch overhead keeps small batches
+        (``B <= 4096``) roughly 1.2-1.8x slower than cuSOLVER SVD; ``B = 16384``
+        is about as fast, and larger batches and ``torch.compile`` are faster,
+        with zero host syncs.
 
         Args:
             x (Tensor): Flattened 3x3 matrix tensor with trailing shape ``(9,)``.
@@ -565,41 +536,65 @@ class SO3(_TrackedOverrideMixin, Manifold):
         safe_mat = torch.where(nf_mat, eye, mat)
 
         with _autocast_disabled(mat.device.type):
-            with torch.no_grad():
-                r0 = _davenport_jacobi_so3_r0(safe_mat.detach())
-
-            # Two differentiable Sylvester-Newton polar steps around r0:
-            # Because Newton's method is quadratically convergent, two attached steps
-            # give exact forward value, 1st derivative (reverse & JVP), and 2nd/3rd
-            # derivatives (Hessian) everywhere including equal singular values (SO(3)).
-            # Scale-normalize safe_mat so huge matrices (e.g. 2e38 * R) never overflow
-            # in Sylvester-Newton, and compute diagonal of (tr(S)I - S) directly as
-            # (s11+s22, s00+s22, s00+s11) to avoid catastrophic cancellation at diag(1e8, 1, 1).
-            mat_scale = safe_mat.detach().abs().flatten(-2).amax(dim=-1)
-            safe_ms = torch.where(
-                mat_scale > 0.0, mat_scale, torch.ones_like(mat_scale)
+            # Skip Sylvester-Newton only on eager non-differentiated paths (e.g.
+            # RiemannianODESolver inference sampling): 4 sweeps (float32/half) or
+            # 5 sweeps (float64) of float64 block-Jacobi reach rounding precision
+            # on well-conditioned inputs with R^T R = I and det(R) = +1 identically. Keep Newton enabled
+            # under torch.compile, torch.jit.trace, reverse AD, functorch
+            # transforms (checked before unpack_dual so jvp(vmap) never calls
+            # aten::_unpack_dual on a BatchedTensor), and forward-mode AD.
+            needs_newton = (
+                _is_compiling()
+                or torch.jit.is_tracing()
+                or (torch.is_grad_enabled() and safe_mat.requires_grad)
+                or torch._C._are_functorch_transforms_active()
+                or (torch.autograd.forward_ad.unpack_dual(safe_mat).tangent is not None)
             )
-            norm_mat = safe_mat / safe_ms.unsqueeze(-1).unsqueeze(-1)
-            r_cur = r0
-            for _ in range(2):
-                r_t_x = _matmul3x3(r_cur.transpose(-2, -1), norm_mat)
-                s_cur = 0.5 * (r_t_x + r_t_x.transpose(-2, -1))
-                s00, s11, s22 = s_cur[..., 0, 0], s_cur[..., 1, 1], s_cur[..., 2, 2]
-                s01, s02, s12 = s_cur[..., 0, 1], s_cur[..., 0, 2], s_cur[..., 1, 2]
-                m_cur = torch.stack(
-                    (
-                        torch.stack((s11 + s22, -s01, -s02), dim=-1),
-                        torch.stack((-s01, s00 + s22, -s12), dim=-1),
-                        torch.stack((-s02, -s12, s00 + s11), dim=-1),
-                    ),
-                    dim=-2,
+            with torch.no_grad():
+                r0 = _davenport_jacobi_so3_r0(
+                    safe_mat.detach(), keep_work_dtype=needs_newton
                 )
-                rhs = _vee(r_t_x - r_t_x.transpose(-2, -1))
-                omega = _solve_sym_3x3_safe(m_cur, rhs)
-                theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
-                r_cur = _matmul3x3(r_cur, _rodrigues_exp(_hat(omega), theta_sq))
 
-            rot = torch.where(nf_mat, torch.full_like(r_cur, float("nan")), r_cur)
+            if not needs_newton:
+                r_cur = r0
+            else:
+                # Run the 2 attached Sylvester-Newton steps in float64 (float32 on MPS)
+                # directly on the float64 Davenport polar factor r0 so float32 near-
+                # reflections (gap ~ 1e-5) do not amplify 1e-7 rounding residuals into
+                # forward drift between no_grad and requires_grad.
+                sm_w = safe_mat.to(dtype=r0.dtype)
+                mat_scale = sm_w.detach().abs().flatten(-2).amax(dim=-1)
+                safe_ms = torch.where(
+                    mat_scale > 0.0, mat_scale, mat_scale.new_ones(())
+                )
+                norm_mat = sm_w / safe_ms.unsqueeze(-1).unsqueeze(-1)
+                r_cur = r0
+                for _ in range(2):
+                    r_t_x = _matmul3x3(r_cur.transpose(-2, -1), norm_mat)
+                    s_cur = 0.5 * (r_t_x + r_t_x.transpose(-2, -1))
+                    s00, s11, s22 = s_cur[..., 0, 0], s_cur[..., 1, 1], s_cur[..., 2, 2]
+                    s01, s02, s12 = s_cur[..., 0, 1], s_cur[..., 0, 2], s_cur[..., 1, 2]
+                    m_cur = torch.stack(
+                        (
+                            s11 + s22,
+                            -s01,
+                            -s02,
+                            -s01,
+                            s00 + s22,
+                            -s12,
+                            -s02,
+                            -s12,
+                            s00 + s11,
+                        ),
+                        dim=-1,
+                    ).unflatten(-1, (3, 3))
+                    rhs = _vee(r_t_x - r_t_x.transpose(-2, -1))
+                    omega = _solve_sym_3x3_safe(m_cur, rhs)
+                    theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
+                    r_cur = _matmul3x3(r_cur, _rodrigues_exp(_hat(omega), theta_sq))
+                r_cur = r_cur.to(dtype=acc_dtype)
+
+            rot = torch.where(nf_mat, r_cur.new_full((), float("nan")), r_cur)
         return rot.reshape(*rot.shape[:-2], 9).to(dtype=out_dtype)
 
     def proju(self, x: Tensor, u: Tensor) -> Tensor:
@@ -769,7 +764,11 @@ class SO3(_TrackedOverrideMixin, Manifold):
         Returns:
             Tuple[Tensor, Tensor]: Geodesic state ``x_t`` and tangent velocity ``dx_t``.
         """
-        if type(self) is not SO3:
+        if (
+            not self._class_uses_default_exp_log(type(self))
+            or self._has_instance_expmap
+            or self._has_instance_logmap
+        ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         r0_raw = _as_flat_so3(x_0, "x_0")
         r1_raw = _as_flat_so3(x_1, "x_1")

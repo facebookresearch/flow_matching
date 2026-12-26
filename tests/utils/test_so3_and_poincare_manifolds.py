@@ -1883,6 +1883,308 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                     torch.isfinite(g1_ap).all() and torch.isfinite(g2_ap).all()
                 )
 
+    def test_so3_r4_block_jacobi_det_cutoff_cpu_matmul_and_trivial_subclass(
+        self,
+    ) -> None:
+        """Verify Wave-4 SO3 5-sweep block-Jacobi, rotated-singular gate, jvp/vmap/compile, and subclass dispatch."""
+        so3 = SO3()
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Float64 near-reflection diag(1, 1, -1 + 1e-7) preserves exact Sylvester
+                #    gradient via (c_sum > tol) & (|det| > tol * c_sum).
+                m = (
+                    torch.diag(
+                        torch.tensor(
+                            [1.0, 1.0, -0.9999999], dtype=torch.float64, device=dev
+                        )
+                    )
+                    .reshape(1, 9)
+                    .requires_grad_(True)
+                )
+                p = so3.projx(m)
+                (gm_xy,) = torch.autograd.grad(p[0, 1], (m,), retain_graph=True)
+                (gm_xz,) = torch.autograd.grad(p[0, 2], (m,))
+                torch.testing.assert_close(
+                    gm_xy[0, 1],
+                    torch.tensor(0.5, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                self.assertGreater(float(gm_xz[0, 2].item()), 5e6)
+
+                # 2. Rotated exact singular matrices (reflections, -Q, rank-1) yield exact
+                #    zero gradients and zero no_grad-vs-requires_grad drift in float64.
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(404)
+                    mats = torch.randn((32, 3, 3), dtype=torch.float64).to(dev)
+                    u_r1 = torch.randn((4, 3, 1), dtype=torch.float64).to(dev)
+                    v_r1 = torch.randn((4, 1, 3), dtype=torch.float64).to(dev)
+                u_s, _, vh_s = torch.linalg.svd(mats)
+                d_s = torch.ones((32, 3), dtype=torch.float64, device=dev)
+                d_s[:, 2] = torch.where(torch.linalg.det(u_s @ vh_s) < 0, -1.0, 1.0)
+                r_oracle = (u_s * d_s.unsqueeze(-2)) @ vh_s
+                q1, q2 = r_oracle[:4], r_oracle[4:8]
+                d_ref = torch.diag(
+                    torch.tensor([1.0, 1.0, -1.0], dtype=torch.float64, device=dev)
+                )
+                d_ref2 = torch.diag(
+                    torch.tensor([2.0, 1.0, -1.0], dtype=torch.float64, device=dev)
+                )
+                for s_mat in (
+                    q1 @ d_ref @ q1.transpose(-2, -1),
+                    q1 @ d_ref2 @ q2.transpose(-2, -1),
+                    q1 @ d_ref2,
+                    d_ref2 @ q2.transpose(-2, -1),
+                    -q1,
+                    u_r1 @ v_r1,
+                ):
+                    s_flat = s_mat.reshape(-1, 9)
+                    with torch.no_grad():
+                        p_ng = so3.projx(s_flat)
+                    s_req = s_flat.detach().clone().requires_grad_(True)
+                    p_rg = so3.projx(s_req)
+                    (g_sing,) = torch.autograd.grad(p_rg.sum(), (s_req,))
+                    torch.testing.assert_close(p_rg, p_ng, rtol=0.0, atol=1e-12)
+                    torch.testing.assert_close(
+                        g_sing, torch.zeros_like(g_sing), rtol=0.0, atol=1e-12
+                    )
+
+                # 3. Non-grad 5-sweep block-Jacobi matches SVD polar oracle to < 1e-12 in fp64,
+                #    and rotated near-reflections (eps=1e-9 fp64, 2^-18 & rank-1 fp32) match exact oracles.
+                a_h = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64, device=dev)
+                v_h = 2.0 * torch.outer(a_h, a_h) / a_h.dot(a_h) - torch.eye(
+                    3, dtype=torch.float64, device=dev
+                )
+                x_rot_nr = (
+                    (torch.diag(a_h.new_tensor([1.0, 1.0, -1.0 + 1e-9])) @ v_h.T)
+                    .flatten()
+                    .clone()
+                    .requires_grad_(True)
+                )
+                d_rot = torch.zeros_like(v_h)
+                d_rot[0] = v_h[:, 2]
+                d_flat = d_rot.flatten()
+                y_rot_nr = so3.projx(x_rot_nr)
+                sens = torch.autograd.grad(y_rot_nr.dot(d_flat), x_rot_nr)[0].dot(
+                    d_flat
+                )
+                torch.testing.assert_close(
+                    sens,
+                    torch.tensor(1e9, dtype=torch.float64, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                # FP32 diag(1, 1, -1 + 2^-18) preserves 262144 derivative; exact FP32 rank-1 gives 0.
+                x_f32_nr = (
+                    torch.diag(
+                        torch.tensor(
+                            [1.0, 1.0, -1.0 + 2.0**-18], dtype=torch.float32, device=dev
+                        )
+                    )
+                    .flatten()
+                    .requires_grad_(True)
+                )
+                y_f32_nr = so3.projx(x_f32_nr)
+                g_f32_nr = torch.autograd.grad(y_f32_nr[2], x_f32_nr)[0][2]
+                torch.testing.assert_close(
+                    g_f32_nr,
+                    torch.tensor(262144.0, dtype=torch.float32, device=dev),
+                    rtol=1e-4,
+                    atol=1.0,
+                )
+                x_f32_r1 = torch.tensor(
+                    [1.0, 1.0, 3.0, 2.0, 2.0, 6.0, 1.0, 1.0, 3.0],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                with torch.no_grad():
+                    p_r1_ng = so3.projx(x_f32_r1)
+                x_f32_r1_g = x_f32_r1.clone().requires_grad_(True)
+                p_r1_rg = so3.projx(x_f32_r1_g)
+                (g_r1,) = torch.autograd.grad(p_r1_rg.sum(), (x_f32_r1_g,))
+                torch.testing.assert_close(p_r1_rg, p_r1_ng, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(
+                    g_r1, torch.zeros_like(g_r1), rtol=0.0, atol=1e-6
+                )
+                with torch.no_grad():
+                    r_proj = so3.projx(mats.reshape(32, 9)).reshape(32, 3, 3)
+                torch.testing.assert_close(r_proj, r_oracle, rtol=1e-12, atol=1e-12)
+                eye3 = torch.eye(3, dtype=torch.float64, device=dev).expand(32, 3, 3)
+                torch.testing.assert_close(
+                    r_proj.transpose(-2, -1) @ r_proj, eye3, rtol=1e-12, atol=1e-12
+                )
+                torch.testing.assert_close(
+                    torch.linalg.det(r_proj),
+                    torch.ones((32,), dtype=torch.float64, device=dev),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+
+                # 4. jvp(vmap(so3.projx)) and compiled fullgraph jvp (PyTorch >= 2.4)
+                #    keep non-zero exact tangents; CPU _matmul3x3 matches broadcast oracle.
+                from flow_matching.utils.manifolds.so3 import (
+                    _matmul3x3,
+                    _TORCH_MAJOR_MINOR,
+                )
+
+                if dev == "cpu":
+                    a_mm = r_proj[:4]
+                    b_mm = r_proj[4:8]
+                    torch.testing.assert_close(
+                        _matmul3x3(a_mm, b_mm),
+                        (a_mm.unsqueeze(-1) * b_mm.unsqueeze(-3)).sum(dim=-2),
+                        rtol=1e-13,
+                        atol=1e-13,
+                    )
+                r_jv = r_proj[:4].reshape(4, 9).contiguous()
+                t_jv = torch.zeros_like(r_jv)
+                t_jv[:, 1] = 1.0
+                jv_res = torch.func.jvp(torch.func.vmap(so3.projx), (r_jv,), (t_jv,))
+                self.assertTrue(torch.isfinite(jv_res[1]).all())
+                self.assertGreater(float(jv_res[1].abs().max().item()), 0.1)
+                if _TORCH_MAJOR_MINOR >= (2, 4):
+                    try:
+                        c_jvp = torch.compile(
+                            lambda x_in, dx_in: torch.func.jvp(
+                                so3.projx, (x_in + 0.0,), (dx_in,)
+                            )[1],
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        tan_c = c_jvp(r_jv, t_jv)
+                        torch.testing.assert_close(
+                            tan_c, jv_res[1], rtol=1e-11, atol=1e-11
+                        )
+                    finally:
+                        torch._dynamo.reset()
+
+                # 5. Subclass & MRO mixin & post-definition class override dispatch.
+                class _TrivialSO3(SO3):
+                    pass
+
+                class _CustomExpSO3(SO3):
+                    exp_calls = 0
+
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        _CustomExpSO3.exp_calls += 1
+                        return super().expmap(x, u)
+
+                class _ExpMixin:
+                    mixin_calls = 0
+
+                    def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                        _ExpMixin.mixin_calls += 1
+                        return SO3.expmap(self, x, u)  # type: ignore[arg-type]
+
+                class _MixinSO3(_ExpMixin, SO3):
+                    pass
+
+                class _DynSO3(SO3):
+                    pass
+
+                r0 = r_proj[:4].reshape(4, 9)
+                r1 = r_proj[4:8].reshape(4, 9)
+                a_t = torch.full((4, 1), 0.4, dtype=torch.float64, device=dev)
+                da_t = torch.ones((4, 1), dtype=torch.float64, device=dev)
+                self.assertTrue(SO3._class_uses_default_exp_log(_TrivialSO3))
+                self.assertFalse(SO3._class_uses_default_exp_log(_CustomExpSO3))
+                self.assertFalse(SO3._class_uses_default_exp_log(_MixinSO3))
+                xt_triv, dxt_triv = _TrivialSO3().geodesic_and_velocity(
+                    r0, r1, a_t, da_t
+                )
+                xt_base, dxt_base = so3.geodesic_and_velocity(r0, r1, a_t, da_t)
+                torch.testing.assert_close(xt_triv, xt_base, rtol=0.0, atol=1e-13)
+                torch.testing.assert_close(dxt_triv, dxt_base, rtol=0.0, atol=1e-13)
+                _CustomExpSO3.exp_calls = 0
+                _CustomExpSO3().geodesic_and_velocity(r0, r1, a_t, da_t)
+                self.assertGreater(_CustomExpSO3.exp_calls, 0)
+                _ExpMixin.mixin_calls = 0
+                _MixinSO3().geodesic_and_velocity(r0, r1, a_t, da_t)
+                self.assertGreater(_ExpMixin.mixin_calls, 0)
+
+                dyn_calls = 0
+
+                def _dyn_exp(
+                    self_m: SO3, x_in: torch.Tensor, u_in: torch.Tensor
+                ) -> torch.Tensor:
+                    nonlocal dyn_calls
+                    dyn_calls += 1
+                    return SO3.expmap(self_m, x_in, u_in)
+
+                setattr(_DynSO3, "expmap", _dyn_exp)
+                self.assertFalse(SO3._class_uses_default_exp_log(_DynSO3))
+                _DynSO3().geodesic_and_velocity(r0, r1, a_t, da_t)
+                self.assertGreater(dyn_calls, 0)
+
+    def test_so3_geodesic_honors_logmap_and_instance_overrides(self) -> None:
+        """Ensure logmap-only subclass overrides, instance overrides, and delattr cleanup are respected."""
+        so3 = SO3()
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(405)
+            q = torch.linalg.qr(torch.randn(8, 3, 3, dtype=torch.float64)).Q
+        r = (q * torch.linalg.det(q).sign()[:, None, None]).reshape(8, 9)
+        x0, x1 = r[:4], r[4:]
+        a_t = torch.full((4, 1), 0.3, dtype=torch.float64)
+        da_t = torch.ones_like(a_t)
+        xt_ref, dxt_ref = so3.geodesic_and_velocity(x0, x1, a_t, da_t)
+
+        # 1. A subclass that overrides only logmap must leave the closed form.
+        log_calls = 0
+
+        class _CustomLogSO3(SO3):
+            def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                nonlocal log_calls
+                log_calls += 1
+                return super().logmap(x, y)
+
+        xt_log, dxt_log = _CustomLogSO3().geodesic_and_velocity(x0, x1, a_t, da_t)
+        self.assertGreater(log_calls, 0)
+        torch.testing.assert_close(xt_log, xt_ref, rtol=1e-10, atol=1e-10)
+        torch.testing.assert_close(dxt_log, dxt_ref, rtol=1e-8, atol=1e-8)
+
+        # 2. Instance overrides of expmap / logmap must leave the closed form too,
+        #    and deleting them must remove the tracking flag so ProductManifold batching resumes.
+        for attr in ("expmap", "logmap"):
+            with self.subTest(attr=attr):
+                inst = SO3()
+                inst_calls = [0]
+                orig = getattr(inst, attr)
+
+                def _counting(
+                    a: torch.Tensor, b: torch.Tensor, _orig=orig, _calls=inst_calls
+                ) -> torch.Tensor:
+                    _calls[0] += 1
+                    return _orig(a, b)
+
+                setattr(inst, attr, _counting)
+                xt, dxt = inst.geodesic_and_velocity(x0, x1, a_t, da_t)
+                self.assertGreater(inst_calls[0], 0)
+                torch.testing.assert_close(xt, xt_ref, rtol=1e-10, atol=1e-10)
+                torch.testing.assert_close(dxt, dxt_ref, rtol=1e-8, atol=1e-8)
+                delattr(inst, attr)
+                self.assertNotIn(f"_has_instance_{attr}", inst.__dict__)
+
+    def test_so3_projx_no_grad_float64_matches_svd_oracle(self) -> None:
+        """Verify 5-sweep float64 no-grad block-Jacobi matches SVD nearest rotation across 20,000 matrices."""
+        so3 = SO3()
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(406)
+            mats = torch.randn(20000, 3, 3, dtype=torch.float64)
+        u, s, vh = torch.linalg.svd(mats)
+        d = torch.ones(20000, 3, dtype=torch.float64)
+        d[:, 2] = torch.sign(torch.linalg.det(u @ vh))
+        r_oracle = (u * d.unsqueeze(-2)) @ vh
+        well = (s[:, 1] + d[:, 2] * s[:, 2]) / s[:, 0] > 0.1
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                with torch.no_grad():
+                    r = so3.projx(mats.reshape(-1, 9).to(dev)).reshape(-1, 3, 3).cpu()
+                torch.testing.assert_close(
+                    r[well], r_oracle[well], rtol=0.0, atol=1e-12
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
