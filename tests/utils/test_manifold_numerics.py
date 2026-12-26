@@ -1442,6 +1442,27 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+                # Non-finite endpoints (NaN / +inf) must propagate through Euclidean
+                # interpolation rather than collapsing via safe_u = 0!
+                a_nf = torch.tensor([[1.0], [float("nan")]], device=dev)
+                b_nf = a_nf.flip(0)
+                t_nf = torch.tensor([0.25, 0.75], device=dev)
+                self.assertTrue(
+                    torch.isnan(g_euc.sample(a_nf, b_nf, t_nf).x_t).all().item()
+                )
+                self.assertTrue(
+                    torch.isnan(
+                        geodesic(euc, a_nf[0], b_nf[0])(torch.tensor(0.25, device=dev))
+                    )
+                    .all()
+                    .item()
+                )
+                a_inf = torch.tensor([[1.0], [float("inf")]], device=dev)
+                self.assertTrue(
+                    torch.isposinf(g_euc.sample(a_inf, a_inf.flip(0), t_nf).x_t)
+                    .all()
+                    .item()
+                )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
