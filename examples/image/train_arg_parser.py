@@ -93,6 +93,11 @@ def _unit_interval_float(raw: str) -> float:
     return val
 
 
+_ADAPTIVE_ODE_METHODS = frozenset(
+    {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
+)
+
+
 class _ValidatedArgumentParser(argparse.ArgumentParser):
     """ArgumentParser enforcing cross-flag constraints for discrete vs continuous runs."""
 
@@ -108,6 +113,16 @@ class _ValidatedArgumentParser(argparse.ArgumentParser):
             self.error(
                 "--cfg_scale must be 0.0 when --discrete_flow_matching is enabled "
                 f"(got {parsed.cfg_scale})."
+            )
+        if (
+            getattr(parsed, "edm_schedule", False)
+            and not getattr(parsed, "discrete_flow_matching", False)
+            and getattr(parsed, "ode_method", None) in _ADAPTIVE_ODE_METHODS
+        ):
+            self.error(
+                "--edm_schedule specifies fixed step times and cannot be used with "
+                f"adaptive ODE solver {parsed.ode_method!r}; use a fixed-step solver "
+                "such as 'heun2', 'midpoint', or 'euler'."
             )
         return parsed, extras
 

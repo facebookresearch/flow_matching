@@ -27,6 +27,8 @@ def _set_submodule_buffer(root: Module, dotted_name: str, buf: torch.Tensor) -> 
 def _ema_state_dict_hook(
     module: "EMA", destination, prefix: str, local_metadata
 ) -> None:
+    if isinstance(local_metadata, dict):
+        local_metadata["ema_param_names"] = list(module._tracked_param_names)
     if not module.training and len(module.backup_params) == len(
         module._tracked_param_names
     ):
@@ -559,6 +561,16 @@ def _ema_pre_load_state_dict(
 ) -> None:
     # Clear any stale pending state from an earlier aborted parent-mediated load.
     _cleanup_temp_obs_handles(module)
+    if isinstance(local_metadata, dict) and "ema_param_names" in local_metadata:
+        saved_names = local_metadata["ema_param_names"]
+        if not isinstance(saved_names, list) or list(saved_names) != list(
+            module._tracked_param_names
+        ):
+            raise ValueError(
+                "EMA checkpoint tracked parameters "
+                f"{saved_names!r} do not match current trainable parameters "
+                f"{list(module._tracked_param_names)!r}."
+            )
     if hasattr(module, "_pending_load_info"):
         delattr(module, "_pending_load_info")
     module._check_tracked_aliases()
@@ -781,6 +793,39 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
         if module.num_updates.is_inference():
             with torch.inference_mode(False), torch.no_grad():
                 module.num_updates = module.num_updates.detach().clone()
+        # Isolate any shadow parameter that shares underlying storage with a
+        # live model parameter or another shadow parameter (e.g. overlapping
+        # views installed by load_state_dict(..., assign=True)) so update_ema()
+        # never mutates live parameters in place.
+        live_storage_keys: Set[Tuple[torch.device, int]] = set()
+        for live_p in module.model.parameters():
+            if (
+                live_p.layout == torch.strided
+                and live_p.numel() > 0
+                and not live_p.is_meta
+            ):
+                live_storage_keys.add(
+                    (live_p.device, live_p.untyped_storage().data_ptr())
+                )
+        seen_shadow_storages: Set[Tuple[torch.device, int]] = set()
+        swap_fn = getattr(torch.utils, "swap_tensors", None)
+        for idx in range(len(module.shadow_params)):
+            sh = module.shadow_params[idx]
+            if sh.layout == torch.strided and sh.numel() > 0 and not sh.is_meta:
+                skey = (sh.device, sh.untyped_storage().data_ptr())
+                if skey in live_storage_keys or skey in seen_shadow_storages:
+                    with torch.inference_mode(False), torch.no_grad():
+                        detached_sh = Parameter(
+                            sh.detach().clone(), requires_grad=False
+                        )
+                    if swap_active and callable(swap_fn):
+                        swap_fn(sh, detached_sh)
+                        sh = module.shadow_params[idx]
+                    else:
+                        module.shadow_params[idx] = detached_sh
+                        sh = detached_sh
+                    skey = (sh.device, sh.untyped_storage().data_ptr())
+                seen_shadow_storages.add(skey)
     else:
         tracked_len = len(module._tracked_param_names)
         loaded_live = set(range(tracked_len))
@@ -927,11 +972,14 @@ class EMA(Module):
         #   it on host as a Python float so CUDA groups need no host-to-device copy;
         # - when num_updates lives on an accelerator (single-device CUDA/MPS model),
         #   compute weight_t directly on device from the authoritative buffer.
+        decay_host: Optional[float] = None
         weight_host: Optional[float] = None
+        decay_t: Optional[torch.Tensor] = None
         weight_t: Optional[torch.Tensor] = None
         if self.num_updates.device.type == "cpu":
             n_host = int(self.num_updates.item())
-            weight_host = 1.0 - min(self.decay, (1 + n_host) / (10 + n_host))
+            decay_host = min(self.decay, (1 + n_host) / (10 + n_host))
+            weight_host = 1.0 - decay_host
         else:
             calc_dtype = (
                 torch.float32
@@ -998,45 +1046,70 @@ class EMA(Module):
                     for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
                         is_low_prec = dt in (torch.float16, torch.bfloat16)
                         work_dt = torch.float32 if is_low_prec else dt
+                        d_grp: Union[float, torch.Tensor]
                         w_grp: Union[float, torch.Tensor]
                         if weight_host is not None:
+                            assert decay_host is not None
+                            d_grp = decay_host
                             w_grp = weight_host
                         else:
-                            assert weight_t is not None
+                            assert decay_t is not None and weight_t is not None
+                            d_grp = decay_t.to(device=dev, dtype=work_dt)
                             w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
-                        # tensor's working scratch): 1x tensor bytes for fp32/fp64
-                        # diffs, or 3x fp32 copies (12 bytes/elem for s_f32, p_f32,
-                        # diffs) for fp16/bf16 so wide-range differences (e.g.
-                        # -40000 to +40000 in fp16) never overflow to inf while
-                        # preserving bitwise fixed points.
+                        # tensor's working scratch): 2x tensor bytes for fp32/fp64
+                        # convex blends (avoids overflow on ±0.75*fmax), or 3x fp32
+                        # copies (12 bytes/elem) for fp16/bf16.
                         bytes_per_elem = (
-                            12 if is_low_prec else shadows_grp[0].element_size()
+                            12 if is_low_prec else 2 * shadows_grp[0].element_size()
                         )
 
                         def _flush_chunk(
                             sc: List[torch.Tensor],
                             pc: List[torch.Tensor],
                             _low: bool = is_low_prec,
+                            _d: Union[float, torch.Tensor] = d_grp,
                             _w: Union[float, torch.Tensor] = w_grp,
                         ) -> None:
                             if _low:
                                 s_f32 = [t.float() for t in sc]
                                 p_f32 = [t.float() for t in pc]
                                 diffs = torch._foreach_sub(s_f32, p_f32)
+                                ov_masks = [
+                                    (~torch.isfinite(d))
+                                    & torch.isfinite(s)
+                                    & torch.isfinite(p)
+                                    for s, p, d in zip(s_f32, p_f32, diffs)
+                                ]
+                                cvx_vals = [
+                                    s * _d + p * _w for s, p in zip(s_f32, p_f32)
+                                ]
                                 torch._foreach_mul_(diffs, _w)
                                 torch._foreach_sub_(s_f32, diffs)
-                                if hasattr(torch, "_foreach_copy_"):
-                                    torch._foreach_copy_(sc, s_f32)
-                                else:
-                                    for dst, src in zip(sc, s_f32):
-                                        dst.copy_(src)
-                                del s_f32, p_f32, diffs
+                                for dst, s_cur, ov_m, cvx in zip(
+                                    sc, s_f32, ov_masks, cvx_vals
+                                ):
+                                    dst.copy_(torch.where(ov_m, cvx, s_cur))
+                                del s_f32, p_f32, diffs, ov_masks, cvx_vals
                             else:
+                                # Standard foreach diff-update matches reference
+                                # r - w*(r - p) bitwise on normal inputs; where
+                                # (s - p) overflows for finite (s, p) (e.g.
+                                # ±0.75 * fmax), restore convex decay*s + w*p
+                                # with zero CUDA D2H syncs.
                                 diffs = torch._foreach_sub(sc, pc)
+                                ov_masks = [
+                                    (~torch.isfinite(d))
+                                    & torch.isfinite(s)
+                                    & torch.isfinite(p)
+                                    for s, p, d in zip(sc, pc, diffs)
+                                ]
+                                cvx_vals = [s * _d + p * _w for s, p in zip(sc, pc)]
                                 torch._foreach_mul_(diffs, _w)
                                 torch._foreach_sub_(sc, diffs)
-                                del diffs
+                                for s_cur, ov_m, cvx in zip(sc, ov_masks, cvx_vals):
+                                    s_cur.copy_(torch.where(ov_m, cvx, s_cur))
+                                del diffs, ov_masks, cvx_vals
 
                         s_chunk: List[torch.Tensor] = []
                         p_chunk: List[torch.Tensor] = []
@@ -1062,31 +1135,53 @@ class EMA(Module):
                     else param
                 )
                 if shadow.dtype in (torch.float16, torch.bfloat16):
+                    d_local: Union[float, torch.Tensor]
                     w_local: Union[float, torch.Tensor]
                     if weight_host is not None:
+                        assert decay_host is not None
+                        d_local = decay_host
                         w_local = weight_host
                     else:
-                        assert weight_t is not None
+                        assert decay_t is not None and weight_t is not None
+                        d_local = decay_t.to(device=shadow.device, dtype=torch.float32)
                         w_local = weight_t.to(device=shadow.device, dtype=torch.float32)
                     s_f = shadow.float()
+                    p_f = param_val.to(device=shadow.device, dtype=torch.float32)
+                    diff_f = w_local * (s_f - p_f)
+                    cand_f = s_f - diff_f
+                    overflow_m = (
+                        (~torch.isfinite(diff_f))
+                        & torch.isfinite(s_f)
+                        & torch.isfinite(p_f)
+                    )
                     shadow.copy_(
-                        s_f.sub_(
-                            w_local
-                            * (
-                                s_f
-                                - param_val.to(
-                                    device=shadow.device, dtype=torch.float32
-                                )
-                            )
-                        )
+                        torch.where(overflow_m, s_f * d_local + p_f * w_local, cand_f)
                     )
                 else:
                     if weight_host is not None:
+                        assert decay_host is not None
+                        d_local = decay_host
                         w_local = weight_host
                     else:
-                        assert weight_t is not None
+                        assert decay_t is not None and weight_t is not None
+                        d_local = decay_t.to(device=shadow.device, dtype=shadow.dtype)
                         w_local = weight_t.to(device=shadow.device, dtype=shadow.dtype)
-                    shadow.sub_(w_local * (shadow - param_val.to(device=shadow.device)))
+                    p_dev = param_val.to(device=shadow.device, dtype=shadow.dtype)
+                    if shadow.layout == torch.strided and p_dev.layout == torch.strided:
+                        diff = w_local * (shadow - p_dev)
+                        cand = shadow - diff
+                        overflow_m = (
+                            (~torch.isfinite(diff))
+                            & torch.isfinite(shadow)
+                            & torch.isfinite(p_dev)
+                        )
+                        shadow.copy_(
+                            torch.where(
+                                overflow_m, shadow * d_local + p_dev * w_local, cand
+                            )
+                        )
+                    else:
+                        shadow.sub_(w_local * (shadow - p_dev))
 
     def forward(self, *args, **kwargs) -> torch.Tensor:
         return self.model(*args, **kwargs)

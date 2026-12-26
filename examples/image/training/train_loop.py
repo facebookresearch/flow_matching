@@ -16,6 +16,7 @@ from flow_matching.path.scheduler import PolynomialConvexScheduler
 from models.ema import EMA
 from torch.nn.parallel import DistributedDataParallel
 from torchmetrics.aggregation import MeanMetric
+from training import distributed_mode
 from training.grad_scaler import NativeScalerWithGradNormCount
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ def _compute_discrete_loss(
     path_sample = path.sample(t=t, x_0=x_0, x_1=targets)
 
     logits = model(path_sample.x_t, t=t, extra=conditioning)
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
     return F.cross_entropy(logits.reshape(-1, VOCAB_SIZE), targets.reshape(-1))
 
 
@@ -140,7 +143,23 @@ def train_one_epoch(
             )
 
         loss_value = loss.item()
-        if not math.isfinite(loss_value):
+        local_finite = math.isfinite(loss_value)
+        if distributed_mode.is_dist_avail_and_initialized():
+            # Synchronize loss finiteness across ranks before backward() so a
+            # non-finite loss on one rank does not leave peer ranks deadlocked
+            # in DDP gradient allreduce.
+            nonfinite_flag = torch.tensor(
+                [0 if local_finite else 1], dtype=torch.int32, device=device
+            )
+            torch.distributed.all_reduce(
+                nonfinite_flag, op=torch.distributed.ReduceOp.SUM
+            )
+            if int(nonfinite_flag.item()) > 0:
+                raise ValueError(
+                    f"Loss is {loss_value} on rank {distributed_mode.get_rank()} "
+                    "(non-finite loss detected on at least one DDP rank), stopping training"
+                )
+        elif not local_finite:
             raise ValueError(f"Loss is {loss_value}, stopping training")
 
         batch_loss.update(loss.detach())

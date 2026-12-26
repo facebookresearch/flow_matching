@@ -727,7 +727,8 @@ class TestImageR3Fixes(unittest.TestCase):
                 self.assertFalse(dm.init_distributed_mode(ns_s1))
                 self.assertFalse(ns_s1.distributed)
 
-            # 3) get_time_discretization rejects invalid or degenerate/overflowing rho.
+            # 3) get_time_discretization rejects invalid or degenerate/overflowing rho
+            #    while cancellation-free convex blending keeps finite small rho (e.g. 0.05) monotonic.
             for bad_rho in (
                 0,
                 -2.0,
@@ -735,13 +736,14 @@ class TestImageR3Fixes(unittest.TestCase):
                 float("inf"),
                 True,
                 0.005,
-                0.05,
+                0.006,
                 1e18,
             ):
                 with self.assertRaisesRegex(ValueError, "rho"):
                     edm.get_time_discretization(10, rho=bad_rho)
-            default_ts = edm.get_time_discretization(10, rho=7)
-            self.assertTrue(bool((default_ts[1:] > default_ts[:-1]).all()))
+            for good_rho in (0.05, 7):
+                ts = edm.get_time_discretization(10, rho=good_rho)
+                self.assertTrue(bool((ts[1:] > ts[:-1]).all()))
 
             # 4) CLI parser rejects negative --seed, --start_epoch, --num_workers.
             parser = parser_mod.get_args_parser()

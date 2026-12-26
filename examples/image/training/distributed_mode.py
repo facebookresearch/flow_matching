@@ -45,10 +45,40 @@ def _parse_local_gpu_index(env_var: str, fallback: int) -> int:
     return fallback % num_gpus
 
 
+def _parse_strict_int_env(name: str) -> int:
+    raw = os.environ[name]
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Environment variable {name} must be an integer, got {raw!r}."
+        ) from exc
+
+
+def _validate_rank_and_world_size(rank: int, world_size: int, source: str) -> None:
+    if world_size < 1:
+        raise ValueError(
+            f"Invalid distributed world_size={world_size} from {source} (must be >= 1)."
+        )
+    if not (0 <= rank < world_size):
+        raise ValueError(
+            f"Invalid distributed rank={rank} for world_size={world_size} from {source} "
+            f"(must satisfy 0 <= rank < world_size)."
+        )
+
+
 def _slurm_ntasks(default: int) -> int:
     raw = os.environ.get("SLURM_NTASKS")
-    if raw is not None and raw.isascii() and raw.isdigit():
-        return int(raw)
+    if raw is not None:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"SLURM_NTASKS must be a positive integer, got {raw!r}."
+            ) from exc
+        if val < 1:
+            raise ValueError(f"SLURM_NTASKS must be a positive integer, got {val}.")
+        return val
     return default
 
 
@@ -89,35 +119,41 @@ def init_distributed_mode(args) -> bool:
         return False
 
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
-        args.rank = int(os.environ["RANK"])
-        args.world_size = int(os.environ["WORLD_SIZE"])
+        args.rank = _parse_strict_int_env("RANK")
+        args.world_size = _parse_strict_int_env("WORLD_SIZE")
+        _validate_rank_and_world_size(args.rank, args.world_size, "RANK/WORLD_SIZE")
         args.gpu = _parse_local_gpu_index("LOCAL_RANK", fallback=args.rank)
     elif (
         "SUBMITIT_LOCAL_GLOBALID" in os.environ
         and "SUBMITIT_LOCAL_NTASKS" in os.environ
     ):
-        args.rank = int(os.environ["SUBMITIT_LOCAL_GLOBALID"])
-        args.world_size = int(os.environ["SUBMITIT_LOCAL_NTASKS"])
+        args.rank = _parse_strict_int_env("SUBMITIT_LOCAL_GLOBALID")
+        args.world_size = _parse_strict_int_env("SUBMITIT_LOCAL_NTASKS")
+        _validate_rank_and_world_size(args.rank, args.world_size, "SUBMITIT_LOCAL_*")
         args.gpu = _parse_local_gpu_index("SUBMITIT_LOCAL_LOCALID", fallback=args.rank)
-    elif "SLURM_PROCID" in os.environ and (
-        (
-            _slurm_ntasks(args.world_size) > 1
-            and (
-                os.environ.get("SLURM_JOB_NAME") != "bash"
-                or getattr(args, "dist_url", "env://") != "env://"
-                or ("MASTER_ADDR" in os.environ and "MASTER_PORT" in os.environ)
-            )
-        )
-        or (
+    elif (
+        "SLURM_PROCID" in os.environ
+        and (
             os.environ.get("SLURM_JOB_NAME") != "bash"
-            and (
-                getattr(args, "dist_url", "env://") != "env://"
-                or ("MASTER_ADDR" in os.environ and "MASTER_PORT" in os.environ)
+            or getattr(args, "dist_url", "env://") != "env://"
+            or ("MASTER_ADDR" in os.environ and "MASTER_PORT" in os.environ)
+        )
+        and (
+            _slurm_ntasks(args.world_size) > 1
+            or (
+                os.environ.get("SLURM_JOB_NAME") != "bash"
+                and (
+                    getattr(args, "dist_url", "env://") != "env://"
+                    or ("MASTER_ADDR" in os.environ and "MASTER_PORT" in os.environ)
+                )
             )
         )
     ):
-        args.rank = int(os.environ["SLURM_PROCID"])
+        args.rank = _parse_strict_int_env("SLURM_PROCID")
         args.world_size = _slurm_ntasks(args.world_size)
+        _validate_rank_and_world_size(
+            args.rank, args.world_size, "SLURM_PROCID/SLURM_NTASKS"
+        )
         args.gpu = _parse_local_gpu_index("SLURM_LOCALID", fallback=args.rank)
     else:
         logger.info("Not using distributed mode")

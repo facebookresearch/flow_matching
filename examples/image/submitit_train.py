@@ -113,6 +113,19 @@ def get_init_file(shared_dir: str) -> Path:
     return init_file
 
 
+def get_init_url(shared_dir: str) -> str:
+    init_file = get_init_file(shared_dir)
+    if os.name == "nt":
+        return init_file.as_uri()
+    path_str = os.fspath(init_file)
+    if "?" in path_str or "#" in path_str:
+        raise ValueError(
+            "PyTorch file:// rendezvous does not support '?' or '#' in --shared_dir: "
+            f"{shared_dir!r}"
+        )
+    return f"file://{path_str}"
+
+
 class Trainer:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -122,7 +135,7 @@ class Trainer:
         train.main(self.args)
 
     def checkpoint(self):
-        self.args.dist_url = get_init_file(self.args.shared_dir).as_uri()
+        self.args.dist_url = get_init_url(self.args.shared_dir)
         if self.args.output_dir:
             checkpoint_file = os.path.join(self.args.output_dir, "checkpoint.pth")
             if os.path.exists(checkpoint_file) and not self.args.eval_only:
@@ -184,9 +197,17 @@ def main() -> None:
         **kwargs,
     )
 
-    args.dist_url = get_init_file(args.shared_dir).as_uri()
+    args.dist_url = get_init_url(args.shared_dir)
     if args.output_dir == "./output_dir":
         args.output_dir = args.job_dir
+
+    # Ensure submitit worker subprocesses launched from outside examples/image/
+    # can resolve local modules ('train', 'models', 'training') during unpickling.
+    script_dir = str(Path(__file__).resolve().parent)
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp_entries = existing_pp.split(os.pathsep) if existing_pp else []
+    if script_dir not in pp_entries:
+        os.environ["PYTHONPATH"] = os.pathsep.join([script_dir, *pp_entries])
 
     trainer = Trainer(args)
     job = executor.submit(trainer)

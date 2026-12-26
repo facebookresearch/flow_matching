@@ -81,10 +81,18 @@ def get_time_discretization(nfes: int, rho=7):
         ) from exc
     if not (math.isfinite(sigma_max_root) and math.isfinite(sigma_min_root)):
         raise ValueError(f"rho={rho!r} overflows EDM discretization computation.")
-    sigma_vec = (
-        sigma_max_root
-        + step_indices / (nfes_int - 1) * (sigma_min_root - sigma_max_root)
-    ) ** rho_f
+    denom = float(nfes_int - 1)
+    # Complementary integer fractions avoid catastrophic cancellation when
+    # sigma_max**(1/rho) >> sigma_min**(1/rho) (small rho) and guarantee exact
+    # endpoints on both CPU and CUDA (where arange / denom uses reciprocal mul).
+    w_max = (nfes_int - 1 - step_indices) / denom
+    w_min = step_indices / denom
+    root_vec = w_max * sigma_max_root + w_min * sigma_min_root
+    root_vec[0] = sigma_max_root
+    root_vec[-1] = sigma_min_root
+    sigma_vec = root_vec**rho_f
+    sigma_vec[0] = sigma_max
+    sigma_vec[-1] = sigma_min
     if not bool(torch.isfinite(sigma_vec).all()):
         raise ValueError(f"rho={rho!r} produces non-finite EDM sigmas.")
     sigma_vec = torch.cat([sigma_vec, torch.zeros_like(sigma_vec[:1])])

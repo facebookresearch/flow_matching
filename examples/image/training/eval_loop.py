@@ -8,7 +8,7 @@ import logging
 import math
 from argparse import Namespace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 import PIL.Image
 import torch
@@ -103,7 +103,11 @@ class CFGScaledModel(ModelWrapper):
         return getattr(self._unwrap_inner_model(), "num_classes", None) is not None
 
     def forward(
-        self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float, label: torch.Tensor
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        cfg_scale: float,
+        label: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         is_discrete = self._is_discrete()
         if cfg_scale != 0.0 and is_discrete:
@@ -117,11 +121,14 @@ class CFGScaledModel(ModelWrapper):
             t_batch = t.to(device=x.device)
 
         use_autocast = x.device.type == "cuda"
-        apply_cfg = cfg_scale != 0.0 and self._is_class_conditional()
+        cond_extra: Dict[str, torch.Tensor] = {} if label is None else {"label": label}
+        apply_cfg = (
+            cfg_scale != 0.0 and label is not None and self._is_class_conditional()
+        )
         with torch.amp.autocast(
             device_type=x.device.type, enabled=use_autocast
         ), torch.no_grad():
-            conditional = self.model(x, t_batch, extra={"label": label})
+            conditional = self.model(x, t_batch, extra=cond_extra)
             unconditional = self.model(x, t_batch, extra={}) if apply_cfg else None
 
         self.nfe_counter += 1
@@ -171,6 +178,14 @@ def _sample_batch(
     device: torch.device,
     args: Namespace,
 ) -> torch.Tensor:
+    # When a model was trained unconditionally (--class_drop_prob 1.0) and
+    # evaluated without CFG (--cfg_scale 0.0), invoke the trained unconditional
+    # branch (extra={}) instead of feeding untrained class embeddings.
+    effective_labels: Optional[torch.Tensor] = (
+        None
+        if getattr(args, "class_drop_prob", 0.0) >= 1.0 and args.cfg_scale == 0.0
+        else labels
+    )
     if args.discrete_flow_matching:
         if not isinstance(solver, MixtureDiscreteEulerSolver):
             raise TypeError(
@@ -186,7 +201,7 @@ def _sample_batch(
             verbose=False,
             div_free=div_free,
             dtype_categorical=dtype,
-            label=labels,
+            label=effective_labels,
             cfg_scale=args.cfg_scale,
         )
         return samples.clamp(0, 255).to(torch.float32) / 255.0
@@ -196,6 +211,12 @@ def _sample_batch(
     ode_opts = args.ode_options
     x_0 = torch.randn(sample_shape, dtype=torch.float32, device=device)
     if args.edm_schedule:
+        if args.ode_method in _ADAPTIVE_ODE_METHODS:
+            raise ValueError(
+                f"--edm_schedule specifies fixed step times and cannot be used with "
+                f"adaptive ODE solver {args.ode_method!r}; use a fixed-step solver "
+                "such as 'heun2', 'midpoint', or 'euler'."
+            )
         nfe = validate_edm_options(ode_opts)
         time_grid = get_time_discretization(nfes=nfe).to(device=device)
         step_size = None
@@ -217,7 +238,7 @@ def _sample_batch(
         atol=ode_opts.get("atol", 1e-5),
         rtol=ode_opts.get("rtol", 1e-5),
         step_size=step_size,
-        label=labels,
+        label=effective_labels,
         cfg_scale=args.cfg_scale,
     )
     # Map [-1, 1] -> quantized [0, 1].
@@ -286,6 +307,15 @@ def eval_model(
         num_batches = None
     if args.output_dir and distributed_mode.is_main_process():
         (Path(args.output_dir) / "snapshots").mkdir(parents=True, exist_ok=True)
+    if should_save_fid:
+        fid_dir = Path(args.output_dir) / "fid_samples"
+        if distributed_mode.is_main_process():
+            fid_dir.mkdir(parents=True, exist_ok=True)
+            for stale_png in fid_dir.glob("*.png"):
+                if stale_png.is_file():
+                    stale_png.unlink()
+        if distributed_mode.is_dist_avail_and_initialized():
+            dist.barrier()
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
         last_step = data_iter_step
