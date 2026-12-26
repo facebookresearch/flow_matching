@@ -436,6 +436,88 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=0.0,
                     )
+                    # VP(2, 2) VJP with grad_output = 0.75 * finfo.max & minsub must not overflow/flush!
+                    vp22 = VPScheduler(beta_min=2.0, beta_max=2.0)
+                    u_vjp = torch.ones(
+                        (1, 1), dtype=dt_b, device=dev, requires_grad=True
+                    )
+                    x_vjp = torch.ones(
+                        (1, 1), dtype=dt_b, device=dev, requires_grad=True
+                    )
+                    t_vjp = torch.tensor([1.0], dtype=dt_b, device=dev)
+                    g_big = torch.full_like(u_vjp, 0.75 * float(torch.finfo(dt_b).max))
+                    gu_s, gx_s = torch.autograd.grad(
+                        velocity_to_score(u_vjp, x_vjp, t_vjp, vp22),
+                        (u_vjp, x_vjp),
+                        grad_outputs=g_big,
+                    )
+                    torch.testing.assert_close(gu_s, g_big, rtol=1e-5, atol=0.0)
+                    torch.testing.assert_close(gx_s, -g_big, rtol=1e-5, atol=0.0)
+                    gu_v, gx_v = torch.autograd.grad(
+                        score_to_velocity(u_vjp, x_vjp, t_vjp, vp22),
+                        (u_vjp, x_vjp),
+                        grad_outputs=g_big,
+                    )
+                    torch.testing.assert_close(gu_v, g_big, rtol=1e-5, atol=0.0)
+                    torch.testing.assert_close(gx_v, g_big, rtol=1e-5, atol=0.0)
+                    # Poly(0.5) score_to_velocity at t=0.5, x=0.75*fmax must return x (not inf)!
+                    x_p5 = torch.full(
+                        (1, 1),
+                        0.75 * float(torch.finfo(dt_b).max),
+                        dtype=dt_b,
+                        device=dev,
+                    )
+                    torch.testing.assert_close(
+                        score_to_velocity(
+                            torch.zeros_like(x_p5),
+                            x_p5,
+                            torch.tensor([0.5], dtype=dt_b, device=dev),
+                            PolynomialConvexScheduler(0.5),
+                        ),
+                        x_p5,
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                # VP(2^124) with subnormal x=s=2^-149 -> 2^-25 (no 0.5*subnormal flush!),
+                # and ultra-tiny Poly(1e-40) with x=u=0 & Poly(2^-128) SDESolver.sample stay finite!
+                x_s149 = torch.tensor([[2.0**-149]], dtype=torch.float32, device=dev)
+                torch.testing.assert_close(
+                    score_to_velocity(
+                        x_s149,
+                        x_s149,
+                        torch.tensor([0.5], dtype=torch.float32, device=dev),
+                        VPScheduler(beta_min=2.0**124, beta_max=2.0**124),
+                    ),
+                    torch.tensor([[2.0**-25]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                z_40 = torch.zeros((1, 1), dtype=torch.float32, device=dev)
+                sc_40 = PolynomialConvexScheduler(1e-40)
+                torch.testing.assert_close(
+                    velocity_to_score(
+                        z_40,
+                        z_40,
+                        torch.tensor([0.5], dtype=torch.float32, device=dev),
+                        sc_40,
+                    ),
+                    z_40,
+                    rtol=0.0,
+                    atol=0.0,
+                )
+                out_p128 = SDESolver(
+                    lambda x, t, **kw: torch.zeros_like(x),
+                    scheduler=PolynomialConvexScheduler(2.0**-128),
+                ).sample(
+                    torch.tensor([[0.125]], dtype=torch.float32, device=dev),
+                    step_size=None,
+                    diffusion_coeff=0.5,
+                    time_grid=torch.tensor(
+                        [0.5, 0.75], dtype=torch.float32, device=dev
+                    ),
+                    generator=torch.Generator(device=dev).manual_seed(0),
+                )
+                self.assertTrue(torch.isfinite(out_p128).all())
                 b_sub = 2.0**-128
                 vp_sub = VPScheduler(beta_min=b_sub, beta_max=b_sub)
                 torch.testing.assert_close(
@@ -510,6 +592,50 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-5,
                 )
+                # Under torch.func.grad, negative callable g(t) must still raise BEFORE any model/RNG call,
+                # and g(t) == 0 must still skip explicit score_model!
+                neg_calls = 0
+
+                def _never_model(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    nonlocal neg_calls
+                    neg_calls += 1
+                    return torch.zeros_like(x)
+
+                s_neg = SDESolver(_never_model, scheduler=CondOTScheduler())
+                with self.assertRaisesRegex(ValueError, "finite non-negative"):
+                    torch.func.grad(
+                        lambda xx: s_neg.sample(
+                            xx,
+                            step_size=None,
+                            diffusion_coeff=lambda t: t.new_tensor(-0.5),
+                            enable_grad=True,
+                        ).sum()
+                    )(torch.ones((1, 1), dtype=torch.float32, device=dev))
+                self.assertEqual(neg_calls, 0)
+
+                fg_score_calls = 0
+
+                def _fg_score(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    nonlocal fg_score_calls
+                    fg_score_calls += 1
+                    return -x
+
+                s_fg0 = SDESolver(
+                    lambda x, t, **kw: torch.zeros_like(x), score_model=_fg_score
+                )
+                _ = torch.func.grad(
+                    lambda xx: s_fg0.sample(
+                        xx,
+                        step_size=None,
+                        diffusion_coeff=lambda t: t.new_zeros(()),
+                        time_grid=torch.tensor(
+                            [0.0, 0.5], dtype=torch.float32, device=dev
+                        ),
+                        enable_grad=True,
+                        generator=torch.Generator(device=dev).manual_seed(0),
+                    ).sum()
+                )(torch.ones((1, 1), dtype=torch.float32, device=dev))
+                self.assertEqual(fg_score_calls, 0)
                 t_550 = torch.tensor(
                     [2.0**-550], dtype=torch.float64, device=dev, requires_grad=True
                 )
