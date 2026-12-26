@@ -6,11 +6,13 @@ on:
     paths:
       - "flow_matching/**"
       - "examples/*.ipynb"
+      - ".github/ci-constraints.txt"
       - ".github/workflows/notebooks.yaml"
   pull_request:
     paths:
       - "flow_matching/**"
       - "examples/*.ipynb"
+      - ".github/ci-constraints.txt"
       - ".github/workflows/notebooks.yaml"
   workflow_dispatch:
 
@@ -37,8 +39,8 @@ jobs:
       - name: Install CUDA PyTorch and notebook dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cu132 torch
+          python -m pip install -c .github/ci-constraints.txt \
             numpy \
             "torchdiffeq>=0.2.4" \
             tqdm \

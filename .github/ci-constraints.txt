@@ -1,0 +1,6 @@
+# Pinned CI constraints for gpu-tests.yaml, ci-rng-isolation.yaml,
+# ci-python-optimized.yaml, and notebooks.yaml (Python 3.11 and 3.12).
+# Update deliberately when moving CI to a newer PyTorch or mypy release.
+torch==2.16.0; python_version >= "3.11"
+torchvision==0.29.2; python_version >= "3.11"
+mypy==2.5.0

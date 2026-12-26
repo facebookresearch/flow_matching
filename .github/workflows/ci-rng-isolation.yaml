@@ -9,6 +9,7 @@ on:
       - "tests/**"
       - "examples/**"
       - "setup.py"
+      - ".github/ci-constraints.txt"
       - ".github/workflows/ci-rng-isolation.yaml"
   workflow_dispatch:
 
@@ -35,8 +36,8 @@ jobs:
       - name: Install CPU PyTorch and full test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install -c .github/ci-constraints.txt \
             numpy "torchdiffeq>=0.2.4" tqdm \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
@@ -162,8 +163,8 @@ jobs:
       - name: Install CUDA PyTorch and full test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch torchvision
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cu132 torch torchvision
+          python -m pip install -c .github/ci-constraints.txt \
             numpy "torchdiffeq>=0.2.4" tqdm \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .

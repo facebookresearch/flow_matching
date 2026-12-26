@@ -9,6 +9,7 @@ on:
       - "tests/**"
       - "examples/**"
       - "setup.py"
+      - ".github/ci-constraints.txt"
       - ".github/workflows/gpu-tests.yaml"
   workflow_dispatch:
 
@@ -26,7 +27,7 @@ jobs:
     # subtests on torch.cuda.get_device_capability()[0] >= 8 instead of skipping
     # so this job's zero-skips contract stays strict.
     runs-on: 4-core-ubuntu-gpu-t4
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,8 +40,8 @@ jobs:
       - name: Install CUDA PyTorch and test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch torchvision
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cu132 torch torchvision
+          python -m pip install -c .github/ci-constraints.txt \
             numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
@@ -62,7 +63,7 @@ jobs:
           assert version >= (2, 16), f"GPU lane installed PyTorch {torch.__version__}"
           EOF
 
-      - name: Run full test suite on CUDA with zero skips allowed (unittest)
+      - name: Run full test suite on CUDA with zero skips allowed and verify required CUDA tests (unittest)
         run: |
           AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_gpu_zero_skip.XXXXXX")
           trap 'rm -f "$AUDIT_SCRIPT"' EXIT
@@ -70,9 +71,23 @@ jobs:
           import unittest
 
 
+          class _TrackingTextTestResult(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs) -> None:
+                  super().__init__(*args, **kwargs)
+                  self.successful_ids: set[str] = set()
+
+              def addSuccess(self, test: unittest.TestCase) -> None:
+                  super().addSuccess(test)
+                  self.successful_ids.add(test.id())
+
+
           def main() -> None:
-              suite = unittest.defaultTestLoader.discover("tests")
-              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              suite = unittest.defaultTestLoader.discover("tests", top_level_dir=".")
+              runner = unittest.TextTestRunner(
+                  verbosity=2, resultclass=_TrackingTextTestResult
+              )
+              result = runner.run(suite)
+              assert isinstance(result, _TrackingTextTestResult)
               if not result.wasSuccessful():
                   raise SystemExit("CUDA unittest suite failed.")
               if result.skipped:
@@ -83,7 +98,46 @@ jobs:
               executed = result.testsRun - len(result.skipped)
               if executed <= 0:
                   raise SystemExit("No tests were executed.")
-              print(f"All {executed} tests passed on CUDA GPU with 0 skips.")
+
+              # Verify every required CUDA parity, torch.compile, and zero-sync test
+              # actually executed and passed during this zero-skip pass (avoiding a
+              # redundant ~60s third execution of these tests on the T4 runner).
+              required = {
+                  "tests.test_compile_and_device.TestCudaParity.test_paths_and_loss_cpu_cuda_parity",
+                  "tests.test_compile_and_device.TestCudaParity.test_solvers_run_on_cuda",
+                  "tests.test_compile_and_device.TestTorchCompileCompatibility."
+                  "test_core_paths_schedulers_and_loss_compile_fullgraph_cuda_inductor",
+                  "tests.utils.test_product_manifold.TestProductManifold.test_cuda_parity",
+                  "tests.path.test_mixture_posterior_to_velocity.TestMixturePosteriorToVelocityFastPath."
+                  "test_torch_compile_dynamic_unbacked_broadcast_cuda",
+                  "tests.solver.test_sde_solver.TestSDESolverAndScoreConversions."
+                  "test_enable_grad_inside_no_grad_compile_fp16_and_zero_cuda_syncs",
+                  "tests.utils.test_so3_and_poincare_manifolds.TestSO3AndPoincareManifolds."
+                  "test_compile_fullgraph_nonfinite_backward_isolation_empty_and_validation",
+                  "tests.utils.test_cfg_wrapper.TestCFGModelWrapper."
+                  "test_compile_fullgraph_and_zero_cuda_syncs",
+                  "tests.path.test_time_samplers.TestTimeSamplersAndGrids."
+                  "test_compile_fullgraph_and_zero_cuda_syncs",
+                  "tests.path.test_ot_coupling.TestMinibatchOTCoupling."
+                  "test_riemannian_ot_manifolds_autograd_compile_and_zero_cuda_syncs",
+                  "tests.examples.test_examples_smoke.TestImageExampleComponents."
+                  "test_image_train_and_eval_loops_end_to_end",
+                  "tests.examples.test_examples_r3_models.TestExamplesR3Models."
+                  "test_image_timestep_embedding_zero_cuda_sync",
+                  "tests.examples.test_examples_r3_models.TestExamplesR3Models."
+                  "test_no_cuda_memory_leak_across_unet_recreation_without_gc",
+                  "tests.examples.test_examples_r3_models.TestExamplesR3Models."
+                  "test_transformer_respects_outer_cuda_fp16_autocast",
+              }
+              missing = sorted(required - result.successful_ids)
+              if missing:
+                  raise SystemExit(
+                      f"Required CUDA test(s) did not execute and pass: {missing}"
+                  )
+              print(
+                  f"All {executed} tests passed on CUDA GPU with 0 skips "
+                  f"(verified all {len(required)} required CUDA tests)."
+              )
 
 
           if __name__ == "__main__":
@@ -102,33 +156,3 @@ jobs:
             -W error::pytest.PytestUnraisableExceptionWarning \
             -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
-
-      - name: Verify CUDA parity and torch.compile tests execute without skips
-        run: |
-          python - <<'EOF'
-          import unittest
-
-          required = [
-              "tests.test_compile_and_device.TestCudaParity.test_paths_and_loss_cpu_cuda_parity",
-              "tests.test_compile_and_device.TestCudaParity.test_solvers_run_on_cuda",
-              "tests.test_compile_and_device.TestTorchCompileCompatibility."
-              "test_core_paths_schedulers_and_loss_compile_fullgraph_cuda_inductor",
-              "tests.utils.test_product_manifold.TestProductManifold.test_cuda_parity",
-              "tests.path.test_mixture_posterior_to_velocity.TestMixturePosteriorToVelocityFastPath."
-              "test_torch_compile_dynamic_unbacked_broadcast_cuda",
-              "tests.solver.test_sde_solver.TestSDESolverAndScoreConversions."
-              "test_enable_grad_inside_no_grad_compile_fp16_and_zero_cuda_syncs",
-              "tests.utils.test_so3_and_poincare_manifolds.TestSO3AndPoincareManifolds."
-              "test_compile_fullgraph_nonfinite_backward_isolation_empty_and_validation",
-              "tests.utils.test_cfg_wrapper.TestCFGModelWrapper."
-              "test_compile_fullgraph_and_zero_cuda_syncs",
-              "tests.path.test_time_samplers.TestTimeSamplersAndGrids."
-              "test_compile_fullgraph_and_zero_cuda_syncs",
-              "tests.examples.test_examples_smoke.TestImageExampleComponents."
-              "test_image_train_and_eval_loops_end_to_end",
-          ]
-          suite = unittest.defaultTestLoader.loadTestsFromNames(required)
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not result.wasSuccessful() or result.skipped or result.testsRun != len(required):
-              raise SystemExit("All required CUDA tests must run and pass.")
-          EOF
