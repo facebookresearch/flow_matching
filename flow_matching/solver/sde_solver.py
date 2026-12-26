@@ -107,9 +107,10 @@ def _vp_beta_and_masks(
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Return ``(beta_t, is_src_inf, is_sing)`` for concrete ``VPScheduler``.
 
-    Evaluates ``beta_t`` in ``float64`` (non-MPS) when ``max(beta_min, beta_max)``
-    can overflow ``acc_dtype`` (e.g. ``beta_max = 1e40`` in ``float32``), so
-    ``(1 - t) * beta_max`` at ``t = 1.0`` gives exact ``0.0`` rather than ``NaN``.
+    Uses non-cancelling convex interpolation ``b_min * t + b_max * (1 - t)``
+    (exact even for extreme declining ratios like ``VPScheduler(1.0, 1e-8)``
+    at ``t = 0``), and evaluates in ``float64`` (non-MPS) when ``b_min`` or
+    ``b_max`` is near ``finfo(acc_dtype).max`` or ``finfo(acc_dtype).tiny``.
     """
     b_min = float(scheduler.beta_min)
     b_max = float(scheduler.beta_max)
@@ -123,20 +124,26 @@ def _vp_beta_and_masks(
         is_src_inf = is_src_inf | torch.isposinf(t_det)
     non_fin = ~torch.isfinite(t_det)
     t_clean = torch.where(non_fin, t_b.new_full((), 0.5), t_b)
-    if (
+    finfo = torch.finfo(acc_dtype)
+    min_pos = min((v for v in (abs(b_min), abs(b_max)) if v > 0.0), default=1.0)
+    needs_f64 = (
         acc_dtype != torch.float64
         and t_b.device.type != "mps"
-        and max(abs(b_min), abs(b_max)) > 0.25 * float(torch.finfo(acc_dtype).max)
-    ):
+        and (
+            max(abs(b_min), abs(b_max)) > 0.25 * float(finfo.max)
+            or min_pos < 4.0 * float(finfo.tiny)
+        )
+    )
+    if needs_f64:
         t_w = t_clean.to(dtype=torch.float64)
-        beta_w = b_min + (1.0 - t_w) * (b_max - b_min)
+        beta_w = b_min * t_w + b_max * (1.0 - t_w)
         is_sing = (
             (non_fin & (~is_src_inf))
             | (beta_w.detach() == 0.0)
             | (~torch.isfinite(beta_w.detach()))
         )
         return beta_w, is_src_inf, is_sing
-    beta_t = b_min + (1.0 - t_clean) * (b_max - b_min)
+    beta_t = b_min * t_clean + b_max * (1.0 - t_clean)
     is_sing = (
         (non_fin & (~is_src_inf))
         | (beta_t.detach() == 0.0)
@@ -162,6 +169,27 @@ def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
     t_pos = torch.where(use_expm1 & ~near_one, t_safe, torch.ones_like(t_safe))
     log_t = torch.where(near_one, torch.log1p(delta), torch.log(t_pos))
     return torch.where(use_expm1, -torch.expm1(n * log_t), 1.0 - t_pow)
+
+
+def _poly_one_minus_t_over_omt(t_c: Tensor, omt_c: Tensor, n: float) -> Tensor:
+    """Compute ``(1 - t) / (1 - t^n)`` without ``0 / 0`` derivative cancellation near ``t = 1``.
+
+    Uses exact algebraic cancellation ``1 / (1 + t)`` for ``n == 2``,
+    ``1 / (1 + t + t^2)`` for ``n == 3``, and a 4-term Taylor denominator in
+    ``delta = t - 1`` when ``|t - 1| < 1e-3`` for general ``n > 0``.
+    """
+    if n == 2.0:
+        return 1.0 / (1.0 + t_c)
+    if n == 3.0:
+        return 1.0 / (1.0 + t_c + t_c * t_c)
+    delta = t_c - 1.0
+    very_near = delta.detach().abs() < 1e-3
+    d_s = torch.where(very_near, delta, delta.new_zeros(()))
+    c1 = 0.5 * (n - 1.0)
+    c2 = c1 * (n - 2.0) / 3.0
+    c3 = c2 * (n - 3.0) / 4.0
+    series_ratio = 1.0 / (n * (1.0 + d_s * (c1 + d_s * (c2 + d_s * c3))))
+    return torch.where(very_near, series_ratio, (1.0 - t_c) / omt_c)
 
 
 def _exact_poly_exponent(scheduler: Scheduler) -> Optional[float]:
@@ -285,8 +313,8 @@ def _poly_score_from_precomputed(
         omt_c = torch.where(use_cancel, omt_safe, half_t)
         omt_r = torch.where(use_cancel, omt_safe.new_ones(()), omt_safe)
         score_cancel = (t_c * (u_c - n * x_c)) / (n * omt_c) - (
-            (1.0 - t_c) / omt_c
-        ) * x_c
+            _poly_one_minus_t_over_omt(t_c, omt_c, n) * x_c
+        )
         score_direct = ((t_r / n) * u_r - x_r) / omt_r
     score_poly = torch.where(use_cancel, score_cancel, score_direct)
     score_poly = torch.where(is_cusp_zero, -x, score_poly)
@@ -309,8 +337,15 @@ def _vp_score_from_beta(
     else:
         singular_mask = is_sing
     beta_safe = torch.where(skip, beta_t.new_ones(()), beta_t)
-    inv_beta = (2.0 / beta_safe).to(dtype=u.dtype)
-    score_vp = inv_beta * u - x
+    # Divide (2 * u) by beta_safe in beta_safe.dtype (float64 for extreme beta
+    # such as 1e-40) instead of forming an overflowing 2 / beta reciprocal first.
+    if beta_safe.dtype != u.dtype:
+        score_vp = (
+            (2.0 * u.to(dtype=beta_safe.dtype)) / beta_safe
+            - x.to(dtype=beta_safe.dtype)
+        ).to(dtype=u.dtype)
+    else:
+        score_vp = (2.0 * u) / beta_safe - x
     score_vp = torch.where(is_src_inf, -x, score_vp)
     return score_vp, singular_mask
 
@@ -550,12 +585,12 @@ def score_to_velocity(
         t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
         small_pow = t_pow < 0.5
-        numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
-        vel_poly = (n / t_safe) * numer
         if n > 1.0:
             # Guard against t^n underflow (e.g. Poly(2) at float32 t = 2^-80 where
             # t^2 = 2^-160 -> 0) ONLY when t^n is tiny and neither split term can
-            # overflow finfo.max (keeping large x/s finite via the unsplit form).
+            # overflow finfo.max. Mask use_split rows OUT of the unsplit branch
+            # AND evaluate the split branch in float64 (non-MPS) so 1 / t^2 in
+            # backward never overflows to inf * 0 = NaN on selected or sibling rows.
             fmax = float(torch.finfo(acc_dtype).max)
             uf_thresh = 1e-10 if acc_dtype == torch.float32 else 1e-100
             t_d = t_safe.detach()
@@ -567,11 +602,34 @@ def score_to_velocity(
                 & (xs_d <= (0.25 * fmax / n) * t_d)
                 & (s_d.abs() * t_nm1_d <= (0.25 * fmax / n))
             )
-            t_sp = torch.where(use_split, t_safe, t_safe.new_ones(()))
-            x_sp = torch.where(use_split, x, x.new_zeros(()))
-            s_sp = torch.where(use_split, s, s.new_zeros(()))
-            vel_split = (n / t_sp) * (x_sp + s_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
-            vel_poly = torch.where(use_split, vel_split, vel_poly)
+            one_t = t_safe.new_ones(())
+            zero_x = x.new_zeros(())
+            t_ns = torch.where(use_split, one_t, t_safe)
+            x_ns = torch.where(use_split, zero_x, x)
+            s_ns = torch.where(use_split, zero_x, s)
+            t_pow_ns = torch.where(use_split, one_t, t_pow)
+            omt_ns = torch.where(use_split, one_t, one_minus_t_pow)
+            numer_ns = torch.where(
+                small_pow, (x_ns + s_ns) - t_pow_ns * s_ns, x_ns + omt_ns * s_ns
+            )
+            vel_unsplit = (n / t_ns) * numer_ns
+
+            t_sp = torch.where(use_split, t_safe, one_t)
+            x_sp = torch.where(use_split, x, zero_x)
+            s_sp = torch.where(use_split, s, zero_x)
+            if acc_dtype != torch.float64 and t_sp.device.type != "mps":
+                t64 = t_sp.to(dtype=torch.float64)
+                x64 = x_sp.to(dtype=torch.float64)
+                s64 = s_sp.to(dtype=torch.float64)
+                vel_split = ((n / t64) * (x64 + s64) - (n * t64.pow(n - 1.0)) * s64).to(
+                    dtype=acc_dtype
+                )
+            else:
+                vel_split = (n / t_sp) * (x_sp + s_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
+            vel_poly = torch.where(use_split, vel_split, vel_unsplit)
+        else:
+            numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
+            vel_poly = (n / t_safe) * numer
         vel_poly = torch.where(is_zero, vel_poly.new_full((), float("nan")), vel_poly)
         return vel_poly.to(dtype=out_dtype)
 

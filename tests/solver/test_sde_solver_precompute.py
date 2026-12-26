@@ -171,8 +171,75 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         ).all()
                     )
 
+                # 3b. Poly(2) score_to_velocity t-gradient at t=2^-80 (selected AND sibling isolation!).
+                t_g80 = torch.tensor(
+                    [2.0**-80], dtype=torch.float32, device=dev, requires_grad=True
+                )
+                x_g80 = torch.tensor([[2.0**80]], dtype=torch.float32, device=dev)
+                v_g80 = score_to_velocity(
+                    -x_g80, x_g80, t_g80, PolynomialConvexScheduler(2.0)
+                )
+                torch.testing.assert_close(
+                    v_g80, torch.tensor([[2.0]], dtype=torch.float32, device=dev)
+                )
+                (gt_g80,) = torch.autograd.grad(v_g80.sum(), (t_g80,))
+                torch.testing.assert_close(
+                    gt_g80,
+                    torch.tensor([2.0**81], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                t_sib = torch.tensor(
+                    [2.0**-80, 0.25],
+                    dtype=torch.float32,
+                    device=dev,
+                    requires_grad=True,
+                )
+                x_sib = torch.tensor([[1.5], [1.5]], dtype=torch.float32, device=dev)
+                v_sib = score_to_velocity(
+                    -x_sib, x_sib, t_sib, PolynomialConvexScheduler(2.0)
+                )
+                (gt_sib,) = torch.autograd.grad(v_sib[1].sum(), (t_sib,))
+                torch.testing.assert_close(
+                    gt_sib,
+                    torch.tensor([0.0, 3.0], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
                 # 4. velocity_to_score Poly(n != 1) near t = 1 - 1e-6 with u = n * x keeps
-                #    cancellation-free score, while n > 4 near finfo.max and tiny n = 1e-20 stay finite.
+                #    exact values AND exact t-derivatives at prev1 (x / (1 + t)^2 == 0.3125 for n=2)!
+                import math as _math
+
+                for dt_p1 in (torch.float32, torch.float64):
+                    t_p1 = torch.tensor(
+                        [
+                            (
+                                _math.nextafter(1.0, 0.0)
+                                if dt_p1 == torch.float64
+                                else float(
+                                    torch.nextafter(
+                                        torch.tensor(1.0, dtype=torch.float32),
+                                        torch.tensor(0.0, dtype=torch.float32),
+                                    ).item()
+                                )
+                            )
+                        ],
+                        dtype=dt_p1,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    x_p1 = torch.tensor([[1.25]], dtype=dt_p1, device=dev)
+                    s_p1 = velocity_to_score(
+                        2.0 * x_p1, x_p1, t_p1, PolynomialConvexScheduler(2.0)
+                    )
+                    (gt_p1,) = torch.autograd.grad(s_p1.sum(), (t_p1,))
+                    torch.testing.assert_close(
+                        gt_p1,
+                        x_p1.reshape(1) / (1.0 + t_p1.detach()).square(),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
                 t_n1 = torch.tensor([1.0 - 1e-6], dtype=torch.float32, device=dev)
                 x_n1 = torch.tensor([[2.0, -3.0]], dtype=torch.float32, device=dev)
                 for n_p in (2.0, 3.0):
@@ -300,6 +367,37 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         ),
                         generator=torch.Generator(device=dev).manual_seed(0),
                     )
+
+                # 5b. Declining VP(1.0, 1e-8) at t=0 (no b_min + (1-t)*(b_max-b_min) cancellation!)
+                #     and tiny VP(1e-40, 1e-40) with u=0 (no 2/beta overflow * 0 = NaN!).
+                for vp_edge, exp_s2v in (
+                    (VPScheduler(beta_min=1.0, beta_max=1e-8), 1e-8),
+                    (VPScheduler(beta_min=1e-40, beta_max=1e-40), 1e-40),
+                ):
+                    x_ve = torch.ones((2, 1), dtype=torch.float32, device=dev)
+                    u_ve = torch.zeros_like(x_ve)
+                    t_ve = torch.tensor(0.0, dtype=torch.float32, device=dev)
+                    torch.testing.assert_close(
+                        velocity_to_score(u_ve, x_ve, t_ve, vp_edge),
+                        -x_ve,
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        score_to_velocity(x_ve, x_ve, t_ve, vp_edge),
+                        torch.full_like(x_ve, exp_s2v),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    out_ve = SDESolver(
+                        lambda x, t, **kw: torch.zeros_like(x), scheduler=vp_edge
+                    ).sample(
+                        x_ve,
+                        step_size=None,
+                        diffusion_coeff=0.2,
+                        generator=torch.Generator(device=dev).manual_seed(8),
+                    )
+                    self.assertTrue(torch.isfinite(out_ve).all())
 
                 # 6. BF16 SDESolver.sample near t = 1 with u(x) = x avoids 1/(1-t)
                 #    amplification of (x - x_model) rounding mismatch.
