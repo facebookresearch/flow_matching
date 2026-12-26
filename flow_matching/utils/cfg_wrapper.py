@@ -97,63 +97,28 @@ def _blend_cfg(
         pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
         mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
-        # Substitute a positive placeholder ONLY on non-positive entries (<= 0.0) so
-        # valid positive subnormal probabilities (e.g. 3.78e-44) keep exact log values
-        # instead of being clamped up to finfo.tiny, while NaNs propagate unchanged.
-        safe_uc = torch.where((uc > 0.0) | torch.isnan(uc), uc, uc.new_full((), tiny))
-        safe_uu = torch.where((uu > 0.0) | torch.isnan(uu), uu, uu.new_full((), tiny))
-        log_c = torch.log(safe_uc)
-        log_u = torch.log(safe_uu)
+        tiny_t = uc.new_full((), tiny)
+        # (u <= 0.0) is False for NaN so NaNs propagate; valid positive subnormals
+        # keep exact log values while exact zeros keep a bounded finite placeholder
+        # so float32 softmax underflowed tail tokens never hijack guided mass.
+        log_c = torch.log(torch.where(uc <= 0.0, tiny_t, uc))
+        log_u = torch.log(torch.where(uu <= 0.0, tiny_t, uu))
+        # Detach subnormal log entries (< finfo.tiny) so 1/p does not overflow fp32
+        # backward into NaN while keeping forward outputs bitwise identical.
+        log_c = torch.where(uc >= tiny, log_c, log_c.detach())
+        log_u = torch.where(uu >= tiny, log_u, log_u.detach())
         guided_logits = log_u + scale * (log_c - log_u)
-        neg_inf = torch.full_like(guided_logits, float("-inf"))
-        guided_logits = torch.where(mask_zero, neg_inf, guided_logits)
-        # Exact dtype-independent power-product limit when an extrapolated zero
-        # denominator creates infinite relative ratio (p_u == 0 < p_c for w > 1, or
-        # p_c == 0 < p_u for w < 0), while still propagating genuine NaN rows.
-        # Center log probabilities by the per-row max over dominating tokens
-        # before multiplying by scale so large finite guidance_scale (e.g. 1e37)
-        # cannot overflow all dominating logits to -inf -> NaN after softmax.
-        if scale > 1.0 or scale < 0.0:
-            row_has_nan = any_nan.any(dim=-1, keepdim=True)
-            if scale > 1.0:
-                dom = (uu == 0.0) & (uc > 0.0) & (~any_nan)
-                row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
-                dom_max = (
-                    torch.where(dom, log_c, neg_inf).detach().amax(dim=-1, keepdim=True)
-                )
-                safe_dom_max = torch.where(
-                    row_has_dom, dom_max, torch.zeros_like(dom_max)
-                )
-                dom_logits = torch.where(dom, scale * (log_c - safe_dom_max), neg_inf)
-            else:
-                dom = (uc == 0.0) & (uu > 0.0) & (~any_nan)
-                row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
-                dom_max = (
-                    torch.where(dom, log_u, neg_inf).detach().amax(dim=-1, keepdim=True)
-                )
-                safe_dom_max = torch.where(
-                    row_has_dom, dom_max, torch.zeros_like(dom_max)
-                )
-                dom_logits = torch.where(
-                    dom, (1.0 - scale) * (log_u - safe_dom_max), neg_inf
-                )
-            guided_logits = torch.where(row_has_dom, dom_logits, guided_logits)
+        guided_logits = torch.where(
+            mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
+        )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
     if uc.dtype.is_complex:
-        # Complex tensors do not support real-only isneginf/isposinf; blend cleanly
-        # while keeping equal endpoints bitwise exact for convex weights.
-        if 0.0 <= scale <= 1.0:
-            eq_c = uu == uc
-            if scale <= 0.5:
-                eq_d = torch.where(eq_c, uc - uu, torch.zeros_like(uu))
-                eq_v = uu + scale * eq_d
-            else:
-                eq_d = torch.where(eq_c, uu - uc, torch.zeros_like(uc))
-                eq_v = uc + (1.0 - scale) * eq_d
-            blended_c = torch.where(eq_c, eq_v, (1.0 - scale) * uu + scale * uc)
-        else:
-            blended_c = uu + scale * (uc - uu)
-        return blended_c.to(dtype=out_dtype)
+        # Scale is real: blend real and imaginary components with the real path
+        # so complex inputs inherit exact +/-inf handling and equal-endpoint parity.
+        return torch.complex(
+            _blend_cfg(uc.real, uu.real, scale, mode),
+            _blend_cfg(uc.imag, uu.imag, scale, mode),
+        ).to(dtype=out_dtype)
     # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
     # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
     # fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign
@@ -264,9 +229,12 @@ class CFGModelWrapper(ModelWrapper):
         uncond_kwargs (Mapping[str, Any]): Required non-empty mapping of
             keyword arguments that replace conditional entries in ``**extras``
             when evaluating the unconditional branch (for example
-            ``{"y": null_labels}`` or ``{"y": None}``). Tensor values are
-            registered as persistent buffers so ``.to(device)`` and
-            ``state_dict()`` transfer them cleanly.
+            ``{"y": null_labels}`` or ``{"y": None}``). Top-level tensor values
+            are registered as persistent buffers so ``.to(device)`` and
+            ``state_dict()`` transfer them cleanly; tensor leaves nested inside
+            ``dict``/``list``/``tuple`` values are registered as non-persistent
+            buffers so ``.to(device)`` moves them without altering checkpoint
+            ``state_dict()`` keys.
         guidance_scale (float): Default CFG scale :math:`w`. Can be overridden
             per call via ``guidance_scale=...`` in ``forward``. Defaults to
             ``1.0``.
@@ -382,7 +350,9 @@ class CFGModelWrapper(ModelWrapper):
                     if isinstance(node, Tensor):
                         bname = f"_cfg_uncond_buf_{key_hex}_leaf_{leaf_idx[0]}"
                         leaf_idx[0] += 1
-                        self.register_buffer(bname, node.detach().clone())
+                        self.register_buffer(
+                            bname, node.detach().clone(), persistent=False
+                        )
                         return _BufferRef(bname)
                     if isinstance(node, dict):
                         # Register leaf buffers in canonical sorted-key order so

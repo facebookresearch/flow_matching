@@ -1132,63 +1132,28 @@ class TestCFGModelWrapper(unittest.TestCase):
                     torch.testing.assert_close(
                         out_sub[1], c_sub[1].softmax(dim=-1), rtol=1e-6, atol=1e-6
                     )
-                for dt_dom in (
-                    torch.float16,
-                    torch.bfloat16,
-                    torch.float32,
-                    torch.float64,
-                ):
-                    cfg_dom = CFGModelWrapper(
-                        _AddModel(),
-                        uncond_kwargs={
-                            "y": torch.tensor([[0.0, 1.0]], dtype=dt_dom, device=dev)
-                        },
-                        guidance_scale=1.01,
-                        mode="log_prob",
-                    )
-                    out_dom = cfg_dom(
-                        torch.zeros(1, 2, dtype=dt_dom, device=dev),
-                        torch.tensor(0.5, dtype=dt_dom, device=dev),
-                        y=torch.tensor([[0.001, 0.999]], dtype=dt_dom, device=dev),
-                    )
-                    torch.testing.assert_close(
-                        out_dom,
-                        torch.tensor([[1.0, 0.0]], dtype=dt_dom, device=dev),
-                        rtol=1e-3,
-                        atol=1e-3,
-                    )
-                cfg_dom3 = CFGModelWrapper(
-                    _AddModel(),
-                    uncond_kwargs={"y": torch.tensor([[0.0, 0.0, 1.0]], device=dev)},
+                # Subnormal log_prob backward stays finite (detached < finfo.tiny)!
+                logits_sub = nn.Parameter(
+                    torch.tensor([[-100.0, 0.0], [-46.0, 0.0]], device=dev)
+                )
+
+                class _TableSoftmax(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return logits_sub[y].softmax(dim=-1)
+
+                cfg_sub_g = CFGModelWrapper(
+                    _TableSoftmax(),
+                    uncond_kwargs={"y": torch.tensor([0], device=dev)},
                     guidance_scale=2.0,
                     mode="log_prob",
                 )
-                torch.testing.assert_close(
-                    cfg_dom3(
-                        torch.zeros(1, 3, device=dev),
-                        torch.tensor(0.5, device=dev),
-                        y=torch.tensor([[0.2, 0.6, 0.2]], device=dev),
-                    ),
-                    torch.tensor([[0.1, 0.9, 0.0]], device=dev),
-                    rtol=1e-6,
-                    atol=1e-6,
+                out_sub_g = cfg_sub_g(
+                    torch.zeros(1, 1, device=dev),
+                    torch.tensor([0.5], device=dev),
+                    y=torch.tensor([1], device=dev),
                 )
-                cfg_dom_neg = CFGModelWrapper(
-                    _AddModel(),
-                    uncond_kwargs={"y": torch.tensor([[0.001, 0.999]], device=dev)},
-                    guidance_scale=-0.01,
-                    mode="log_prob",
-                )
-                torch.testing.assert_close(
-                    cfg_dom_neg(
-                        torch.zeros(1, 2, device=dev),
-                        torch.tensor(0.5, device=dev),
-                        y=torch.tensor([[0.0, 1.0]], device=dev),
-                    ),
-                    torch.tensor([[1.0, 0.0]], device=dev),
-                    rtol=1e-6,
-                    atol=1e-6,
-                )
+                (g_sub,) = torch.autograd.grad(out_sub_g[0, 1], (logits_sub,))
+                self.assertTrue(torch.isfinite(g_sub).all().item())
                 g_eq = torch.Generator(device=dev).manual_seed(77)
                 y_eq = torch.randn(1024, 4, device=dev, generator=g_eq)
                 cfg_eq = CFGModelWrapper(
@@ -1202,24 +1167,6 @@ class TestCFGModelWrapper(unittest.TestCase):
                     torch.zeros_like(y_eq), torch.tensor(0.5, device=dev), y=y_eq
                 )
                 self.assertTrue(torch.equal(out_eq, y_eq))
-                # Large finite guidance_scale (1e37) on dominating tokens must center
-                # log-probs before multiplying so softmax returns [0, 1, 0], not NaN!
-                cfg_dom_big = CFGModelWrapper(
-                    _AddModel(),
-                    uncond_kwargs={"y": torch.tensor([[0.0, 0.0, 1.0]], device=dev)},
-                    guidance_scale=1e37,
-                    mode="log_prob",
-                )
-                torch.testing.assert_close(
-                    cfg_dom_big(
-                        torch.zeros(1, 3, device=dev),
-                        torch.tensor(0.5, device=dev),
-                        y=torch.tensor([[1e-40, 2e-40, 1.0]], device=dev),
-                    ),
-                    torch.tensor([[0.0, 1.0, 0.0]], device=dev),
-                    rtol=1e-6,
-                    atol=1e-6,
-                )
                 # Equal endpoints keep independent gradients (1 - w, w) even at
                 # w = 1 - 2^-27 (near 1.0), while unequal near-1 endpoints stay
                 # strictly inside the convex hull!
@@ -1357,27 +1304,89 @@ class TestCFGModelWrapper(unittest.TestCase):
                 torch.testing.assert_close(
                     out_ord, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
                 )
-                # state_dict / load_state_dict across reversed dict key order maps
-                # each nested buffer by canonical key name (no silent key swap)!
-                d_fwd = {
-                    "z": torch.ones(1, 1, device=dev),
-                    "a": torch.full((1, 1), 7.0, device=dev),
-                }
-                d_rev = dict(reversed(list(d_fwd.items())))
 
-                class _PickZ(nn.Module):
-                    def forward(self, x: Tensor, t: Tensor, config: dict) -> Tensor:
-                        return config["z"]
+    def test_log_prob_underflowed_zeros_match_float64_logit_oracle(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
 
-                cfg_a = CFGModelWrapper(
-                    _PickZ(), uncond_kwargs={"config": d_fwd}, guidance_scale=0.5
-                ).to(dev)
-                cfg_b = CFGModelWrapper(
-                    _PickZ(), uncond_kwargs={"config": d_rev}, guidance_scale=0.5
-                ).to(dev)
-                cfg_b.load_state_dict(cfg_a.state_dict(), strict=True)
-                self.assertEqual(float(cfg_b.uncond_kwargs["config"]["z"].item()), 1.0)
-                self.assertEqual(float(cfg_b.uncond_kwargs["config"]["a"].item()), 7.0)
+        # float32 softmax rounds tokens ~104 nats below the row max to exact 0;
+        # such zeros must NOT hijack guided mass. Oracle: float64 CFG from logits.
+        g = torch.Generator().manual_seed(2610)
+        lu = torch.randn(128, 4096, generator=g, dtype=torch.float64) * 20.0
+        lc = lu + torch.randn(128, 4096, generator=g, dtype=torch.float64)
+        for dev in self._devices():
+            for w in (1.5, 3.0, -0.5):
+                with self.subTest(device=dev, w=w):
+                    pu = torch.softmax(lu, -1).float().to(dev)
+                    pc = torch.softmax(lc, -1).float().to(dev)
+                    zeros = (pu == 0) & (pc > 0) if w > 1.0 else (pc == 0) & (pu > 0)
+                    self.assertTrue(bool(zeros.any()))
+                    ideal = torch.softmax(
+                        (1.0 - w) * torch.log_softmax(lu, -1)
+                        + w * torch.log_softmax(lc, -1),
+                        -1,
+                    )
+                    out = _blend_cfg(pc, pu, w, "log_prob").double().cpu()
+                    tv = 0.5 * (out - ideal).abs().sum(-1)
+                    self.assertLess(float(tv.max()), 1e-4)
+
+    def test_nested_uncond_buffers_keep_state_dict_keys_and_batching(self) -> None:
+        class _Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = nn.Linear(2, 2)
+
+            def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                emb = extra["emb"]
+                return self.lin(x) + (0.0 if emb is None else emb)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _Model()
+        null = torch.full((3, 2), 5.0)
+        cfg = CFGModelWrapper(
+            model, uncond_kwargs={"extra": {"emb": null}}, guidance_scale=2.0
+        )
+        self.assertEqual(len(list(cfg.buffers())), 1)
+        self.assertEqual(
+            sorted(cfg.state_dict().keys()), ["model.lin.bias", "model.lin.weight"]
+        )
+        cfg.load_state_dict(
+            {f"model.{k}": v for k, v in model.state_dict().items()}, strict=True
+        )
+        x = torch.randn(3, 2, generator=torch.Generator().manual_seed(1))
+        t = torch.full((3,), 0.5)
+        with torch.no_grad():
+            out = cfg(x, t, extra={"emb": None})
+            u_c = model(x, t, extra={"emb": None})
+            u_u = model(x, t, extra={"emb": null})
+        torch.testing.assert_close(out, u_u + 2.0 * (u_c - u_u), rtol=0.0, atol=1e-6)
+        try:
+            cfg(x, t)
+            raised: Optional[Exception] = None
+        except Exception as exc:
+            raised = exc
+        self.assertIsInstance(raised, ValueError)
+
+    def test_complex_linear_blend_special_values_and_log_prob_type_error(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        c = torch.tensor([[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex64)
+        u = torch.tensor([[0.5, -0.5]], dtype=torch.float64)
+        out = _blend_cfg(c, u, 2.0, "linear")
+        expected = u.to(torch.complex128) + 2.0 * (c.to(torch.complex128) - u)
+        torch.testing.assert_close(out, expected, rtol=0.0, atol=1e-6)
+        # Complex special values match real path component-wise (inf+0j, not NaN)!
+        c_inf = torch.tensor([[complex(float("inf"), 0.0)]], dtype=torch.complex64)
+        u_one = torch.tensor([[1.0 + 0.0j]], dtype=torch.complex64)
+        out_inf = _blend_cfg(c_inf, u_one, 0.5, "linear")
+        self.assertTrue(torch.isposinf(out_inf.real).all().item())
+        self.assertEqual(float(out_inf.imag.item()), 0.0)
+        try:
+            _blend_cfg(c, u, 2.0, "log_prob")
+            raised: Optional[Exception] = None
+        except Exception as exc:
+            raised = exc
+        self.assertIsInstance(raised, TypeError)
 
 
 if __name__ == "__main__":
