@@ -255,7 +255,19 @@ def _poly_safe_da_sub1(
     exp_ok = torch.isfinite(torch.exp(log_da.detach()))
     log_ok = use_log & exp_ok
     safe_log_da = torch.where(log_ok, log_da, torch.zeros_like(log_da))
-    da_log = torch.exp(safe_log_da)
+    da_log_raw = torch.exp(safe_log_da)
+    # When da_pow_det is already finite (only PowBackward0 t^(n-2) overflowed),
+    # preserve exact da_pow_det in forward while keeping LogBackward0 in backward.
+    keep_pow_fwd = log_ok & (~pos_da_ovf) & torch.isfinite(da_pow_det)
+    da_log = torch.where(
+        keep_pow_fwd,
+        da_log_raw
+        + (
+            torch.where(keep_pow_fwd, da_pow_det, torch.zeros_like(da_pow_det))
+            - da_log_raw.detach()
+        ),
+        da_log_raw,
+    )
     if da_raw is None or need_grad_t:
         safe_t_pow = torch.where((~is_pos) | use_log, torch.ones_like(t_r), t_r)
         da_pow = n_poly * torch.pow(safe_t_pow, n_poly - 1.0)
@@ -520,11 +532,11 @@ def _condot_diff_div(
     else:
         d_det = d_w.detach()
         diff_det = diff.detach()
-        bad = ~(d_det.reciprocal().abs() < math.inf)
+        bad = ~torch.isfinite(d_det.reciprocal())
         one_d = torch.ones_like(d_w)
         d_live = torch.where(bad, one_d, d_w)
         if _needs_grad(d_w):
-            bad = bad | ~(diff_det.abs() < math.inf)
+            bad = bad | (~torch.isfinite(diff_det))
             diff_live = torch.where(bad, torch.zeros_like(diff), diff)
             d_live_t = torch.where(bad, one_d, d_w)
             live = _safe_div_grad(diff_live, d_live_t)
@@ -554,12 +566,12 @@ def _condot_convex_div(
     else:
         d_det = d_w.detach()
         num_det = num.detach()
-        bad = ~(d_det.reciprocal().abs() < math.inf)
+        bad = ~torch.isfinite(d_det.reciprocal())
         sing = num_det / d_det
         one_d = torch.ones_like(d_w)
         d_live = torch.where(bad, one_d, d_w)
         if _needs_grad(c_w, d_w):
-            bad = bad | ~(num_det.abs() < math.inf)
+            bad = bad | (~torch.isfinite(num_det))
             num_live = torch.where(bad, torch.zeros_like(num), num)
             d_live_t = torch.where(bad, one_d, d_w)
             live = _safe_div_grad(num_live, d_live_t)
@@ -972,7 +984,11 @@ class AffineProbPath(ProbPath[PathSample]):
                     if torch.float64 in (t.dtype, x0.dtype, x1.dtype)
                     else torch.float32
                 )
-                t_w = t.to(dtype=work_dt).reshape(-1, *([1] * (x1.ndim - 1)))
+                t_w = (
+                    expand_tensor_like(t, x1).to(dtype=work_dt)
+                    if _needs_grad(t)
+                    else t.to(dtype=work_dt).reshape(-1, *([1] * (x1.ndim - 1)))
+                )
                 da_w, is_sing = _poly_safe_da_sub1(t_w, None, n_poly)
                 safe_da_w = torch.where(is_sing, torch.zeros_like(da_w), da_w)
                 x0_w = x0.to(dtype=work_dt)
@@ -1014,10 +1030,14 @@ class AffineProbPath(ProbPath[PathSample]):
                 )
                 finite_dx = finite_dx_w.to(dtype=out_dx_dt)
             else:
-                t_r_p = t.reshape(-1, *([1] * (x1.ndim - 1)))
-                da_raw_r = scheduler_output.d_alpha_t.reshape(
-                    -1, *([1] * (x1.ndim - 1))
-                )
+                if _needs_grad(t):
+                    t_r_p = expand_tensor_like(t, x1)
+                    da_raw_r = d_alpha_t
+                else:
+                    t_r_p = t.reshape(-1, *([1] * (x1.ndim - 1)))
+                    da_raw_r = scheduler_output.d_alpha_t.reshape(
+                        -1, *([1] * (x1.ndim - 1))
+                    )
                 if t.dtype.is_floating_point:
                     da_r_p, is_sing = _poly_safe_da_sub1(t_r_p, da_raw_r, n_poly)
                 else:

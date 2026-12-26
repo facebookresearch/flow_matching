@@ -3182,6 +3182,55 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 torch.testing.assert_close(
                     gt_140a[0].item(), -1.89687287e38, rtol=1e-4, atol=0.0
                 )
+                # Complex CondOT finite large components whose |z| overflows keep nonzero grads
+                z_big = 0.75 * torch.finfo(torch.float32).max
+                xc_big = torch.tensor(
+                    [complex(z_big, z_big)],
+                    device=dev,
+                    dtype=torch.complex64,
+                    requires_grad=True,
+                )
+                ec_big = torch.zeros_like(xc_big, requires_grad=True)
+                tc_big = torch.ones(1, device=dev, requires_grad=True)
+                vc_big = CondOTProbPath().epsilon_to_velocity(ec_big, xc_big, tc_big)
+                gxc_b, gec_b, gtc_b = torch.autograd.grad(
+                    vc_big.real.sum(), (xc_big, ec_big, tc_big)
+                )
+                torch.testing.assert_close(gxc_b.real.item(), 1.0, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(gec_b.real.item(), -1.0, rtol=0.0, atol=1e-6)
+                torch.testing.assert_close(gtc_b.item(), -z_big, rtol=1e-5, atol=0.0)
+                # BF16 Poly(0.5) large multi-element x1 scales per-element before reducing t.grad
+                t_bf_red = torch.tensor([0.5], device=dev, requires_grad=True)
+                x_bf_red = torch.full(
+                    (1, 2), 2.0**127, device=dev, dtype=torch.bfloat16
+                )
+                y_bf_red = (
+                    AffineProbPath(PolynomialConvexScheduler(0.5))
+                    .sample(torch.zeros_like(x_bf_red), x_bf_red, t_bf_red)
+                    .dx_t
+                )
+                (gt_bf_red,) = torch.autograd.grad(y_bf_red.sum(), (t_bf_red,))
+                self.assertTrue(torch.isfinite(gt_bf_red).all())
+                torch.testing.assert_close(
+                    gt_bf_red.item(), -2.40615965e38, rtol=1e-3, atol=0.0
+                )
+                # Poly(0.5) t=2^-90 with requires_grad=True preserves exact finite forward 2^44 * x
+                t_90 = torch.tensor([2.0**-90], device=dev, requires_grad=True)
+                x_90 = torch.tensor(
+                    [(1.0 - 2.0**-23) * (2.0**84)], device=dev, dtype=torch.float32
+                )
+                dx_90_g = (
+                    AffineProbPath(PolynomialConvexScheduler(0.5))
+                    .sample(torch.zeros_like(x_90), x_90, t_90)
+                    .dx_t
+                )
+                dx_90_ng = (
+                    AffineProbPath(PolynomialConvexScheduler(0.5))
+                    .sample(torch.zeros_like(x_90), x_90, t_90.detach())
+                    .dx_t
+                )
+                self.assertTrue(torch.isfinite(dx_90_g).all())
+                self.assertTrue(torch.equal(dx_90_g, dx_90_ng))
 
 
 if __name__ == "__main__":
