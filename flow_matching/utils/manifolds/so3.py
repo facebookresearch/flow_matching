@@ -275,9 +275,10 @@ def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Ten
     z = torch.zeros_like(k00)
     tiny = 1e-30 if use_f64 else 1e-18
 
-    # Each sweep applies all 6 Givens pairs in 3 disjoint-pair stages via _matmul4x4
-    # (4 sweeps reach float64 rounding precision while avoiding large-tile CUDA dgemm).
-    for _ in range(4):
+    # Each sweep applies all 6 Givens pairs in 3 disjoint-pair stages via _matmul4x4.
+    # 4 sweeps are below float32 resolution; float64 inputs need a 5th sweep to reach
+    # float64 rounding precision when eager no-grad calls skip the Newton steps.
+    for _ in range(5 if orig_dtype == torch.float64 else 4):
         for stage in range(3):
             if stage == 0:
                 pp = torch.stack((k_mat[..., 0, 0], k_mat[..., 2, 2]), dim=-1)
@@ -501,20 +502,22 @@ class SO3(_TrackedOverrideMixin, Manifold):
     def projx(self, x: Tensor) -> Tensor:
         """Project ambient matrices onto :math:`SO(3)` via zero-sync Davenport polar decomposition.
 
-        Uses 4 sweeps of batched disjoint-pair 4x4 block-Jacobi diagonalization on
-        Davenport's symmetric quaternion matrix in the forward pass (eliminating
-        cuSOLVER CUDA host synchronizations while guaranteeing :math:`R^T R = I`,
-        :math:`\\det(R) = +1`, and global maximization of :math:`\\operatorname{tr}(R^T X)`)
-        and exact Sylvester implicit differentiation
+        Uses 4 (float32/half) or 5 (float64) sweeps of batched disjoint-pair 4x4
+        block-Jacobi diagonalization on Davenport's symmetric quaternion matrix
+        in the forward pass (eliminating cuSOLVER CUDA host synchronizations
+        while guaranteeing :math:`R^T R = I`, :math:`\\det(R) = +1`, and global
+        maximization of :math:`\\operatorname{tr}(R^T X)`) and exact Sylvester
+        implicit differentiation
         (:math:`(\\operatorname{tr}(S) I - S)\\omega = \\operatorname{vee}(R^T dX - dX^T R)`)
         so both reverse-mode autograd and forward-mode ``torch.func.jvp`` stay
         exact and finite even at equal singular values (including all of
         :math:`SO(3)` and the identity). Eager non-differentiated calls skip the
-        two attached Sylvester-Newton refinement steps (4 sweeps already reach
+        two attached Sylvester-Newton refinement steps (4 Jacobi sweeps for
+        float32 and lower-precision inputs and 5 for float64 inputs reach
         rounding precision). On eager CUDA, launch overhead keeps small batches
-        (``B <= 4096``) roughly 1.2-1.8x slower than cuSOLVER SVD while large
-        batches (``B >= 16384``) and ``torch.compile`` outperform SVD with zero
-        host syncs.
+        (``B <= 4096``) roughly 1.2-1.8x slower than cuSOLVER SVD; ``B = 16384``
+        is about as fast, and larger batches and ``torch.compile`` are faster,
+        with zero host syncs.
 
         Args:
             x (Tensor): Flattened 3x3 matrix tensor with trailing shape ``(9,)``.
@@ -534,9 +537,9 @@ class SO3(_TrackedOverrideMixin, Manifold):
 
         with _autocast_disabled(mat.device.type):
             # Skip Sylvester-Newton only on eager non-differentiated paths (e.g.
-            # RiemannianODESolver inference sampling): 4 sweeps of float64
-            # block-Jacobi achieve < 1e-12 accuracy on well-conditioned inputs
-            # with R^T R = I and det(R) = +1 identically. Keep Newton enabled
+            # RiemannianODESolver inference sampling): 4 sweeps (float32/half) or
+            # 5 sweeps (float64) of float64 block-Jacobi reach rounding precision
+            # on well-conditioned inputs with R^T R = I and det(R) = +1 identically. Keep Newton enabled
             # under torch.compile, torch.jit.trace, reverse AD, functorch
             # transforms (checked before unpack_dual so jvp(vmap) never calls
             # aten::_unpack_dual on a BatchedTensor), and forward-mode AD.

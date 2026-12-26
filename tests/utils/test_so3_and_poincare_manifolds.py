@@ -2165,6 +2165,26 @@ class TestSO3AndPoincareManifolds(unittest.TestCase):
                 delattr(inst, attr)
                 self.assertNotIn(f"_has_instance_{attr}", inst.__dict__)
 
+    def test_so3_projx_no_grad_float64_matches_svd_oracle(self) -> None:
+        """Verify 5-sweep float64 no-grad block-Jacobi matches SVD nearest rotation across 20,000 matrices."""
+        so3 = SO3()
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(406)
+            mats = torch.randn(20000, 3, 3, dtype=torch.float64)
+        u, s, vh = torch.linalg.svd(mats)
+        d = torch.ones(20000, 3, dtype=torch.float64)
+        d[:, 2] = torch.sign(torch.linalg.det(u @ vh))
+        r_oracle = (u * d.unsqueeze(-2)) @ vh
+        well = (s[:, 1] + d[:, 2] * s[:, 2]) / s[:, 0] > 0.1
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                with torch.no_grad():
+                    r = so3.projx(mats.reshape(-1, 9).to(dev)).reshape(-1, 3, 3).cpu()
+                torch.testing.assert_close(
+                    r[well], r_oracle[well], rtol=0.0, atol=1e-12
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
