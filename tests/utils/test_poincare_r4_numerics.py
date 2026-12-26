@@ -166,6 +166,17 @@ class TestPoincareBallWave4Numerics(unittest.TestCase):
                     gx_e, gv_e = pb2.geodesic_and_velocity(x_dyn, -x_dyn, a_dyn, da_dyn)
                     torch.testing.assert_close(gx_c, gx_e)
                     torch.testing.assert_close(gv_c, gv_e)
+                    # Interior FP16 point at c=1024 must remain bitwise equal under dynamic=True.
+                    pb1024 = PoincareBall(c=1024.0)
+                    x_int16 = torch.full(
+                        (2, 3), 0.015625, dtype=torch.float16, device=dev
+                    )
+                    c_p1024 = torch.compile(
+                        pb1024.projx, backend="aot_eager", fullgraph=True, dynamic=True
+                    )
+                    self.assertTrue(
+                        torch.equal(c_p1024(x_int16), pb1024.projx(x_int16))
+                    )
                 finally:
                     torch._dynamo.reset()
 

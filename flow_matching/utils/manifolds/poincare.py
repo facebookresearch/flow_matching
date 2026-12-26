@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds.manifold import (
+    _is_compiling,
     _promoted_float_dtype,
     _safe_l2_norm,
     _TrackedOverrideMixin,
@@ -196,12 +197,12 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             if dim == 0:
                 return x.new_ones((*x.shape[:-1], 1), dtype=torch.float64)
             max_abs = x.detach().abs().amax(dim=-1, keepdim=True)
-            if type(dim) is int:
-                thresh: Any = 0.5 / math.sqrt(dim)
-            else:
-                thresh = 0.5 * torch.rsqrt(
-                    torch.full((), dim, device=x.device, dtype=torch.float64)
+            if _is_compiling():
+                thresh: Any = 0.5 * torch.rsqrt(
+                    x.new_full((), dim, dtype=torch.float64)
                 )
+            else:
+                thresh = 0.5 / math.sqrt(dim)
             near_origin = (max_abs.to(dtype=torch.float64) * self._sqrt_c) < thresh
             x_near = torch.where(near_origin, x, x.new_zeros(()))
             x_far = torch.where(near_origin, x.new_ones(()), x)
@@ -224,7 +225,9 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             return self._conformal_denom_64(x, xt, eps).to(dtype=x.dtype)
         return _conformal_denom_unit(xt, eps)
 
-    def _max_norm_for_dtype(self, out_dtype: torch.dtype, dim: Any) -> float:
+    def _max_norm_for_dtype(
+        self, out_dtype: torch.dtype, dim: Any, ref: Optional[Tensor] = None
+    ) -> Any:
         """Return max Euclidean norm strictly inside ``1 / sqrt(c)`` after rounding to ``out_dtype``."""
         eps = _eps_for_dtype(out_dtype)
         max_unit = 1.0 - (
@@ -236,22 +239,29 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         # (including subnormal coordinates where |round(p_i) - p_i| <= 0.5 * step
         # and |round(p_i)| < 2 * |p_i| for every non-zero rounded coordinate).
         if out_dtype == torch.float16:
-            step, eps_rel, sub_thresh = 2.0**-24, 2.0**-10, 2.0**-4
+            step, eps_rel = 2.0**-24, 2.0**-10
         elif out_dtype == torch.bfloat16:
-            step, eps_rel, sub_thresh = 2.0**-133, 2.0**-7, 2.0**-116
+            step, eps_rel = 2.0**-133, 2.0**-7
         elif out_dtype == torch.float32:
-            step, eps_rel, sub_thresh = 2.0**-149, 2.0**-23, 2.0**-116
+            step, eps_rel = 2.0**-149, 2.0**-23
         else:
             return raw
         if bound <= step:
             return 0.0
         # 0.49 * bound satisfies ||round(p)||_2 <= 2 * ||p||_2 <= 0.98 * bound < bound
-        # for EVERY dimension D >= 1 (including D = 284, 288, 291 where 0.5 * bound
-        # can round up to 1.0 * bound). Under torch.compile(dynamic=True), dim is a
-        # SymInt so avoid math.sqrt(SymInt) -> math.nextafter(SymFloat).
+        # for EVERY dimension D >= 1 (including D = 284, 288, 291). Under
+        # torch.compile(dynamic=True), dim may be a SymInt, so evaluate the exact
+        # same dimension-aware bound on a device-local scalar tensor (avoiding
+        # type(SymInt) on PyTorch 2.1 and math.nextafter(SymFloat) on PyTorch 2.5).
         safe_half = math.nextafter(0.49 * bound, 0.0)
-        if type(dim) is not int:
-            return min(raw, safe_half) if bound < sub_thresh else raw
+        if _is_compiling() and ref is not None:
+            sc_dtype = torch.float32 if ref.device.type == "mps" else torch.float64
+            d_t = ref.new_full((), dim, dtype=sc_dtype)
+            m_t = (bound - 0.5 * torch.sqrt(d_t.clamp_min(1.0)) * step) / (
+                1.0 + 0.5 * eps_rel
+            )
+            ulp_scale = 1.0 - (2.0**-22 if sc_dtype == torch.float32 else 2.0**-51)
+            return (m_t.clamp_min(safe_half) * ulp_scale).clamp_max(raw)
         safe_mink = (bound - 0.5 * math.sqrt(max(1, dim)) * step) / (
             1.0 + 0.5 * eps_rel
         )
@@ -260,11 +270,11 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
 
     def _clamp_unit_ball(self, xt: Tensor, out_dtype: torch.dtype) -> Tensor:
         """Clamp finite unit-ball tensor ``xt`` strictly inside ``||xt|| < 1`` in ``out_dtype``."""
-        max_unit = self._max_norm_for_dtype(out_dtype, xt.shape[-1]) * self._sqrt_c
+        max_unit = self._max_norm_for_dtype(out_dtype, xt.shape[-1], xt) * self._sqrt_c
         norm = _safe_l2_norm(xt, keepdim=True)
         exceeds = norm > max_unit
         safe_norm = torch.where(exceeds, norm, norm.new_ones(()))
-        return torch.where(exceeds, xt * (max_unit / safe_norm), xt)
+        return torch.where(exceeds, xt * (max_unit / safe_norm).to(dtype=xt.dtype), xt)
 
     def _clamp_ball_scale_safe(self, x: Tensor, out_dtype: torch.dtype) -> Tensor:
         """Clamp finite ``x`` strictly inside ``||x|| < 1 / sqrt(c)`` without overflow, underflow, or grad poisoning.
@@ -274,7 +284,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         ``DivBackward0`` (preserving exact 0 second derivatives), while
         ``c = 4, x = 2e38`` and ``c = 1e-40, x = 1e-27`` stay exact.
         """
-        max_norm_f = self._max_norm_for_dtype(out_dtype, x.shape[-1])
+        max_norm_f = self._max_norm_for_dtype(out_dtype, x.shape[-1], x)
         x_det = x.detach()
         one_s = x.new_ones(())
         zero_s = x.new_zeros(())
@@ -710,14 +720,12 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             else:
                 d_max = diff_raw.detach().abs().amax(dim=-1, keepdim=True)
                 d_dim = diff_raw.shape[-1]
-                if type(d_dim) is int:
-                    d_thresh: Any = 0.5 / math.sqrt(d_dim)
-                else:
-                    d_thresh = 0.5 * torch.rsqrt(
-                        torch.full(
-                            (), d_dim, device=diff_raw.device, dtype=torch.float64
-                        )
+                if _is_compiling():
+                    d_thresh: Any = 0.5 * torch.rsqrt(
+                        diff_raw.new_full((), d_dim, dtype=torch.float64)
                     )
+                else:
+                    d_thresh = 0.5 / math.sqrt(d_dim)
                 d_near = (d_max.to(dtype=torch.float64) * self._sqrt_c) < d_thresh
                 dn_x = torch.where(d_near, diff_raw, diff_raw.new_zeros(()))
                 df_x = torch.where(d_near, diff_raw.new_ones(()), diff_raw)
