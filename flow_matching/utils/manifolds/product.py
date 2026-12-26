@@ -22,13 +22,15 @@ from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant, SO3
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
 
-_BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere)
-_MAX_SPHERE_RUN_COUNT = 8
+_BATCHABLE_BUILTINS = (Euclidean, FlatTorus, Sphere, SO3, PoincareBall)
+_MAX_BATCHED_RUN_COUNT = 8
+_INSTANCE_STATE_ATTRS = frozenset(("_c", "_sqrt_c"))
 _MANIFOLD_ATTRS = frozenset(
     name
     for cls in (*_BATCHABLE_BUILTINS, Manifold)
     for name in cls.__dict__
     if not (name.startswith("__") and name.endswith("__"))
+    and name not in _INSTANCE_STATE_ATTRS
 )
 
 
@@ -132,7 +134,21 @@ class ProductManifold(Manifold):
                     and self._is_batchable_builtin(m)
                 ):
                     if type(m) is Sphere:
-                        if prev_dim == d and prev_count < _MAX_SPHERE_RUN_COUNT:
+                        if prev_dim == d and prev_count < _MAX_BATCHED_RUN_COUNT:
+                            runs[-1] = (prev_m, prev_width + d, prev_count + 1, d)
+                            continue
+                    elif type(m) is SO3:
+                        if prev_dim == d == 9 and prev_count < _MAX_BATCHED_RUN_COUNT:
+                            runs[-1] = (prev_m, prev_width + d, prev_count + 1, d)
+                            continue
+                    elif type(m) is PoincareBall:
+                        if (
+                            prev_dim == d
+                            and isinstance(prev_m, PoincareBall)
+                            and prev_m._c == m._c
+                            and prev_m._sqrt_c == m._sqrt_c
+                            and prev_count < _MAX_BATCHED_RUN_COUNT
+                        ):
                             runs[-1] = (prev_m, prev_width + d, prev_count + 1, d)
                             continue
                     else:
