@@ -31,7 +31,7 @@ jobs:
       - name: Install static analysis tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install flake8==7.0.0 ruff pyyaml nbformat
+          python -m pip install -c .github/ci-constraints.txt flake8==7.0.0 ruff pyyaml nbformat
 
       - name: Lint examples and docs (flake8)
         run: flake8 examples docs
@@ -72,8 +72,8 @@ jobs:
       - name: Install CPU PyTorch and full example dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install -c .github/ci-constraints.txt \
             numpy "torchdiffeq>=0.2.4" tqdm pytest \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit wandb
           python -m pip install --no-deps --no-build-isolation -e .
@@ -174,8 +174,8 @@ jobs:
       - name: Install CPU PyTorch and full isolation test dependencies
         run: |
           python -m pip install --upgrade pip setuptools
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-          python -m pip install \
+          python -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install -c .github/ci-constraints.txt \
             numpy "torchdiffeq>=0.2.4" tqdm pytest pytest-randomly \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
@@ -192,7 +192,7 @@ jobs:
             -o "filterwarnings=error::UserWarning:flow_matching" \
             tests
 
-      - name: Verify per-test default_dtype, sys.path, shadowed sys.modules, env, and logging isolation
+      - name: Verify per-test default_dtype, grad/inference mode, cwd, sys.path, shadowed sys.modules, env, and logging isolation
         run: |
           AUDIT_SCRIPT=$(mktemp --suffix=.py "${RUNNER_TEMP:-/tmp}/run_isolation_audit.XXXXXX")
           trap 'rm -f "$AUDIT_SCRIPT"' EXIT
@@ -214,20 +214,56 @@ jobs:
 
               def startTest(self, test: unittest.TestCase) -> None:
                   super().startTest(test)
+                  root = logging.getLogger()
                   self._snap = (
                       torch.get_default_dtype(),
+                      torch.is_grad_enabled(),
+                      torch.is_inference_mode_enabled(),
+                      os.getcwd(),
                       list(sys.path),
                       set(sys.modules.keys()),
                       dict(os.environ),
-                      list(logging.getLogger().handlers),
+                      list(root.handlers),
+                      root.level,
+                      list(root.filters),
+                      root.disabled,
+                      root.propagate,
+                      logging.root.manager.disable,
                   )
 
               def stopTest(self, test: unittest.TestCase) -> None:
                   assert self._snap is not None
-                  dtype_before, path_before, mods_before, env_before, handlers_before = self._snap
+                  (
+                      dtype_before,
+                      grad_before,
+                      infer_before,
+                      cwd_before,
+                      path_before,
+                      mods_before,
+                      env_before,
+                      handlers_before,
+                      level_before,
+                      filters_before,
+                      disabled_before,
+                      propagate_before,
+                      mgr_disable_before,
+                  ) = self._snap
+                  root = logging.getLogger()
                   if torch.get_default_dtype() != dtype_before:
                       self.leaks.append(
                           f"{test.id()}: default_dtype changed to {torch.get_default_dtype()}"
+                      )
+                  if torch.is_grad_enabled() != grad_before:
+                      self.leaks.append(
+                          f"{test.id()}: grad_enabled changed ({grad_before} -> {torch.is_grad_enabled()})"
+                      )
+                  if torch.is_inference_mode_enabled() != infer_before:
+                      self.leaks.append(
+                          f"{test.id()}: inference_mode changed ({infer_before} -> {torch.is_inference_mode_enabled()})"
+                      )
+                  if os.getcwd() != cwd_before:
+                      self.leaks.append(
+                          f"{test.id()}: cwd changed ({cwd_before} -> {os.getcwd()})"
                       )
                   if list(sys.path) != path_before:
                       added = [p for p in sys.path if p not in path_before]
@@ -250,11 +286,29 @@ jobs:
                   )
                   if env_diff:
                       self.leaks.append(f"{test.id()}: leaked os.environ keys {env_diff}")
-                  handlers_after = list(logging.getLogger().handlers)
+                  handlers_after = list(root.handlers)
                   if handlers_after != handlers_before:
                       self.leaks.append(
                           f"{test.id()}: mutated root logger handlers "
                           f"({len(handlers_before)} -> {len(handlers_after)})"
+                      )
+                  if root.level != level_before:
+                      self.leaks.append(
+                          f"{test.id()}: mutated root logger level ({level_before} -> {root.level})"
+                      )
+                  if list(root.filters) != filters_before:
+                      self.leaks.append(f"{test.id()}: mutated root logger filters")
+                  if root.disabled != disabled_before:
+                      self.leaks.append(
+                          f"{test.id()}: mutated root logger disabled ({disabled_before} -> {root.disabled})"
+                      )
+                  if root.propagate != propagate_before:
+                      self.leaks.append(
+                          f"{test.id()}: mutated root logger propagate ({propagate_before} -> {root.propagate})"
+                      )
+                  if logging.root.manager.disable != mgr_disable_before:
+                      self.leaks.append(
+                          f"{test.id()}: mutated logging.disable ({mgr_disable_before} -> {logging.root.manager.disable})"
                       )
                   super().stopTest(test)
 
@@ -265,9 +319,38 @@ jobs:
                   import setuptools  # noqa: F401
               except ImportError:
                   pass
+              root = logging.getLogger()
+              suite_before = (
+                  torch.get_default_dtype(),
+                  torch.is_grad_enabled(),
+                  torch.is_inference_mode_enabled(),
+                  os.getcwd(),
+                  list(root.handlers),
+                  root.level,
+                  list(root.filters),
+                  root.disabled,
+                  root.propagate,
+                  logging.root.manager.disable,
+              )
               suite = unittest.defaultTestLoader.discover("tests")
               result = _IsolationResult()
               suite.run(result)
+              suite_after = (
+                  torch.get_default_dtype(),
+                  torch.is_grad_enabled(),
+                  torch.is_inference_mode_enabled(),
+                  os.getcwd(),
+                  list(root.handlers),
+                  root.level,
+                  list(root.filters),
+                  root.disabled,
+                  root.propagate,
+                  logging.root.manager.disable,
+              )
+              if suite_after != suite_before:
+                  result.leaks.append(
+                      f"<import/suite/module/class fixture>: global state mutated ({suite_before} -> {suite_after})"
+                  )
               if not result.wasSuccessful():
                   msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]
                   raise SystemExit("Test failed during isolation audit:\n" + "\n".join(msgs))
@@ -278,7 +361,8 @@ jobs:
                   raise SystemExit("No tests executed during isolation audit.")
               print(
                   f"Isolation audit passed: {executed} executed, {len(result.skipped)} skipped, "
-                  "0 default_dtype, sys.path, shadowed sys.modules, os.environ, or root-logger leaks."
+                  "0 default_dtype, grad/inference mode, cwd, sys.path, shadowed sys.modules, "
+                  "os.environ, or root-logger leaks."
               )
 
           if __name__ == "__main__":
@@ -469,16 +553,57 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install core library minimum floor (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4, no tqdm)
+      - name: Install core library minimum floor via real pip dependency resolution (Python 3.10, PyTorch 2.1.2, NumPy 1.x, torchdiffeq 0.2.4, no tqdm)
         run: |
+          FLOOR_CONSTRAINTS=$(mktemp "${RUNNER_TEMP:-/tmp}/min_deps_core_constraints.XXXXXX")
+          trap 'rm -f "$FLOOR_CONSTRAINTS"' EXIT
+          cat <<'EOF' > "$FLOOR_CONSTRAINTS"
+          torch==2.1.2
+          numpy<2
+          torchdiffeq==0.2.4
+          EOF
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
-          python -m pip install "numpy<2" "torchdiffeq==0.2.4" packaging pytest mypy
-          python -m pip install --no-deps --no-build-isolation -e .
+          python -m pip install --no-build-isolation -c "$FLOOR_CONSTRAINTS" .
+          python -m pip install -c "$FLOOR_CONSTRAINTS" packaging pytest mypy
 
       - name: Run core library tests against PyTorch 2.1.2 floor without optional tqdm (dynamic discovery)
         run: |
-          python -c "import importlib.util; assert importlib.util.find_spec('tqdm') is None, 'Expected tqdm to be absent in min-deps-core'"
+          (
+          cd /tmp
+          python - <<'EOF'
+          import importlib.util
+          import pathlib
+          import numpy as np
+          import torch
+          import flow_matching
+          from flow_matching.solver import ODESolver
+          from flow_matching.utils import ModelWrapper
+
+          assert importlib.util.find_spec("tqdm") is None, "Expected tqdm to be absent in min-deps-core"
+          assert torch.__version__.startswith("2.1.2"), f"Expected torch 2.1.2, got {torch.__version__}"
+          assert int(np.__version__.split(".")[0]) < 2, f"Expected numpy<2 for torch 2.1.2, got {np.__version__}"
+
+          # Verify NumPy interop and scipy_solver work cleanly at the 2.1.2 + numpy<2 floor.
+          arr = torch.zeros(2, 3).numpy()
+          assert arr.shape == (2, 3)
+
+          class _ZeroModel(ModelWrapper):
+              def forward(self, x, t, **extras):
+                  return torch.zeros_like(x)
+
+          out = ODESolver(_ZeroModel(torch.nn.Identity())).sample(
+              x_init=torch.ones(2, 3), step_size=None, method="scipy_solver"
+          )
+          assert torch.allclose(out, torch.ones(2, 3))
+          pkg_path = pathlib.Path(flow_matching.__file__).resolve()
+          assert "site-packages" in pkg_path.parts, f"Expected installed site-packages flow_matching, got {pkg_path}"
+          print(
+              f"Verified real pip install at floor: torch={torch.__version__}, "
+              f"numpy={np.__version__}, pkg={pkg_path}"
+          )
+          EOF
+          )
           python -m unittest discover -s tests/loss -t . -v
           python -m unittest discover -s tests/path -t . -v
           python -m unittest discover -s tests/solver -t . -v
@@ -515,3 +640,39 @@ jobs:
         run: |
           python -c "import torch; assert torch.__version__.startswith('2.5.1'), f'Expected torch 2.5.1, got {torch.__version__}'"
           python -m unittest discover tests -v
+
+  latest-deps-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install unpinned latest PyTorch, mypy, ruff, and test dependencies
+        run: |
+          python -m pip install --upgrade pip setuptools
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install \
+            numpy "torchdiffeq>=0.2.4" tqdm pytest mypy ruff \
+            "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit sphinx
+          python -m pip install --no-deps --no-build-isolation -e .
+
+      - name: Log latest versions and run ruff, mypy, and full unittest suite
+        run: |
+          python -c "import torch, torchvision; print('torch:', torch.__version__, 'torchvision:', torchvision.__version__)"
+          mypy --version
+          ruff --version
+          ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
+          mypy --ignore-missing-imports --follow-imports=silent \
+            --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
+            --strict-equality --warn-unused-configs flow_matching/
+          mypy --follow-imports=silent \
+            --warn-redundant-casts --no-implicit-optional \
+            --strict-equality --warn-unreachable tests/
+          python -m unittest discover tests -q
