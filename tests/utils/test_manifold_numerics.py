@@ -1507,6 +1507,336 @@ class TestManifoldNumerics(unittest.TestCase):
                     finally:
                         torch._dynamo.reset()
 
+    def test_sphere_projx_proju_fast_path_extreme_scales_grads_and_zero_syncs(
+        self,
+    ) -> None:
+        """Verify Sphere.projx/proju fast paths preserve extreme scales (2^127, 2^-129), grads, and 0 syncs."""
+        sp = Sphere()
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Overflowing norm x = [2^127]*4 (fp32 & bf16) -> [0.5]*4,
+                #    subnormal x = [2^-129]*4 & [1e-44]*4 -> [0.5]*4, and
+                #    proju([0.5]*4, [2^127]*4) -> [0]*4 with grad = [0.75, -0.25, -0.25, -0.25]!
+                for dt in (torch.float32, torch.bfloat16):
+                    x_hi = torch.full(
+                        (1, 4), 2.0**127, dtype=dt, device=dev, requires_grad=True
+                    )
+                    p_hi = sp.projx(x_hi)
+                    torch.testing.assert_close(
+                        p_hi, torch.full((1, 4), 0.5, dtype=dt, device=dev)
+                    )
+                    (g_hi,) = torch.autograd.grad(p_hi[0, 0], (x_hi,))
+                    self.assertTrue(torch.isfinite(g_hi).all())
+
+                    x_u = torch.full((1, 4), 0.5, dtype=dt, device=dev)
+                    u_hi = torch.full(
+                        (1, 4), 2.0**127, dtype=dt, device=dev, requires_grad=True
+                    )
+                    pu = sp.proju(x_u, u_hi)
+                    torch.testing.assert_close(
+                        pu, torch.zeros((1, 4), dtype=dt, device=dev)
+                    )
+                    (gu,) = torch.autograd.grad(pu[0, 0], (u_hi,))
+                    torch.testing.assert_close(
+                        gu,
+                        torch.tensor(
+                            [[0.75, -0.25, -0.25, -0.25]], dtype=dt, device=dev
+                        ),
+                    )
+
+                for val_lo in (2.0**-129, 1e-44, 1e-25, 1e25):
+                    x_lo = torch.full((1, 4), val_lo, dtype=torch.float32, device=dev)
+                    torch.testing.assert_close(
+                        sp.projx(x_lo),
+                        torch.full((1, 4), 0.5, dtype=torch.float32, device=dev),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+
+                # 2. Normal inputs match float64 oracle in forward & backward (CPU fast path + CUDA).
+                with torch.random.fork_rng(
+                    devices=[torch.cuda.current_device()] if dev == "cuda" else []
+                ):
+                    if dev == "cuda":
+                        torch.cuda.manual_seed(99)
+                    else:
+                        torch.default_generator.manual_seed(99)
+                    xn = torch.randn(32, 64, dtype=torch.float32, device=dev)
+                    un = torch.randn(32, 64, dtype=torch.float32, device=dev)
+                xn_g = xn.clone().requires_grad_(True)
+                un_g = un.clone().requires_grad_(True)
+                pn = sp.projx(xn_g)
+                pn_ref = sp.projx(xn.double()).float()
+                torch.testing.assert_close(pn.detach(), pn_ref, rtol=1e-6, atol=1e-6)
+                with torch.no_grad():
+                    torch.testing.assert_close(
+                        sp.projx(xn), pn_ref, rtol=1e-6, atol=1e-6
+                    )
+                    torch.testing.assert_close(
+                        sp.projx(xn.to(torch.bfloat16)),
+                        pn_ref.to(torch.bfloat16),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
+                (gxn,) = torch.autograd.grad(pn.sum(), (xn_g,))
+                xn_d = xn.double().requires_grad_(True)
+                (gxn_ref,) = torch.autograd.grad(sp.projx(xn_d).sum(), (xn_d,))
+                torch.testing.assert_close(gxn, gxn_ref.float(), rtol=1e-5, atol=1e-5)
+
+                pun = sp.proju(pn.detach(), un_g)
+                pun_ref = sp.proju(pn_ref.double(), un.double()).float()
+                torch.testing.assert_close(pun.detach(), pun_ref, rtol=1e-5, atol=1e-5)
+                (gun,) = torch.autograd.grad(pun.sum(), (un_g,))
+                un_d = un.double().requires_grad_(True)
+                (gun_ref,) = torch.autograd.grad(
+                    sp.proju(pn_ref.double(), un_d).sum(), (un_d,)
+                )
+                torch.testing.assert_close(gun, gun_ref.float(), rtol=1e-5, atol=1e-5)
+
+                # 3. Cancellation-prone proju (u=[2^25+4, 2^25, 2^25, 2^25], x=[0.5]*4)
+                #    must keep both dot and subtraction wide (-> [3, -1, -1, -1], x.out==0),
+                #    and subnormal 2^-149 pairs in >16M projx must normalize to [1/sqrt(2)]*2!
+                x_canc = torch.full((1, 4), 0.5, dtype=torch.float32, device=dev)
+                u_canc = torch.tensor(
+                    [[2.0**25 + 4.0, 2.0**25, 2.0**25, 2.0**25]],
+                    dtype=torch.float32,
+                    device=dev,
+                )
+                exp_canc = torch.tensor(
+                    [[3.0, -1.0, -1.0, -1.0]], dtype=torch.float32, device=dev
+                )
+                out_canc = sp.proju(x_canc, u_canc)
+                self.assertTrue(torch.equal(out_canc, exp_canc))
+                self.assertEqual(float((x_canc * out_canc).sum().item()), 0.0)
+
+                # Large tensors (>16M elements, B=3907 x D=4096) and medium tensors (>1M)
+                # hit the float32 scaled / in-place paths with 0 CUDA host syncs and exact
+                # extreme-row handling ([2^127]*4, [2^-149]*2, and cancellation row!).
+                x_big = torch.zeros((3907, 4096), dtype=torch.float32, device=dev)
+                x_big[:, 0] = 1.0
+                x_big[0, :2] = 2.0**-149
+                x_big[1, :4] = 2.0**127
+                u_big = torch.zeros((300, 4096), dtype=torch.float32, device=dev)
+                u_big[0, :4] = u_canc[0]
+                u_big[1, :4] = 2.0**127
+                x_big_u = torch.zeros((300, 4096), dtype=torch.float32, device=dev)
+                x_big_u[:, :4] = 0.5
+                prev_sync_mode = (
+                    torch.cuda.get_sync_debug_mode() if dev == "cuda" else None
+                )
+                if dev == "cuda":
+                    torch.cuda.set_sync_debug_mode("error")
+                try:
+                    with torch.no_grad():
+                        p_big = sp.projx(x_big)
+                        pu_big = sp.proju(x_big_u, u_big)
+                        # Broadcasted (1, D) vs (B, D) large proju must never fail in-place!
+                        pu_bcast = sp.proju(x_big_u[:1], u_big)
+                finally:
+                    if prev_sync_mode is not None:
+                        torch.cuda.set_sync_debug_mode(prev_sync_mode)
+                torch.testing.assert_close(
+                    p_big[0, :2],
+                    torch.full((2,), 0.5**0.5, dtype=torch.float32, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    p_big[1, :4],
+                    torch.full((4,), 0.5, dtype=torch.float32, device=dev),
+                )
+                self.assertTrue(torch.equal(pu_big[0, :4], exp_canc[0]))
+                torch.testing.assert_close(
+                    pu_big[1, :4],
+                    torch.zeros((4,), dtype=torch.float32, device=dev),
+                )
+                self.assertTrue(torch.equal(pu_bcast[0, :4], exp_canc[0]))
+
+                # 4. Nonuniform tail rows (both contiguous and transposed at D=2048 inside
+                #    the CPU D>=32 fast-path band, plus wide D=65536) must keep wide float64
+                #    norm accumulation so tail terms (2^-12)^2 are never dropped on any Torch build.
+                for x_tail in (
+                    torch.full((2, 2048), 2.0**-12, dtype=torch.float32, device=dev),
+                    torch.full(
+                        (2048, 2), 2.0**-12, dtype=torch.float32, device=dev
+                    ).t(),
+                ):
+                    x_tail[:, 0] = 1.0
+                    p_tail = sp.projx(x_tail)
+                    exp_p0 = 1.0 / ((1.0 + 2047.0 * (2.0**-24)) ** 0.5)
+                    torch.testing.assert_close(
+                        p_tail[0, 0],
+                        torch.tensor(exp_p0, dtype=torch.float32, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        p_tail[0].double().norm(),
+                        torch.tensor(1.0, dtype=torch.float64, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    self.assertLess(
+                        float(sp.proju(p_tail, p_tail)[0].double().norm().item()),
+                        1e-6,
+                    )
+
+                x_wide = torch.full(
+                    (1, 65536), 2.0**-12, dtype=torch.float32, device=dev
+                )
+                x_wide[:, :16] = 1.0
+                y_wide = sp.projx(x_wide)
+                exp_wide_norm = (16.0 + (65536 - 16) * (2.0**-24)) ** 0.5
+                torch.testing.assert_close(
+                    y_wide[0, 0],
+                    torch.tensor(1.0 / exp_wide_norm, dtype=torch.float32, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    y_wide.double().norm(),
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # 5. Mid-width D=64 (inside 32<=D<=2048 CPU fast-path band) mixed extreme
+                #    rows must fall back cleanly to float64, and make_fx at D=64 must trace
+                #    cleanly without GuardOnDataDependentSymNode from CPU .item() checks.
+                x_mid_mix = torch.zeros((4, 64), dtype=torch.float32, device=dev)
+                x_mid_mix[0, 0] = 3.0
+                x_mid_mix[0, 1] = 4.0
+                x_mid_mix[1, :4] = 2.0**127
+                x_mid_mix[2, :4] = 2.0**-129
+                x_mid_mix[3, 0] = float("nan")
+                p_mid_mix = sp.projx(x_mid_mix)
+                torch.testing.assert_close(
+                    p_mid_mix[0, :2],
+                    torch.tensor([0.6, 0.8], dtype=torch.float32, device=dev),
+                )
+                torch.testing.assert_close(
+                    p_mid_mix[1, :4],
+                    torch.full((4,), 0.5, dtype=torch.float32, device=dev),
+                )
+                torch.testing.assert_close(
+                    p_mid_mix[2, :4],
+                    torch.full((4,), 0.5, dtype=torch.float32, device=dev),
+                )
+                self.assertTrue(torch.isnan(p_mid_mix[3]).all())
+
+                # Radial 1e38 upstream gradient on unit D=64 rows must stay exact zero
+                # (requires_grad=True stays on float64 division on CPU and CUDA).
+                x_rad = torch.full(
+                    (2, 64), 0.125, dtype=torch.float32, device=dev, requires_grad=True
+                )
+                (g_rad,) = torch.autograd.grad(
+                    sp.projx(x_rad), (x_rad,), grad_outputs=torch.full_like(x_rad, 1e38)
+                )
+                self.assertTrue(torch.equal(g_rad, torch.zeros_like(x_rad)))
+
+                if dev == "cpu":
+                    from torch.fx.experimental.proxy_tensor import make_fx
+
+                    x_fx = torch.full((1, 64), 0.125, dtype=torch.float32)
+                    for mode in ("fake", "symbolic"):
+                        gm_x = make_fx(lambda a: sp.projx(a), tracing_mode=mode)(x_fx)
+                        gm_u = make_fx(lambda a, b: sp.proju(a, b), tracing_mode=mode)(
+                            x_fx, x_fx
+                        )
+                        torch.testing.assert_close(gm_x(x_fx), x_fx)
+                        torch.testing.assert_close(
+                            gm_u(x_fx, x_fx), torch.zeros_like(x_fx)
+                        )
+
+                # 6. CUDA peak HBM regression check (4096x1024 float32, no_grad):
+                #    fused out= avoids the extra float64 quotient/difference buffer
+                #    (projx <= 2.3x single_buf vs 3.0x; proju <= 3.3x vs 4.0x).
+                if dev == "cuda":
+                    x_mem = torch.ones((4096, 1024), dtype=torch.float32, device=dev)
+                    u_mem = torch.ones((4096, 1024), dtype=torch.float32, device=dev)
+                    single_bytes = x_mem.numel() * x_mem.element_size()
+                    with torch.no_grad():
+                        _ = sp.projx(x_mem)
+                        _ = sp.proju(x_mem, u_mem)
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats(dev)
+                        b0 = torch.cuda.memory_allocated(dev)
+                        _ = sp.projx(x_mem)
+                        torch.cuda.synchronize()
+                        peak_projx = torch.cuda.max_memory_allocated(dev) - b0
+
+                        torch.cuda.reset_peak_memory_stats(dev)
+                        b1 = torch.cuda.memory_allocated(dev)
+                        _ = sp.proju(x_mem, u_mem)
+                        torch.cuda.synchronize()
+                        peak_proju = torch.cuda.max_memory_allocated(dev) - b1
+                    self.assertLess(peak_projx, int(2.3 * single_bytes))
+                    self.assertLess(peak_proju, int(3.3 * single_bytes))
+
+    def test_sphere_projx_float32_correctly_rounded_and_dynamic_compile_no_recompiles(
+        self,
+    ) -> None:
+        """float32 Sphere.projx is correctly rounded (<=0.5 ULP) on every path, and dynamic compile builds 1 graph across 1M."""
+        sp = Sphere()
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for B, D in (
+                (4096, 3),
+                (2048, 31),
+                (2048, 32),
+                (512, 64),
+                (16, 2048),
+                (262_144, 64),
+            ):
+                with self.subTest(device=dev, B=B, D=D):
+                    with torch.random.fork_rng(
+                        devices=[torch.cuda.current_device()] if dev == "cuda" else []
+                    ):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(7)
+                        else:
+                            torch.default_generator.manual_seed(7)
+                        x = torch.randn(B, D, device=dev) * 3.0
+                    with torch.no_grad():
+                        out = sp.projx(x)
+                    x64 = x.double()
+                    exact = x64 / torch.linalg.vector_norm(x64, dim=-1, keepdim=True)
+                    self.assertTrue(torch.equal(out, exact.to(torch.float32)))
+
+            # Dynamic-shape torch.compile must not guard on the 1M numel threshold!
+            with self.subTest(device=dev, case="dynamic_compile_single_graph"):
+                counts = [0]
+
+                def _counting_backend(gm: torch.fx.GraphModule, _ex: object) -> object:
+                    counts[0] += 1
+                    return gm.forward
+
+                try:
+                    c_projx = torch.compile(
+                        lambda a: sp.projx(a),
+                        fullgraph=True,
+                        dynamic=True,
+                        backend=_counting_backend,
+                    )
+                    for b_sz in (1024, 4096, 30_000):
+                        _ = c_projx(torch.ones((b_sz, 64), device=dev))
+                    self.assertEqual(counts[0], 1)
+
+                    counts[0] = 0
+                    c_proju = torch.compile(
+                        lambda a, b: sp.proju(a, b),
+                        fullgraph=True,
+                        dynamic=True,
+                        backend=_counting_backend,
+                    )
+                    for b_sz in (1024, 4096, 400_000):
+                        a_t = torch.ones((b_sz, 3), device=dev)
+                        _ = c_proju(a_t, a_t)
+                    self.assertEqual(counts[0], 1)
+                finally:
+                    torch._dynamo.reset()
+
 
 if __name__ == "__main__":
     unittest.main()
