@@ -1718,10 +1718,124 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                 ).to(dev)
                 self.assertEqual(ms.scale.device.type, dev)
                 self.assertIn(ms.scale, list(loss_mod.parameters()))
+                # Replacing loss.path.scheduler after construction syncs parameters & state_dict!
+                ms2 = _ModSched()
+                with torch.no_grad():
+                    ms2.scale.fill_(3.5)
+                assert loss_mod.path is not None
+                loss_mod.path.scheduler = ms2
+                self.assertIn(ms2.scale, list(loss_mod.parameters()))
+                self.assertNotIn(ms.scale, list(loss_mod.parameters()))
+                self.assertEqual(
+                    float(loss_mod.state_dict()["_scheduler_module.scale"].item()), 3.5
+                )
                 loss_mod.loss_weight = "uniform"
                 self.assertEqual(loss_mod.loss_weight, "uniform")
                 loss_mod.path = None
                 self.assertIsNone(loss_mod._scheduler_module)
+
+                # Float and integer 0/1 masks stay bitwise equal to bool masks (loss & grad)!
+                g_par = torch.Generator(device=dev).manual_seed(7)
+                p_par = torch.randn(4, 6, device=dev, generator=g_par)
+                tg_par = torch.randn(4, 6, device=dev, generator=g_par)
+                s_par = PathSample(
+                    x_t=tg_par,
+                    dx_t=tg_par,
+                    x_0=tg_par,
+                    x_1=tg_par,
+                    t=torch.full((4,), 0.5, device=dev),
+                )
+                m_par = torch.rand(4, 6, device=dev, generator=g_par) > 0.4
+                m_par[1] = False
+                outs_par = []
+                for m_dt in (torch.bool, torch.float32, torch.float16, torch.int64):
+                    pv_par = p_par.clone().requires_grad_(True)
+                    l_par = ConditionalFlowMatchingLoss()(
+                        pv_par, s_par, mask=m_par.to(m_dt)
+                    )
+                    outs_par.append(
+                        (l_par.detach(), torch.autograd.grad(l_par, pv_par)[0])
+                    )
+                for l_o, g_o in outs_par[1:]:
+                    self.assertTrue(torch.equal(l_o, outs_par[0][0]))
+                    self.assertTrue(torch.equal(g_o, outs_par[0][1]))
+                # Differentiable masks: all-zero row & zero 1-D entry get exact zero grad!
+                z_zr = torch.zeros(2, 2, device=dev)
+                m_zr = torch.tensor(
+                    [[0.5, 2.0], [0.0, 0.0]], device=dev, requires_grad=True
+                )
+                l_zr = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev),
+                    PathSample(
+                        x_t=z_zr,
+                        dx_t=z_zr,
+                        x_0=z_zr,
+                        x_1=z_zr,
+                        t=torch.tensor([0.5, 0.5], device=dev),
+                    ),
+                    mask=m_zr,
+                )
+                gm_zr = torch.autograd.grad(l_zr, m_zr)[0]
+                torch.testing.assert_close(
+                    gm_zr[1], torch.zeros(2, device=dev), rtol=0.0, atol=0.0
+                )
+                z_z1 = torch.zeros(2, device=dev)
+                m_z1 = torch.tensor([1.0, 0.0], device=dev, requires_grad=True)
+                l_z1 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([2.0, 3.0], device=dev),
+                    PathSample(
+                        x_t=z_z1,
+                        dx_t=z_z1,
+                        x_0=z_z1,
+                        x_1=z_z1,
+                        t=torch.tensor([0.5, 0.5], device=dev),
+                    ),
+                    mask=m_z1,
+                )
+                gm_z1 = torch.autograd.grad(l_z1, m_z1)[0]
+                torch.testing.assert_close(
+                    gm_z1, torch.zeros(2, device=dev), rtol=0.0, atol=0.0
+                )
+                # FP64 overflowing product [[1e307, 1e307]] * [100, 1] stays exact 50.5!
+                l_ov307 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[10.0, 1.0]], dtype=torch.float64, device=dev),
+                    s_n64,
+                    mask=torch.tensor(
+                        [[1e307, 1e307]], dtype=torch.float64, device=dev
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_ov307,
+                    torch.tensor(50.5, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Unmodified VPScheduler subclass uses exact analytic x_0 weight!
+                class _MyVP(VPScheduler):
+                    pass
+
+                p_vp_sub = AffineProbPath(
+                    scheduler=_MyVP(beta_min=0.1, beta_max=2000.0)
+                )
+                p_vp_base = AffineProbPath(
+                    scheduler=VPScheduler(beta_min=0.1, beta_max=2000.0)
+                )
+                t_vps = torch.tensor([0.05], dtype=torch.float64, device=dev)
+                z_vps = torch.zeros(1, 2, dtype=torch.float64, device=dev)
+                o_vps = torch.ones(1, 2, dtype=torch.float64, device=dev)
+                s_vps = p_vp_sub.sample(z_vps, o_vps, t_vps)
+                l_vps_sub = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=p_vp_sub,
+                    loss_weight="velocity_equivalent",
+                )(o_vps, s_vps)
+                l_vps_base = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=p_vp_base,
+                    loss_weight="velocity_equivalent",
+                )(o_vps, s_vps)
+                torch.testing.assert_close(l_vps_sub, l_vps_base, rtol=1e-12, atol=0.0)
                 # PoincareBall CFM origin Hessian is exact 16*I (both HVP and torch.func.hessian)!
                 x_orig = torch.zeros(1, 2, device=dev, requires_grad=True)
                 res_orig = torch.tensor([[1.0, 0.0]], device=dev)

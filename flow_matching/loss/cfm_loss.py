@@ -108,6 +108,39 @@ def _riemannian_norm_sq(
     return euclid_sq
 
 
+def _masked_row_sums(
+    sq: Tensor, mask_w: Tensor, denom: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """Return per-sample ``(sum(mask_w * sq), denom)`` and rescale overflowing rows.
+
+    ``_prepare_mask`` keeps well-scaled rows bitwise unscaled, but ``mask_w * sq``
+    can still overflow when large weights meet large residuals. A no-grad probe
+    finds such rows, and only those rows are divided by their maximum weight.
+
+    Args:
+        sq (Tensor): Non-negative squared residuals, masked-out entries zeroed.
+        mask_w (Tensor): Mask weights from ``_prepare_mask`` with ``sq``'s shape.
+        denom (Tensor): Per-sample mask sums from ``_prepare_mask``.
+
+    Returns:
+        Tuple[Tensor, Tensor]: Per-sample numerator and denominator.
+    """
+    if sq.ndim == 1:
+        with torch.no_grad():
+            overflow = torch.isinf(sq * mask_w)
+        w = mask_w / torch.where(overflow, mask_w.detach(), torch.ones_like(mask_w))
+        return sq * w, torch.where(overflow, w, denom)
+    dims = tuple(range(1, sq.ndim))
+    if sq.numel() == 0:
+        return (sq * mask_w).sum(dim=dims), denom
+    with torch.no_grad():
+        overflow = torch.isinf((sq * mask_w).sum(dim=dims))
+        w_max = mask_w.flatten(start_dim=1).amax(dim=1)
+    scale = torch.where(overflow, w_max, torch.ones_like(w_max))
+    w = mask_w / unsqueeze_to_match(scale, mask_w)
+    return (sq * w).sum(dim=dims), torch.where(overflow, w.sum(dim=dims), denom)
+
+
 class ConditionalFlowMatchingLoss(_Loss):
     r"""Conditional Flow Matching (CFM) loss for continuous and Riemannian paths.
 
@@ -198,7 +231,12 @@ class ConditionalFlowMatchingLoss(_Loss):
         loss_weight (Optional[Union[str, Callable[[Tensor], Tensor]]]): Per-time
             weighting scheme: ``None`` / ``"uniform"``,
             ``"velocity_equivalent"``, ``"min_snr"``, or a callable mapping
-            1-D times ``t`` of shape ``(B,)`` to weights. Defaults to ``None``.
+            1-D times ``t`` of shape ``(B,)`` to weights. A callable receives
+            the batch times verbatim, including the times of wholly masked
+            samples, and must be finite and differentiable at every time in the
+            batch (masked samples receive weight 0, but a non-finite derivative
+            at a masked time still yields ``NaN`` parameter gradients).
+            Defaults to ``None``.
         min_snr_gamma (float): Clipping threshold :math:`\gamma > 0` for
             ``loss_weight="min_snr"``. Defaults to ``5.0``.
         eps (float): Positive floor used to clamp singular scheduler
@@ -302,6 +340,45 @@ class ConditionalFlowMatchingLoss(_Loss):
         )
         self.eps: float = _validate_positive_float(eps, "eps")
 
+    def _sync_scheduler_module(self) -> None:
+        """Keep ``_scheduler_module`` synchronized with ``self.path.scheduler``."""
+        if "_modules" not in self.__dict__:
+            return
+        path_val = self.__dict__.get("path")
+        sched_mod = (
+            path_val.scheduler
+            if (
+                isinstance(path_val, AffineProbPath)
+                and isinstance(path_val.scheduler, nn.Module)
+            )
+            else None
+        )
+        if self._modules.get("_scheduler_module") is not sched_mod:
+            self._modules["_scheduler_module"] = sched_mod
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Any:
+        self._sync_scheduler_module()
+        return super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]
+
+    def named_children(self) -> Any:
+        self._sync_scheduler_module()
+        return super().named_children()
+
+    def named_modules(
+        self,
+        memo: Optional[Any] = None,
+        prefix: str = "",
+        remove_duplicate: bool = True,
+    ) -> Any:
+        self._sync_scheduler_module()
+        return super().named_modules(
+            memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
+        )
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> Any:
+        self._sync_scheduler_module()
+        return super().state_dict(*args, **kwargs)
+
     def __setattr__(self, name: str, value: Any) -> None:
         # Allow reassigning loss_weight/manifold/path between nn.Module and plain
         # Python callables/str/None without nn.Module raising TypeError, and keep
@@ -314,16 +391,8 @@ class ConditionalFlowMatchingLoss(_Loss):
         ):
             del self._modules[name]
         super().__setattr__(name, value)
-        if name == "path" and "_modules" in self.__dict__:
-            sched_mod = (
-                value.scheduler
-                if (
-                    isinstance(value, AffineProbPath)
-                    and isinstance(value.scheduler, nn.Module)
-                )
-                else None
-            )
-            self.add_module("_scheduler_module", sched_mod)
+        if name == "path":
+            self._sync_scheduler_module()
 
     def extra_repr(self) -> str:
         weight_repr = (
@@ -412,7 +481,10 @@ class ConditionalFlowMatchingLoss(_Loss):
                         d_alpha_t
                         - (d_sigma_t / torch.maximum(sigma_t, eps_t)) * alpha_t
                     )
-                elif isinstance(sched, VPScheduler) and type(sched) is VPScheduler:
+                elif (
+                    isinstance(sched, VPScheduler)
+                    and type(sched).__call__ is VPScheduler.__call__
+                ):
                     # Exact analytic VP identity: d_alpha/alpha = 0.5 * beta(t) with
                     # cancellation-free convex beta(t) = beta_min * t + beta_max * (1 - t).
                     # Using d_sigma_t - 0.5 * beta(t) * sigma_t avoids both alpha_t underflow
@@ -535,33 +607,37 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
             return mask_w, denom, denom > 0.0, row_bad, m_exp
 
-        # Accumulate non-boolean masks in float64 off MPS (acc_dtype on MPS) so
-        # unsigned integers convert cleanly before `< 0`, narrow float masks never
-        # underflow ratios or overflow gradients, and FP32 extreme masks stay well
-        # inside the working exponent range without rescaling normal dynamic ranges.
-        work_dtype = torch.float64 if device.type != "mps" else acc_dtype
+        # Validate and prescale non-boolean masks in promote(mask, acc_dtype)
+        # (integers in float64 off MPS) while keeping the weighted reduction in
+        # acc_dtype so plain 0/1 masks stay bitwise equal to boolean masks with
+        # zero full-size float64 temporaries across CPU, CUDA, and MPS.
+        work_dtype = (
+            _promoted_float_dtype(m_exp.dtype, acc_dtype)
+            if m_exp.dtype.is_floating_point
+            else (torch.float64 if device.type != "mps" else acc_dtype)
+        )
         m_work = m_exp.to(dtype=work_dtype)
         bad_mask = (~torch.isfinite(m_work)) | (m_work < 0.0)
         src_work = torch.where(bad_mask, torch.zeros_like(m_work), m_work)
         active_mask = src_work > 0.0
-        work_finfo = torch.finfo(work_dtype)
-        work_lo = float(work_finfo.tiny) * 65536.0
+        acc_finfo = torch.finfo(acc_dtype)
+        acc_lo = float(acc_finfo.tiny) * 65536.0
         if m_work.ndim == 1:
             row_bad = bad_mask
             # For 1-D per-sample scalar masks, positive weights cancel analytically
             # (dL/dm == 0); keep a zero-gradient autograd connection so differentiable
             # tiny masks return exact 0.0 instead of rounding noise or unused-input errors.
-            mask_w = (src_work - src_work.detach()) * 0.0 + active_mask.to(
-                dtype=work_dtype
-            )
+            mask_w = (
+                (src_work - src_work.detach()) * 0.0 + active_mask.to(dtype=work_dtype)
+            ).to(dtype=acc_dtype)
             return mask_w, mask_w, active_mask & (~row_bad), row_bad, active_mask
 
         reduce_dims = tuple(range(1, m_work.ndim))
         row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
         if m_work.numel() == 0:
-            zero_d = torch.zeros((batch_size,), device=device, dtype=work_dtype)
+            zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
             false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
-            return src_work, zero_d, false_b, row_bad, active_mask
+            return src_work.to(dtype=acc_dtype), zero_d, false_b, row_bad, active_mask
 
         row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
         row_has_pos = row_max > 0.0
@@ -569,23 +645,26 @@ class ConditionalFlowMatchingLoss(_Loss):
         for dim_sz in m_work.shape[1:]:
             n_per_row = n_per_row * dim_sz
         n_t = torch.full((), n_per_row, device=device, dtype=work_dtype).clamp_min(1.0)
-        work_hi = (float(work_finfo.max) * 0.5) / n_t
-        # For overflow rows (row_max > work_hi), divide ONLY by the minimal factor
-        # row_max / work_hi so sum() fits without underflowing tiny sibling weights
-        # (e.g. FP64 [[2^-80, 2^1023]] scales by ~2 instead of 2^1023); for underflow
-        # rows (0 < row_max < work_lo), scale up by row_max.
-        need_hi = row_max > work_hi
-        need_lo = row_has_pos & (row_max < work_lo)
-        hi_scale = torch.where(need_hi, row_max / work_hi, torch.ones_like(row_max))
-        safe_scale = unsqueeze_to_match(
-            torch.where(
-                need_hi,
-                hi_scale,
-                torch.where(need_lo, row_max, torch.ones_like(row_max)),
-            ),
-            src_work,
+        acc_hi = (float(acc_finfo.max) * 0.5) / n_t
+        # Large rows are divided by the smallest power of two bringing row_max
+        # under acc_hi (exact exponent shift, keeping small weights of wide rows),
+        # tiny rows by row_max; all other rows stay bitwise unscaled (scale = 1).
+        too_big = row_max > acc_hi
+        pow2 = torch.exp2(
+            torch.ceil(
+                torch.log2(
+                    torch.where(too_big, row_max / acc_hi, torch.ones_like(row_max))
+                )
+            )
         )
-        mask_w = src_work / safe_scale
+        scale = torch.where(
+            too_big,
+            pow2,
+            torch.where(
+                row_has_pos & (row_max < acc_lo), row_max, torch.ones_like(row_max)
+            ),
+        )
+        mask_w = (src_work / unsqueeze_to_match(scale, src_work)).to(dtype=acc_dtype)
         denom = mask_w.sum(dim=reduce_dims)
         return mask_w, denom, row_has_pos & (~row_bad), row_bad, active_mask
 
@@ -829,12 +908,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                     # Isolate masked-out elements using pre-scale active support so
                     # non-finite residuals at any positive weight always propagate NaN.
                     safe_diff = torch.where(active_mask, diff, torch.zeros_like(diff))
-                    masked_sq = (safe_diff * safe_diff) * mask_w
-                    num = (
-                        masked_sq
-                        if masked_sq.ndim == 1
-                        else masked_sq.sum(dim=tuple(range(1, masked_sq.ndim)))
-                    )
+                    num, denom = _masked_row_sums(safe_diff * safe_diff, mask_w, denom)
                     safe_denom = torch.where(
                         sample_valid, denom, torch.ones_like(denom)
                     )
@@ -866,12 +940,7 @@ class ConditionalFlowMatchingLoss(_Loss):
                         active_exp, path_sample.x_t, torch.zeros_like(path_sample.x_t)
                     )
                     riem_sq = _riemannian_norm_sq(self.manifold, safe_x_t, safe_diff)
-                    masked_sq = riem_sq * mask_w
-                    num = (
-                        masked_sq
-                        if masked_sq.ndim == 1
-                        else masked_sq.sum(dim=tuple(range(1, masked_sq.ndim)))
-                    )
+                    num, denom = _masked_row_sums(riem_sq, mask_w, denom)
                     safe_denom = torch.where(
                         sample_valid, denom, torch.ones_like(denom)
                     )
