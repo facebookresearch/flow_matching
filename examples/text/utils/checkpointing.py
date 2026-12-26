@@ -6,9 +6,17 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 from logic.flow import SourceDistribution
@@ -18,17 +26,98 @@ from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
+def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Checkpoint at {path} must be a regular file.")
+        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_flags & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _quote_omegaconf_resolver_arg(value: str) -> str:
     """Quote a string as a single OmegaConf double-quoted resolver argument."""
-    escaped = re.sub(r'(\\+)(?="|$)', lambda m: m.group(1) * 2, value).replace(
-        '"', r"\""
-    )
+    # Escape backslashes and double quotes ONLY outside balanced `${...}` spans so
+    # nested interpolations like `${oc.select:missing,"fallback"}` remain valid,
+    # use `\Z` (not `$`) so trailing `\\\n` is not corrupted, and escape literal
+    # `???` so OmegaConf does not parse it as MISSING.
+    if value == "???":
+        return r'"\???"'
+    parts: list[str] = []
+    lit_start = 0
+    i = 0
+    n = len(value)
+    while i < n:
+        if value[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if value[i] == "$" and i + 1 < n and value[i + 1] == "{":
+            # Scan balanced `${...}` span while tracking quoted `'...'` / `"..."` strings
+            # so quoted `{` or `}` inside resolver arguments do not shift brace depth.
+            span_start = i
+            depth = 1
+            in_quote: str = ""
+            j = i + 2
+            while j < n and depth > 0:
+                if value[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if in_quote:
+                    if value[j] == in_quote:
+                        in_quote = ""
+                    j += 1
+                    continue
+                if value[j] in ("'", '"'):
+                    in_quote = value[j]
+                    j += 1
+                    continue
+                if value[j] == "$" and j + 1 < n and value[j + 1] == "{":
+                    depth += 1
+                    j += 2
+                    continue
+                if value[j] == "{":
+                    depth += 1
+                elif value[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                if span_start > lit_start:
+                    lit = value[lit_start:span_start]
+                    parts.append(
+                        re.sub(r'(\\+)(?=")', lambda m: m.group(1) * 2, lit).replace(
+                            '"', r"\""
+                        )
+                    )
+                parts.append(value[span_start:j])
+                lit_start = j
+                i = j
+                continue
+        i += 1
+    if lit_start < n:
+        lit = value[lit_start:]
+        parts.append(
+            re.sub(r'(\\+)(?="|\Z)', lambda m: m.group(1) * 2, lit).replace('"', r"\"")
+        )
+    escaped = "".join(parts)
     return f'"{escaped}"'
 
 
 def _quote_hydra_single_override(value: str) -> str:
     """Quote a string as a single-quoted Hydra override value without corrupting backslashes."""
-    escaped = re.sub(r"(\\+)(?='|$)", lambda m: m.group(1) * 2, value).replace(
+    escaped = re.sub(r"(\\+)(?='|\Z)", lambda m: m.group(1) * 2, value).replace(
         "'", r"\'"
     )
     return f"'{escaped}'"
@@ -37,13 +126,17 @@ def _quote_hydra_single_override(value: str) -> str:
 def _safe_output_subdir_resolver(_config, _parent, _node, args, _args_str):
     """OmegaConf resolver that disables Hydra output_subdir writes on existing checkpoint dirs."""
     output_dir, requested_subdir = args[0], args[1]
+    load_dir = args[2] if len(args) > 2 else None
     if requested_subdir is None:
         return None
-    if (
-        output_dir
-        and (Path(str(output_dir)) / "checkpoints" / "checkpoint.pth").is_file()
-    ):
-        return None
+    if output_dir:
+        out_path = Path(str(output_dir))
+        if (out_path / "checkpoints" / "checkpoint.pth").is_file():
+            return None
+        if load_dir:
+            root_dir, ckpt_path = _resolve_root_and_checkpoint(str(load_dir))
+            if ckpt_path.is_file() and root_dir.resolve() == out_path.resolve():
+                return None
     return requested_subdir
 
 
@@ -74,17 +167,24 @@ def load_model_from_path(
     device: torch.device,
     vocab_size: int,
     cfg: OmegaConf,
+    *,
+    wrap_ddp: bool = False,
 ) -> nn.Module:
     _, ckpt_path = _resolve_root_and_checkpoint(work_dir)
 
-    model = Transformer(
+    model: nn.Module = Transformer(
         config=cfg, vocab_size=vocab_size, masked=source_distribution.masked
     ).to(device)
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
+    if (
+        wrap_ddp
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
         ddp_kwargs = {"device_ids": [device]} if device.type == "cuda" else {}
         model = DDP(model, **ddp_kwargs)
 
-    loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
+    with _open_regular_checkpoint_readonly(ckpt_path) as ckpt_fp:
+        loaded_state = torch.load(ckpt_fp, map_location=device, weights_only=True)
     if not isinstance(loaded_state, dict) or "model" not in loaded_state:
         raise ValueError(
             f"Checkpoint at {ckpt_path} must be a dict containing a 'model' key."

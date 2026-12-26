@@ -7,15 +7,66 @@
 import logging
 import os
 import secrets
+import stat
+import tempfile
 from logging import Logger
 from pathlib import Path
 from typing import Any, Optional, Set, Union
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 import wandb
 from omegaconf import OmegaConf
 
-from .config_validation import validate_no_unsafe_resolvers
+from .config_validation import validate_if_wandb_enabled, validate_no_unsafe_resolvers
+
+
+def _read_regular_text_nofollow(path: Path) -> str:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file at {path}.")
+        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_flags & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd = -1
+            return fp.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=os.fspath(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fd = -1
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def _to_plain_container(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
@@ -41,7 +92,7 @@ def _to_plain_container(obj: Any, _seen: Optional[Set[int]] = None) -> Any:
             return [_to_plain_container(v, _seen) for v in obj]
         finally:
             _seen.discard(obj_id)
-    if hasattr(obj, "__dict__"):
+    if hasattr(obj, "__dict__") and not isinstance(obj, type):
         obj_id = id(obj)
         if obj_id in _seen:
             return "<cycle>"
@@ -124,11 +175,20 @@ class TrainLogger:
         self.log_dir = Path(log_dir)
         self.cfg = cfg
 
+        # Validate BEFORE accessing self.cfg.logging or logging.enable_wandb so direct
+        # or indirect interpolations (e.g. logging: "${alt}" or enable_wandb: "${flag}")
+        # cannot execute resolvers or leak secrets before validation.
+        validate_if_wandb_enabled(self.cfg, omegaconf_module=OmegaConf)
+
         raw_enable_wandb = self.cfg.logging.enable_wandb
         if type(raw_enable_wandb) is not bool:
             raise ValueError(
                 f"logging.enable_wandb must be a bool, got {raw_enable_wandb!r}."
             )
+
+        # Re-check after resolution in case an indirect safe interpolation resolved True.
+        if raw_enable_wandb:
+            validate_no_unsafe_resolvers(self.cfg, omegaconf_module=OmegaConf)
 
         self._init_text_logger(rank=rank)
 
@@ -170,33 +230,54 @@ class TrainLogger:
         self,
     ):
         validate_no_unsafe_resolvers(self.cfg, omegaconf_module=OmegaConf)
-        wandb_run_id_path = self.log_dir / "wandb_run.id"
 
+        # Serialize config BEFORE creating/writing wandb_run.id so failures never leave
+        # an orphan run-ID file, and omit Hydra-only sections (`hydra`, `defaults`) so
+        # shipped configs containing `${now:...}` do not fail when loaded outside Hydra.
+        if hasattr(OmegaConf, "is_config") and OmegaConf.is_config(self.cfg):
+            if hasattr(self.cfg, "keys"):
+                wandb_config: Any = {
+                    str(k): (
+                        OmegaConf.to_container(
+                            self.cfg[k], resolve=True, enum_to_str=True
+                        )
+                        if OmegaConf.is_config(self.cfg[k])
+                        else self.cfg[k]
+                    )
+                    for k in self.cfg.keys()
+                    if k not in ("hydra", "defaults", "_resume_optim_overrides")
+                }
+            else:
+                wandb_config = OmegaConf.to_container(
+                    self.cfg, resolve=True, enum_to_str=True
+                )
+        else:
+            wandb_config = _to_plain_container(self.cfg)
+        if isinstance(wandb_config, dict):
+            wandb_config.pop("hydra", None)
+            wandb_config.pop("defaults", None)
+            wandb_config.pop("_resume_optim_overrides", None)
+
+        project = self.cfg.logging.project
+        group = self.cfg.logging.group
+        entity = self.cfg.logging.entity
+
+        wandb_run_id_path = self.log_dir / "wandb_run.id"
         wandb_run_id = ""
         try:
-            wandb_run_id = wandb_run_id_path.read_text(encoding="utf-8").strip()
+            wandb_run_id = _read_regular_text_nofollow(wandb_run_id_path).strip()
         except FileNotFoundError:
             pass
         if not wandb_run_id:
             wandb_run_id = _generate_wandb_run_id()
-            wandb_run_id_path.parent.mkdir(parents=True, exist_ok=True)
-            wandb_run_id_path.write_text(wandb_run_id, encoding="utf-8")
-
-        if hasattr(OmegaConf, "is_config") and OmegaConf.is_config(self.cfg):
-            wandb_config = OmegaConf.to_container(
-                self.cfg, resolve=True, enum_to_str=True
-            )
-        else:
-            wandb_config = _to_plain_container(self.cfg)
-        if isinstance(wandb_config, dict):
-            wandb_config.pop("_resume_optim_overrides", None)
+            _write_text_atomic(wandb_run_id_path, wandb_run_id)
 
         self.wandb_logger = wandb.init(
             id=wandb_run_id,
-            project=self.cfg.logging.project,
-            group=self.cfg.logging.group,
+            project=project,
+            group=group,
             dir=self.log_dir,
-            entity=self.cfg.logging.entity,
+            entity=entity,
             resume="allow",
             config=wandb_config,
         )

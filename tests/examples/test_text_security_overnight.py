@@ -1,0 +1,490 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import importlib
+import importlib.util
+import logging
+import os
+import pathlib
+import sys
+import tempfile
+import time
+import types
+import unittest
+from typing import Any
+from unittest.mock import patch
+
+import torch
+
+if __package__:
+    from .test_examples_security import _scoped_sys_path, _TEXT_DIR
+else:
+    from test_examples_security import (  # type: ignore[import-not-found, no-redef]
+        _scoped_sys_path,
+        _TEXT_DIR,
+    )
+
+
+class TestTextSecurityOvernight(unittest.TestCase):
+    def test_config_validation_slots_type_and_linear_time_spans(self) -> None:
+        with _scoped_sys_path(_TEXT_DIR, ("utils",)):
+            cv_mod = importlib.import_module("utils.config_validation")
+
+            # 1. Non-dataclass __slots__ wrappers (including name-mangled __priv and
+            # exhausted generator __slots__) must not bypass validate_no_unsafe_resolvers.
+            class _SlottedWrapper:
+                __slots__ = ("secret_field", "__priv")
+
+                def __init__(self, val: Any, priv: Any = "ok") -> None:
+                    self.secret_field = val
+                    self.__priv = priv
+
+            class _GenSlotsWrapper:
+                __slots__ = (s for s in ("gen_secret",))
+
+                def __init__(self, val: Any) -> None:
+                    self.gen_secret = val
+
+            with self.assertRaises(ValueError):
+                cv_mod.validate_no_unsafe_resolvers(
+                    _SlottedWrapper("${oc.env:AUDIT_SLOTS_SECRET}")
+                )
+            with self.assertRaises(ValueError):
+                cv_mod.validate_no_unsafe_resolvers(
+                    _SlottedWrapper("ok", priv="${oc.env:AUDIT_SLOTS_SECRET}")
+                )
+            with self.assertRaises(ValueError):
+                cv_mod.validate_no_unsafe_resolvers(
+                    _GenSlotsWrapper("${oc.env:AUDIT_SLOTS_SECRET}")
+                )
+
+            # 2. Strict O(N) runtime on pathological unclosed `${` and brace/colon runs.
+            for pathological_ok in (
+                "${" * 20000,
+                "{" * 20000 + ":" * 20000 + "${a}",
+            ):
+                t0 = time.perf_counter()
+                cv_mod.validate_no_unsafe_resolvers({"x": pathological_ok})
+                self.assertLess(time.perf_counter() - t0, 1.0)
+
+            for pathological_bad in (
+                "${" * 20000 + "oc.env:SECRET",
+                "${" + "{" * 10000 + ":" * 10000,
+            ):
+                t1 = time.perf_counter()
+                with self.assertRaises(ValueError):
+                    cv_mod.validate_no_unsafe_resolvers({"x": pathological_bad})
+                self.assertLess(time.perf_counter() - t1, 1.0)
+
+            # Nested & unclosed resolver checks remain enforced.
+            for bad_val in (
+                "${a:${oc.env:SECRET}}",
+                "${x:{a:b}}",
+                "${oc.env:SECRET",
+            ):
+                with self.subTest(bad_val=bad_val), self.assertRaises(ValueError):
+                    cv_mod.validate_no_unsafe_resolvers({"k": bad_val})
+
+            # Safe interpolations and hydra now: remain allowed.
+            cv_mod.validate_no_unsafe_resolvers(
+                {"a": "${b.c}", "hydra": {"dir": "${now:%Y-%m-%d}"}}
+            )
+
+    @unittest.skipIf(
+        importlib.util.find_spec("omegaconf") is None,
+        "Requires optional omegaconf dependency",
+    )
+    def test_train_logger_early_validation_type_exclusion_and_wandb_symlink_safety(
+        self,
+    ) -> None:
+        from omegaconf import OmegaConf  # type: ignore[import-not-found]
+
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        orig_level = root_logger.level
+
+        wandb_stub = types.ModuleType("wandb")
+        wandb_uploads: list[Any] = []
+        setattr(
+            wandb_stub,
+            "util",
+            types.SimpleNamespace(generate_id=lambda: "run_overnight_42"),
+        )
+        setattr(wandb_stub, "init", lambda **kw: wandb_uploads.append(kw))
+        setattr(wandb_stub, "finish", lambda exit_code=None: None)
+
+        try:
+            with (
+                patch.dict(
+                    os.environ,
+                    {"AUDIT_WANDB_LOG_SECRET": "TOP_SECRET_VALUE_987"},
+                ),
+                patch.dict(sys.modules, {"wandb": wandb_stub}),
+                _scoped_sys_path(_TEXT_DIR, ("utils",)),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                log_mod = importlib.import_module("utils.logging")
+
+                # 1. Resolver in logging.log_file_name must be rejected BEFORE creating
+                # <SECRET>.log on disk or leaking <SECRET> in an exception message.
+                log_dir_1 = pathlib.Path(tmpdir) / "run1"
+                log_dir_1.mkdir()
+                cfg_log = OmegaConf.create(
+                    {
+                        "logging": {
+                            "enable_wandb": True,
+                            "log_file_name": "${oc.env:AUDIT_WANDB_LOG_SECRET}.log",
+                            "project": "p",
+                            "group": "g",
+                            "entity": "e",
+                        }
+                    }
+                )
+                with self.assertRaises(ValueError) as ctx1:
+                    log_mod.TrainLogger(log_dir=log_dir_1, rank=0, cfg=cfg_log)
+                self.assertNotIn("TOP_SECRET_VALUE_987", str(ctx1.exception))
+                self.assertEqual(list(log_dir_1.iterdir()), [])
+
+                # 2. Direct AND indirect resolvers in logging.enable_wandb or logging
+                # itself must fail BEFORE evaluation or secret leakage.
+                for bad_ew_cfg in (
+                    OmegaConf.create(
+                        {
+                            "logging": {
+                                "enable_wandb": "${oc.env:AUDIT_WANDB_LOG_SECRET}",
+                                "log_file_name": "train.log",
+                                "project": "p",
+                                "group": "g",
+                                "entity": "e",
+                            }
+                        }
+                    ),
+                    OmegaConf.create(
+                        {
+                            "my_flag": "${oc.env:AUDIT_WANDB_LOG_SECRET}",
+                            "logging": {
+                                "enable_wandb": "${my_flag}",
+                                "log_file_name": "train.log",
+                                "project": "p",
+                                "group": "g",
+                                "entity": "e",
+                            },
+                        }
+                    ),
+                    OmegaConf.create(
+                        {
+                            "alt": {
+                                "enable_wandb": "${oc.env:AUDIT_WANDB_LOG_SECRET}",
+                                "log_file_name": "train.log",
+                            },
+                            "logging": "${alt}",
+                        }
+                    ),
+                ):
+                    with self.assertRaises(ValueError) as ctx2:
+                        log_mod.TrainLogger(log_dir=log_dir_1, rank=0, cfg=bad_ew_cfg)
+                    self.assertNotIn("TOP_SECRET_VALUE_987", str(ctx2.exception))
+
+                # 2b. Shipped config.yaml containing hydra.run.dir=${now:...} must upload
+                # cleanly without UnsupportedInterpolationType and leave no orphan run.id on failure.
+                shipped_cfg = OmegaConf.load(
+                    pathlib.Path(_TEXT_DIR) / "configs" / "config.yaml"
+                )
+                shipped_cfg.logging.enable_wandb = True
+                log_dir_shipped = pathlib.Path(tmpdir) / "run_shipped"
+                log_dir_shipped.mkdir()
+                tl_ship = log_mod.TrainLogger(
+                    log_dir=log_dir_shipped, rank=0, cfg=shipped_cfg
+                )
+                try:
+                    self.assertNotIn("hydra", wandb_uploads[-1]["config"])
+                    self.assertNotIn("defaults", wandb_uploads[-1]["config"])
+                finally:
+                    tl_ship.finish()
+
+                # Failing config serialization must NOT leave an orphan wandb_run.id.
+                bad_missing_cfg = OmegaConf.create(
+                    {
+                        "bad": "${missing_key_xyz}",
+                        "logging": {
+                            "enable_wandb": True,
+                            "log_file_name": "train.log",
+                            "project": "p",
+                            "group": "g",
+                            "entity": "e",
+                        },
+                    }
+                )
+                log_dir_orphan = pathlib.Path(tmpdir) / "run_orphan"
+                log_dir_orphan.mkdir()
+                with self.assertRaises(Exception):
+                    log_mod.TrainLogger(
+                        log_dir=log_dir_orphan, rank=0, cfg=bad_missing_cfg
+                    )
+                self.assertFalse((log_dir_orphan / "wandb_run.id").exists())
+
+                # 3. _to_plain_container must NOT walk class (`type`) attributes so a class
+                # holding a DictConfig cannot exfiltrate ${oc.env:...} past validation.
+                class _HolderClass:
+                    secret_cfg = OmegaConf.create(
+                        {"k": "${oc.env:AUDIT_WANDB_LOG_SECRET}"}
+                    )
+
+                plain = log_mod._to_plain_container({"cls": _HolderClass})
+                self.assertIs(plain["cls"], _HolderClass)
+
+                # 4. Dangling symlink at wandb_run.id must fail (ELOOP) and must NEVER
+                # create or overwrite the external target file.
+                log_dir_sym = pathlib.Path(tmpdir) / "run_sym"
+                log_dir_sym.mkdir()
+                outside_target = pathlib.Path(tmpdir) / "outside_victim.txt"
+                os.symlink(outside_target, log_dir_sym / "wandb_run.id")
+                cfg_ok = OmegaConf.create(
+                    {
+                        "logging": {
+                            "enable_wandb": True,
+                            "log_file_name": "train.log",
+                            "project": "p",
+                            "group": "g",
+                            "entity": "e",
+                        }
+                    }
+                )
+                with self.assertRaises(OSError):
+                    log_mod.TrainLogger(log_dir=log_dir_sym, rank=0, cfg=cfg_ok)
+                self.assertFalse(outside_target.exists())
+
+                # 5. Legitimate W&B run writes wandb_run.id atomically and uploads clean cfg.
+                log_dir_ok = pathlib.Path(tmpdir) / "run_ok"
+                log_dir_ok.mkdir()
+                tl = log_mod.TrainLogger(log_dir=log_dir_ok, rank=0, cfg=cfg_ok)
+                try:
+                    self.assertEqual(
+                        (log_dir_ok / "wandb_run.id").read_text(encoding="utf-8"),
+                        "run_overnight_42",
+                    )
+                    self.assertEqual(len(wandb_uploads), 2)
+                finally:
+                    tl.finish()
+
+                # 6. Local W&B-off runs with ${oc.env:...} remain supported (intentional contract).
+                log_dir_off = pathlib.Path(tmpdir) / "run_off"
+                log_dir_off.mkdir()
+                cfg_off = OmegaConf.create(
+                    {
+                        "data": {
+                            "cache_dir": f"{tmpdir}/${{oc.env:AUDIT_WANDB_LOG_SECRET}}"
+                        },
+                        "logging": {
+                            "enable_wandb": False,
+                            "log_file_name": "local.log",
+                            "project": "p",
+                            "group": "g",
+                            "entity": "e",
+                        },
+                    }
+                )
+                tl_off = log_mod.TrainLogger(log_dir=log_dir_off, rank=0, cfg=cfg_off)
+                tl_off.finish()
+        finally:
+            for h in list(root_logger.handlers):
+                if h not in orig_handlers:
+                    root_logger.removeHandler(h)
+                    h.close()
+            root_logger.setLevel(orig_level)
+
+    @unittest.skipIf(
+        importlib.util.find_spec("omegaconf") is None,
+        "Requires optional omegaconf dependency",
+    )
+    def test_checkpointing_fifo_symlink_quoting_and_run_train_snapshot_validation(
+        self,
+    ) -> None:
+        from omegaconf import OmegaConf  # type: ignore[import-not-found]
+        from omegaconf.basecontainer import (  # type: ignore[import-not-found]
+            BaseContainer,
+        )
+
+        einops_stub = types.SimpleNamespace(
+            rearrange=lambda x, *a, **k: x,
+            repeat=lambda x, *a, **k: x,
+        )
+        hydra_stub = types.ModuleType("hydra")
+        setattr(hydra_stub, "main", lambda *a, **k: (lambda fn: fn))
+        hc_pkg = types.ModuleType("hydra.core")
+        hhc_mod = types.ModuleType("hydra.core.hydra_config")
+        setattr(hhc_mod, "HydraConfig", types.SimpleNamespace(get=lambda: None))
+        hop_pkg = types.ModuleType("hydra.core.override_parser")
+        hop_mod = types.ModuleType("hydra.core.override_parser.overrides_parser")
+        setattr(hop_mod, "OverridesParser", types.SimpleNamespace(create=lambda: None))
+        htypes_mod = types.ModuleType("hydra.types")
+        setattr(htypes_mod, "RunMode", types.SimpleNamespace(RUN=1, MULTIRUN=2))
+        train_stub = types.ModuleType("train")
+        setattr(train_stub, "run_mp_training", lambda **kw: None)
+
+        stub_mods: dict[str, Any] = {
+            "einops": einops_stub,
+            "train": train_stub,
+        }
+        if importlib.util.find_spec("hydra") is None:
+            stub_mods.update(
+                {
+                    "hydra": hydra_stub,
+                    "hydra.core": hc_pkg,
+                    "hydra.core.hydra_config": hhc_mod,
+                    "hydra.core.override_parser": hop_pkg,
+                    "hydra.core.override_parser.overrides_parser": hop_mod,
+                    "hydra.types": htypes_mod,
+                }
+            )
+
+        with (
+            patch.dict(os.environ, {"AUDIT_SNAPSHOT_SECRET": "SNAP_SECRET_XYZ"}),
+            patch.dict(sys.modules, stub_mods),
+            _scoped_sys_path(_TEXT_DIR, ("utils", "logic", "model", "run_train")),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            ckpt_mod = importlib.import_module("utils.checkpointing")
+            rt_mod = importlib.import_module("run_train")
+
+            # 1. _run_with_cfg, _freeze_protected_sections_for_snapshot & _snapshot_protected_sections
+            # must reject ${oc.env:...} when enable_wandb=True BEFORE resolving ngpus/optim/YAML.
+            bad_snap_cfg = OmegaConf.create(
+                {
+                    "data": {"cache_dir": "/cache/${oc.env:AUDIT_SNAPSHOT_SECRET}"},
+                    "logging": {"enable_wandb": True},
+                }
+            )
+            with self.assertRaises(ValueError):
+                rt_mod._freeze_protected_sections_for_snapshot(bad_snap_cfg)
+            with self.assertRaises(ValueError):
+                rt_mod._snapshot_protected_sections(bad_snap_cfg)
+
+            bad_fresh_cfg = OmegaConf.create(
+                {
+                    "compute": {"ngpus": "${oc.env:AUDIT_SNAPSHOT_SECRET}"},
+                    "optim": {"eps": 1e-8},
+                    "logging": {"enable_wandb": True},
+                }
+            )
+            with self.assertRaises(ValueError) as fresh_ctx:
+                rt_mod._run_with_cfg(bad_fresh_cfg)
+            self.assertNotIn("SNAP_SECRET_XYZ", str(fresh_ctx.exception))
+
+            # _resolve_hydra_output_dir prefers runtime.output_dir (safe under hydra.job.chdir=true).
+            fake_hcfg = types.SimpleNamespace(
+                mode=rt_mod.RunMode.RUN,
+                run=types.SimpleNamespace(dir="rel_exp"),
+                runtime=types.SimpleNamespace(output_dir="/abs/workspace/rel_exp"),
+            )
+            self.assertEqual(
+                rt_mod._resolve_hydra_output_dir(fake_hcfg), "/abs/workspace/rel_exp"
+            )
+
+            # Local W&B-off snapshot remains allowed.
+            ok_snap_cfg = OmegaConf.create(
+                {
+                    "data": {"cache_dir": "/cache/${oc.env:AUDIT_SNAPSHOT_SECRET}"},
+                    "logging": {"enable_wandb": False},
+                }
+            )
+            frozen = rt_mod._freeze_protected_sections_for_snapshot(ok_snap_cfg)
+            self.assertEqual(frozen.data.cache_dir, "/cache/SNAP_SECRET_XYZ")
+
+            # 2. FIFO / symlink at checkpoint path must fail immediately without blocking,
+            # and load_model_from_path defaults to wrap_ddp=False (avoiding DDP on eval/CPU).
+            ckpt_dir = pathlib.Path(tmpdir) / "checkpoints"
+            ckpt_dir.mkdir()
+            if hasattr(os, "mkfifo"):
+                fifo_ckpt = ckpt_dir / "checkpoint.pth"
+                os.mkfifo(fifo_ckpt)
+                with self.assertRaises(ValueError):
+                    ckpt_mod._open_regular_checkpoint_readonly(fifo_ckpt)
+
+            real_ckpt = pathlib.Path(tmpdir) / "real.pth"
+            torch.save({"model": {}}, real_ckpt)
+            sym_ckpt = ckpt_dir / "sym.pth"
+            os.symlink(real_ckpt, sym_ckpt)
+            with self.assertRaises(OSError):
+                ckpt_mod._open_regular_checkpoint_readonly(sym_ckpt)
+
+            class _TinyEvalModel(torch.nn.Module):
+                def __init__(self, config: Any, vocab_size: int, masked: bool) -> None:
+                    super().__init__()
+                    self.w = torch.nn.Parameter(torch.zeros(1))
+
+            class _FailDDP(torch.nn.Module):
+                def __init__(self, *a: Any, **kw: Any) -> None:
+                    raise AssertionError("eval load must not wrap in DDP")
+
+            eval_ckpt = pathlib.Path(tmpdir) / "eval_ckpt.pth"
+            torch.save({"model": {"w": torch.tensor([3.0])}}, eval_ckpt)
+            with (
+                patch.object(ckpt_mod, "Transformer", _TinyEvalModel),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(ckpt_mod, "DDP", _FailDDP),
+            ):
+                loaded_m = ckpt_mod.load_model_from_path(
+                    work_dir=str(eval_ckpt),
+                    source_distribution=types.SimpleNamespace(masked=False),
+                    device=torch.device("cpu"),
+                    vocab_size=8,
+                    cfg={},
+                )
+            self.assertIsInstance(loaded_m, _TinyEvalModel)
+
+            # 3. _quote_omegaconf_resolver_arg & _quote_hydra_single_override preserve
+            # quoted interpolations (including quoted `{` / `}`), trailing `\\\n`, and `???`,
+            # and _safe_output_subdir_resolver protects legacy custom-named .pth checkpoints.
+            resolver_name = "_fm_safe_output_subdir"
+            prev_resolver = BaseContainer._resolvers.get(resolver_name)
+            BaseContainer._resolvers[resolver_name] = (
+                ckpt_mod._safe_output_subdir_resolver
+            )
+            try:
+                nonexistent = str(pathlib.Path(tmpdir) / "no_ckpt_here")
+                for raw_val, expected in (
+                    ('${oc.select:missing,"fallback"}', "fallback"),
+                    ('${oc.select:missing,"}"}', "}"),
+                    ('${oc.select:missing,"{"}', "{"),
+                    ("a\\\n", "a\\\n"),
+                    ("???", "???"),
+                    ("a,b", "a,b"),
+                    (r"foo\bar", r"foo\bar"),
+                ):
+                    with self.subTest(raw_val=raw_val):
+                        quoted = ckpt_mod._quote_omegaconf_resolver_arg(raw_val)
+                        wrapped = f"${{{resolver_name}:${{out_dir}},{quoted}}}"
+                        test_cfg = OmegaConf.create(
+                            {"out_dir": nonexistent, "sub": wrapped}
+                        )
+                        self.assertEqual(test_cfg.sub, expected)
+
+                legacy_dir = pathlib.Path(tmpdir) / "legacy_run"
+                (legacy_dir / "checkpoints").mkdir(parents=True)
+                custom_pth = legacy_dir / "checkpoints" / "custom_step_50.pth"
+                custom_pth.write_bytes(b"ckpt")
+                legacy_cfg = OmegaConf.create(
+                    {
+                        "out_dir": str(legacy_dir),
+                        "load_dir": str(custom_pth),
+                        "sub": f'${{{resolver_name}:${{out_dir}},".hydra",${{oc.select:load_dir,null}}}}',
+                    }
+                )
+                self.assertIsNone(legacy_cfg.sub)
+            finally:
+                if prev_resolver is None:
+                    BaseContainer._resolvers.pop(resolver_name, None)
+                else:
+                    BaseContainer._resolvers[resolver_name] = prev_resolver
+
+            # _quote_hydra_single_override must not double backslashes before trailing `\n`.
+            self.assertEqual(ckpt_mod._quote_hydra_single_override("a\\\n"), "'a\\\n'")
+            self.assertEqual(ckpt_mod._quote_hydra_single_override("a\\"), "'a\\\\'")
+
+
+if __name__ == "__main__":
+    unittest.main()
