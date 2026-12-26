@@ -178,33 +178,43 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                         with self.assertRaises((RuntimeError, NotImplementedError)):
                             categorical(w_neg)
 
-                # 4. Ordinary FP16 probability simplexes stay bitwise unscaled and
-                #    match torch.multinomial fixed-seed draws identically (where supported;
-                #    CPU PyTorch 2.1.x raises RuntimeError/NotImplementedError for half).
+                # 4. Ordinary FP16 probability simplexes: on CUDA stay bitwise unscaled
+                #    matching torch.multinomial(p_h); on CPU promote to float32 so zero-prob
+                #    classes are NEVER sampled (and PyTorch 2.1.x CPU works without error)!
                 p_h = torch.tensor(
                     [0.1, 0.2, 0.3, 0.4], dtype=torch.float16, device=dev
                 ).expand(4096, 4)
-                ref_h = None
-                try:
-                    with torch.random.fork_rng(devices=fork_devs):
-                        if dev == "cuda":
-                            torch.cuda.manual_seed(213)
-                        else:
-                            torch.default_generator.manual_seed(213)
-                        ref_h = torch.multinomial(p_h, 1, replacement=True).squeeze(-1)
-                except NotImplementedError:
-                    pass
-                except RuntimeError as exc:
-                    if "not implemented" not in str(exc).lower():
-                        raise
-                if ref_h is not None:
-                    with torch.random.fork_rng(devices=fork_devs):
-                        if dev == "cuda":
-                            torch.cuda.manual_seed(213)
-                        else:
-                            torch.default_generator.manual_seed(213)
-                        got_h = categorical(p_h)
-                    self.assertTrue(torch.equal(got_h, ref_h))
+                p_h_ref = p_h.float() if dev == "cpu" else p_h
+                with torch.random.fork_rng(devices=fork_devs):
+                    if dev == "cuda":
+                        torch.cuda.manual_seed(213)
+                    else:
+                        torch.default_generator.manual_seed(213)
+                    ref_h = torch.multinomial(p_h_ref, 1, replacement=True).squeeze(-1)
+                with torch.random.fork_rng(devices=fork_devs):
+                    if dev == "cuda":
+                        torch.cuda.manual_seed(213)
+                    else:
+                        torch.default_generator.manual_seed(213)
+                    got_h = categorical(p_h)
+                self.assertTrue(torch.equal(got_h, ref_h))
+
+                # CPU float16 masked softmax over 50k tokens with half -inf must NEVER
+                # sample any zero-probability class (catches PyTorch 2.2-2.14 CPU half bug)!
+                if dev == "cpu":
+                    logits_50k = torch.zeros(1, 50000, dtype=torch.float16)
+                    logits_50k[:, :25000] = float("-inf")
+                    probs_50k = logits_50k.softmax(dim=-1).expand(64, 50000)
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(20)
+                        draws_50k = categorical(probs_50k)
+                    self.assertTrue((draws_50k >= 25000).all().item())
+                    # Also sparse single-mass half vector (8192 tokens, p[-1]=1.0)!
+                    p_one = torch.zeros(64, 8192, dtype=torch.float16)
+                    p_one[:, -1] = 1.0
+                    with torch.random.fork_rng(devices=[]):
+                        torch.default_generator.manual_seed(20)
+                        self.assertTrue((categorical(p_one) == 8191).all().item())
 
                 # 5. Large chunked table (> 2M elements) stays vmap-safe (no in-place slice write)!
                 p_vmap = torch.full(

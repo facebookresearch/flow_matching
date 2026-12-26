@@ -14,6 +14,10 @@ _TORCH_CHECK = getattr(torch, "_check", None)
 
 def _scale_and_sample_2d(probs_2d: Tensor) -> Tensor:
     """Rescale overflow/subnormal non-negative rows and sample 1 index per row."""
+    # PyTorch CPU float16 multinomial raises on 2.1.x and samples exact zero-prob
+    # classes on 2.2-2.14 (float16 Exp(1) underflow); promote CPU float16 to float32.
+    if probs_2d.dtype == torch.float16 and probs_2d.device.type == "cpu":
+        probs_2d = probs_2d.float()
     probs_det = probs_2d.detach()
     row_max = probs_det.amax(dim=-1, keepdim=True)
     row_min = probs_det.amin(dim=-1, keepdim=True)
