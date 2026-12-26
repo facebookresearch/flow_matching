@@ -12,6 +12,7 @@ import re
 import socket
 import string
 import tempfile
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional, Union
@@ -22,30 +23,110 @@ import torch
 CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
-# Verify every torch.hub-style `-<8+ hex>.` prefix and explicit `-sha256-<8+ hex>.`
-# prefix (failing closed even for all-digit SHA-256 prefixes).
-_HASH_REGEX = re.compile(r"-(?:sha256-)?([a-f0-9]{8,})\.")
+_WHATWG_C0_AND_SPACE = "".join(chr(c) for c in range(33))
+_URL_STRIP_CTL_TABLE = {9: None, 10: None, 13: None}
+_SPECIAL_URL_SCHEMES = frozenset({"file", "ftp", "http", "https", "ws", "wss"})
+_URL_SCHEME_CHARS = frozenset(string.ascii_lowercase + string.digits + "+-.")
+# Verify the first explicit `-sha256-<8+ hex>.` segment, or else the first
+# torch.hub-style `-<8+ hex>.` segment (case-insensitive, failing closed even for
+# all-digit prefixes). Mark the hash as `-sha256-<hash>` when an earlier segment such
+# as a date also looks like hex (`release-20261225.v1-sha256-<hash>.pth`).
+_HASH_REGEX = re.compile(r"-(?:sha256-)?([0-9a-f]{8,})\.", re.IGNORECASE)
 
 
-def redact_checkpoint_url(value: object) -> object:
+def _strip_url_path_params(path: str) -> str:
+    return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
+
+
+def _strip_scheme_userinfo(text: str) -> str:
+    # WHATWG parsers read an authority after a special scheme even without `//`
+    # (`https:/u:p@h`, `https:\\u:p@h`, `https:u:p@h`), and a stray control or space
+    # in the scheme or before `//` hides it from urllib; drop any `userinfo@` there
+    # in linear time.
+    colon = text.find(":")
+    if colon <= 0:
+        return text
+    scheme = "".join(
+        ch for ch in text[:colon] if ch.isprintable() and not ch.isspace()
+    ).lower()
+    if not scheme[:1].isalpha() or not set(scheme) <= _URL_SCHEME_CHARS:
+        return text
+    start = colon + 1
+    slashes = 0
+    while start < len(text) and (
+        text[start] in "/\\" or text[start].isspace() or not text[start].isprintable()
+    ):
+        slashes += text[start] in "/\\"
+        start += 1
+    if slashes < 2 and scheme not in _SPECIAL_URL_SCHEMES:
+        return text
+    stops = [i for i in (text.find(ch, start) for ch in "/\\?#") if i != -1]
+    at = text.rfind("@", start, min(stops, default=len(text)))
+    return text if at == -1 else text[:start] + text[at + 1 :]
+
+
+def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
     if not isinstance(value, str):
         return value
-    if "://" in value:
-        parsed = urlparse(value)
-        netloc = parsed.hostname or ""
-        if ":" in netloc:
-            netloc = f"[{netloc}]"
+    # Match urllib.parse.urlsplit's WHATWG C0-prefix and TAB/CR/LF stripping so
+    # embedded control characters before/inside `://` or `//` cannot bypass redaction.
+    normalized = value.translate(_URL_STRIP_CTL_TABLE).lstrip(_WHATWG_C0_AND_SPACE)
+    scrubbed = _strip_scheme_userinfo(normalized)
+    if scrubbed != normalized:
+        value = normalized = scrubbed
+    if "://" in normalized or (
+        normalized.startswith("//")
+        and (
+            assume_url
+            or "@" in unicodedata.normalize("NFKC", normalized[2:].split("/", 1)[0])
+        )
+    ):
+        try:
+            parsed = urlparse(normalized)
+            host = parsed.hostname or ""
+        except ValueError:
+            # Split the NFKC form: urllib rejected the netloc because NFKC (as applied
+            # by IDNA) maps look-alikes such as U+FF20 to '@', '?', '#', '/' or ':'.
+            head = re.split(
+                r"[?#]", unicodedata.normalize("NFKC", normalized), maxsplit=1
+            )[0]
+            if head.startswith("//"):
+                auth_start = 2
+            else:
+                scheme_sep = head.find("://")
+                auth_start = scheme_sep + 3 if scheme_sep != -1 else 0
+            path_start = head.find("/", auth_start)
+            auth = (
+                head[auth_start:] if path_start == -1 else head[auth_start:path_start]
+            )
+            rest = "" if path_start == -1 else _strip_url_path_params(head[path_start:])
+            clean_auth = auth.rsplit("@", 1)[-1]
+            return head[:auth_start] + clean_auth + rest
+        netloc = f"[{host}]" if ":" in host else host
         try:
             port = parsed.port
         except ValueError:
             port = None
         if port is not None:
             netloc = f"{netloc}:{port}"
-        return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
-    if "?" in value or "#" in value:
-        parsed = urlparse(value)
-        if parsed.scheme:
-            return urlunparse(parsed._replace(query="", fragment=""))
+        clean_path = _strip_url_path_params(parsed.path)
+        return urlunparse(
+            parsed._replace(
+                netloc=netloc, path=clean_path, params="", query="", fragment=""
+            )
+        )
+    if "?" in normalized or "#" in normalized or ";" in normalized:
+        try:
+            parsed = urlparse(normalized)
+            has_scheme = bool(parsed.scheme)
+        except ValueError:
+            has_scheme = False
+        if assume_url or has_scheme:
+            head = re.split(r"[?#]", normalized, maxsplit=1)[0]
+            if has_scheme:
+                scheme_prefix, sep, tail = head.partition(":")
+                return f"{scheme_prefix}{sep}{_strip_url_path_params(tail)}"
+            return _strip_url_path_params(head)
     return value
 
 
@@ -141,12 +222,16 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if newurl is not None and header_key is not None:
             try:
                 if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
-                    # Validate raw newurl before urljoin strips CR/LF/TAB characters.
-                    self._url_validator(newurl)
                     raise ValueError(
                         "Checkpoint redirect Location must not contain control characters."
                     )
-                urlparts = urlparse(newurl)
+                try:
+                    urlparts = urlparse(newurl)
+                except ValueError:
+                    raise ValueError(
+                        "Invalid checkpoint redirect Location: "
+                        f"{redact_checkpoint_url(newurl, assume_url=True)!r}"
+                    ) from None
                 if not urlparts.path and urlparts.netloc:
                     urlparts = urlparts._replace(path="/")
                 raw_target = urlunparse(urlparts)
@@ -217,7 +302,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _extract_safe_filename(url: str) -> str:
-    redacted = redact_checkpoint_url(url)
+    redacted = redact_checkpoint_url(url, assume_url=True)
     raw_path = urlparse(url).path
     decoded_path = unquote(raw_path)
     if "\x00" in decoded_path or "\\" in decoded_path:
@@ -265,8 +350,10 @@ def download_https_checkpoint(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached_file = cache_dir / filename
 
-    hash_match = _HASH_REGEX.search(filename)
-    hash_prefix = hash_match.group(1) if hash_match else None
+    hash_matches = list(_HASH_REGEX.finditer(filename))
+    marked = [m for m in hash_matches if m.group(0)[:8].lower() == "-sha256-"]
+    hash_match = (marked or hash_matches)[0] if hash_matches else None
+    hash_prefix = hash_match.group(1).lower() if hash_match else None
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
     # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.
@@ -323,7 +410,7 @@ def download_https_checkpoint(
             actual = digest.hexdigest()
             if not actual.startswith(hash_prefix):
                 raise RuntimeError(
-                    f"Downloaded checkpoint from {redact_checkpoint_url(validated)!r} failed SHA256 check "
+                    f"Downloaded checkpoint from {redact_checkpoint_url(validated, assume_url=True)!r} failed SHA256 check "
                     f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
                     "File names of the form '<name>-<8+ hex digits>.<ext>' or "
                     "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
