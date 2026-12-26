@@ -953,6 +953,109 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     finally:
                         torch._dynamo.reset()
 
+    def test_subdivide_float_diffusion_vmap_forward_ad_and_compile_guard(self) -> None:
+        """Cover float-returning g(t), n_sub==1/compiled subdivision, vmap/dual unwrapping, and compile guard."""
+        x0 = torch.ones((2, 2), dtype=torch.float32)
+        sol_cot = SDESolver(lambda x, t, **kw: 0.5 * x, scheduler=CondOTScheduler())
+        sol_exp = SDESolver(
+            lambda x, t, **kw: 0.5 * x, score_model=lambda x, t, **kw: -x
+        )
+
+        # 1. Callable diffusion_coeff returning a Python float + n_sub == 1 segment.
+        out_f = sol_cot.sample(
+            x0,
+            step_size=0.5,
+            method="euler_maruyama",
+            diffusion_coeff=lambda _t: 0.2,
+            time_grid=torch.tensor([0.0, 0.25, 0.9], dtype=torch.float32),
+            generator=torch.Generator().manual_seed(0),
+        )
+        self.assertTrue(torch.isfinite(out_f).all())
+
+        # 2. Terminal-singular constant-g guard under torch.compile.
+        try:
+            with self.assertRaisesRegex(ValueError, "terminal-singular"):
+                torch.compile(
+                    lambda xx: sol_cot.sample(
+                        xx,
+                        step_size=None,
+                        diffusion_coeff=0.2,
+                        time_grid=None,
+                    ),
+                    backend="aot_eager",
+                )(x0)
+        finally:
+            torch._dynamo.reset()
+
+        # 3. Ultra-tiny float64 n < 4 / fmax exercises direct (t * u) / n - x path.
+        z64 = torch.zeros((1, 1), dtype=torch.float64)
+        s64 = velocity_to_score(
+            z64,
+            z64,
+            torch.tensor([0.5], dtype=torch.float64),
+            PolynomialConvexScheduler(1e-310),
+        )
+        torch.testing.assert_close(s64, z64, rtol=0.0, atol=0.0)
+
+        # 4. torch.vmap over batched callable diffusion scales (both scheduler & score_model)
+        #    and native forward-AD dual time_grid/diffusion_coeff unwrapping.
+        g_scales = torch.tensor([0.1, 0.2], dtype=torch.float32)
+        tg_s = torch.tensor([0.0, 0.5], dtype=torch.float32)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(17)
+            vm_exp = torch.vmap(
+                lambda gs: sol_exp.sample(
+                    x0,
+                    step_size=None,
+                    method="euler_maruyama",
+                    diffusion_coeff=lambda tt: gs * (tt * 0.0 + 1.0),
+                    time_grid=tg_s,
+                    enable_grad=False,
+                ),
+                randomness="same",
+            )(g_scales)
+            with self.assertRaisesRegex(RuntimeError, "vmap"):
+                torch.vmap(
+                    lambda gs: sol_cot.sample(
+                        x0,
+                        step_size=None,
+                        method="euler_maruyama",
+                        diffusion_coeff=lambda tt: gs * (tt * 0.0 + 1.0),
+                        time_grid=tg_s,
+                        enable_grad=False,
+                    ),
+                    randomness="same",
+                )(g_scales)
+        self.assertTrue(torch.isfinite(vm_exp).all())
+
+        # Forward-AD dual tensor on time_grid (both outside and inside torch.func.jvp).
+        with torch.autograd.forward_ad.dual_level():
+            tg_dual = torch.autograd.forward_ad.make_dual(tg_s, torch.ones_like(tg_s))
+            out_d = sol_cot.sample(
+                x0,
+                step_size=None,
+                method="euler_maruyama",
+                diffusion_coeff=0.2,
+                time_grid=tg_dual,
+                enable_grad=True,
+                generator=torch.Generator().manual_seed(0),
+            )
+            self.assertTrue(torch.isfinite(out_d).all())
+        jvp_tg = torch.func.jvp(
+            lambda tt: sol_cot.sample(
+                x0,
+                step_size=None,
+                method="euler_maruyama",
+                diffusion_coeff=0.2,
+                time_grid=tt,
+                enable_grad=True,
+                generator=torch.Generator().manual_seed(0),
+            ).sum(),
+            (tg_s,),
+            (torch.ones_like(tg_s),),
+        )
+        self.assertTrue(torch.isfinite(jvp_tg[1]).all())
+
 
 if __name__ == "__main__":
     unittest.main()
