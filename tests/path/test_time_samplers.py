@@ -1167,12 +1167,21 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     float((g_kov_eager - g_kov_def).abs().max().item()), 0.1
                 )
                 # Arbitrary Sequence[int] shapes (e.g. range(1, 4)) work cleanly!
+                gen_seq = torch.Generator(device=dev).manual_seed(99)
                 self.assertEqual(
-                    tuple(sample_logit_normal(range(1, 4), device=dev).shape),
+                    tuple(
+                        sample_logit_normal(
+                            range(1, 4), device=dev, generator=gen_seq
+                        ).shape
+                    ),
                     (1, 2, 3),
                 )
                 self.assertEqual(
-                    tuple(sample_u_shaped(range(1, 4), device=dev).shape),
+                    tuple(
+                        sample_u_shaped(
+                            range(1, 4), device=dev, generator=gen_seq
+                        ).shape
+                    ),
                     (1, 2, 3),
                 )
                 _torch_ver = tuple(
