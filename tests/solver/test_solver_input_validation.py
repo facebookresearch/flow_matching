@@ -323,13 +323,14 @@ class TestODESolverInputValidation(unittest.TestCase):
                         exact_divergence=True,
                         preserve_time_dtype=True,
                     )
-                    # Default preserve_time_dtype=None keeps fp32 stage times in likelihood paths
+                    # preserve_time_dtype=True keeps fp32 stage times in likelihood paths
                     y_def_hi, lp_def_hi = sol_sing.sample(
                         x0_z,
                         step_size=1.0 - eps,
                         method="euler",
                         log_p0=log_p0_fn,
                         exact_divergence=True,
+                        preserve_time_dtype=True,
                     )
                     self.assertTrue(torch.isfinite(y_def_hi).all())
                     self.assertTrue(torch.isfinite(lp_def_hi).all())
@@ -1312,6 +1313,131 @@ class TestODESolverInputValidation(unittest.TestCase):
                         method="dopri5",
                         atol=bad_el_tol,
                         exact_divergence=True,
+                    )
+
+    def test_v2_unified_preserve_time_dtype_and_fixed_step_tolerances(self) -> None:
+        """Verify None/False preserve_time_dtype pass x.dtype t across all ODESolver entry points and fixed-step ignores unused tolerances."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and dt == torch.float16:
+                    continue
+                with self.subTest(
+                    device=dev, dtype=dt, case="default_none_matches_state_dtype"
+                ):
+                    seen_plain: list[torch.dtype] = []
+                    seen_fwd_ll: list[torch.dtype] = []
+                    seen_bwd_ll: list[torch.dtype] = []
+
+                    def _mk(log: list[torch.dtype]):
+                        def _fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                            log.append(t.dtype)
+                            # Fails if t.dtype != x.dtype under strict cat/dtype check
+                            self.assertEqual(t.dtype, x.dtype)
+                            return 0.5 * x
+
+                        return _fn
+
+                    x_h = torch.ones((2, 2), device=dev, dtype=dt)
+                    tg_f = torch.tensor(
+                        [0.0, 0.5, 1.0], device=dev, dtype=torch.float32
+                    )
+                    tg_b = torch.tensor(
+                        [1.0, 0.5, 0.0], device=dev, dtype=torch.float32
+                    )
+                    lp0 = lambda z: -0.5 * z.float().square().sum(dim=-1)
+
+                    ODESolver(_mk(seen_plain)).sample(
+                        x_h, step_size=None, method="euler", time_grid=tg_f
+                    )
+                    ODESolver(_mk(seen_fwd_ll)).sample(
+                        x_h,
+                        step_size=None,
+                        method="euler",
+                        time_grid=tg_f,
+                        log_p0=lp0,
+                        exact_divergence=True,
+                    )
+                    ODESolver(_mk(seen_bwd_ll)).compute_likelihood(
+                        x_h,
+                        log_p0=lp0,
+                        step_size=None,
+                        method="euler",
+                        time_grid=tg_b,
+                        exact_divergence=True,
+                    )
+                    self.assertTrue(all(d == dt for d in seen_plain))
+                    self.assertTrue(all(d == dt for d in seen_fwd_ll))
+                    self.assertTrue(all(d == dt for d in seen_bwd_ll))
+
+                    # preserve_time_dtype=True keeps fp32 integration t across all 3 paths
+                    for path_kind in ("plain", "fwd_ll", "bwd_ll"):
+                        seen_true: list[torch.dtype] = []
+
+                        def _rec_true(
+                            x: torch.Tensor,
+                            t: torch.Tensor,
+                            _log: list[torch.dtype] = seen_true,
+                        ) -> torch.Tensor:
+                            _log.append(t.dtype)
+                            return 0.5 * x
+
+                        s_t = ODESolver(_rec_true)
+                        if path_kind == "plain":
+                            s_t.sample(
+                                x_h,
+                                step_size=None,
+                                method="euler",
+                                time_grid=tg_f,
+                                preserve_time_dtype=True,
+                            )
+                        elif path_kind == "fwd_ll":
+                            s_t.sample(
+                                x_h,
+                                step_size=None,
+                                method="euler",
+                                time_grid=tg_f,
+                                log_p0=lp0,
+                                exact_divergence=True,
+                                preserve_time_dtype=True,
+                            )
+                        else:
+                            s_t.compute_likelihood(
+                                x_h,
+                                log_p0=lp0,
+                                step_size=None,
+                                method="euler",
+                                time_grid=tg_b,
+                                exact_divergence=True,
+                                preserve_time_dtype=True,
+                            )
+                        self.assertTrue(all(d == torch.float32 for d in seen_true))
+
+            with self.subTest(device=dev, case="fixed_step_ignores_unused_tolerances"):
+                x_e = torch.ones((2, 2), device=dev, dtype=torch.float32)
+                lp0_e = lambda z: -0.5 * z.square().sum(dim=-1)
+                y_eu = ODESolver(lambda x, t: x).sample(
+                    x_e, step_size=0.5, method="euler", atol=0.0, rtol=0.0
+                )
+                torch.testing.assert_close(
+                    y_eu, torch.full_like(x_e, 2.25), rtol=1e-6, atol=1e-6
+                )
+                x0_eu, ll_eu = ODESolver(lambda x, t: x).compute_likelihood(
+                    x_e,
+                    log_p0=lp0_e,
+                    step_size=0.5,
+                    method="euler",
+                    atol=0.0,
+                    rtol=0.0,
+                    exact_divergence=True,
+                )
+                self.assertTrue(
+                    torch.isfinite(x0_eu).all() and torch.isfinite(ll_eu).all()
+                )
+                # Adaptive solver still rejects atol=0, rtol=0
+                with self.assertRaises(ValueError):
+                    ODESolver(lambda x, t: x).sample(
+                        x_e, step_size=None, method="dopri5", atol=0.0, rtol=0.0
                     )
 
 

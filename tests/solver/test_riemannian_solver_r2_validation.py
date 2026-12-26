@@ -1187,7 +1187,7 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 for ptd, tg_dt, exp_t_dt in (
                     (True, torch.bfloat16, torch.float32),
                     (False, torch.float32, torch.bfloat16),
-                    (None, torch.float32, torch.float32),
+                    (None, torch.float32, torch.bfloat16),
                 ):
                     m_st = _StrictNoExtras()
                     RiemannianODESolver(Euclidean(), m_st).sample(
@@ -1328,3 +1328,70 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                             step_size=0.5,
                             **flag_kw,  # type: ignore[arg-type]
                         )
+
+    def test_v2_riemannian_unified_preserve_time_dtype_and_projx_false_int_x_init(
+        self,
+    ) -> None:
+        """Verify RiemannianODESolver passes x.dtype t by default (matching ODESolver/SDESolver) and promotes int x_init when projx=False."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev, case="projx_false_int_x_init_linear"):
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    lin = torch.nn.Linear(2, 2, bias=False, device=dev)
+                with torch.no_grad():
+                    lin.weight.copy_(torch.eye(2, device=dev))
+
+                class _LinWrap(ModelWrapper):
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return self.model(x)
+
+                y_int = RiemannianODESolver(Euclidean(), _LinWrap(lin)).sample(
+                    torch.tensor([[1, 2]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    projx=False,
+                    method="euler",
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                )
+                torch.testing.assert_close(
+                    y_int,
+                    torch.tensor([[2.0, 4.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+            with self.subTest(device=dev, case="default_none_cat_x_t_half_model"):
+
+                class _CatXT(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.seen_t: list[torch.dtype] = []
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        self.seen_t.append(t.dtype)
+                        self.assertEqual_dt = (x.dtype, t.dtype)
+                        # Requires x.dtype == t.dtype on strict half-precision models
+                        cat = torch.cat([x, t.expand_as(x)], dim=-1)
+                        return cat[..., : x.shape[-1]] * 0.0
+
+                for h_dt in (torch.bfloat16, torch.float16):
+                    m_cat = _CatXT()
+                    y_c = RiemannianODESolver(Euclidean(), m_cat).sample(
+                        torch.ones((2, 2), device=dev, dtype=h_dt),
+                        step_size=None,
+                        method="euler",
+                        time_grid=torch.tensor(
+                            [0.0, 0.5, 1.0], device=dev, dtype=torch.float32
+                        ),
+                    )
+                    self.assertEqual(y_c.dtype, h_dt)
+                    self.assertTrue(all(d == h_dt for d in m_cat.seen_t))
