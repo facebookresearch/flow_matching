@@ -247,6 +247,97 @@ def _combine_div(
     return res.to(dtype=out_dt) if out_dt is not None else res
 
 
+def _promote_dtype(*tensors: Tensor) -> torch.dtype:
+    """Return common promoted dtype without ``torch.promote_types`` (PyTorch 2.1.2 Dynamo-safe)."""
+    first = tensors[0].dtype
+    if all(item.dtype == first for item in tensors[1:]):
+        return first
+    acc = tensors[0].new_empty(())
+    for item in tensors[1:]:
+        acc = acc + item.new_empty(())
+    return acc.dtype
+
+
+def _condot_operands(
+    x: Tensor, y: Tensor, coef: Tensor, t: Tensor, half_source: Tensor
+) -> tuple[Tensor, Tensor, Tensor, Optional[torch.dtype]]:
+    x, y = _align_conversion_axes(x, y, t)
+    target_ndim = max(x.ndim, y.ndim)
+    c_r = _unsqueeze_to_rank(coef, target_ndim)
+    out_dt = _half_target_dtype(half_source, half_source, x, y)
+    if out_dt is not None:
+        c_w = c_r.to(dtype=torch.float32) if c_r.dtype != torch.float32 else c_r
+        x_w = x.to(dtype=torch.float32) if x.dtype != torch.float32 else x
+        y_w = y.to(dtype=torch.float32) if y.dtype != torch.float32 else y
+    else:
+        promo = _promote_dtype(c_r, x, y)
+        c_w = c_r if c_r.dtype == promo else c_r.to(dtype=promo)
+        x_w = x if x.dtype == promo else x.to(dtype=promo)
+        y_w = y if y.dtype == promo else y.to(dtype=promo)
+    return x_w, y_w, c_w, out_dt
+
+
+def _condot_diff_div(
+    x: Tensor, y: Tensor, denom: Tensor, t: Tensor, *, half_source: Tensor
+) -> Tensor:
+    """Fast path for CondOT ``(x - y) / denom`` (2 full-size ops without grad)."""
+    x_w, y_w, d_w, out_dt = _condot_operands(x, y, denom, t, half_source)
+    if d_w.dtype.is_complex or not x_w.dtype.is_floating_point:
+        res = (x_w - y_w) / d_w
+        return res.to(dtype=out_dt) if out_dt is not None else res
+    diff = x_w - y_w
+    if not _needs_grad(x_w, y_w, d_w):
+        res = diff / d_w
+    else:
+        d_det = d_w.detach()
+        diff_det = diff.detach()
+        bad = ~(d_det.reciprocal().abs() < math.inf)
+        one_d = torch.ones_like(d_w)
+        d_live = torch.where(bad, one_d, d_w)
+        if _needs_grad(d_w):
+            inv_live = _safe_div_grad(one_d, d_live)
+            bad = bad | ~(diff_det.abs() < math.inf)
+            diff_live = torch.where(bad, torch.zeros_like(diff), diff)
+            live = diff_live * inv_live
+        else:
+            live = diff / d_live
+        res = torch.where(bad, diff_det / d_det, live)
+    return res.to(dtype=out_dt) if out_dt is not None else res
+
+
+def _condot_convex_div(
+    base: Tensor,
+    x: Tensor,
+    comp: Tensor,
+    denom: Tensor,
+    t: Tensor,
+    *,
+    half_source: Tensor,
+) -> Tensor:
+    """Fast path for CondOT ``(x - comp * base) / denom`` (2 full-size ops without grad)."""
+    x_w, b_w, c_w, out_dt = _condot_operands(x, base, comp, t, half_source)
+    d_w = _unsqueeze_to_rank(denom, c_w.ndim).to(dtype=c_w.dtype)
+    num = torch.addcmul(x_w, b_w, c_w, value=-1.0)
+    if d_w.dtype.is_complex or not _needs_grad(x_w, b_w, c_w, d_w):
+        res = num / d_w
+    else:
+        d_det = d_w.detach()
+        num_det = num.detach()
+        bad = ~(d_det.reciprocal().abs() < math.inf)
+        sing = num_det / d_det
+        one_d = torch.ones_like(d_w)
+        d_live = torch.where(bad, one_d, d_w)
+        if _needs_grad(c_w, d_w):
+            bad = bad | ~(num_det.abs() < math.inf)
+            live = torch.where(bad, torch.zeros_like(num), num) * _safe_div_grad(
+                one_d, d_live
+            )
+        else:
+            live = num / d_live
+        res = torch.where(bad, sing, live)
+    return res.to(dtype=out_dt) if out_dt is not None else res
+
+
 def _combine_diff_div(
     x: Tensor,
     y: Tensor,
@@ -271,9 +362,7 @@ def _combine_diff_div(
         x_w = x.to(dtype=torch.float32)
         y_w = y.to(dtype=torch.float32)
     else:
-        promo = (
-            n_r.new_empty(()) + d_r.new_empty(()) + x.new_empty(()) + y.new_empty(())
-        ).dtype
+        promo = _promote_dtype(n_r, d_r, x, y)
         n_w = n_r if n_r.dtype == promo else n_r.to(dtype=promo)
         d_w = d_r if d_r.dtype == promo else d_r.to(dtype=promo)
         x_w = x if x.dtype == promo else x.to(dtype=promo)
@@ -306,9 +395,11 @@ def _combine_diff_div(
             safe_diff = torch.where(
                 diff_ovf | bad_diff, torch.zeros_like(raw_diff), raw_diff
             )
+            x_ov = torch.where(diff_ovf, x_w, torch.zeros_like(x_w))
+            y_ov = torch.where(diff_ovf, y_w, torch.zeros_like(y_w))
             finite_res = torch.where(
                 diff_ovf,
-                x_w * scale_safe - y_w * scale_safe,
+                x_ov * scale_safe - y_ov * scale_safe,
                 safe_diff * scale_safe,
             )
             sing_res = (n_w.detach() * raw_diff.detach()) / d_w.detach()
@@ -371,9 +462,7 @@ def _combine_convex_div(
         x_w = x.to(dtype=torch.float32)
         b_w = base.to(dtype=torch.float32)
     else:
-        promo = (
-            c_r.new_empty(()) + d_r.new_empty(()) + x.new_empty(()) + base.new_empty(())
-        ).dtype
+        promo = _promote_dtype(c_r, d_r, x, base)
         c_w = c_r if c_r.dtype == promo else c_r.to(dtype=promo)
         d_w = d_r if d_r.dtype == promo else d_r.to(dtype=promo)
         x_w = x if x.dtype == promo else x.to(dtype=promo)
@@ -404,11 +493,13 @@ def _combine_convex_div(
         use_res_c = safe_d < 0.05
         m_c = torch.where(use_res_c, one, safe_c)
         d_eff = torch.where(use_res_c, 2.0 * safe_d, safe_d)
-        inv_d = _safe_div_grad(one, d_eff)
         num_g = x_w - m_c * b_w
         bad_num = ~torch.isfinite(num_g.detach())
         safe_num = torch.where(bad_num, torch.zeros_like(num_g), num_g)
-        q = safe_num * inv_d
+        if _needs_grad(safe_c, safe_d):
+            q = safe_num * _safe_div_grad(one, d_eff)
+        else:
+            q = safe_num / d_eff
         finite_res = torch.where(use_res_c, (q + b_w) + q, q)
         # Preserve split residual form on tiny nonzero d where 1/(2*d) overflows
         # (e.g. Poly(65) t = 0.25 -> d = 2^-130) so forward matches no_grad.
@@ -682,9 +773,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 else t_f
             )
             if kind == "condot":
-                return _combine_diff_div(
-                    x_1, x_t, torch.ones_like(t_w), 1.0 - t_w, t, half_source=t_f
-                )
+                return _condot_diff_div(x_1, x_t, 1.0 - t_w, t, half_source=t_f)
             sched_out = sched(t_w)
             return _combine_diff_div(
                 x_1, x_t, sched_out.d_alpha_t, sched_out.sigma_t, t, half_source=t_f
@@ -758,11 +847,9 @@ class AffineProbPath(ProbPath[PathSample]):
                 if t_f.dtype in (torch.float16, torch.bfloat16)
                 else t_f
             )
-            n = (
-                1.0
-                if kind == "condot"
-                else float(sched.n)  # type: ignore[attr-defined]
-            )
+            if kind == "condot":
+                return _condot_diff_div(x_t, epsilon, t_w, t, half_source=t_f)
+            n = float(sched.n)  # type: ignore[attr-defined]
             return _combine_diff_div(
                 x_t,
                 epsilon,
@@ -1076,12 +1163,12 @@ class AffineProbPath(ProbPath[PathSample]):
                 else t_f
             )
             if kind == "condot":
-                alpha_w, sigma_w = t_w, 1 - t_w
-            else:
-                out_w = sched(t_w)
-                alpha_w, sigma_w = out_w.alpha_t, out_w.sigma_t
+                return _condot_convex_div(
+                    epsilon, x_t, 1.0 - t_w, t_w, t, half_source=t_f
+                )
+            out_w = sched(t_w)
             return _combine_convex_div(
-                epsilon, x_t, sigma_w, alpha_w, t, half_source=t_f
+                epsilon, x_t, out_w.sigma_t, out_w.alpha_t, t, half_source=t_f
             )
 
         scheduler_output = sched(t)
@@ -1308,11 +1395,11 @@ class AffineProbPath(ProbPath[PathSample]):
                 else t_f
             )
             if kind == "condot":
-                alpha_w, sigma_w = t_w, 1 - t_w
-            else:
-                out_w = sched(t_w)
-                alpha_w, sigma_w = out_w.alpha_t, out_w.sigma_t
-            return _combine_convex_div(x_1, x_t, alpha_w, sigma_w, t, half_source=t_f)
+                return _condot_convex_div(x_1, x_t, t_w, 1.0 - t_w, t, half_source=t_f)
+            out_w = sched(t_w)
+            return _combine_convex_div(
+                x_1, x_t, out_w.alpha_t, out_w.sigma_t, t, half_source=t_f
+            )
 
         scheduler_output = sched(t)
 

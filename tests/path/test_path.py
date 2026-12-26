@@ -1805,8 +1805,10 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 # Minor #5: overflow diff_div with grad, ratio form with grad, factored t2v, VP(0, 20) d/dt at t=1
                 x_ov = torch.tensor([[3e38]], device=dev, requires_grad=True)
                 y_ov = torch.tensor([[-3e38]], device=dev, requires_grad=True)
-                out_ov2 = CondOTProbPath().epsilon_to_velocity(
-                    y_ov, x_ov, torch.tensor([2.0], device=dev, requires_grad=True)
+                out_ov2 = AffineProbPath(
+                    PolynomialConvexScheduler(0.5)
+                ).epsilon_to_velocity(
+                    y_ov, x_ov, torch.tensor([1.0], device=dev, requires_grad=True)
                 )
                 torch.testing.assert_close(out_ov2.item(), 3e38, rtol=1e-5, atol=0.0)
                 gx_ov, gy_ov = torch.autograd.grad(out_ov2.sum(), (x_ov, y_ov))
@@ -2074,6 +2076,29 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     self.assertTrue(
                         torch.isfinite(ge_v4).all() and torch.isfinite(gx_v4).all()
                     )
+                # Non-finite unselected operand does not leak 0*inf into shared time grad
+                t_nf = torch.tensor([0.5], device=dev, requires_grad=True)
+                x_nf = torch.tensor([[2.0, float("inf")]], device=dev)
+                e_nf = torch.ones_like(x_nf)
+                z_nf = AffineProbPath(
+                    PolynomialConvexScheduler(0.375)
+                ).epsilon_to_velocity(e_nf, x_nf, t_nf)
+                (gt_nf,) = torch.autograd.grad(z_nf[0, 0], (t_nf,))
+                torch.testing.assert_close(gt_nf.item(), -1.5, rtol=1e-5, atol=1e-5)
+                # grad vs no_grad bitwise parity when inputs require grad
+                x_bp = torch.linspace(-1.0, 1.0, 32, device=dev).reshape(8, 4)
+                y_bp = torch.linspace(0.5, 1.5, 32, device=dev).reshape(8, 4)
+                t_bp = torch.linspace(0.1, 0.9, 8, device=dev)
+                for p_bp in (
+                    CondOTProbPath(),
+                    AffineProbPath(PolynomialConvexScheduler(2.0)),
+                ):
+                    with torch.no_grad():
+                        ref_bp = p_bp.target_to_epsilon(y_bp, x_bp, t_bp)
+                    out_bp = p_bp.target_to_epsilon(
+                        y_bp.clone().requires_grad_(True), x_bp, t_bp
+                    )
+                    self.assertTrue(torch.equal(out_bp.detach(), ref_bp))
 
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
