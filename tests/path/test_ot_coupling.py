@@ -661,6 +661,602 @@ class TestMinibatchOTCoupling(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-finite"):
             sample_ot_coupling(bad_4, x)
 
+    def test_r4_unnormalized_cross_cost_autograd_generator_device_and_manifold_shape(
+        self,
+    ) -> None:
+        """Verify Wave-4 OT numerical, autograd, and validation fixes."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1a. Unnormalized sq_euclidean with huge orthogonal self-norm (||x||^2 = 1e8 >> 2*x.y = 2)
+                #     must match exact OT plan 0.5 * sigmoid(4) = 0.491006895 without cancellation.
+                x_hi = torch.tensor(
+                    [[-1e4, -1.0], [1e4, 1.0]], device=dev, dtype=torch.float32
+                )
+                y_hi = torch.tensor(
+                    [[0.0, -1.0], [0.0, 1.0]], device=dev, dtype=torch.float32
+                )
+                p_hi = sinkhorn_plan(
+                    x_hi, y_hi, reg=1.0, num_iters=100, normalize_cost=False
+                )
+                exp_diag_hi = 0.5 / (1.0 + math.exp(-4.0))
+                torch.testing.assert_close(
+                    p_hi,
+                    torch.tensor(
+                        [
+                            [exp_diag_hi, 0.5 - exp_diag_hi],
+                            [0.5 - exp_diag_hi, exp_diag_hi],
+                        ],
+                        device=dev,
+                        dtype=torch.float32,
+                    ),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # 1b. Unnormalized sq_euclidean with extreme target scale k = 2^32, reg = k
+                #     must give exact 0.5 * sigmoid(1) = 0.3655293 (not uniform 0.25).
+                k_sc = float(2**32)
+                x_sc = torch.tensor([[0.0], [1.0]], device=dev, dtype=torch.float32)
+                y_sc = x_sc * k_sc
+                p_sc = sinkhorn_plan(
+                    x_sc, y_sc, reg=k_sc, num_iters=100, normalize_cost=False
+                )
+                exp_diag_sc = 0.5 / (1.0 + math.exp(-1.0))
+                torch.testing.assert_close(
+                    p_sc,
+                    torch.tensor(
+                        [
+                            [exp_diag_sc, 0.5 - exp_diag_sc],
+                            [0.5 - exp_diag_sc, exp_diag_sc],
+                        ],
+                        device=dev,
+                        dtype=torch.float32,
+                    ),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # 1c. Unnormalized sq_euclidean extreme-scale & tiny-reg stress cases:
+                #     reg = finfo.tiny, x = [0, 4e19], y = [-1e38, 0, 1e38], float64 1e-200 vs 1e200,
+                #     and x = [0, 1, 2, 3], y = 20 * x, reg = 4.5e-30 (no positive-clamp tie!).
+                x_tiny = torch.tensor([[0.0], [10.0]], device=dev, dtype=torch.float32)
+                p_tiny = sinkhorn_plan(
+                    x_tiny,
+                    x_tiny,
+                    reg=float(torch.finfo(torch.float32).tiny),
+                    normalize_cost=False,
+                )
+                torch.testing.assert_close(
+                    p_tiny,
+                    torch.diag(torch.full((2,), 0.5, device=dev, dtype=torch.float32)),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                x_4e19 = torch.tensor([[0.0], [4e19]], device=dev, dtype=torch.float32)
+                p_4e19 = sinkhorn_plan(x_4e19, x_4e19, reg=1.0, normalize_cost=False)
+                torch.testing.assert_close(
+                    p_4e19,
+                    torch.diag(torch.full((2,), 0.5, device=dev, dtype=torch.float32)),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                x_38 = torch.tensor(
+                    [[-1.0], [0.0], [1.0]], device=dev, dtype=torch.float32
+                )
+                y_38 = x_38 * 1e38
+                p_38 = sinkhorn_plan(x_38, y_38, reg=0.05, normalize_cost=False)
+                torch.testing.assert_close(
+                    p_38,
+                    torch.diag(
+                        torch.full((3,), 1.0 / 3.0, device=dev, dtype=torch.float32)
+                    ),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                x_200 = torch.tensor(
+                    [[-1e-200], [0.0], [1e-200]], device=dev, dtype=torch.float64
+                )
+                y_200 = torch.tensor(
+                    [[-1e200], [0.0], [1e200]], device=dev, dtype=torch.float64
+                )
+                p_200 = sinkhorn_plan(x_200, y_200, reg=1e-200, normalize_cost=False)
+                torch.testing.assert_close(
+                    p_200,
+                    torch.diag(
+                        torch.full((3,), 1.0 / 3.0, device=dev, dtype=torch.float64)
+                    ),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                x_4p = torch.tensor(
+                    [[0.0], [1.0], [2.0], [3.0]], device=dev, dtype=torch.float32
+                )
+                p_4p = sinkhorn_plan(
+                    x_4p,
+                    20.0 * x_4p,
+                    reg=4.5e-30,
+                    num_iters=100,
+                    normalize_cost=False,
+                )
+                torch.testing.assert_close(
+                    p_4p,
+                    torch.diag(torch.full((4,), 0.25, device=dev, dtype=torch.float32)),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
+                # 1d. Smooth C^inf gradcheck at scale ratio 16x, num_iters>=10 (reg=1.0 & reg=0.2),
+                #     tiny scale x=[0, 1e-15] (no lower-clamp grad inflation), and high-offset
+                #     [0, 1e7, 1e7+1] / [0, 1e15, 1e15+1] / [-1e14, -1] plans.
+                x_t15 = torch.tensor(
+                    [[0.0], [1e-15]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                p_t15 = sinkhorn_plan(x_t15, x_t15, reg=1.0, normalize_cost=False)
+                (g_t15,) = torch.autograd.grad(p_t15[0, 0], (x_t15,))
+                self.assertLess(float(g_t15.abs().max().item()), 1e-10)
+
+                x_1e14 = torch.tensor(
+                    [[-1e14, -1.0], [1e14, 1.0]], device=dev, dtype=torch.float32
+                )
+                y_1e14 = torch.tensor(
+                    [[0.0, -1.0], [0.0, 1.0]], device=dev, dtype=torch.float32
+                )
+                p_1e14 = sinkhorn_plan(x_1e14, y_1e14, reg=1.0, normalize_cost=False)
+                torch.testing.assert_close(
+                    p_1e14[0, 0],
+                    torch.tensor(0.491007, device=dev, dtype=torch.float32),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                for big_off in (1e13, 1e14, 1e15):
+                    x_big_off = torch.tensor(
+                        [[0.0], [big_off], [big_off + 1.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    p_big_off = sinkhorn_plan(
+                        x_big_off, x_big_off, reg=1.0, normalize_cost=False
+                    )
+                    torch.testing.assert_close(
+                        p_big_off[1, 1],
+                        torch.tensor(0.243686, device=dev, dtype=torch.float64),
+                        rtol=2e-2,
+                        atol=1e-2,
+                    )
+
+                # Equal-scale huge orthogonal components (sa == sb == 1e8 / 1e9):
+                # both no_grad and requires_grad must agree and match exact 0.491006895 & grad 0.017662706!
+                for orth_s in (1e8, 1e9):
+                    xo = torch.tensor(
+                        [[-orth_s, -1.0, 0.0], [orth_s, 1.0, 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    yo = torch.tensor(
+                        [[0.0, -1.0, -orth_s], [0.0, 1.0, orth_s]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    with torch.no_grad():
+                        po_ng = sinkhorn_plan(xo, yo, reg=1.0, normalize_cost=False)
+                    xo_g = xo.clone().requires_grad_(True)
+                    po_rg = sinkhorn_plan(xo_g, yo, reg=1.0, normalize_cost=False)
+                    (go_x,) = torch.autograd.grad(po_rg[0, 0], (xo_g,))
+                    torch.testing.assert_close(
+                        po_ng[0, 0],
+                        torch.tensor(0.491006895, device=dev, dtype=torch.float64),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        po_rg[0, 0].detach(), po_ng[0, 0], rtol=1e-12, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        go_x[1, 1],
+                        torch.tensor(0.017662706, device=dev, dtype=torch.float64),
+                        rtol=1e-4,
+                        atol=1e-5,
+                    )
+
+                # Two isolated 2x2 orthogonal blocks sharing one batch (global cross large)
+                # AND float32 [0, 2^80, 2^80+10] (no premature float32 underflow before scaling)!
+                m_blk = 1e8
+                a_blk = torch.tensor(
+                    [[-m_blk, -1.0, 0.0], [m_blk, 1.0, 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                q_blk = a_blk.new_tensor([[m_blk], [m_blk], [-m_blk], [-m_blk]])
+                x_blk = torch.cat([a_blk.repeat(2, 1), q_blk], dim=1)
+                y_blk = torch.cat([a_blk.flip(1).repeat(2, 1), q_blk], dim=1)
+                with torch.no_grad():
+                    pb_ng = sinkhorn_plan(x_blk, y_blk, reg=1.0, normalize_cost=False)
+                pb_rg = sinkhorn_plan(
+                    x_blk.clone().requires_grad_(True),
+                    y_blk,
+                    reg=1.0,
+                    normalize_cost=False,
+                )
+                torch.testing.assert_close(
+                    pb_ng[0, 0],
+                    torch.tensor(0.24550344751, device=dev, dtype=torch.float64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    pb_rg[0, 0].detach(), pb_ng[0, 0], rtol=1e-12, atol=1e-12
+                )
+                x_2p80 = torch.tensor(
+                    [[0.0, 0.0], [2.0**80, 0.0], [2.0**80, 10.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                p_2p80 = sinkhorn_plan(
+                    x_2p80, x_2p80.clone(), reg=1.0, normalize_cost=False
+                )
+                torch.testing.assert_close(
+                    p_2p80,
+                    torch.diag(
+                        torch.full((3,), 1.0 / 3.0, device=dev, dtype=torch.float32)
+                    ),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
+                x_s16 = torch.tensor(
+                    [[0.0], [1.0], [2.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_s16 = torch.tensor(
+                    [[0.0], [16.0], [32.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda a, b: sinkhorn_plan(
+                            a, b, reg=1.0, num_iters=5, normalize_cost=False
+                        ),
+                        (x_s16, y_s16),
+                        eps=1e-6,
+                        atol=1e-4,
+                    )
+                )
+                x_gc10 = torch.tensor(
+                    [[0.0], [0.4], [2.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                y_gc10 = torch.tensor(
+                    [[0.2], [0.7], [3.5]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                for reg_gc, it_gc in ((1.0, 10), (0.2, 20)):
+                    self.assertTrue(
+                        torch.autograd.gradcheck(
+                            lambda a, b, _r=reg_gc, _i=it_gc: sinkhorn_plan(
+                                a, b, reg=_r, num_iters=_i, normalize_cost=False
+                            ),
+                            (x_gc10, y_gc10),
+                            eps=1e-6,
+                            atol=1e-4,
+                        )
+                    )
+
+                # 1e. Unnormalized sq_euclidean with non-finite input and zero partner stays NaN.
+                x_inf = torch.tensor([[float("inf")], [0.0]], device=dev)
+                y_zero = torch.zeros((2, 1), device=dev)
+                self.assertTrue(
+                    torch.isnan(
+                        sinkhorn_plan(x_inf, y_zero, reg=1.0, normalize_cost=False)
+                    ).all()
+                )
+
+                # 2. B == 1 and empty-feature (4, 0) preserve autograd graph (including inside vmap),
+                #    and 2nd-order vmap+autograd works on CPU & CUDA without _cdist_backward error.
+                x1_g = torch.tensor(
+                    [[1.0, 2.0, 3.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                y1_g = torch.tensor(
+                    [[4.0, 5.0, 6.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                p1_g = sinkhorn_plan(x1_g, y1_g)
+                self.assertIsNotNone(p1_g.grad_fn)
+                gx1, gy1 = torch.autograd.grad(p1_g.sum(), (x1_g, y1_g))
+                torch.testing.assert_close(gx1, torch.zeros_like(x1_g))
+                torch.testing.assert_close(gy1, torch.zeros_like(y1_g))
+
+                # Singleton large-value fp16/fp32/fp64 requires_grad must not overflow sum()*0 -> NaN,
+                # and normalized sq_euclidean ULP tie must match exact requires_grad/main (no cdist().square() drift).
+                for dt_s1, val_s1 in (
+                    (torch.float16, 40000.0),
+                    (torch.float32, 2e38),
+                    (torch.float64, 1e308),
+                ):
+                    xs1 = torch.tensor(
+                        [[val_s1]], device=dev, dtype=dt_s1, requires_grad=True
+                    )
+                    ps1 = sinkhorn_plan(xs1, xs1)
+                    torch.testing.assert_close(
+                        ps1, torch.ones((1, 1), device=dev, dtype=dt_s1)
+                    )
+                    (gs1,) = torch.autograd.grad(ps1.sum(), (xs1,))
+                    torch.testing.assert_close(gs1, torch.zeros_like(xs1))
+                x_ulp = torch.tensor(
+                    [[-1.0, 0.0], [1.0, 0.0]], device=dev, dtype=torch.float32
+                )
+                y_ulp = torch.tensor(
+                    [[-(2.0**-23), -1.0], [2.0**-23, 1.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                with torch.no_grad():
+                    p_ulp_ng = sinkhorn_plan(
+                        x_ulp, y_ulp, reg=2.0**-22, num_iters=5, normalize_cost=True
+                    )
+                p_ulp_rg = sinkhorn_plan(
+                    x_ulp.clone().requires_grad_(True),
+                    y_ulp,
+                    reg=2.0**-22,
+                    num_iters=5,
+                    normalize_cost=True,
+                )
+                torch.testing.assert_close(
+                    p_ulp_ng[0, 0],
+                    torch.tensor(0.36552930, device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    p_ulp_ng, p_ulp_rg.detach(), rtol=0.0, atol=1e-7
+                )
+                # Unified chunked reduction also keeps cost="euclidean" bitwise identical between no_grad and grad!
+                h_eu = 2.0**-24
+                x_eu = torch.zeros((2, 12), device=dev, dtype=torch.float32)
+                x_eu[0, 0], x_eu[1, 0] = -1.0, 1.0
+                y_eu = torch.full_like(x_eu, 2.0**-12)
+                y_eu[1, 0], y_eu[1, 1] = h_eu, 1.0
+                y_eu[0] = -y_eu[1]
+                with torch.no_grad():
+                    pe_ng = sinkhorn_plan(
+                        x_eu, y_eu, reg=h_eu, num_iters=3, cost="euclidean"
+                    )
+                pe_rg = sinkhorn_plan(
+                    x_eu.clone().requires_grad_(True),
+                    y_eu,
+                    reg=h_eu,
+                    num_iters=3,
+                    cost="euclidean",
+                )
+                torch.testing.assert_close(pe_ng, pe_rg.detach(), rtol=0.0, atol=0.0)
+                if dev == "cpu":
+                    torch.testing.assert_close(
+                        pe_ng[0, 0],
+                        torch.tensor(0.36552930, device=dev, dtype=torch.float32),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+
+                x1_vm = x1_g.detach().unsqueeze(0).clone().requires_grad_(True)
+                y1_vm = y1_g.detach().unsqueeze(0).clone().requires_grad_(True)
+                p1_vm = torch.vmap(sinkhorn_plan)(x1_vm, y1_vm)
+                self.assertIsNotNone(p1_vm.grad_fn)
+
+                x0f = torch.empty((4, 0), device=dev, requires_grad=True)
+                y0f = torch.empty((4, 0), device=dev, requires_grad=True)
+                p0f = sinkhorn_plan(x0f, y0f)
+                self.assertIsNotNone(p0f.grad_fn)
+                gx0f, gy0f = torch.autograd.grad(p0f.sum(), (x0f, y0f))
+                self.assertEqual(gx0f.shape, (4, 0))
+                self.assertEqual(gy0f.shape, (4, 0))
+
+                xv2 = torch.tensor(
+                    [[[0.0, 0.0], [1.0, 0.0], [2.0, 1.0]]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                yv2 = torch.tensor(
+                    [[[0.1, 0.2], [1.2, 0.3], [1.8, 0.9]]],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                for cost_v in ("sq_euclidean", "euclidean"):
+                    pv2 = torch.vmap(
+                        lambda a, b, _c=cost_v: sinkhorn_plan(
+                            a, b, reg=0.5, num_iters=5, cost=_c
+                        )
+                    )(xv2, yv2)
+                    (gv1,) = torch.autograd.grad(
+                        pv2.square().sum(), (xv2,), create_graph=True
+                    )
+                    (gv2,) = torch.autograd.grad(gv1.square().sum(), (xv2,))
+                    self.assertTrue(torch.isfinite(gv2).all())
+
+                # vmap(sample_ot_coupling) works cleanly on CPU & CUDA without .item() error.
+                rng_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+                with torch.random.fork_rng(devices=rng_devs):
+                    s_vm0, s_vm1 = torch.vmap(
+                        lambda a, b: sample_ot_coupling(a, b, reg=0.1, num_iters=10),
+                        randomness="different",
+                    )(xv2.detach().float(), yv2.detach().float())
+                self.assertEqual(s_vm0.shape, (1, 3, 2))
+                self.assertEqual(s_vm1.shape, (1, 3, 2))
+
+        # 3. sample_ot_coupling validates generator.device even when B <= 1.
+        if torch.cuda.is_available():
+            g_cpu = torch.Generator(device="cpu").manual_seed(0)
+            g_cuda = torch.Generator(device="cuda").manual_seed(0)
+            for b_sz in (0, 1):
+                with self.assertRaisesRegex(ValueError, "generator device"):
+                    sample_ot_coupling(
+                        torch.zeros((b_sz, 2), device="cuda"),
+                        torch.zeros((b_sz, 2), device="cuda"),
+                        generator=g_cpu,
+                    )
+                with self.assertRaisesRegex(ValueError, "generator device"):
+                    sample_ot_coupling(
+                        torch.zeros((b_sz, 2), device="cpu"),
+                        torch.zeros((b_sz, 2), device="cpu"),
+                        generator=g_cuda,
+                    )
+
+        # 4. Custom Manifold.dist returning wrong shape raises ValueError (not IndexError).
+        class _BadShapeManifold(Euclidean):
+            def dist(
+                self, x: torch.Tensor, y: torch.Tensor, *, keepdim: bool = False
+            ) -> torch.Tensor:
+                return torch.zeros((x.shape[0],), device=x.device, dtype=x.dtype)
+
+        with self.assertRaisesRegex(ValueError, "manifold.dist must return shape"):
+            sinkhorn_plan(
+                torch.zeros((4, 2)),
+                torch.zeros((4, 2)),
+                cost="manifold",
+                manifold=_BadShapeManifold(),
+            )
+
+        # 5. Extreme float64 scale separation (1e-200 vs 1e200) and log_f_cap overflow
+        #    guard (sa * sb / reg > exp(700) in float64).
+        p_cc = sinkhorn_plan(
+            torch.tensor([[1e-200], [0.0]], dtype=torch.float64),
+            torch.tensor([[1e200], [0.0]], dtype=torch.float64),
+            reg=0.1,
+            num_iters=30,
+            normalize_cost=False,
+        )
+        torch.testing.assert_close(
+            p_cc,
+            torch.tensor([[0.5, 0.0], [0.0, 0.5]], dtype=torch.float64),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        p_cap = sinkhorn_plan(
+            torch.tensor([[0.0], [1e100]], dtype=torch.float64),
+            torch.tensor([[0.0], [1e100]], dtype=torch.float64),
+            reg=1e-200,
+            num_iters=10,
+            normalize_cost=False,
+        )
+        torch.testing.assert_close(
+            p_cap,
+            torch.tensor([[0.5, 0.0], [0.0, 0.5]], dtype=torch.float64),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_unnormalized_fallback_and_large_chunk_boundary_dispatch(self) -> None:
+        """Verify whole-matrix c_cross / log_orth fallback (>8 chunks) and >4M element dispatch."""
+        # B=100, D=1601 needs 9 feature chunks (>8), exercising the whole-matrix path:
+        # (a) scale mismatch needs c_cross; (b) equal-scale orthogonal offsets need log_orth.
+        batch, dim = 100, 1601
+        sign = torch.tensor([-1.0, 1.0], dtype=torch.float64).repeat(batch // 2)
+        x_a = torch.zeros(batch, dim, dtype=torch.float64)
+        y_a = torch.zeros(batch, dim, dtype=torch.float64)
+        x_a[:, 0], x_a[:, 1], y_a[:, 1] = 1e14 * sign, sign, sign
+        x_b = torch.zeros(batch, dim, dtype=torch.float64)
+        y_b = torch.zeros(batch, dim, dtype=torch.float64)
+        x_b[:, 0], x_b[:, 1], y_b[:, 1], y_b[:, 2] = (
+            1e9 * sign,
+            sign,
+            sign,
+            1e9 * sign,
+        )
+        same = (sign[:, None] == sign[None, :]).to(torch.float64)
+        for x_0, x_1 in ((x_a, y_a), (x_b, y_b)):
+            plan = sinkhorn_plan(x_0, x_1, reg=0.1, num_iters=50, normalize_cost=False)
+            torch.testing.assert_close(
+                plan, same * (2.0 / batch**2), rtol=1e-6, atol=1e-9
+            )
+        # Also exercise the differentiable whole-matrix row-chunk branch (>8 chunks, requires_grad)
+        # and the >4M-element default dispatch (cdist for no_grad, 4M row chunks for requires_grad).
+        p_fb_g = sinkhorn_plan(
+            x_a.clone().requires_grad_(True),
+            y_a,
+            reg=0.1,
+            num_iters=5,
+            normalize_cost=False,
+        )
+        self.assertTrue(torch.isfinite(p_fb_g).all())
+
+        # Constant inputs on the >8-chunk float32 whole-matrix path (B=128, D=977) must
+        # return exact uniform 1 / B^2 with zero grad (eps_e floor must not underflow float32!).
+        for dt_c in (torch.float32, torch.float16, torch.bfloat16):
+            for val0, val1 in ((0.0, 0.0), (1.0, 1.0), (1.0, 2.0)):
+                xc = torch.full((128, 977), val0, dtype=dt_c, requires_grad=True)
+                yc = torch.full((128, 977), val1, dtype=dt_c)
+                pc = sinkhorn_plan(xc, yc, reg=1.0, num_iters=2, normalize_cost=False)
+                torch.testing.assert_close(
+                    pc,
+                    torch.full((128, 128), 1.0 / (128 * 128), dtype=dt_c),
+                    rtol=1e-2,
+                    atol=1e-5,
+                )
+                (gxc,) = torch.autograd.grad(pc[0, 0], (xc,))
+                torch.testing.assert_close(
+                    gxc, torch.zeros_like(xc), rtol=0.0, atol=0.0
+                )
+                with torch.no_grad():
+                    pc_ng = sinkhorn_plan(
+                        xc.detach(), yc, reg=1.0, num_iters=2, normalize_cost=False
+                    )
+                torch.testing.assert_close(pc_ng, pc.detach(), rtol=0.0, atol=0.0)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(77)
+            xl = torch.randn(65, 960, dtype=torch.float32)  # 65*65*960 = 4,056,000 > 4M
+            yl = torch.randn(65, 960, dtype=torch.float32)
+        for cost_name in ("sq_euclidean", "euclidean"):
+            with torch.no_grad():
+                p_cd = sinkhorn_plan(xl, yl, reg=0.5, num_iters=3, cost=cost_name)
+            p_ch = sinkhorn_plan(
+                xl.clone().requires_grad_(True),
+                yl,
+                reg=0.5,
+                num_iters=3,
+                cost=cost_name,
+            )
+            torch.testing.assert_close(p_cd, p_ch.detach(), rtol=1e-4, atol=1e-5)
+
+    def test_replace_false_above_2_pow_24_is_random_distinct_and_seeded(self) -> None:
+        """Verify Gumbel-top-k without-replacement sampling for B > 4096 (B^2 > 2^24)."""
+        batch = 4097
+        x_0 = torch.linspace(0.0, 1.0, batch, dtype=torch.float32)[:, None]
+        x_1 = x_0.flip(0) + 0.5
+
+        def pairs(seed: int) -> torch.Tensor:
+            gen = torch.Generator().manual_seed(seed)
+            p_0, p_1 = sample_ot_coupling(
+                x_0, x_1, reg=5.0, num_iters=1, replace=False, generator=gen
+            )
+            i = torch.round(p_0[:, 0] * (batch - 1)).long()
+            j = (batch - 1) - torch.round((p_1[:, 0] - 0.5) * (batch - 1)).long()
+            return i * batch + j
+
+        a, a_again, b = pairs(0), pairs(0), pairs(1)
+        self.assertEqual(torch.unique(a).numel(), batch)
+        torch.testing.assert_close(
+            torch.sort(a).values, torch.sort(a_again).values, rtol=0, atol=0
+        )
+        self.assertFalse(torch.equal(torch.sort(a).values, torch.sort(b).values))
+
 
 if __name__ == "__main__":
     unittest.main()
