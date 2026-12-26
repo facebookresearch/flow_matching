@@ -308,14 +308,22 @@ def _poly_scaled_subnormal_dx(
     use_row = pos_still_inf & torch.isfinite(half.detach())
     half = torch.where(use_row, half, torch.zeros_like(half))
     if _needs_grad(t_r, diff_x):
-        mid_det = diff_x.detach() * half.detach()
-        fin_scaled = (
-            use_row & torch.isfinite(mid_det) & torch.isfinite(mid_det * half.detach())
+        # Keep reverse-mode isolation with one (B, 1, ...) row check instead of
+        # full-size masks: on a recovered row whose max|x1 - x0| * half (or * half^2)
+        # overflows or holds inf/NaN, detach half so no 0 * inf reaches t.
+        red = tuple(range(1, diff_x.ndim))
+        amax = (
+            torch.linalg.vector_norm(
+                diff_x.detach(), ord=float("inf"), dim=red, keepdim=True
+            )
+            if red
+            else diff_x.detach().abs()
         )
-        safe_diff = torch.where(fin_scaled, diff_x, torch.zeros_like(diff_x))
-        safe_half = torch.where(fin_scaled, half, torch.zeros_like(half))
-        scaled_dx = (safe_diff * safe_half) * safe_half
-        return torch.where(fin_scaled, scaled_dx, finite_dx), is_sing & (~fin_scaled)
+        amax_h = amax * half.detach()
+        row_ok = (
+            use_row & torch.isfinite(amax_h) & torch.isfinite(amax_h * half.detach())
+        )
+        half = torch.where(row_ok, half, half.detach())
     scaled_dx = (diff_x * half) * half
     return torch.where(use_row, scaled_dx, finite_dx), is_sing & (~use_row)
 
@@ -380,6 +388,55 @@ class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
                 gx = gx.to(dtype=ctx.x_dtype)
             grad_x = gx
         return grad_scale, grad_x, None
+
+
+class _F64GradRowMulFn(torch.autograd.Function):
+    """Multiply a ``(B, 1, ...)`` coefficient by ``x``, carrying its gradient in float64.
+
+    ``scale`` gives the forward value; ``scale64`` (same value, float64) receives the
+    row reduction ``sum(grad_out * x)`` accumulated in float64, so the gradient of a
+    ``(B,)`` time stays finite when that row sum overflows the input dtype but the
+    final time gradient does not.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any, scale: Tensor, scale64: Tensor, x: Tensor
+    ) -> Tensor:
+        ctx.save_for_backward(scale, scale64, x)
+        return scale * x
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_out: Tensor
+    ) -> tuple[None, Optional[Tensor], Optional[Tensor]]:
+        scale, scale64, x = ctx.saved_tensors
+        grad64: Optional[Tensor] = None
+        grad_x: Optional[Tensor] = None
+        if ctx.needs_input_grad[1]:
+            prod = grad_out * x
+            dims = tuple(
+                i
+                for i in range(prod.ndim)
+                if scale64.shape[i] == 1 and prod.shape[i] != 1
+            )
+            grad64 = (
+                torch.sum(prod, dim=dims, keepdim=True, dtype=torch.float64)
+                if dims
+                else prod.to(dtype=torch.float64)
+            )
+        if ctx.needs_input_grad[2]:
+            # Same value as ``scale``, differentiable w.r.t. ``scale64`` (create_graph).
+            scale_eff = scale + (scale64 - scale64.detach()).to(dtype=scale.dtype)
+            gx = grad_out * scale_eff
+            if gx.shape != x.shape:
+                red_x = tuple(
+                    i for i, sz in enumerate(x.shape) if sz == 1 and gx.shape[i] != 1
+                )
+                if red_x:
+                    gx = gx.sum(dim=red_x, keepdim=True)
+            grad_x = gx
+        return None, grad64, grad_x
 
 
 def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:
@@ -975,6 +1032,18 @@ class AffineProbPath(ProbPath[PathSample]):
             )
         ):
             n_poly = float(sched.n)
+            # Eager t-gradients keep the coefficient at (B, 1, ...) and reduce its
+            # gradient in float64 (_F64GradRowMulFn) instead of expanding t to full size.
+            use_f64_tgrad = (
+                _needs_grad(t)
+                and t.dtype.is_floating_point
+                and t.device.type != "mps"
+                and not _is_compiling()
+                and not torch._C._are_functorch_transforms_active()
+                and not torch.jit.is_tracing()
+                and not _is_proxy_or_fake(x0, x1, t)
+                and not _has_forward_ad_tangent(x0, x1, t)
+            )
             if (
                 t.dtype in (torch.float16, torch.bfloat16)
                 or x0.dtype in (torch.float16, torch.bfloat16)
@@ -993,10 +1062,18 @@ class AffineProbPath(ProbPath[PathSample]):
                 )
                 t_w = (
                     expand_tensor_like(t, x1).to(dtype=work_dt)
-                    if _needs_grad(t)
+                    if _needs_grad(t) and not use_f64_tgrad
                     else t.to(dtype=work_dt).reshape(-1, *([1] * (x1.ndim - 1)))
                 )
-                da_w, is_sing = _poly_safe_da_sub1(t_w, None, n_poly)
+                if use_f64_tgrad:
+                    with torch.no_grad():
+                        da_w, is_sing = _poly_safe_da_sub1(t_w.detach(), None, n_poly)
+                    da64_w, _ = _poly_safe_da_sub1(
+                        t_w.to(dtype=torch.float64), None, n_poly
+                    )
+                    safe_da64_w = torch.where(is_sing, torch.zeros_like(da64_w), da64_w)
+                else:
+                    da_w, is_sing = _poly_safe_da_sub1(t_w, None, n_poly)
                 safe_da_w = torch.where(is_sing, torch.zeros_like(da_w), da_w)
                 x0_w = x0.to(dtype=work_dt)
                 x1_w = x1.to(dtype=work_dt)
@@ -1010,11 +1087,19 @@ class AffineProbPath(ProbPath[PathSample]):
                     safe_diff_w = torch.where(ov_w, torch.zeros_like(diff_w), diff_w)
                     x0_ov_w = torch.where(ov_w, x0_w, torch.zeros_like(x0_w))
                     x1_ov_w = torch.where(ov_w, x1_w, torch.zeros_like(x1_w))
-                    finite_dx_w = torch.where(
-                        ov_w,
-                        safe_da_w * x1_ov_w - safe_da_w * x0_ov_w,
-                        safe_da_w * safe_diff_w,
-                    )
+                    if use_f64_tgrad:
+                        finite_dx_w = torch.where(
+                            ov_w,
+                            _F64GradRowMulFn.apply(safe_da_w, safe_da64_w, x1_ov_w)
+                            - _F64GradRowMulFn.apply(safe_da_w, safe_da64_w, x0_ov_w),
+                            _F64GradRowMulFn.apply(safe_da_w, safe_da64_w, safe_diff_w),
+                        )
+                    else:
+                        finite_dx_w = torch.where(
+                            ov_w,
+                            safe_da_w * x1_ov_w - safe_da_w * x0_ov_w,
+                            safe_da_w * safe_diff_w,
+                        )
                 else:
                     finite_dx_w = safe_da_w * diff_w
                     ov_w_ng = ov_w & (safe_da_w < 1.0)
@@ -1037,7 +1122,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 )
                 finite_dx = finite_dx_w.to(dtype=out_dx_dt)
             else:
-                if _needs_grad(t):
+                if _needs_grad(t) and not use_f64_tgrad:
                     t_r_p = expand_tensor_like(t, x1)
                     da_raw_r = d_alpha_t
                 else:
@@ -1045,7 +1130,16 @@ class AffineProbPath(ProbPath[PathSample]):
                     da_raw_r = scheduler_output.d_alpha_t.reshape(
                         -1, *([1] * (x1.ndim - 1))
                     )
-                if t.dtype.is_floating_point:
+                if use_f64_tgrad:
+                    with torch.no_grad():
+                        da_r_p, is_sing = _poly_safe_da_sub1(
+                            t_r_p.detach(), da_raw_r.detach(), n_poly
+                        )
+                    da64_r, _ = _poly_safe_da_sub1(
+                        t_r_p.to(dtype=torch.float64), None, n_poly
+                    )
+                    safe_da64 = torch.where(is_sing, torch.zeros_like(da64_r), da64_r)
+                elif t.dtype.is_floating_point:
                     da_r_p, is_sing = _poly_safe_da_sub1(t_r_p, da_raw_r, n_poly)
                 else:
                     da_r_p = da_raw_r
@@ -1069,11 +1163,19 @@ class AffineProbPath(ProbPath[PathSample]):
                     )
                     x0_ov = torch.where(ov_diff_grad, x0_f, torch.zeros_like(x0_f))
                     x1_ov = torch.where(ov_diff_grad, x1_f, torch.zeros_like(x1_f))
-                    finite_dx = torch.where(
-                        ov_diff_grad,
-                        safe_ds * x0_ov + safe_da * x1_ov,
-                        safe_da * safe_diff,
-                    )
+                    if use_f64_tgrad:
+                        finite_dx = torch.where(
+                            ov_diff_grad,
+                            _F64GradRowMulFn.apply(safe_ds, -safe_da64, x0_ov)
+                            + _F64GradRowMulFn.apply(safe_da, safe_da64, x1_ov),
+                            _F64GradRowMulFn.apply(safe_da, safe_da64, safe_diff),
+                        )
+                    else:
+                        finite_dx = torch.where(
+                            ov_diff_grad,
+                            safe_ds * x0_ov + safe_da * x1_ov,
+                            safe_da * safe_diff,
+                        )
                 else:
                     finite_dx = safe_da * diff_x
                     if _can_inplace_sample() and diff_x.device.type == "cpu":
