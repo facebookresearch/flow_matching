@@ -93,7 +93,11 @@ def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
         raise ValueError(
             f"Checkpoint URL must not contain whitespace or control characters: {redacted!r}"
         )
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        # urllib's NFKC netloc error would echo the raw userinfo.
+        raise ValueError(f"Checkpoint URL is malformed: {redacted!r}") from None
     scheme = parsed.scheme.lower()
     if scheme != "https":
         raise ValueError(

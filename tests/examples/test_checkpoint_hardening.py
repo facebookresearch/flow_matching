@@ -409,6 +409,10 @@ class TestCheckpointHardening(unittest.TestCase):
                 "/signed/ckpt.pth?X-Amz-Signature=TOK999\t",
                 "https://user:SECRETPW@cdn.example.org\uff0f/ckpt.pth?X-Amz-Signature=TOK999",
                 "//user:SECRETPW@cdn.example.org\uff20evil/ckpt.pth?X-Amz-Signature=TOK999",
+                "https://user:SECRETPW\uff20cdn.example.org/ckpt.pth?X-Amz-Signature=TOK999",
+                "//user:SECRETPW\ufe6bcdn.example.org/ckpt.pth",
+                "https://cdn.example.org\uff1fX-Amz-Signature=TOK999/ckpt.pth",
+                "https://cdn.example.org\uff03TOK999/ckpt.pth",
                 "data:text/plain?token=TOK999",
             ):
                 with self.subTest(bad_loc=bad_loc):
@@ -454,6 +458,12 @@ class TestCheckpointHardening(unittest.TestCase):
                 "/\r/user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
                 "\x00//user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
                 "https://user:SECRETPW@cdn.example.org/run;v=TOK999/ckpt.pth;token=TOK999",
+                "https:/user:SECRETPW@cdn.example.org/ckpt.pth",
+                "https:user:SECRETPW@cdn.example.org/ckpt.pth",
+                "https:\\\\user:SECRETPW@cdn.example.org/ckpt.pth",
+                "https:////user:SECRETPW@cdn.example.org/ckpt.pth",
+                "http\x00s://user:SECRETPW@cdn.example.org/ckpt.pth",
+                "s3:/\x0c/user:SECRETPW@cdn.example.org/ckpt.pth",
             ):
                 redacted_ctl = str(cd_mod.redact_checkpoint_url(ctl_url))
                 self.assertNotIn("SECRETPW", redacted_ctl)
@@ -464,32 +474,57 @@ class TestCheckpointHardening(unittest.TestCase):
                 ),
                 "https://example.org/run/weights.pt",
             )
-            self.assertEqual(
-                cd_mod.redact_checkpoint_url(
-                    "/signed/ckpt.pth?X-Amz-Signature=TOK999#frag", assume_url=True
+            for rel_url, expected in (
+                ("/signed/ckpt.pth?X-Amz-Signature=TOK999#frag", "/signed/ckpt.pth"),
+                ("/signed/ckpt.pth;sid=TOK999", "/signed/ckpt.pth"),
+                ("/a;sid=TOK999/ckpt.pth?x=1", "/a/ckpt.pth"),
+                ("file:/run;tok=TOK999/ckpt.pth?x=1", "file:/run/ckpt.pth"),
+                (
+                    " //user:SECRETPW@cdn.example.org/ckpt.pth",
+                    "//cdn.example.org/ckpt.pth",
                 ),
-                "/signed/ckpt.pth",
-            )
-            with self.assertRaises(ValueError) as rel_vc:
-                ls_mod._validate_checkpoint_url(
-                    "/signed/ckpt.pth?X-Amz-Signature=TOK999"
-                )
-            self.assertNotIn("TOK999", str(rel_vc.exception))
+            ):
+                with self.subTest(rel_url=rel_url):
+                    self.assertEqual(
+                        cd_mod.redact_checkpoint_url(rel_url, assume_url=True), expected
+                    )
+            for bad_direct_url in (
+                "/signed/ckpt.pth?X-Amz-Signature=TOK999",
+                "https://user:SECRETPW\uff20cdn.example.org/ckpt.pth",
+                "https://user:SECRETPW@cdn.example.org\uff0f/ckpt.pth",
+                "https:/user:SECRETPW@cdn.example.org/ckpt.pth",
+            ):
+                with (
+                    self.subTest(bad_direct_url=bad_direct_url),
+                    self.assertRaises(ValueError) as rel_vc,
+                ):
+                    ls_mod._validate_checkpoint_url(bad_direct_url)
+                self.assertNotIn("TOK999", str(rel_vc.exception))
+                self.assertNotIn("SECRETPW", str(rel_vc.exception))
 
-            # Local filesystem paths containing `#`, `;`, or `?` must be preserved intact
-            # by _serialized_args and save_model() -> torch.load() round-trips!
+            # Local filesystem paths containing `#`, `;`, or `?` (including leading `//`)
+            # must be preserved intact by _serialized_args and save_model() -> torch.load()!
             with tempfile.TemporaryDirectory() as local_tmp:
                 with torch.random.fork_rng(devices=[]):
                     torch.default_generator.manual_seed(303)
                     tiny_model = torch.nn.Linear(2, 2)
-                for dirname in ("train#2", "train;2", "train?2"):
+                for idx, (dirname, double_slash) in enumerate(
+                    (
+                        ("train#2", False),
+                        ("train;2", False),
+                        ("train?2", False),
+                        ("train#3", True),
+                        ("a;b", True),
+                    )
+                ):
                     local_dir = pathlib.Path(local_tmp) / dirname
                     local_dir.mkdir()
-                    local_resume = str(local_dir / "weights.pt")
-                    pathlib.Path(local_resume).write_bytes(b"stub")
-                    out_dir = (
-                        pathlib.Path(local_tmp) / f"out_{dirname.replace('?', 'q')}"
+                    real_resume = local_dir / "weights.pt"
+                    real_resume.write_bytes(b"stub")
+                    local_resume = (
+                        "/" + str(real_resume) if double_slash else str(real_resume)
                     )
+                    out_dir = pathlib.Path(local_tmp) / f"out_{idx}"
                     out_dir.mkdir()
                     save_args = argparse.Namespace(
                         output_dir=str(out_dir), resume=local_resume
@@ -1077,9 +1112,9 @@ class TestCheckpointHardening(unittest.TestCase):
                 )
             self.assertIn("date or step number", str(date_ctx.exception))
 
-            # Uppercase / mixed-case SHA-256 prefixes must NOT fail open: matching
-            # bytes load and mismatched bytes raise RuntimeError. Multi-dot names with
-            # an earlier date segment anchor to the final extension's hash suffix.
+            # Uppercase / mixed-case SHA-256 prefixes and multi-dot names must NOT fail
+            # open: every `-<8+ hex>.` segment fails closed (with explicit `-sha256-`
+            # taking precedence over an earlier date segment).
             payload_prefix = hashlib.sha256(payload).hexdigest()[:8]
             wrong_upper = "CAFEBABE" if payload_prefix == "deadbeef" else "DEADBEEF"
             for bad_upper_url in (
@@ -1088,6 +1123,12 @@ class TestCheckpointHardening(unittest.TestCase):
                 f"https://example.org/run/ckpt-SHA256-{wrong_upper}.pth",
                 f"https://example.org/run/ckpt-{wrong_upper}.pth.tar",
                 f"https://example.org/run/ckpt-sha256-{wrong_upper}.tar.gz",
+                f"https://example.org/run/ckpt-{wrong_upper.lower()}.v2.pth",
+                f"https://example.org/run/ckpt-{wrong_upper.lower()}.pth.zip",
+                f"https://example.org/run/ckpt-sha256-{wrong_upper}.pth.tar.gz",
+                "https://example.org/run/release-20261225.v1.pth",
+                "https://example.org/run/release-20261225.v1.tar.gz",
+                f"https://example.org/run/release-20261225.v1-{payload_prefix.upper()}.pth.tar",
             ):
                 with (
                     self.subTest(bad_upper_url=bad_upper_url),
@@ -1102,9 +1143,9 @@ class TestCheckpointHardening(unittest.TestCase):
             for ok_multi_or_upper in (
                 f"https://example.org/run/ckpt-sha256-{payload_prefix.upper()}.pth",
                 f"https://example.org/run/release-20261225.v1-sha256-{payload_prefix.upper()}.pth",
-                f"https://example.org/run/release-20261225.v1-{payload_prefix.upper()}.pth.tar",
-                "https://example.org/run/release-20261225.v1.pth",
-                "https://example.org/run/release-20261225.v1.tar.gz",
+                f"https://example.org/run/release-20261225.v1-sha256-{payload_prefix.upper()}.pth.tar",
+                f"https://example.org/run/ckpt-{payload_prefix}.v2.pth",
+                f"https://example.org/run/model-{payload_prefix}.part-00000001.bin",
             ):
                 with self.subTest(ok_url=ok_multi_or_upper):
                     ok_p = cd_mod.download_https_checkpoint(

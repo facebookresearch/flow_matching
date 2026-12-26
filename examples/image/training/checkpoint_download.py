@@ -12,6 +12,7 @@ import re
 import socket
 import string
 import tempfile
+import unicodedata
 import urllib.request
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional, Union
@@ -24,21 +25,44 @@ MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
 _WHATWG_C0_AND_SPACE = "".join(chr(c) for c in range(33))
 _URL_STRIP_CTL_TABLE = {9: None, 10: None, 13: None}
-# Verify every torch.hub-style `-<8+ hex>.` prefix and explicit `-sha256-<8+ hex>.`
-# prefix anchored before the final file extension (including standard compound
-# checkpoint/archive suffixes such as `.pth.tar` and `.tar.gz`, case-insensitive,
-# failing closed for uppercase or all-digit SHA-256 prefixes while avoiding false
-# matches on earlier dot-separated segments like `release-20261225.v1-sha256-<hash>.pth`).
-_HASH_REGEX = re.compile(
-    r"-(?:sha256-)?([0-9a-f]{8,})"
-    r"(?=\.(?:(?:pth|pt|ckpt|bin|safetensors)\.(?:tar|gz|bz2|xz|zst)"
-    r"|tar\.(?:gz|bz2|xz|zst)|[^.]+)$)",
-    re.IGNORECASE,
-)
+_SPECIAL_URL_SCHEMES = frozenset({"file", "ftp", "http", "https", "ws", "wss"})
+_URL_SCHEME_CHARS = frozenset(string.ascii_lowercase + string.digits + "+-.")
+# Verify the first explicit `-sha256-<8+ hex>.` segment, or else the first
+# torch.hub-style `-<8+ hex>.` segment (case-insensitive, failing closed even for
+# all-digit prefixes). Mark the hash as `-sha256-<hash>` when an earlier segment such
+# as a date also looks like hex (`release-20261225.v1-sha256-<hash>.pth`).
+_HASH_REGEX = re.compile(r"-(?:sha256-)?([0-9a-f]{8,})\.", re.IGNORECASE)
 
 
 def _strip_url_path_params(path: str) -> str:
     return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
+
+
+def _strip_scheme_userinfo(text: str) -> str:
+    # WHATWG parsers read an authority after a special scheme even without `//`
+    # (`https:/u:p@h`, `https:\\u:p@h`, `https:u:p@h`), and a stray control or space
+    # in the scheme or before `//` hides it from urllib; drop any `userinfo@` there
+    # in linear time.
+    colon = text.find(":")
+    if colon <= 0:
+        return text
+    scheme = "".join(
+        ch for ch in text[:colon] if ch.isprintable() and not ch.isspace()
+    ).lower()
+    if not scheme[:1].isalpha() or not set(scheme) <= _URL_SCHEME_CHARS:
+        return text
+    start = colon + 1
+    slashes = 0
+    while start < len(text) and (
+        text[start] in "/\\" or text[start].isspace() or not text[start].isprintable()
+    ):
+        slashes += text[start] in "/\\"
+        start += 1
+    if slashes < 2 and scheme not in _SPECIAL_URL_SCHEMES:
+        return text
+    stops = [i for i in (text.find(ch, start) for ch in "/\\?#") if i != -1]
+    at = text.rfind("@", start, min(stops, default=len(text)))
+    return text if at == -1 else text[:start] + text[at + 1 :]
 
 
 def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
@@ -47,14 +71,25 @@ def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
     # Match urllib.parse.urlsplit's WHATWG C0-prefix and TAB/CR/LF stripping so
     # embedded control characters before/inside `://` or `//` cannot bypass redaction.
     normalized = value.translate(_URL_STRIP_CTL_TABLE).lstrip(_WHATWG_C0_AND_SPACE)
-    if "://" in normalized or normalized.startswith("//"):
+    scrubbed = _strip_scheme_userinfo(normalized)
+    if scrubbed != normalized:
+        value = normalized = scrubbed
+    if "://" in normalized or (
+        normalized.startswith("//")
+        and (
+            assume_url
+            or "@" in unicodedata.normalize("NFKC", normalized[2:].split("/", 1)[0])
+        )
+    ):
         try:
             parsed = urlparse(normalized)
             host = parsed.hostname or ""
         except ValueError:
-            # Malformed authority (e.g. broken IPv6 bracket or NFKC-invalid netloc):
-            # strip any userinfo before `@` in the authority segment and drop query/fragment.
-            head = re.split(r"[?#]", normalized, maxsplit=1)[0]
+            # Split the NFKC form: urllib rejected the netloc because NFKC (as applied
+            # by IDNA) maps look-alikes such as U+FF20 to '@', '?', '#', '/' or ':'.
+            head = re.split(
+                r"[?#]", unicodedata.normalize("NFKC", normalized), maxsplit=1
+            )[0]
             if head.startswith("//"):
                 auth_start = 2
             else:
@@ -315,7 +350,9 @@ def download_https_checkpoint(
     cache_dir.mkdir(parents=True, exist_ok=True)
     cached_file = cache_dir / filename
 
-    hash_match = _HASH_REGEX.search(filename)
+    hash_matches = list(_HASH_REGEX.finditer(filename))
+    marked = [m for m in hash_matches if m.group(0)[:8].lower() == "-sha256-"]
+    hash_match = (marked or hash_matches)[0] if hash_matches else None
     hash_prefix = hash_match.group(1).lower() if hash_match else None
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
