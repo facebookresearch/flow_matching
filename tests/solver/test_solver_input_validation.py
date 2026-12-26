@@ -1264,9 +1264,16 @@ class TestODESolverInputValidation(unittest.TestCase):
             class _CondLinearField(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.proj = torch.nn.Linear(
-                        1, 1, bias=False, device=dev, dtype=torch.bfloat16
-                    )
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        self.proj = torch.nn.Linear(
+                            1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                        )
                     with torch.no_grad():
                         self.proj.weight.fill_(1.0)
 
