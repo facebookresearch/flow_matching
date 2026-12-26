@@ -77,6 +77,96 @@ def _align_logits_and_tokens(
     return posterior, x_t
 
 
+def _is_builtin_poly_call(scheduler: ConvexScheduler) -> bool:
+    """Return True when ``scheduler`` uses the unmodified ``PolynomialConvexScheduler.__call__``."""
+    sched_cls = scheduler.__class__
+    if sched_cls is PolynomialConvexScheduler:
+        return True
+    return (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and sched_cls.__call__ is PolynomialConvexScheduler.__call__
+    )
+
+
+def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:
+    """Compute ``num / denom`` isolating zero-denominator and non-finite rows in backward."""
+    bad = (denom == 0) | (~torch.isfinite(denom)) | (~torch.isfinite(num))
+    safe_num = torch.where(bad, torch.zeros_like(num), num)
+    safe_d = torch.where(bad, torch.ones_like(denom), denom)
+    live = safe_num / safe_d
+    raw_sing = num.detach() / denom.detach()
+    return torch.where(bad, raw_sing, live)
+
+
+def _reduce_to_shape(grad: Tensor, target_shape: torch.Size) -> Tensor:
+    """Sum broadcast axes of ``grad`` to match ``target_shape``."""
+    while grad.ndim > len(target_shape):
+        grad = grad.sum(dim=0)
+    reduce_dims = [
+        i
+        for i, (g_sz, t_sz) in enumerate(zip(grad.shape, target_shape))
+        if t_sz == 1 and g_sz != 1
+    ]
+    if reduce_dims:
+        grad = grad.sum(dim=reduce_dims, keepdim=True)
+    return grad
+
+
+class _ZeroSafeScaleMulFn(torch.autograd.Function):
+    """Multiply ``scale * delta`` in eager mode with singular-row backward isolation.
+
+    Applies row-level ``point_mass_inf`` zeroing in forward while reducing
+    ``grad_scale`` directly to the un-broadcasted ``scale.shape`` in backward
+    (preserving bitwise gradient parity on ordinary steps), and saves ``delta``
+    only when ``scale`` requires gradients.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        scale: Tensor,
+        delta: Tensor,
+        bad_s: Tensor,
+        point_mass_inf: Tensor,
+    ) -> Tensor:
+        eff_scale = torch.where(point_mass_inf, torch.zeros_like(scale), scale)
+        res = eff_scale * delta
+        ctx.save_delta = bool(ctx.needs_input_grad[0])
+        ctx.delta_shape = delta.shape
+        ctx.delta_dtype = delta.dtype
+        ctx.scale_shape = scale.shape
+        ctx.scale_dtype = scale.dtype
+        if ctx.save_delta:
+            ctx.save_for_backward(scale, bad_s, delta)
+        else:
+            ctx.save_for_backward(scale, bad_s)
+        return res
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: Tensor
+    ) -> tuple[Optional[Tensor], Optional[Tensor], None, None]:
+        grad_out = grad_outputs[0]
+        if ctx.save_delta:
+            scale, bad_s, delta = ctx.saved_tensors
+        else:
+            scale, bad_s = ctx.saved_tensors
+            delta = None
+        grad_scale: Optional[Tensor] = None
+        grad_delta: Optional[Tensor] = None
+        if ctx.needs_input_grad[0] and delta is not None:
+            gs_raw = _reduce_to_shape(grad_out * delta, ctx.scale_shape)
+            grad_scale = torch.where(bad_s, torch.zeros_like(gs_raw), gs_raw)
+            if grad_scale.dtype != ctx.scale_dtype:
+                grad_scale = grad_scale.to(dtype=ctx.scale_dtype)
+        if ctx.needs_input_grad[1]:
+            safe_s = torch.where(bad_s, torch.zeros_like(scale), scale)
+            grad_delta = _reduce_to_shape(grad_out * safe_s, ctx.delta_shape)
+            if grad_delta.dtype != ctx.delta_dtype:
+                grad_delta = grad_delta.to(dtype=ctx.delta_dtype)
+        return grad_scale, grad_delta, None, None
+
+
 def _promote_float_dtypes(dt1: torch.dtype, dt2: torch.dtype) -> torch.dtype:
     """Return promoted floating dtype without torch.promote_types (PyTorch 2.1 fullgraph-safe)."""
     if dt1 == dt2:
@@ -158,9 +248,10 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         x0, x1 = _align_sample_axes(x_0, x_1)
         sample_shape = torch.broadcast_shapes(x0.shape, x1.shape)
 
-        rand_dtype = torch.float64 if t.dtype == torch.float64 else torch.float32
+        eval_dtype = torch.float64 if t.dtype == torch.float64 else torch.float32
+        rand_dtype = torch.float32 if x_1.device.type == "mps" else torch.float64
         t_eval = (
-            t.to(dtype=rand_dtype) if t.dtype in (torch.float16, torch.bfloat16) else t
+            t.to(dtype=eval_dtype) if t.dtype in (torch.float16, torch.bfloat16) else t
         )
         alpha_t = self.scheduler(t_eval).alpha_t.to(dtype=rand_dtype)
         alpha_t = alpha_t.reshape(-1, *([1] * (len(sample_shape) - 1)))
@@ -175,11 +266,9 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
     def _jump_rate_scale(
         self, t_aligned: Tensor, target_dtype: Optional[torch.dtype] = None
     ) -> tuple[Tensor, bool]:
-        if (
-            type(self.scheduler) is PolynomialConvexScheduler
-            and t_aligned.dtype.is_floating_point
-        ):
-            n = float(self.scheduler.n)
+        track_t_grad = torch.is_grad_enabled() and t_aligned.requires_grad
+        if _is_builtin_poly_call(self.scheduler) and t_aligned.dtype.is_floating_point:
+            n = float(self.scheduler.n)  # type: ignore[attr-defined]
             if n != 1.0:
                 out_dt = (
                     _promote_float_dtypes(t_aligned.dtype, target_dtype)
@@ -222,21 +311,41 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 safe_denom_wide = torch.where(
                     use_wide, denom_wide, torch.ones_like(denom_wide)
                 )
-                wide_scale = (d_alpha_wide / safe_denom_wide).to(dtype=scale_dt)
+                if track_t_grad:
+                    wide_scale = _safe_div_grad(d_alpha_wide, safe_denom_wide).to(
+                        dtype=scale_dt
+                    )
+                else:
+                    wide_scale = (d_alpha_wide / safe_denom_wide).to(dtype=scale_dt)
                 t_base = torch.where(
                     use_wide, torch.full_like(t_aligned, 0.5), t_aligned
                 )
                 base_out = self.scheduler(t_base)
-                base_denom = 1 - base_out.alpha_t
+                base_denom = base_out.sigma_t
                 safe_base_denom = torch.where(
                     use_wide, torch.ones_like(base_denom), base_denom
                 )
-                base_scale = (base_out.d_alpha_t / safe_base_denom).to(dtype=scale_dt)
+                if torch.is_grad_enabled() and (
+                    base_out.d_alpha_t.requires_grad or safe_base_denom.requires_grad
+                ):
+                    base_scale = _safe_div_grad(base_out.d_alpha_t, safe_base_denom).to(
+                        dtype=scale_dt
+                    )
+                else:
+                    base_scale = (base_out.d_alpha_t / safe_base_denom).to(
+                        dtype=scale_dt
+                    )
                 return torch.where(use_wide, wide_scale, base_scale), (
                     out_dt == torch.float16
                 )
         scheduler_output = self.scheduler(t_aligned)
-        raw_denom = 1 - scheduler_output.alpha_t
+        raw_denom = scheduler_output.sigma_t
+        if (
+            torch.is_grad_enabled()
+            and (scheduler_output.d_alpha_t.requires_grad or raw_denom.requires_grad)
+            and not raw_denom.dtype.is_complex
+        ):
+            return _safe_div_grad(scheduler_output.d_alpha_t, raw_denom), False
         return scheduler_output.d_alpha_t / raw_denom, False
 
     def _one_hot_velocity(
@@ -272,16 +381,35 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             tail_diag = -off_diag.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
         delta = torch.where(one_hot_bool, diag, posterior)
+        needs_grad = torch.is_grad_enabled() and (
+            delta.requires_grad or scale.requires_grad
+        )
+        if not scale.dtype.is_complex:
+            pm_row = (tail_diag.detach() == 0) & torch.isinf(scale.detach())
+            eff_scale = torch.where(pm_row, torch.zeros_like(scale), scale)
+        else:
+            eff_scale = scale
         if widened_fp16:
+            bad_s = ~torch.isfinite(scale)
+            safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
             s_div = torch.where(
-                scale.abs() > 32768.0,
-                torch.full_like(scale, 256.0),
-                torch.ones_like(scale),
+                safe_s.abs() > 32768.0,
+                torch.full_like(safe_s, 256.0),
+                torch.ones_like(safe_s),
             )
-            return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
+            live = (delta * (safe_s / s_div).to(dtype=torch.float16)) * s_div.to(
                 dtype=torch.float16
             )
-        res = scale * delta
+            sing = (eff_scale.detach() * delta.detach()).to(dtype=torch.float16)
+            return torch.where(bad_s, sing, live)
+        if needs_grad and not scale.dtype.is_complex:
+            bad_s = ~torch.isfinite(scale)
+            safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
+            live = safe_s * delta
+            sing = eff_scale.detach() * delta.detach()
+            res = torch.where(bad_s, sing, live)
+        else:
+            res = eff_scale * delta
         return res.to(dtype=torch.float16) if narrow_to_fp16 else res
 
     def posterior_to_velocity(
@@ -309,7 +437,12 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
             ``narrow[0] == t.shape[0]``); if both batched and right-aligned shared
             readings are valid (for example ``B == L``), a ``ValueError`` is raised
             asking for explicit axes. With a 0-D scalar ``t``, standard
-            right-aligned broadcasting is used.
+            right-aligned broadcasting is used. At singular jump-rate endpoints
+            (such as ``t = 1`` where ``sigma_t == 0``, or ``t = 0`` for
+            ``PolynomialConvexScheduler(n < 1)``), exact point-mass posteriors
+            map ``0 * inf`` to ``0`` and reverse-/forward-mode derivatives on
+            singular rows use a zero surrogate so unselected singular rows do
+            not inject ``NaN`` into shared gradients.
 
         Returns:
             Tensor: velocity.
@@ -323,12 +456,18 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 f"x_t must be an integer tensor of token indices, got dtype {x_t.dtype}."
             )
 
-        promote_fp16_poly_grad = (
-            type(self.scheduler) is PolynomialConvexScheduler
-            and float(self.scheduler.n) < 1.0
-            and posterior_logits.dtype == torch.float16
+        is_fp16_grad = (
+            posterior_logits.dtype == torch.float16
             and posterior_logits.requires_grad
             and torch.is_grad_enabled()
+        )
+        promote_fp16_poly_grad = (
+            posterior_logits.dtype == torch.float16
+            and t.dtype in (torch.float32, torch.float64)
+        ) or (
+            is_fp16_grad
+            and _is_builtin_poly_call(self.scheduler)
+            and float(self.scheduler.n) < 1.0  # type: ignore[attr-defined]
         )
         narrow_fp16_poly_grad = promote_fp16_poly_grad and (
             t.dtype == torch.float16 or not t.dtype.is_floating_point
@@ -412,42 +551,88 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         else:
             tail_diag = -out.sum(dim=-1, keepdim=True)
         diag = torch.where(p_xt > 0.75, tail_diag, p_xt - 1.0)
+        # Row-level exact point-mass detection from the already-computed
+        # off-diagonal sum ``tail_diag`` (shape (..., 1)): zero off-diagonal
+        # mass (``tail_diag == 0``) at ``scale == +-inf`` gives exact 0 with
+        # zero extra full-vocab passes (1.0x speed and HBM on ordinary steps),
+        # while preserving NaN logits (where ``tail_diag`` is NaN -> False).
+        if not scale.dtype.is_complex:
+            point_mass_inf = (tail_diag.detach() == 0) & torch.isinf(scale.detach())
+            eff_scale = torch.where(point_mass_inf, torch.zeros_like(scale), scale)
+        else:
+            eff_scale = scale
+
+        in_functorch = torch._C._are_functorch_transforms_active()
+        has_dual_tangent = (not in_functorch) and (
+            torch.autograd.forward_ad.unpack_dual(posterior).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(scale).tangent is not None
+        )
         if not (
             posterior.requires_grad
             or scale.requires_grad
-            or torch._C._are_functorch_transforms_active()
+            or has_dual_tangent
+            or in_functorch
             or torch.jit.is_tracing()
         ):
             out.scatter_(-1, idx, diag)
             if widened_fp16:
                 s_div = torch.where(
-                    scale.abs() > 32768.0,
-                    torch.full_like(scale, 256.0),
-                    torch.ones_like(scale),
+                    eff_scale.abs() > 32768.0,
+                    torch.full_like(eff_scale, 256.0),
+                    torch.ones_like(eff_scale),
                 )
-                s_a = (scale / s_div).to(dtype=torch.float16)
+                s_a = (eff_scale / s_div).to(dtype=torch.float16)
                 s_b = s_div.to(dtype=torch.float16)
                 if out.shape == torch.broadcast_shapes(out.shape, s_a.shape):
                     out.mul_(s_a)
                     out.mul_(s_b)
                     return out
                 return (out * s_a) * s_b
-            if scale.dtype == out.dtype and out.shape == torch.broadcast_shapes(
-                out.shape, scale.shape
+            if eff_scale.dtype == out.dtype and out.shape == torch.broadcast_shapes(
+                out.shape, eff_scale.shape
             ):
-                out.mul_(scale)
+                out.mul_(eff_scale)
                 return out
-            return scale * out
+            return eff_scale * out
         delta = out.scatter(-1, idx, diag)
         del out
+        use_custom_mul = (
+            torch.is_grad_enabled()
+            and (delta.requires_grad or scale.requires_grad)
+            and not scale.dtype.is_complex
+            and not has_dual_tangent
+            and not in_functorch
+            and not torch.jit.is_tracing()
+        )
         if widened_fp16:
+            bad_s = ~torch.isfinite(scale)
+            safe_s = torch.where(bad_s, torch.zeros_like(scale), scale)
             s_div = torch.where(
-                scale.abs() > 32768.0,
-                torch.full_like(scale, 256.0),
-                torch.ones_like(scale),
+                safe_s.abs() > 32768.0,
+                torch.full_like(safe_s, 256.0),
+                torch.ones_like(safe_s),
             )
-            return (delta * (scale / s_div).to(dtype=torch.float16)) * s_div.to(
-                dtype=torch.float16
+            s_a = (
+                torch.where(bad_s, scale, safe_s / s_div).to(dtype=torch.float16)
+                if use_custom_mul
+                else (safe_s / s_div).to(dtype=torch.float16)
             )
-        res = scale * delta
+            s_b = s_div.to(dtype=torch.float16)
+            if use_custom_mul:
+                res_a = _ZeroSafeScaleMulFn.apply(s_a, delta, bad_s, point_mass_inf)
+                return res_a * s_b
+            live = (delta * s_a) * s_b
+            sing = (eff_scale.detach() * delta.detach()).to(dtype=torch.float16)
+            return torch.where(bad_s, sing, live)
+        if use_custom_mul:
+            bad_s = ~torch.isfinite(scale)
+            res = _ZeroSafeScaleMulFn.apply(scale, delta, bad_s, point_mass_inf)
+        elif not scale.dtype.is_complex:
+            bad_s = ~torch.isfinite(scale)
+            safe_s = torch.where(bad_s, torch.zeros_like(eff_scale), eff_scale)
+            live = safe_s * delta
+            sing = eff_scale.detach() * delta.detach()
+            res = torch.where(bad_s, sing, live)
+        else:
+            res = eff_scale * delta
         return res.to(dtype=torch.float16) if narrow_fp16_poly_grad else res
