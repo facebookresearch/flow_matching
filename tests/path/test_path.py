@@ -2099,6 +2099,20 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         y_bp.clone().requires_grad_(True), x_bp, t_bp
                     )
                     self.assertTrue(torch.equal(out_bp.detach(), ref_bp))
+                # x = t * finfo.max stays finite when t.requires_grad=True across all 4 CondOT ops
+                for dt_m, num_m in ((torch.float32, 2039), (torch.float64, 3403)):
+                    tm = torch.tensor(
+                        [num_m / 4096.0], device=dev, dtype=dt_m, requires_grad=True
+                    )
+                    xm = (tm.detach() * torch.finfo(dt_m).max).clone()
+                    zm = torch.zeros_like(xm)
+                    for out_m in (
+                        CondOTProbPath().epsilon_to_target(zm, xm, tm),
+                        CondOTProbPath().target_to_epsilon(zm, xm, 1.0 - tm),
+                        CondOTProbPath().epsilon_to_velocity(zm, xm, tm),
+                        CondOTProbPath().target_to_velocity(xm, zm, 1.0 - tm),
+                    ):
+                        self.assertTrue(torch.isfinite(out_m).all())
 
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(

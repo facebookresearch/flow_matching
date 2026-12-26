@@ -295,10 +295,10 @@ def _condot_diff_div(
         one_d = torch.ones_like(d_w)
         d_live = torch.where(bad, one_d, d_w)
         if _needs_grad(d_w):
-            inv_live = _safe_div_grad(one_d, d_live)
             bad = bad | ~(diff_det.abs() < math.inf)
             diff_live = torch.where(bad, torch.zeros_like(diff), diff)
-            live = diff_live * inv_live
+            d_live_t = torch.where(bad, one_d, d_w)
+            live = _safe_div_grad(diff_live, d_live_t)
         else:
             live = diff / d_live
         res = torch.where(bad, diff_det / d_det, live)
@@ -329,9 +329,9 @@ def _condot_convex_div(
         d_live = torch.where(bad, one_d, d_w)
         if _needs_grad(c_w, d_w):
             bad = bad | ~(num_det.abs() < math.inf)
-            live = torch.where(bad, torch.zeros_like(num), num) * _safe_div_grad(
-                one_d, d_live
-            )
+            num_live = torch.where(bad, torch.zeros_like(num), num)
+            d_live_t = torch.where(bad, one_d, d_w)
+            live = _safe_div_grad(num_live, d_live_t)
         else:
             live = num / d_live
         res = torch.where(bad, sing, live)
@@ -1149,9 +1149,9 @@ class AffineProbPath(ProbPath[PathSample]):
         """
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
-            # alpha_t + sigma_t == 1 identically: (x_t - sigma_t*eps) / alpha_t
-            # == eps + (x_t - eps) / alpha_t, preserving exact x_1 == eps and dt == 0
-            # when x_t == eps even if sigma_t rounds to 1 (e.g. Poly(2) FP16 t=2^-7).
+            # CondOT uses the short classical fast path (with float32 promotion for half
+            # inputs); Poly uses _combine_convex_div (split residual for denom < 0.05,
+            # e.g. Poly(2) FP16 t=2^-7).
             t_f = (
                 t
                 if (t.dtype.is_floating_point or t.dtype.is_complex)
@@ -1381,9 +1381,9 @@ class AffineProbPath(ProbPath[PathSample]):
         """
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
-            # alpha_t + sigma_t == 1 identically: (x_t - alpha_t*x_1) / sigma_t
-            # == x_1 + (x_t - x_1) / sigma_t, preserving exact eps == x_1 and dt == 0
-            # when x_t == x_1 even if alpha_t rounds to 1 (e.g. Poly(0.25) t=1-2^-24).
+            # CondOT uses the short classical fast path (with float32 promotion for half
+            # inputs); Poly uses _combine_convex_div (split residual for denom < 0.05,
+            # e.g. Poly(0.25) t=1-2^-24).
             t_f = (
                 t
                 if (t.dtype.is_floating_point or t.dtype.is_complex)
