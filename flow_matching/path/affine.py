@@ -118,9 +118,13 @@ except ImportError:
     _FAKE_TENSOR_CLS = None  # type: ignore[assignment,misc]
 
 try:
-    from torch.fx.experimental.proxy_tensor import get_proxy_mode as _GET_PROXY_MODE
+    import torch.fx.experimental.proxy_tensor as _proxy_tensor_mod
+
+    _GET_PROXY_MODE = getattr(_proxy_tensor_mod, "get_proxy_mode", None) or getattr(
+        _proxy_tensor_mod, "get_innermost_proxy_mode", None
+    )
 except ImportError:
-    _GET_PROXY_MODE = None  # type: ignore[assignment]
+    _GET_PROXY_MODE = None
 
 
 def _has_forward_ad_tangent(*tensors: Tensor) -> bool:
@@ -141,6 +145,25 @@ def _is_proxy_or_fake(*tensors: Tensor) -> bool:
     if _GET_PROXY_MODE is not None and _GET_PROXY_MODE() is not None:
         return True
     return False
+
+
+def _pair_shape(x: Tensor, y: Tensor) -> torch.Size:
+    return x.shape if x.shape == y.shape else torch.broadcast_shapes(x.shape, y.shape)
+
+
+def _broadcasts_into(target_shape: torch.Size, *tensors: Tensor) -> bool:
+    t_ndim = len(target_shape)
+    for item in tensors:
+        s = item.shape
+        if s == target_shape:
+            continue
+        if len(s) > t_ndim:
+            return False
+        offset = t_ndim - len(s)
+        for idx, dim_sz in enumerate(s):
+            if dim_sz != 1 and dim_sz != target_shape[offset + idx]:
+                return False
+    return True
 
 
 def _align_coef_to_rank(source: Tensor, target_shape: torch.Size) -> Tensor:
@@ -248,7 +271,7 @@ def _combine(
     coefs_finite: bool = False,
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
-    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    target_shape = _pair_shape(x, y)
     a_r = _align_coef_to_rank(a, target_shape)
     b_r = _align_coef_to_rank(b, target_shape)
     if half_source is not None:
@@ -284,7 +307,7 @@ def _combine_div(
     num_coeff: Tensor, x: Tensor, y: Tensor, denom: Tensor, t: Tensor
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
-    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    target_shape = _pair_shape(x, y)
     c_r = _align_coef_to_rank(num_coeff, target_shape)
     d_r = _align_coef_to_rank(denom, target_shape)
     out_dt = _half_target_dtype(c_r, x, y, d_r)
@@ -328,7 +351,7 @@ def _condot_operands(
     x: Tensor, y: Tensor, coef: Tensor, t: Tensor, half_source: Tensor
 ) -> tuple[Tensor, Tensor, Tensor, Optional[torch.dtype]]:
     x, y = _align_conversion_axes(x, y, t)
-    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    target_shape = _pair_shape(x, y)
     c_r = _align_coef_to_rank(coef, target_shape)
     out_dt = _half_target_dtype(half_source, half_source, x, y)
     if out_dt is not None:
@@ -382,9 +405,7 @@ def _condot_convex_div(
 ) -> Tensor:
     """Fast path for CondOT ``(x - comp * base) / denom`` (2 full-size ops without grad)."""
     x_w, b_w, c_w, out_dt = _condot_operands(x, base, comp, t, half_source)
-    d_w = _align_coef_to_rank(denom, torch.broadcast_shapes(x_w.shape, b_w.shape)).to(
-        dtype=c_w.dtype
-    )
+    d_w = _align_coef_to_rank(denom, _pair_shape(x_w, b_w)).to(dtype=c_w.dtype)
     num = torch.addcmul(x_w, b_w, c_w, value=-1.0)
     if d_w.dtype.is_complex or not _needs_grad(x_w, b_w, c_w, d_w):
         res = num / d_w
@@ -417,7 +438,7 @@ def _combine_diff_div(
 ) -> Tensor:
     """Compute ``(num_scale * (x - y)) / denom`` with half promotion and singular-row isolation."""
     x, y = _align_conversion_axes(x, y, t)
-    target_shape = torch.broadcast_shapes(x.shape, y.shape)
+    target_shape = _pair_shape(x, y)
     n_r = _align_coef_to_rank(num_scale, target_shape)
     d_r = _align_coef_to_rank(denom, target_shape)
     if half_source is not None:
@@ -501,9 +522,7 @@ def _combine_diff_div(
                 ov = raw_diff.isinf() & split
                 res = (raw_diff * mult) / d2
                 res = torch.where(ov, x_w * scale_raw - y_w * scale_raw, res)
-            elif raw_diff.shape == torch.broadcast_shapes(
-                raw_diff.shape, mult.shape, d2.shape
-            ):
+            elif _broadcasts_into(raw_diff.shape, mult, d2):
                 if bool(use_ratio.all()):
                     raw_diff.mul_(scale_raw)
                 else:
@@ -512,14 +531,8 @@ def _combine_diff_div(
                 res = raw_diff
             else:
                 res = (raw_diff * mult) / d2
-        elif (
-            can_inplace
-            and raw_diff.shape
-            == torch.broadcast_shapes(raw_diff.shape, mult.shape, d2.shape)
-            and raw_diff.shape
-            == torch.broadcast_shapes(
-                raw_diff.shape, x_w.shape, y_w.shape, scale_raw.shape
-            )
+        elif can_inplace and _broadcasts_into(
+            raw_diff.shape, mult, d2, x_w, y_w, scale_raw
         ):
             # Zero-sync CUDA/MPS fast path: mutate owned raw_diff in place, fuse
             # overflow fallback via addcmul_, and write torch.where back into raw_diff
@@ -564,7 +577,7 @@ def _combine_convex_div(
     ``base`` and ``dt == 0`` when ``x == base`` and ``comp`` rounds to ``1``).
     """
     x, base = _align_conversion_axes(x, base, t)
-    target_shape = torch.broadcast_shapes(x.shape, base.shape)
+    target_shape = _pair_shape(x, base)
     c_r = _align_coef_to_rank(comp, target_shape)
     d_r = _align_coef_to_rank(denom, target_shape)
     if half_source is not None:
@@ -815,9 +828,31 @@ class AffineProbPath(ProbPath[PathSample]):
                 da_w = n_poly * torch.pow(safe_t_w, n_poly - 1.0)
                 is_sing = at_sing | torch.isinf(da_w)
                 safe_da_w = torch.where(is_sing, torch.zeros_like(da_w), da_w)
-                finite_dx = (
-                    safe_da_w * (x1.to(dtype=work_dt) - x0.to(dtype=work_dt))
-                ).to(dtype=out_dx_dt)
+                x0_w = x0.to(dtype=work_dt)
+                x1_w = x1.to(dtype=work_dt)
+                diff_w = x1_w - x0_w
+                ov_w = (
+                    diff_w.detach().isinf()
+                    & torch.isfinite(x0_w.detach())
+                    & torch.isfinite(x1_w.detach())
+                )
+                if _needs_grad(t_w, x0, x1):
+                    safe_diff_w = torch.where(ov_w, torch.zeros_like(diff_w), diff_w)
+                    x0_ov_w = torch.where(ov_w, x0_w, torch.zeros_like(x0_w))
+                    x1_ov_w = torch.where(ov_w, x1_w, torch.zeros_like(x1_w))
+                    finite_dx = torch.where(
+                        ov_w,
+                        safe_da_w * x1_ov_w - safe_da_w * x0_ov_w,
+                        safe_da_w * safe_diff_w,
+                    ).to(dtype=out_dx_dt)
+                else:
+                    finite_dx_w = safe_da_w * diff_w
+                    ov_w_ng = ov_w & (safe_da_w < 1.0)
+                    finite_dx = torch.where(
+                        ov_w_ng,
+                        safe_da_w * x1_w - safe_da_w * x0_w,
+                        finite_dx_w,
+                    ).to(dtype=out_dx_dt)
             else:
                 is_sing = (t_exp == 0.0) | torch.isinf(d_alpha_t)
                 safe_da = torch.where(is_sing, torch.zeros_like(d_alpha_t), d_alpha_t)
@@ -932,7 +967,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 elif can_inplace_sample:
                     # Zero-sync CUDA/MPS fast path: mask in place without
                     # broadcasting (B, 1) derivatives into 4 (B, D) temporaries,
-                    # and skip d_alpha_t isinf for concrete VP/LinearVP.
+                    # and skip d_alpha_t isinf for concrete LinearVP.
                     ds_term = d_sigma_t * x0
                     ds_term.masked_fill_(torch.isinf(d_sigma_t) & (x0 == 0), 0.0)
                     da_term = d_alpha_t * x1

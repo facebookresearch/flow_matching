@@ -2585,6 +2585,71 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     torch.tensor([1.0], device=dev, dtype=torch.float16),
                 )
                 self.assertTrue(torch.equal(s_vp2.dx_t, torch.zeros_like(s_vp2.dx_t)))
+                # (10) Real (default) make_fx traces Poly(0.5), LinearVP, VP, and Poly(0.5) t2v on 2.1.2+
+                for sched_rfx in (
+                    PolynomialConvexScheduler(0.5),
+                    LinearVPScheduler(),
+                    VPScheduler(),
+                ):
+                    p_rfx = AffineProbPath(sched_rfx)
+                    gm_r = make_fx(
+                        lambda a, b, tm: p_rfx.sample(a, b, tm).dx_t,
+                    )(
+                        torch.tensor([[1.0], [2.0]], device=dev),
+                        torch.tensor([[3.0], [4.0]], device=dev),
+                        torch.tensor([0.25, 0.75], device=dev),
+                    )
+                    self.assertTrue(
+                        torch.isfinite(
+                            gm_r(
+                                torch.tensor([[1.0], [2.0]], device=dev),
+                                torch.tensor([[3.0], [4.0]], device=dev),
+                                torch.tensor([0.25, 0.75], device=dev),
+                            )
+                        ).all()
+                    )
+                gm_rt2v = make_fx(
+                    lambda a, b, tm: p_p05.target_to_velocity(a, b, tm),
+                )(
+                    torch.tensor([[1.0], [2.0]], device=dev),
+                    torch.tensor([[3.0], [4.0]], device=dev),
+                    torch.tensor([0.25, 0.75], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(
+                        gm_rt2v(
+                            torch.tensor([[1.0], [2.0]], device=dev),
+                            torch.tensor([[3.0], [4.0]], device=dev),
+                            torch.tensor([0.25, 0.75], device=dev),
+                        )
+                    ).all()
+                )
+                # (11) BF16 Poly(0.5) opposite endpoints +-2^127 at t=1 stay finite without unselected NaN leak
+                x0_bf = torch.tensor(
+                    [[-(2.0**127)], [1.0]],
+                    device=dev,
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                x1_bf = torch.tensor(
+                    [[2.0**127], [2.0]],
+                    device=dev,
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                t_bf = torch.tensor(
+                    [1.0, 0.5],
+                    device=dev,
+                    dtype=torch.bfloat16,
+                    requires_grad=True,
+                )
+                s_bf = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                    x0_bf, x1_bf, t_bf
+                )
+                (gt_bf,) = torch.autograd.grad(s_bf.dx_t[1].sum(), (t_bf,))
+                self.assertTrue(torch.isfinite(s_bf.dx_t).all())
+                self.assertTrue(torch.isfinite(gt_bf).all())
+                self.assertEqual(gt_bf[0].item(), 0.0)
 
 
 if __name__ == "__main__":
