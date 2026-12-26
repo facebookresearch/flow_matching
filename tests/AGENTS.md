@@ -18,7 +18,7 @@ tests/
 ├── path/                       # Path, scheduler, schedule_transform, time_samplers, ot_coupling, geodesic fast path, mixture broadcast/dtypes/posterior_to_velocity
 ├── repo/                       # Repo hygiene, packaging/sdist, setup/docs security, workflow security
 ├── solver/                     # ODE (incl. batched_divergence & validation), SDE (incl. precompute), discrete (incl. fast paths & strict), Riemannian (incl. validation), get_nearest_times
-└── utils/                      # Manifolds (incl. SO3, PoincareBall R4 numerics, FlatTorus R4 dispatch/numerics, ProductManifold, dist & numerics), CFGModelWrapper, utils, categorical
+└── utils/                      # Manifolds (incl. SO3, PoincareBall numerics in `test_poincare_r4_numerics.py`, FlatTorus dispatch/numerics in `test_flat_torus_r4_dispatch.py`/`test_flat_torus_r4_numerics.py`, ProductManifold, dist & numerics), CFGModelWrapper, utils, categorical
 ```
 
 Place new tests in the matching subdirectory. Keep example smoke tests independent of optional training dependencies.

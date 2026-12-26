@@ -25,7 +25,7 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`pyproject.toml` specifies PEP 517 `[build-system]` metadata (`setuptools>=66.1`), while `setup.py` declares Python `>=3.10.0` and runtime requirements `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (pinned via `.github/ci-constraints.txt` to `torch==2.16.0` `cu132`, `torchvision==0.29.2`, and `mypy==2.5.0` across `gpu-tests.yaml`, `notebooks.yaml`, `ci-rng-isolation.yaml`, and `ci-python-optimized.yaml`).
+`pyproject.toml` specifies PEP 517 `[build-system]` metadata (`setuptools>=66.1`), while `setup.py` declares Python `>=3.10.0` and runtime requirements `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`gpu-tests.yaml`, `notebooks.yaml`, and the GPU job of `ci-rng-isolation.yaml`, with `cu132` wheels). `.github/ci-constraints.txt` pins `torch==2.16.0` and `torchvision==0.29.2` (for Python `>= 3.11`) and `mypy==2.5.0` in these jobs and in the Python 3.12 CPU jobs of `ci-rng-isolation.yaml` and `ci-python-optimized.yaml`.
 
 ```bash
 # Run full unit test suite with whole-package branch coverage (exact CI command)
