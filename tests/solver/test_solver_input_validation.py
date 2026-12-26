@@ -1434,11 +1434,46 @@ class TestODESolverInputValidation(unittest.TestCase):
                 self.assertTrue(
                     torch.isfinite(x0_eu).all() and torch.isfinite(ll_eu).all()
                 )
-                # Adaptive solver still rejects atol=0, rtol=0
-                with self.assertRaises(ValueError):
-                    ODESolver(lambda x, t: x).sample(
-                        x_e, step_size=None, method="dopri5", atol=0.0, rtol=0.0
-                    )
+                # Euler likelihood with unused tuple atol=(0.,) does not leak AssertionError
+                x0_et, ll_et = ODESolver(lambda x, t: x).compute_likelihood(
+                    x_e,
+                    log_p0=lp0_e,
+                    step_size=0.5,
+                    method="euler",
+                    atol=(0.0,),
+                    rtol=0.0,
+                    exact_divergence=True,
+                )
+                self.assertTrue(
+                    torch.isfinite(x0_et).all() and torch.isfinite(ll_et).all()
+                )
+                # Adaptive, implicit/fixed Adams, and method=None still reject invalid tolerances
+                for tol_method in ("dopri5", "implicit_adams", "fixed_adams", None):
+                    with self.assertRaises(ValueError):
+                        ODESolver(lambda x, t: x).sample(
+                            x_e,
+                            step_size=(
+                                0.25
+                                if tol_method in ("implicit_adams", "fixed_adams")
+                                else None
+                            ),
+                            method=tol_method,  # type: ignore[arg-type]
+                            atol=0.0,
+                            rtol=0.0,
+                        )
+                    with self.assertRaises(ValueError):
+                        ODESolver(lambda x, t: x).compute_likelihood(
+                            x_e,
+                            log_p0=lp0_e,
+                            step_size=(
+                                0.25
+                                if tol_method in ("implicit_adams", "fixed_adams")
+                                else None
+                            ),
+                            method=tol_method,  # type: ignore[arg-type]
+                            atol=(1e-5, 1e-5, 1e-5),
+                            exact_divergence=True,
+                        )
 
 
 if __name__ == "__main__":

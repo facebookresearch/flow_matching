@@ -256,13 +256,19 @@ def _validate_tolerances(
 _ADAPTIVE_METHODS = frozenset(
     {"dopri5", "dopri8", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
 )
+# Explicit fixed-grid solvers in torchdiffeq that completely ignore atol/rtol
+# (unlike implicit_adams/fixed_adams, which use rtol/atol for Adams-Moulton iteration).
+_TOLERANCE_FREE_METHODS = frozenset(
+    {"euler", "midpoint", "rk4", "heun3", "explicit_adams"}
+)
 
 
 def _check_initial_adaptive_scale(
     atol_v: Any, rtol_v: Any, y_init: Tuple[Tensor, ...], method: str
 ) -> None:
     """Reject zero initial error scale ``atol + |y0| * rtol == 0`` on adaptive solvers."""
-    if method not in _ADAPTIVE_METHODS:
+    effective_method = "dopri5" if method is None else method
+    if effective_method not in _ADAPTIVE_METHODS:
         return
 
     def _unpack(tol_val: Any) -> Tuple[Any, ...]:
@@ -749,10 +755,13 @@ class ODESolver(Solver):
             raise TypeError(
                 f"widen_model_input must be a bool, got {type(widen_model_input).__name__}."
             )
-        if method in _ADAPTIVE_METHODS:
+        effective_method = "dopri5" if method is None else method
+        if effective_method not in _TOLERANCE_FREE_METHODS:
             atol, rtol = _validate_tolerances(
                 atol, rtol, expected_tuple_len=2 if log_p0 is not None else None
             )
+        else:
+            atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
@@ -770,7 +779,7 @@ class ODESolver(Solver):
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
                 step_size=step_size_val,
-                method=method,
+                method=effective_method,
                 atol=atol,
                 rtol=rtol,
                 time_grid=time_grid,
@@ -802,7 +811,7 @@ class ODESolver(Solver):
         )
 
         if x_init.numel() == 0:
-            _validate_method_for_empty(method)
+            _validate_method_for_empty(effective_method)
             with torch.set_grad_enabled(enable_grad):
                 x_empty = x_init
                 if enable_grad and (x_empty.requires_grad or time_grid.requires_grad):
@@ -864,13 +873,13 @@ class ODESolver(Solver):
                 if state_dtype != compute_dtype
                 else x_init
             )
-            _check_initial_adaptive_scale(atol, rtol, (x_start,), method)
+            _check_initial_adaptive_scale(atol, rtol, (x_start,), effective_method)
             # Approximate ODE solution with numerical ODE solver
             sol = odeint(
                 ode_func,
                 x_start,
                 _promote_ode_time_grid(time_grid, x_init.device),
-                method=method,
+                method=effective_method,
                 options=ode_opts,
                 atol=atol,
                 rtol=rtol,
@@ -962,8 +971,11 @@ class ODESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
-        if method in _ADAPTIVE_METHODS:
+        effective_method = "dopri5" if method is None else method
+        if effective_method not in _TOLERANCE_FREE_METHODS:
             atol, rtol = _validate_tolerances(atol, rtol, expected_tuple_len=2)
+        else:
+            atol, rtol = 1e-5, 1e-5
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_1.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:

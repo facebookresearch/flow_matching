@@ -1378,7 +1378,10 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         self, x: torch.Tensor, t: torch.Tensor, **extras: object
                     ) -> torch.Tensor:
                         self.seen_t.append(t.dtype)
-                        self.assertEqual_dt = (x.dtype, t.dtype)
+                        if x.dtype != t.dtype:
+                            raise AssertionError(
+                                f"Expected t.dtype == x.dtype, got {t.dtype} vs {x.dtype}"
+                            )
                         # Requires x.dtype == t.dtype on strict half-precision models
                         cat = torch.cat([x, t.expand_as(x)], dim=-1)
                         return cat[..., : x.shape[-1]] * 0.0
