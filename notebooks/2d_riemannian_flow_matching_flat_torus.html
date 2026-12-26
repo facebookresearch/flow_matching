@@ -446,7 +446,7 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-&lt;torch._C.Generator at 0x7effd6b2fc50&gt;
+&lt;torch._C.Generator at 0x7f171cd8e490&gt;
 </pre></div></div>
 </div>
 </section>
@@ -635,11 +635,11 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-| iter   1000 |  5.01 ms/step | loss    1.602
-| iter   2000 |  4.71 ms/step | loss    1.610
-| iter   3000 |  4.73 ms/step | loss    1.645
-| iter   4000 |  4.73 ms/step | loss    1.589
-| iter   5000 |  4.77 ms/step | loss    1.647
+| iter   1000 |  5.04 ms/step | loss    1.602
+| iter   2000 |  4.61 ms/step | loss    1.610
+| iter   3000 |  4.70 ms/step | loss    1.645
+| iter   4000 |  4.89 ms/step | loss    1.589
+| iter   5000 |  4.68 ms/step | loss    1.647
 </pre></div></div>
 </div>
 <section id="Sample-from-trained-model">
@@ -664,25 +664,22 @@ Using gpu
 <span class="n">step_size</span> <span class="o">=</span> <span class="mf">0.01</span>
 <span class="n">N</span> <span class="o">=</span> <span class="mi">6</span>
 
-<span class="n">norm</span> <span class="o">=</span> <span class="n">cm</span><span class="o">.</span><span class="n">colors</span><span class="o">.</span><span class="n">Normalize</span><span class="p">(</span><span class="n">vmax</span><span class="o">=</span><span class="mi">50</span><span class="p">,</span> <span class="n">vmin</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
-
 <span class="n">batch_size</span> <span class="o">=</span> <span class="mi">50000</span>  <span class="c1"># batch size</span>
-<span class="n">eps_time</span> <span class="o">=</span> <span class="mf">1e-2</span>
-<span class="n">T</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">N</span><span class="p">)</span>  <span class="c1"># sample times</span>
-<span class="n">T</span> <span class="o">=</span> <span class="n">T</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+<span class="n">T</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">N</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>  <span class="c1"># sample times</span>
 
 <span class="n">x_init</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="mi">2</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
 <span class="n">x_init</span> <span class="o">=</span> <span class="n">wrap</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">x_init</span><span class="p">)</span>
 
-<span class="n">solver</span> <span class="o">=</span> <span class="n">RiemannianODESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">wrapped_vf</span><span class="p">,</span> <span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">)</span>  <span class="c1"># create an ODESolver class</span>
-<span class="n">sol</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span>
-    <span class="n">x_init</span><span class="o">=</span><span class="n">x_init</span><span class="p">,</span>
-    <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span>
-    <span class="n">method</span><span class="o">=</span><span class="s2">"midpoint"</span><span class="p">,</span>
-    <span class="n">return_intermediates</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-    <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span>
-    <span class="n">verbose</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
-<span class="p">)</span>
+<span class="n">solver</span> <span class="o">=</span> <span class="n">RiemannianODESolver</span><span class="p">(</span><span class="n">velocity_model</span><span class="o">=</span><span class="n">wrapped_vf</span><span class="p">,</span> <span class="n">manifold</span><span class="o">=</span><span class="n">manifold</span><span class="p">)</span>  <span class="c1"># create a RiemannianODESolver</span>
+<span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+    <span class="n">sol</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">sample</span><span class="p">(</span>
+        <span class="n">x_init</span><span class="o">=</span><span class="n">x_init</span><span class="p">,</span>
+        <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span>
+        <span class="n">method</span><span class="o">=</span><span class="s2">"midpoint"</span><span class="p">,</span>
+        <span class="n">return_intermediates</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+        <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span>
+        <span class="n">verbose</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+    <span class="p">)</span>
 </pre></div>
 </div>
 </div>
@@ -691,7 +688,7 @@ Using gpu
 </div>
 <div class="output_area stderr docutils container">
 <div class="highlight"><pre>
-100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 100/100 [00:02&lt;00:00, 45.66it/s]
+100%|██████████| 100/100 [00:01&lt;00:00, 96.65it/s]
 </pre></div></div>
 </div>
 <section id="Visualize-the-path">
@@ -746,14 +743,6 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <img alt="../_images/notebooks_2d_riemannian_flow_matching_flat_torus_15_0.png" src="../_images/notebooks_2d_riemannian_flow_matching_flat_torus_15_0.png" />
-</div>
-</div>
-<div class="nbinput nblast docutils container">
-<div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[ ]:
-</pre></div>
-</div>
-<div class="input_area highlight-ipython3 notranslate"><div class="highlight"><pre><span></span>
-</pre></div>
 </div>
 </div>
 </section>

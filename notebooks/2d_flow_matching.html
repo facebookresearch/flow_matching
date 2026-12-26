@@ -445,7 +445,7 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-&lt;torch._C.Generator at 0x7feab61a6490&gt;
+&lt;torch._C.Generator at 0x7f8bd819a490&gt;
 </pre></div></div>
 </div>
 </section>
@@ -575,16 +575,16 @@ Using gpu
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-| iter   2000 |  4.20 ms/step | loss    3.772
-| iter   4000 |  3.83 ms/step | loss    3.684
-| iter   6000 |  3.71 ms/step | loss    3.780
-| iter   8000 |  3.84 ms/step | loss    3.729
-| iter  10000 |  3.59 ms/step | loss    3.705
-| iter  12000 |  3.66 ms/step | loss    3.661
-| iter  14000 |  3.54 ms/step | loss    3.625
-| iter  16000 |  3.48 ms/step | loss    3.837
-| iter  18000 |  3.55 ms/step | loss    3.796
-| iter  20000 |  3.59 ms/step | loss    3.872
+| iter   2000 |  4.01 ms/step | loss    3.772
+| iter   4000 |  3.84 ms/step | loss    3.684
+| iter   6000 |  3.47 ms/step | loss    3.780
+| iter   8000 |  3.48 ms/step | loss    3.729
+| iter  10000 |  3.66 ms/step | loss    3.705
+| iter  12000 |  3.54 ms/step | loss    3.661
+| iter  14000 |  3.93 ms/step | loss    3.625
+| iter  16000 |  3.47 ms/step | loss    3.837
+| iter  18000 |  3.93 ms/step | loss    3.796
+| iter  20000 |  3.83 ms/step | loss    3.872
 </pre></div></div>
 </div>
 <section id="Sample-from-trained-model">
@@ -694,14 +694,15 @@ Using gpu
 <span class="n">num_acc</span> <span class="o">=</span> <span class="mi">10</span>
 <span class="n">log_p_acc</span> <span class="o">=</span> <span class="mi">0</span>
 
-<span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_acc</span><span class="p">):</span>
-    <span class="n">_</span><span class="p">,</span> <span class="n">log_p</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">compute_likelihood</span><span class="p">(</span><span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span> <span class="n">method</span><span class="o">=</span><span class="s1">'midpoint'</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span> <span class="n">exact_divergence</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">log_p0</span><span class="o">=</span><span class="n">gaussian_log_density</span><span class="p">)</span>
-    <span class="n">log_p_acc</span> <span class="o">+=</span> <span class="n">log_p</span>
+<span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+    <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_acc</span><span class="p">):</span>
+        <span class="n">_</span><span class="p">,</span> <span class="n">log_p</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">compute_likelihood</span><span class="p">(</span><span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span> <span class="n">method</span><span class="o">=</span><span class="s1">'midpoint'</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span> <span class="n">exact_divergence</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">log_p0</span><span class="o">=</span><span class="n">gaussian_log_density</span><span class="p">)</span>
+        <span class="n">log_p_acc</span> <span class="o">+=</span> <span class="n">log_p</span>
 
-<span class="n">log_p_acc</span> <span class="o">/=</span> <span class="n">num_acc</span>
+    <span class="n">log_p_acc</span> <span class="o">/=</span> <span class="n">num_acc</span>
 
-<span class="c1"># compute with exact divergence</span>
-<span class="n">_</span><span class="p">,</span> <span class="n">exact_log_p</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">compute_likelihood</span><span class="p">(</span><span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span> <span class="n">method</span><span class="o">=</span><span class="s1">'midpoint'</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span> <span class="n">exact_divergence</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">log_p0</span><span class="o">=</span><span class="n">gaussian_log_density</span><span class="p">)</span>
+    <span class="c1"># compute with exact divergence</span>
+    <span class="n">_</span><span class="p">,</span> <span class="n">exact_log_p</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">compute_likelihood</span><span class="p">(</span><span class="n">x_1</span><span class="o">=</span><span class="n">x_1</span><span class="p">,</span> <span class="n">time_grid</span><span class="o">=</span><span class="n">T</span><span class="p">,</span> <span class="n">method</span><span class="o">=</span><span class="s1">'midpoint'</span><span class="p">,</span> <span class="n">step_size</span><span class="o">=</span><span class="n">step_size</span><span class="p">,</span> <span class="n">exact_divergence</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">log_p0</span><span class="o">=</span><span class="n">gaussian_log_density</span><span class="p">)</span>
 <br/></pre></div>
 </div>
 </div>

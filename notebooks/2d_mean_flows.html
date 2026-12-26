@@ -419,7 +419,6 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">ODESolver</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span>
 
-<span class="n">warnings</span><span class="o">.</span><span class="n">filterwarnings</span><span class="p">(</span><span class="s2">"ignore"</span><span class="p">,</span> <span class="n">category</span><span class="o">=</span><span class="ne">UserWarning</span><span class="p">,</span> <span class="n">module</span><span class="o">=</span><span class="s2">"torch"</span><span class="p">)</span>
 <span class="n">warnings</span><span class="o">.</span><span class="n">filterwarnings</span><span class="p">(</span><span class="s2">"ignore"</span><span class="p">,</span> <span class="n">category</span><span class="o">=</span><span class="ne">FutureWarning</span><span class="p">,</span> <span class="n">module</span><span class="o">=</span><span class="sa">r</span><span class="s2">"torch\.(_decomp|jit)"</span><span class="p">)</span>
 
 <span class="n">device</span> <span class="o">=</span> <span class="s2">"cuda:0"</span> <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_available</span><span class="p">()</span> <span class="k">else</span> <span class="s2">"cpu"</span>
@@ -457,7 +456,7 @@ Using device: cuda:0
 <span class="w">    </span><span class="sd">"""Fraction of 2D samples falling inside the true checkerboard squares."""</span>
     <span class="n">pts</span> <span class="o">=</span> <span class="n">samples</span> <span class="o">*</span> <span class="mf">0.45</span>
     <span class="n">x1</span><span class="p">,</span> <span class="n">x2</span> <span class="o">=</span> <span class="n">pts</span><span class="p">[:,</span> <span class="mi">0</span><span class="p">],</span> <span class="n">pts</span><span class="p">[:,</span> <span class="mi">1</span><span class="p">]</span>
-    <span class="n">in_box</span> <span class="o">=</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&lt;=</span> <span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&lt;=</span> <span class="mf">2.0</span><span class="p">)</span>
+    <span class="n">in_box</span> <span class="o">=</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x1</span> <span class="o">&lt;</span> <span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">2.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">x2</span> <span class="o">&lt;</span> <span class="mf">2.0</span><span class="p">)</span>
     <span class="n">parity</span> <span class="o">=</span> <span class="p">((</span><span class="n">torch</span><span class="o">.</span><span class="n">floor</span><span class="p">(</span><span class="n">x1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">floor</span><span class="p">(</span><span class="n">x2</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">())</span> <span class="o">%</span> <span class="mi">2</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span>
     <span class="k">return</span> <span class="p">(</span><span class="n">in_box</span> <span class="o">&amp;</span> <span class="n">parity</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
 </pre></div>
@@ -567,10 +566,10 @@ Using device: cuda:0
 </div>
 <div class="output_area docutils container">
 <div class="highlight"><pre>
-step  1500/6000 | adaptive_loss=3.8291 | elapsed=9.1s
-step  3000/6000 | adaptive_loss=3.8843 | elapsed=17.3s
-step  4500/6000 | adaptive_loss=3.8146 | elapsed=26.8s
-step  6000/6000 | adaptive_loss=3.7771 | elapsed=35.5s
+step  1500/6000 | adaptive_loss=3.8291 | elapsed=11.6s
+step  3000/6000 | adaptive_loss=3.8843 | elapsed=22.8s
+step  4500/6000 | adaptive_loss=3.8146 | elapsed=34.0s
+step  6000/6000 | adaptive_loss=3.7771 | elapsed=44.9s
 </pre></div></div>
 </div>
 </section>
