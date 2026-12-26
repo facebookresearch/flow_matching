@@ -290,13 +290,16 @@ def _check_initial_adaptive_scale(
             has_zero = bool(y_zero.any())
         else:
             a_dev = a_m.to(device=y_i.device)
-            try:
-                has_zero = bool((a_dev & y_zero).any())
-            except RuntimeError:
-                if a_dev.numel() == y_zero.numel():
-                    has_zero = bool((a_dev.reshape(-1) & y_zero.reshape(-1)).any())
-                else:
-                    continue
+            if len(y_init) > 1 and a_dev.ndim == 1 and a_dev.numel() == y_zero.numel():
+                has_zero = bool((a_dev & y_zero.reshape(-1)).any())
+            else:
+                try:
+                    has_zero = bool((a_dev & y_zero).any())
+                except RuntimeError:
+                    if a_dev.numel() == y_zero.numel():
+                        has_zero = bool((a_dev.reshape(-1) & y_zero.reshape(-1)).any())
+                    else:
+                        continue
         if has_zero:
             part = "augmented log_det" if idx == 1 else "state"
             raise ValueError(
@@ -728,7 +731,7 @@ class ODESolver(Solver):
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` if the velocity returns a wider dtype) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` in plain sampling (``log_p0 is None``, starting at ``x_init.dtype`` and widening to ``float32`` if the velocity returns a wider dtype and the module has no registered half-precision standard layers; wrap in a plain callable to opt out) and keeps the ``float32`` integration dtype when ``log_p0`` is provided (matching previous behavior). Pass ``False`` to cast ``t`` to ``x_init.dtype`` in both paths (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``), or ``True`` to always keep ``t`` in the ``float32``/``float64`` integration dtype. Note that ``float16``/``bfloat16`` states accumulate in ``float32`` (keeping the solver trajectory buffer in ``float32`` until cast back on return). Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:

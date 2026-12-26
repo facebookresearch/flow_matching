@@ -1230,6 +1230,33 @@ class TestODESolverInputValidation(unittest.TestCase):
                     rtol=1e-5,
                     exact_divergence=True,
                 )
+            # Valid flat augmented mask where atol=0 aligns only with nonzero x0=[1.] must succeed
+            x_fl = torch.tensor([[0.0], [1.0]], device=dev, dtype=torch.float64)
+            a_fl = torch.tensor([1e-5, 0.0], device=dev, dtype=torch.float64)
+            r_fl = torch.full_like(a_fl, 1e-5)
+            t1e5 = torch.tensor(1e-5, device=dev, dtype=torch.float64)
+            sol_fl, ll_fl = ODESolver(lambda x, t: 0.1 * x).compute_likelihood(
+                x_1=x_fl,
+                log_p0=lambda z: -z.square().flatten(1).sum(1),
+                step_size=None,
+                method="dopri5",
+                atol=(a_fl, t1e5),
+                rtol=(r_fl, t1e5),
+                exact_divergence=True,
+            )
+            self.assertTrue(
+                torch.isfinite(sol_fl).all() and torch.isfinite(ll_fl).all()
+            )
+            with self.assertRaises(ValueError):
+                ODESolver(lambda x, t: 0.1 * x).compute_likelihood(
+                    x_1=x_fl,
+                    log_p0=lambda z: -z.square().flatten(1).sum(1),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(a_fl.flip(0), t1e5),
+                    rtol=(r_fl, t1e5),
+                    exact_divergence=True,
+                )
 
 
 if __name__ == "__main__":
