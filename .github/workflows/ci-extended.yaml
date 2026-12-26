@@ -320,6 +320,9 @@ jobs:
               except ImportError:
                   pass
               root = logging.getLogger()
+              suite_env_before = dict(os.environ)
+              suite_mods_before = set(sys.modules.keys())
+              suite_path_before = list(sys.path)
               suite_before = (
                   torch.get_default_dtype(),
                   torch.is_grad_enabled(),
@@ -333,6 +336,9 @@ jobs:
                   logging.root.manager.disable,
               )
               suite = unittest.defaultTestLoader.discover("tests")
+              discover_added_paths = {
+                  p for p in sys.path if p not in suite_path_before
+              }
               result = _IsolationResult()
               suite.run(result)
               suite_after = (
@@ -350,6 +356,38 @@ jobs:
               if suite_after != suite_before:
                   result.leaks.append(
                       f"<import/suite/module/class fixture>: global state mutated ({suite_before} -> {suite_after})"
+                  )
+              suite_env_diff = sorted(
+                  k
+                  for k in (set(suite_env_before) | set(os.environ))
+                  if not k.startswith(IGNORED_ENV_PREFIXES)
+                  and suite_env_before.get(k) != os.environ.get(k)
+              )
+              if suite_env_diff:
+                  result.leaks.append(
+                      f"<import/suite/module/class fixture>: leaked os.environ keys {suite_env_diff}"
+                  )
+              suite_extra_mods = sorted(
+                  m
+                  for m in (set(sys.modules.keys()) - suite_mods_before)
+                  if m in SHADOWED or m.startswith(tuple(f"{p}." for p in SHADOWED))
+              )
+              if suite_extra_mods:
+                  result.leaks.append(
+                      f"<import/suite/module/class fixture>: leaked shadowed modules {suite_extra_mods}"
+                  )
+              suite_path_added = [
+                  p
+                  for p in sys.path
+                  if p not in suite_path_before and p not in discover_added_paths
+              ]
+              suite_path_removed = [
+                  p for p in suite_path_before if p not in sys.path
+              ]
+              if suite_path_added or suite_path_removed:
+                  result.leaks.append(
+                      f"<import/suite/module/class fixture>: sys.path mutated "
+                      f"(added={suite_path_added}, removed={suite_path_removed})"
                   )
               if not result.wasSuccessful():
                   msgs = [f"{t.id()}: {tb}" for t, tb in result.failures + result.errors]

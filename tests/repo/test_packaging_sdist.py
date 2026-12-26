@@ -33,7 +33,7 @@ _CONSTRAINT_RE = re.compile(
     r"(?P<name>[A-Za-z0-9._-]+)==(?P<version>\d+(?:\.\d+)+)"
     r'(?:\s*;\s*python_version\s*(?P<op><|>=)\s*"3\.(?P<minor>[0-9]+)")?'
 )
-_PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*\s+install\b")
+_PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*(?:\s+-[A-Za-z0-9_=./-]+)*\s+install\b")
 _BOOTSTRAP_INSTALL_RE = re.compile(
     r"python -m pip install "
     r"(?:--upgrade pip(?: setuptools)?|--no-deps --no-build-isolation -e \.)"
@@ -439,6 +439,16 @@ class TestPackagingAndManifest(unittest.TestCase):
                         'python-version: "3.11"\n'
                         "# comment ending with \\\n"
                         "python -m pip install torch\n"
+                    )
+                },
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip --disable-pip-version-check install torch\n"
                     )
                 },
             )
