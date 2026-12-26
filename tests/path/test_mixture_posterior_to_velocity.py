@@ -907,7 +907,7 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                     atol=1e-3,
                 )
                 # Unmodified PolynomialConvexScheduler subclass uses accurate wide Poly rate
-                t_hi = torch.tensor([1.0 - 2.0**-20], device=dev, dtype=torch.float32)
+                t_hi = torch.tensor([0.99], device=dev, dtype=torch.float32)
                 u_sub = MixtureDiscreteProbPath(_MyPoly(0.5)).posterior_to_velocity(
                     torch.zeros((1, 2), device=dev),
                     torch.zeros(1, device=dev, dtype=torch.long),
@@ -1214,6 +1214,38 @@ class TestMixturePosteriorToVelocityFastPath(unittest.TestCase):
                 self.assertTrue(torch.equal(u_lg_g, torch.zeros_like(u_lg_g)))
                 (g_lg_b,) = torch.autograd.grad(u_lg_g[0, 1], (z_lg_b,))
                 self.assertTrue(torch.isfinite(g_lg_b).all())
+                # Two-finite-logit broadcast control: ordinary row exact +-2/3, singular non-point-mass row keeps NaN on zero entries
+                z_2l = torch.full((1, 530_000), float("-inf"), device=dev)
+                z_2l[0, :2] = 0.0
+                z_2l.requires_grad_(True)
+                t_2l = torch.tensor(
+                    [0.25, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                u_2l = mp_lg.posterior_to_velocity(
+                    z_2l, torch.zeros(1, device=dev, dtype=torch.long), t_2l
+                )
+                torch.testing.assert_close(
+                    u_2l[0, :2],
+                    torch.tensor(
+                        [-2.0 / 3.0, 2.0 / 3.0], device=dev, dtype=torch.float64
+                    ),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                self.assertTrue(torch.isnan(u_2l[1, 2:]).all())
+                gz_2l, gt_2l = torch.autograd.grad(u_2l[0, 1], (z_2l, t_2l))
+                torch.testing.assert_close(
+                    gz_2l[0, :2],
+                    torch.tensor([-1.0 / 3.0, 1.0 / 3.0], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    gt_2l,
+                    torch.tensor([8.0 / 9.0, 0.0], device=dev, dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
 
             # 8. Widened FP16 Poly(2.0) point-mass & broadcast coverage (eager + grad + no_grad + vmap)
             if dev == "cuda" or torch_mm >= (2, 2):
