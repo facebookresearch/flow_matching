@@ -32,7 +32,7 @@ from flow_matching.utils.manifolds import (
     SO3,
     Sphere,
 )
-from torch import Tensor
+from torch import nn, Tensor
 from torch.nn import functional as F
 
 
@@ -1639,6 +1639,89 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     mask=torch.tensor([[2.0**-26, 2.0**127]], device=dev),
                 )
                 self.assertTrue(torch.isnan(l_ext_nan).item())
+                # FP64 extreme overflow row m=[[2^-80, 2^1023]] scales minimally (~2x),
+                # preserving p=[[2^505, 0]] loss=2^-93 & dm0=2^-13 AND NaN propagation!
+                p_f64_ov = torch.tensor(
+                    [[2.0**505, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_f64_ov = torch.tensor(
+                    [[2.0**-80, 2.0**1023]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_f64_ov = ConditionalFlowMatchingLoss()(p_f64_ov, s_n64, mask=m_f64_ov)
+                gm_f64_ov = torch.autograd.grad(l_f64_ov, m_f64_ov)[0]
+                torch.testing.assert_close(
+                    l_f64_ov,
+                    torch.tensor(2.0**-93, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    gm_f64_ov[0, 0],
+                    torch.tensor(2.0**-13, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                l_f64_nan = ConditionalFlowMatchingLoss()(
+                    torch.tensor(
+                        [[float("nan"), 0.0]], dtype=torch.float64, device=dev
+                    ),
+                    s_n64,
+                    mask=torch.tensor(
+                        [[2.0**-55, 2.0**1023]], dtype=torch.float64, device=dev
+                    ),
+                )
+                self.assertTrue(torch.isnan(l_f64_nan).item())
+                # 1-D tiny scalar mask yields exact 0.0 gradient (not rounding noise)!
+                m_tiny1d = torch.full(
+                    (5,), 10.0 ** (-60.0 / 3.1), device=dev, requires_grad=True
+                )
+                p_tiny1d = torch.tensor([1.1, 0.7, 1.3, 2.2, 1.14], device=dev)
+                z_tiny1d = torch.zeros_like(p_tiny1d)
+                s_tiny1d = PathSample(
+                    x_t=z_tiny1d,
+                    dx_t=z_tiny1d,
+                    x_0=z_tiny1d,
+                    x_1=z_tiny1d,
+                    t=torch.full((5,), 0.5, device=dev),
+                )
+                l_tiny1d = ConditionalFlowMatchingLoss()(
+                    p_tiny1d, s_tiny1d, mask=m_tiny1d
+                )
+                gm_tiny1d = torch.autograd.grad(l_tiny1d, m_tiny1d)[0]
+                self.assertEqual(float(gm_tiny1d.abs().max().item()), 0.0)
+
+                # nn.Module scheduler inside path is registered & loss_weight can be
+                # reassigned from nn.Module back to plain str/callable without TypeError!
+                class _ModSched(CondOTScheduler, nn.Module):
+                    def __init__(self) -> None:
+                        nn.Module.__init__(self)
+                        self.scale = nn.Parameter(torch.tensor(1.0))
+
+                class _ModWeight(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.w = nn.Parameter(torch.tensor(2.0))
+
+                    def forward(self, t: Tensor) -> Tensor:
+                        return self.w * torch.ones_like(t)
+
+                ms = _ModSched()
+                mw = _ModWeight()
+                loss_mod = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms), loss_weight=mw
+                ).to(dev)
+                self.assertEqual(ms.scale.device.type, dev)
+                self.assertIn(ms.scale, list(loss_mod.parameters()))
+                loss_mod.loss_weight = "uniform"
+                self.assertEqual(loss_mod.loss_weight, "uniform")
+                loss_mod.path = None
+                self.assertIsNone(loss_mod._scheduler_module)
                 # PoincareBall CFM origin Hessian is exact 16*I (both HVP and torch.func.hessian)!
                 x_orig = torch.zeros(1, 2, device=dev, requires_grad=True)
                 res_orig = torch.tensor([[1.0, 0.0]], device=dev)
