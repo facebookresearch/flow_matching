@@ -812,7 +812,7 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     rtol=1e-3,
                     atol=1e-3,
                 )
-                for big_off in (1e14, 1e15):
+                for big_off in (1e13, 1e14, 1e15):
                     x_big_off = torch.tensor(
                         [[0.0], [big_off], [big_off + 1.0]],
                         device=dev,
@@ -826,6 +826,40 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                         torch.tensor(0.243686, device=dev, dtype=torch.float64),
                         rtol=2e-2,
                         atol=1e-2,
+                    )
+
+                # Equal-scale huge orthogonal components (sa == sb == 1e8 / 1e9):
+                # both no_grad and requires_grad must agree and match exact 0.491006895 & grad 0.017662706!
+                for orth_s in (1e8, 1e9):
+                    xo = torch.tensor(
+                        [[-orth_s, -1.0, 0.0], [orth_s, 1.0, 0.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    yo = torch.tensor(
+                        [[0.0, -1.0, -orth_s], [0.0, 1.0, orth_s]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    with torch.no_grad():
+                        po_ng = sinkhorn_plan(xo, yo, reg=1.0, normalize_cost=False)
+                    xo_g = xo.clone().requires_grad_(True)
+                    po_rg = sinkhorn_plan(xo_g, yo, reg=1.0, normalize_cost=False)
+                    (go_x,) = torch.autograd.grad(po_rg[0, 0], (xo_g,))
+                    torch.testing.assert_close(
+                        po_ng[0, 0],
+                        torch.tensor(0.491006895, device=dev, dtype=torch.float64),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        po_rg[0, 0].detach(), po_ng[0, 0], rtol=1e-12, atol=1e-12
+                    )
+                    torch.testing.assert_close(
+                        go_x[1, 1],
+                        torch.tensor(0.017662706, device=dev, dtype=torch.float64),
+                        rtol=1e-4,
+                        atol=1e-5,
                     )
 
                 x_s16 = torch.tensor(

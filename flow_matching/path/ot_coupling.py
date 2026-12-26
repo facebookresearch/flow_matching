@@ -245,18 +245,23 @@ def _pairwise_cost_matrix(
             )
         c_diff = c_diff - c_diff.amin(dim=1, keepdim=True)
         c_diff = c_diff - c_diff.amin(dim=0, keepdim=True)
-        # 5th-order C^2 smootherstep on |delta| in [4, 6]: identically 0.0 for
-        # similar scales (|delta| <= 4 -> exact c_diff with zero cross-term
-        # cancellation leakage on e.g. [0, 1e14, 1e14+1]), identically 1.0 for
-        # extreme scale mismatches (|delta| >= 6 -> exact c_cross), and C^2 smooth
-        # everywhere with zero 1st/2nd derivatives at both boundaries.
-        u_b = ((abs_delta - 4.0) * 0.5).clamp(min=0.0, max=1.0)
+        # 5th-order C^2 smootherstep on max(|delta|, log_orth) in [4, 6]:
+        # - identically 0.0 for well-aligned similar scales (exact c_diff with zero
+        #   cross-term cancellation leakage on e.g. [0, 1e13, 1e13+1] / [0, 1e14, 1e14+1]);
+        # - identically 1.0 when either scale ratio |delta| >= 6 OR orthogonal self-norms
+        #   dominate the cross-cost (e.g. x=[[-1e8,-1,0],[1e8,1,0]], y=[[0,-1,-1e8],[0,1,1e8]]);
+        # - C^2 smooth everywhere with zero 1st/2nd derivatives at both boundaries.
+        self_e = (a_sq.detach().amax() + b_sq.detach().amax()).clamp_min(1e-300)
+        cross_e = c_cross.detach().abs().amax().clamp_min(1e-300)
+        log_orth = torch.log(self_e) - torch.log(cross_e)
+        metric = torch.maximum(abs_delta, log_orth)
+        u_b = ((metric - 4.0) * 0.5).clamp(min=0.0, max=1.0)
         blend = u_b * u_b * u_b * (u_b * (6.0 * u_b - 15.0) + 10.0)
         c_w = torch.where(
-            abs_delta <= 4.0,
+            metric <= 4.0,
             c_diff,
             torch.where(
-                abs_delta >= 6.0, c_cross, (1.0 - blend) * c_diff + blend * c_cross
+                metric >= 6.0, c_cross, (1.0 - blend) * c_diff + blend * c_cross
             ),
         )
         return c_w.to(dtype=acc_dtype), (log_sa, log_sb)
