@@ -245,8 +245,20 @@ def _pairwise_cost_matrix(
             )
         c_diff = c_diff - c_diff.amin(dim=1, keepdim=True)
         c_diff = c_diff - c_diff.amin(dim=0, keepdim=True)
-        blend = torch.sigmoid(2.0 * (abs_delta - 5.0))
-        c_w = (1.0 - blend) * c_diff + blend * c_cross
+        # 5th-order C^2 smootherstep on |delta| in [4, 6]: identically 0.0 for
+        # similar scales (|delta| <= 4 -> exact c_diff with zero cross-term
+        # cancellation leakage on e.g. [0, 1e14, 1e14+1]), identically 1.0 for
+        # extreme scale mismatches (|delta| >= 6 -> exact c_cross), and C^2 smooth
+        # everywhere with zero 1st/2nd derivatives at both boundaries.
+        u_b = ((abs_delta - 4.0) * 0.5).clamp(min=0.0, max=1.0)
+        blend = u_b * u_b * u_b * (u_b * (6.0 * u_b - 15.0) + 10.0)
+        c_w = torch.where(
+            abs_delta <= 4.0,
+            c_diff,
+            torch.where(
+                abs_delta >= 6.0, c_cross, (1.0 - blend) * c_diff + blend * c_cross
+            ),
+        )
         return c_w.to(dtype=acc_dtype), (log_sa, log_sb)
 
     # Subtract raw shared mean 0.5*mean(x0) + 0.5*mean(x1) directly first so shifted

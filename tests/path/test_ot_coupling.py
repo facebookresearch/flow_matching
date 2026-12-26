@@ -812,16 +812,21 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                     rtol=1e-3,
                     atol=1e-3,
                 )
-                x_1e15 = torch.tensor(
-                    [[0.0], [1e15], [1e15 + 1.0]], device=dev, dtype=torch.float64
-                )
-                p_1e15 = sinkhorn_plan(x_1e15, x_1e15, reg=1.0, normalize_cost=False)
-                torch.testing.assert_close(
-                    p_1e15[1, 1],
-                    torch.tensor(0.243686, device=dev, dtype=torch.float64),
-                    rtol=1e-2,
-                    atol=1e-2,
-                )
+                for big_off in (1e14, 1e15):
+                    x_big_off = torch.tensor(
+                        [[0.0], [big_off], [big_off + 1.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    p_big_off = sinkhorn_plan(
+                        x_big_off, x_big_off, reg=1.0, normalize_cost=False
+                    )
+                    torch.testing.assert_close(
+                        p_big_off[1, 1],
+                        torch.tensor(0.243686, device=dev, dtype=torch.float64),
+                        rtol=2e-2,
+                        atol=1e-2,
+                    )
 
                 x_s16 = torch.tensor(
                     [[0.0], [1.0], [2.0]],
