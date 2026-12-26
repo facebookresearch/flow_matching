@@ -22,30 +22,59 @@ import torch
 CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS = 30
 MAX_CHECKPOINT_REDIRECTS = 5
 _DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_WHATWG_C0_AND_SPACE = "".join(chr(c) for c in range(33))
+_URL_STRIP_CTL_TABLE = {9: None, 10: None, 13: None}
 # Verify every torch.hub-style `-<8+ hex>.` prefix and explicit `-sha256-<8+ hex>.`
-# prefix (failing closed even for all-digit SHA-256 prefixes).
-_HASH_REGEX = re.compile(r"-(?:sha256-)?([a-f0-9]{8,})\.")
+# prefix anchored before the final file extension (including standard compound
+# checkpoint/archive suffixes such as `.pth.tar` and `.tar.gz`, case-insensitive,
+# failing closed for uppercase or all-digit SHA-256 prefixes while avoiding false
+# matches on earlier dot-separated segments like `release-20261225.v1-sha256-<hash>.pth`).
+_HASH_REGEX = re.compile(
+    r"-(?:sha256-)?([0-9a-f]{8,})"
+    r"(?=\.(?:(?:pth|pt|ckpt|bin|safetensors)\.(?:tar|gz|bz2|xz|zst)"
+    r"|tar\.(?:gz|bz2|xz|zst)|[^.]+)$)",
+    re.IGNORECASE,
+)
 
 
 def redact_checkpoint_url(value: object) -> object:
     if not isinstance(value, str):
         return value
-    if "://" in value:
-        parsed = urlparse(value)
-        netloc = parsed.hostname or ""
-        if ":" in netloc:
-            netloc = f"[{netloc}]"
+    # Match urllib.parse.urlsplit's WHATWG C0-prefix and TAB/CR/LF stripping so
+    # embedded control characters before/inside `://` or `//` cannot bypass redaction.
+    normalized = value.translate(_URL_STRIP_CTL_TABLE).lstrip(_WHATWG_C0_AND_SPACE)
+    if "://" in normalized or normalized.startswith("//"):
+        try:
+            parsed = urlparse(normalized)
+            host = parsed.hostname or ""
+        except ValueError:
+            # Malformed authority (e.g. broken IPv6 bracket or NFKC-invalid netloc):
+            # strip any userinfo before `@` in the authority segment and drop query/fragment.
+            head = re.split(r"[?#;]", normalized, maxsplit=1)[0]
+            if head.startswith("//"):
+                auth_start = 2
+            else:
+                scheme_sep = head.find("://")
+                auth_start = scheme_sep + 3 if scheme_sep != -1 else 0
+            path_start = head.find("/", auth_start)
+            auth = (
+                head[auth_start:] if path_start == -1 else head[auth_start:path_start]
+            )
+            rest = "" if path_start == -1 else head[path_start:]
+            clean_auth = auth.rsplit("@", 1)[-1]
+            return head[:auth_start] + clean_auth + rest
+        netloc = f"[{host}]" if ":" in host else host
         try:
             port = parsed.port
         except ValueError:
             port = None
         if port is not None:
             netloc = f"{netloc}:{port}"
-        return urlunparse(parsed._replace(netloc=netloc, query="", fragment=""))
-    if "?" in value or "#" in value:
-        parsed = urlparse(value)
-        if parsed.scheme:
-            return urlunparse(parsed._replace(query="", fragment=""))
+        return urlunparse(
+            parsed._replace(netloc=netloc, params="", query="", fragment="")
+        )
+    if "?" in value or "#" in value or ";" in value:
+        return re.split(r"[?#;]", value, maxsplit=1)[0]
     return value
 
 
@@ -141,12 +170,16 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         if newurl is not None and header_key is not None:
             try:
                 if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
-                    # Validate raw newurl before urljoin strips CR/LF/TAB characters.
-                    self._url_validator(newurl)
                     raise ValueError(
                         "Checkpoint redirect Location must not contain control characters."
                     )
-                urlparts = urlparse(newurl)
+                try:
+                    urlparts = urlparse(newurl)
+                except ValueError:
+                    raise ValueError(
+                        "Invalid checkpoint redirect Location: "
+                        f"{redact_checkpoint_url(newurl)!r}"
+                    ) from None
                 if not urlparts.path and urlparts.netloc:
                     urlparts = urlparts._replace(path="/")
                 raw_target = urlunparse(urlparts)
@@ -266,7 +299,7 @@ def download_https_checkpoint(
     cached_file = cache_dir / filename
 
     hash_match = _HASH_REGEX.search(filename)
-    hash_prefix = hash_match.group(1) if hash_match else None
+    hash_prefix = hash_match.group(1).lower() if hash_match else None
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
     # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.

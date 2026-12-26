@@ -396,19 +396,28 @@ class TestCheckpointHardening(unittest.TestCase):
                         self.assertEqual(loaded["epoch"], 4)
 
             # Raw CR/LF/TAB control chars (even without spaces, which urljoin would
-            # otherwise strip!) and non-authority scheme tokens (data:...?token=...)
-            # must fail loud with redacted ValueError and closed response fp.
+            # otherwise strip!), protocol-relative credentials, relative signed queries,
+            # and non-authority scheme tokens (data:...?token=...) must fail loud with
+            # redacted ValueError and closed response fp (never echoing secrets).
             for bad_loc in (
                 "https://cdn.example.org/a\r\nX-Evil:1?token=TOK999",
                 "https://cdn.example.org/a\nb.pth?token=TOK999",
                 "https://cdn.example.org/a\rb.pth?token=TOK999",
                 "https://cdn.example.org/a\tb.pth?token=TOK999",
+                "//user:SECRETPW@cdn.example.org/ckpt.pth?X-Amz-Signature=TOK999\r",
+                "//user:SECRETPW@cdn.example.org/ckpt.pth?X-Amz-Signature=TOK999",
+                "/signed/ckpt.pth?X-Amz-Signature=TOK999\t",
+                "https://user:SECRETPW@cdn.example.org\uff0f/ckpt.pth?X-Amz-Signature=TOK999",
+                "//user:SECRETPW@cdn.example.org\uff20evil/ckpt.pth?X-Amz-Signature=TOK999",
                 "data:text/plain?token=TOK999",
             ):
                 with self.subTest(bad_loc=bad_loc):
+                    created_resps: list[Any] = []
 
-                    def _bad_https_open(_self, req, _loc=bad_loc):
-                        return _make_resp(req.full_url, 302, "Found", location=_loc)
+                    def _bad_https_open(_self, req, _loc=bad_loc, _out=created_resps):
+                        resp = _make_resp(req.full_url, 302, "Found", location=_loc)
+                        _out.append(resp)
+                        return resp
 
                     with (
                         tempfile.TemporaryDirectory() as home,
@@ -422,6 +431,43 @@ class TestCheckpointHardening(unittest.TestCase):
                             "https://hub.example.org/run/checkpoint.pth"
                         )
                     self.assertNotIn("TOK999", str(ctx.exception))
+                    self.assertNotIn("SECRETPW", str(ctx.exception))
+                    self.assertTrue(created_resps and created_resps[0].fp.closed)
+
+            # Verify redact_checkpoint_url directly on protocol-relative, malformed
+            # authority, embedded C0/CR/LF/TAB, relative query/fragment/params, and plain paths.
+            cd_mod = importlib.import_module("training.checkpoint_download")
+            self.assertEqual(
+                cd_mod.redact_checkpoint_url(
+                    "//user:SECRETPW@cdn.example.org:443/ckpt.pth?X-Amz-Signature=TOK999#f"
+                ),
+                "//cdn.example.org:443/ckpt.pth",
+            )
+            self.assertEqual(
+                cd_mod.redact_checkpoint_url(
+                    "//user:SECRETPW@[bad/a://b/ckpt.pth?X-Amz-Signature=TOK999"
+                ),
+                "//[bad/a://b/ckpt.pth",
+            )
+            for ctl_url in (
+                "https:\r//user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
+                "/\r/user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
+                "\x00//user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
+                "https://user:SECRETPW@cdn.example.org/ckpt.pth;token=TOK999",
+            ):
+                redacted_ctl = str(cd_mod.redact_checkpoint_url(ctl_url))
+                self.assertNotIn("SECRETPW", redacted_ctl)
+                self.assertNotIn("TOK999", redacted_ctl)
+            self.assertEqual(
+                cd_mod.redact_checkpoint_url(
+                    "/signed/ckpt.pth?X-Amz-Signature=TOK999#frag"
+                ),
+                "/signed/ckpt.pth",
+            )
+            self.assertEqual(
+                cd_mod.redact_checkpoint_url("/data/run1/checkpoint.pth"),
+                "/data/run1/checkpoint.pth",
+            )
 
     def test_image_save_model_writes_atomically_preserving_prior_checkpoint_on_failure(
         self,
@@ -995,6 +1041,69 @@ class TestCheckpointHardening(unittest.TestCase):
                     opener=_FakeOpener(payload, date_url),
                 )
             self.assertIn("date or step number", str(date_ctx.exception))
+
+            # Uppercase / mixed-case SHA-256 prefixes must NOT fail open: matching
+            # bytes load and mismatched bytes raise RuntimeError. Multi-dot names with
+            # an earlier date segment anchor to the final extension's hash suffix.
+            payload_prefix = hashlib.sha256(payload).hexdigest()[:8]
+            wrong_upper = "CAFEBABE" if payload_prefix == "deadbeef" else "DEADBEEF"
+            for bad_upper_url in (
+                f"https://example.org/run/ckpt-sha256-{wrong_upper}.pth",
+                f"https://example.org/run/ckpt-{wrong_upper}.pth",
+                f"https://example.org/run/ckpt-SHA256-{wrong_upper}.pth",
+                f"https://example.org/run/ckpt-{wrong_upper}.pth.tar",
+                f"https://example.org/run/ckpt-sha256-{wrong_upper}.tar.gz",
+            ):
+                with (
+                    self.subTest(bad_upper_url=bad_upper_url),
+                    self.assertRaises(RuntimeError),
+                ):
+                    cd_mod.download_https_checkpoint(
+                        bad_upper_url,
+                        url_validator=ls_mod._validate_download_hop,
+                        model_dir=tmpdir,
+                        opener=_FakeOpener(payload, bad_upper_url),
+                    )
+            for ok_multi_or_upper in (
+                f"https://example.org/run/ckpt-sha256-{payload_prefix.upper()}.pth",
+                f"https://example.org/run/release-20261225.v1-sha256-{payload_prefix.upper()}.pth",
+                f"https://example.org/run/release-20261225.v1-{payload_prefix.upper()}.pth.tar",
+                "https://example.org/run/release-20261225.v1.pth",
+                "https://example.org/run/release-20261225.v1.tar.gz",
+            ):
+                with self.subTest(ok_url=ok_multi_or_upper):
+                    ok_p = cd_mod.download_https_checkpoint(
+                        ok_multi_or_upper,
+                        url_validator=ls_mod._validate_download_hop,
+                        model_dir=tmpdir,
+                        opener=_FakeOpener(payload, ok_multi_or_upper),
+                    )
+                    self.assertTrue(ok_p.is_file())
+
+            # Cached uppercase SHA-256 checkpoint must be served on match and fail loud if tampered.
+            cached_upper_url = (
+                f"https://example.org/run/ckpt-sha256-{payload_prefix.upper()}.pth"
+            )
+
+            class _NoDownloadOpener:
+                def open(self, request, timeout=None):
+                    raise AssertionError("Should have served matching cached file")
+
+            cached_p = cd_mod.download_https_checkpoint(
+                cached_upper_url,
+                url_validator=ls_mod._validate_download_hop,
+                model_dir=tmpdir,
+                opener=_NoDownloadOpener(),
+            )
+            self.assertTrue(cached_p.is_file())
+            cached_p.write_bytes(b"TAMPERED_BYTES")
+            with self.assertRaises(RuntimeError):
+                cd_mod.download_https_checkpoint(
+                    cached_upper_url,
+                    url_validator=ls_mod._validate_download_hop,
+                    model_dir=tmpdir,
+                    opener=_NoDownloadOpener(),
+                )
 
             # _extract_safe_filename and SHA256 errors must never leak signed query tokens.
             for bad_url in (
