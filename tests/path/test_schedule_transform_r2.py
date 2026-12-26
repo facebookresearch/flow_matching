@@ -8,6 +8,7 @@ import copy
 import math
 import pickle
 import unittest
+from typing import Callable
 
 import torch
 
@@ -844,10 +845,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         return self.model(x)
 
                 xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
-                for sched_new, exp_out_dt in (
-                    (CondOTScheduler(), torch.bfloat16),
-                    (PolynomialConvexScheduler(2.0), torch.float32),
-                ):
+                for sched_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
                     stm_u = ScheduleTransformedModel(
                         _LinModel(lin_bf), CondOTScheduler(), sched_new
                     )
@@ -855,7 +853,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         x=xb,
                         t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32),
                     )
-                    self.assertEqual(ou.dtype, exp_out_dt)
+                    self.assertEqual(ou.dtype, torch.float32)
                     self.assertTrue(torch.isfinite(ou).all())
 
                 class _ConstNegZero(ModelWrapper):
@@ -1724,7 +1722,11 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 with self.subTest(
                     device=dev, case="half_linear_in_solvers", dtype=h_dt
                 ):
-                    for s_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                    for s_new in (
+                        CondOTScheduler(),
+                        CosineScheduler(),
+                        PolynomialConvexScheduler(2.0),
+                    ):
                         stm_h = ScheduleTransformedModel(
                             _HalfLinWrapper(h_dt, dev), CondOTScheduler(), s_new
                         )
@@ -1734,7 +1736,6 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                             step_size=0.5,
                             method="euler",
                             preserve_time_dtype=True,
-                            widen_model_input=False,
                         )
                         self.assertEqual(y_ode.dtype, h_dt)
                         self.assertTrue(torch.isfinite(y_ode).all())
@@ -1744,6 +1745,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                             step_size=0.5,
                             method="euler",
                             exact_divergence=True,
+                            preserve_time_dtype=True,
                         )
                         self.assertEqual(x0_ll.dtype, h_dt)
                         self.assertTrue(
@@ -1754,14 +1756,8 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                             step_size=0.5,
                             method="euler",
                             preserve_time_dtype=True,
-                            widen_model_input=False,
                         )
-                        exp_r_dt = (
-                            h_dt
-                            if isinstance(s_new, CondOTScheduler)
-                            else torch.float32
-                        )
-                        self.assertEqual(y_riem.dtype, exp_r_dt)
+                        self.assertEqual(y_riem.dtype, h_dt)
                         self.assertTrue(torch.isfinite(y_riem).all())
 
             with self.subTest(device=dev, case="trivial_builtin_subclasses_endpoints"):
@@ -1829,7 +1825,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 )(x=x64, t=torch.tensor([0.0], device=dev, dtype=torch.float64))
                 self.assertTrue(torch.isfinite(out_poly_r0).all())
             with self.subTest(
-                device=dev, case="fp16_steep_transform_velocity_precision"
+                device=dev, case="batched_t_steep_fp16_and_instance_call_attr"
             ):
 
                 class _Const128(ModelWrapper):
@@ -1844,73 +1840,66 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     CondOTScheduler(),
                     PolynomialConvexScheduler(0.5),
                 )
-                y_128 = ODESolver(m128).sample(
-                    torch.ones((1, 2), device=dev, dtype=torch.float16),
-                    step_size=None,
-                    method="euler",
-                    time_grid=torch.tensor(
-                        [r0, r0 + 2.0**-16], device=dev, dtype=torch.float32
-                    ),
-                    preserve_time_dtype=True,
+                out_b128 = m128(
+                    x=torch.ones((2, 2), device=dev, dtype=torch.float16),
+                    t=torch.full((2,), r0, device=dev, dtype=torch.float32),
                 )
+                self.assertEqual(out_b128.dtype, torch.float32)
                 torch.testing.assert_close(
-                    y_128.float(),
-                    torch.full((1, 2), 2.0, device=dev),
-                    rtol=1e-3,
-                    atol=1e-3,
+                    out_b128,
+                    torch.full((2, 2), 65536.0, device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=0.0,
                 )
+                # Instance attribute named __call__ is ignored by Python and must keep built-in path
+                vp_attr = VPScheduler(0.1, 10.0)
+                vp_attr.__call__ = vp_attr.__call__  # type: ignore[method-assign]
+                out_va = ScheduleTransformedModel(
+                    _XPlusT(), VPScheduler(0.1, 20.0), vp_attr
+                )(x=x64, t=torch.tensor([1.0], device=dev, dtype=torch.float64))
+                self.assertTrue(torch.isfinite(out_va).all())
 
-                lin_dt = (
-                    torch.float16
-                    if (
-                        dev == "cuda"
-                        or tuple(int(v) for v in torch.__version__.split(".")[:2])
-                        >= (2, 2)
-                    )
-                    else torch.bfloat16
-                )
-                with torch.random.fork_rng(
-                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
-                ):
-                    if dev == "cpu":
-                        torch.default_generator.manual_seed(0)
-                    else:
-                        torch.cuda.manual_seed(0)
-                    lin1 = torch.nn.Linear(1, 1, bias=False, device=dev, dtype=lin_dt)
-                with torch.no_grad():
-                    lin1.weight.fill_(128.0)
+    def test_v2_overridden_inverses_take_the_general_path(self) -> None:
+        """Verify subclass and instance overrides of snr_inverse/kappa_inverse are never bypassed."""
+        calls = {"n": 0}
 
-                class _Lin1Wrap(ModelWrapper):
-                    def forward(
-                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
-                    ) -> torch.Tensor:
-                        return self.model(x)
+        class _SnrVP(VPScheduler):
+            def snr_inverse(self, snr: torch.Tensor) -> torch.Tensor:
+                calls["n"] += 1
+                return super().snr_inverse(snr)
 
-                stm_l1 = ScheduleTransformedModel(
-                    _Lin1Wrap(lin1),
-                    CondOTScheduler(),
-                    PolynomialConvexScheduler(0.5),
+        class _KappaPoly(PolynomialConvexScheduler):
+            def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                calls["n"] += 1
+                return super().kappa_inverse(kappa)
+
+        def _counted(
+            fn: Callable[..., torch.Tensor],
+        ) -> Callable[..., torch.Tensor]:
+            def wrapper(*args: object, **kwargs: object) -> torch.Tensor:
+                calls["n"] += 1
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        vp_inst = VPScheduler(0.1, 20.0)
+        vp_inst.snr_inverse = _counted(vp_inst.snr_inverse)  # type: ignore[method-assign]
+        poly_inst = PolynomialConvexScheduler(0.5)
+        poly_inst.kappa_inverse = _counted(  # type: ignore[method-assign]
+            poly_inst.kappa_inverse
+        )
+        x = torch.tensor([[0.5], [-0.25]], dtype=torch.float64)
+        r = torch.tensor([0.25, 0.75], dtype=torch.float64)
+        for name, orig in (
+            ("subclass snr_inverse", _SnrVP(0.1, 20.0)),
+            ("subclass kappa_inverse", _KappaPoly(0.5)),
+            ("instance snr_inverse", vp_inst),
+            ("instance kappa_inverse", poly_inst),
+        ):
+            with self.subTest(case=name):
+                calls["n"] = 0
+                out = ScheduleTransformedModel(_XPlusT(), orig, CondOTScheduler())(
+                    x=x, t=r
                 )
-                x1_in = torch.ones((1, 1), device=dev, dtype=lin_dt, requires_grad=True)
-                grid2 = torch.tensor(
-                    [r0, 4.0 * r0, 9.0 * r0], device=dev, dtype=torch.float32
-                )
-                y_2s = ODESolver(stm_l1).sample(
-                    x1_in,
-                    step_size=None,
-                    method="euler",
-                    time_grid=grid2,
-                    preserve_time_dtype=True,
-                    widen_model_input=False,
-                    enable_grad=True,
-                )
-                gx1, gw1 = torch.autograd.grad(y_2s.sum(), (x1_in, lin1.weight))
-                exp_y = (1.0 + 3.0 / 16.0) * (1.0 + 5.0 / 32.0)
-                tol_l1 = 2e-3 if lin_dt == torch.float16 else 2e-2
-                torch.testing.assert_close(
-                    y_2s.float().item(), exp_y, rtol=tol_l1, atol=tol_l1
-                )
-                torch.testing.assert_close(
-                    gx1.float().item(), exp_y, rtol=tol_l1, atol=tol_l1
-                )
-                self.assertTrue(torch.isfinite(gw1).all())
+                self.assertGreater(calls["n"], 0)
+                self.assertTrue(torch.isfinite(out).all())

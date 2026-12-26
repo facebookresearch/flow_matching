@@ -35,8 +35,6 @@ def _builtin_kind(scheduler: Scheduler, *, check_inverse: bool = False) -> str:
     """Return a tag for built-in schedulers or unmodified subclasses (empty if overridden)."""
     sched_type = type(scheduler)
     inst_dict = getattr(scheduler, "__dict__", {})
-    if "__call__" in inst_dict:
-        return ""
     if check_inverse and "snr_inverse" in inst_dict:
         return ""
     for cls, tag in _BUILTIN_SCHEDULERS:
@@ -438,13 +436,13 @@ class ScheduleTransformedModel(ModelWrapper):
         ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per
         ``torch.get_default_dtype()``), while floating-point or complex ``x`` is
         passed to the wrapped model in ``x.dtype`` (integer ``x`` is promoted to
-        ``t``'s floating dtype). Half-precision models therefore keep receiving
-        half-precision ``x`` even when ``t`` is ``float32`` (e.g. under
-        ``preserve_time_dtype=True`` or ``ODESolver.compute_likelihood``),
-        while non-identity transformed velocities promote to ``(x.dtype, t.dtype, u_t.dtype)``
-        so steep scale-time derivatives do not overflow ``float16`` before integration
-        (pass ``widen_model_input=False`` when pairing multi-step half-weight models with
-        ``preserve_time_dtype=True`` in ``ODESolver``/``RiemannianODESolver``). The direct identity pass-through applies when
+        ``t``'s floating dtype), so the model sees ``x / s_r`` rounded to ``x.dtype``
+        (pass ``x`` in the wider dtype to evaluate a model that accepts it at the
+        precision of ``t``). For a 0-D ``t`` (one solver step) the output stays in
+        the promoted dtype of ``(x.dtype, u_t.dtype)``, so solvers do not widen
+        half-precision model inputs; for a batched ``t`` it is promoted to
+        ``(x.dtype, t.dtype, u_t.dtype)`` (note that a 0-D ``float16`` transformed
+        velocity above 65504 overflows ``float16``). The direct identity pass-through applies when
         ``original_scheduler is new_scheduler`` or both are equal built-in
         schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).
 
@@ -493,7 +491,12 @@ class ScheduleTransformedModel(ModelWrapper):
             invalid_t = ~torch.isfinite(t_model_raw)
             t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
             u_t = self.model(x=x_in, t=t_model, **extras)
-            out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+            base_dtype = (
+                _promote_float_dtypes(x_in_dtype, r_out_dtype)
+                if r_orig.ndim > 0
+                else x_in_dtype
+            )
+            out_dtype = _promote_float_dtypes(base_dtype, u_t.dtype)
             u_out = torch.broadcast_tensors(u_t.to(dtype=out_dtype), x_in)[0]
             # Keep x and r connected to the autograd graph for constant or
             # time-independent models via boolean-true torch.where, which
@@ -1195,9 +1198,15 @@ class ScheduleTransformedModel(ModelWrapper):
         x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
         t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
         u_t = self.model(x=x_in, t=t_model, **extras)
-        out_dtype = _promote_float_dtypes(
-            _promote_float_dtypes(x_in_dtype, r_out_dtype), u_t.dtype
+        # A 0-d t (solver steps) keeps the velocity in the model's dtype (matching
+        # PyTorch scalar-tensor type promotion) so solvers do not widen half-precision
+        # model inputs; a batched t promotes with t.dtype as before.
+        base_dtype = (
+            _promote_float_dtypes(x_in_dtype, r_out_dtype)
+            if r_orig.ndim > 0
+            else x_in_dtype
         )
+        out_dtype = _promote_float_dtypes(base_dtype, u_t.dtype)
         u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
         dt_u = dt_r.to(dtype=u_comb_dtype)
         dlog_u = d_log_s_r.to(dtype=u_comb_dtype)
