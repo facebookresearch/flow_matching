@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Tuple
+from typing import Any, Tuple, Type
 
 import torch
 from torch import Tensor
@@ -13,12 +13,47 @@ from torch import Tensor
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
     _exact_diff_to_float64,
+    _is_compiling,
     _promoted_float_dtype,
 )
+from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant
 
 
 class FlatTorus(Manifold):
-    r"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres."""
+    r"""Represents a flat torus on the half-open :math:`[0, 2\pi)^D` subspace. Isometric to the product of 1-D spheres.
+
+    Note:
+        On PyTorch 2.1–2.3, instantiate :class:`FlatTorus` outside functions
+        compiled with ``torch.compile`` (``__setattr__`` instance-override
+        tracking is traced cleanly from outside the graph).
+    """
+
+    _has_instance_expmap: bool = False
+    _has_instance_logmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+        elif name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
+        elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
+
+    @staticmethod
+    @_mark_dynamo_constant
+    def _class_uses_default_logmap(cls: Type["FlatTorus"]) -> bool:
+        return cls.logmap is FlatTorus.logmap
+
+    @staticmethod
+    @_mark_dynamo_constant
+    def _class_uses_default_exp_log(cls: Type["FlatTorus"]) -> bool:
+        return cls.expmap is FlatTorus.expmap and cls.logmap is FlatTorus.logmap
 
     @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
@@ -64,7 +99,23 @@ class FlatTorus(Manifold):
             out_dtype = _promoted_float_dtype(x, y)
             diff = _exact_diff_to_float64(x, y)
             return torch.atan2(torch.sin(diff), torch.cos(diff)).to(dtype=out_dtype)
-        return torch.atan2(torch.sin(y - x), torch.cos(y - x))
+        out_dtype = _promoted_float_dtype(x, y)
+        if out_dtype in (torch.float16, torch.bfloat16):
+            # Promote half-precision operands to float32 BEFORE subtracting so
+            # seam displacements (e.g. x=0.05, y=6.25 in bf16) do not lose
+            # precision before sin/cos/atan2; release temporaries early for HBM.
+            diff = y.to(dtype=torch.float32) - x.to(dtype=torch.float32)
+            sin_d = torch.sin(diff)
+            cos_d = torch.cos(diff)
+            del diff
+            out = torch.atan2(sin_d, cos_d)
+            del sin_d, cos_d
+            return out.to(dtype=out_dtype)
+        diff = y - x
+        sin_d = torch.sin(diff)
+        cos_d = torch.cos(diff)
+        del diff
+        return torch.atan2(sin_d, cos_d)
 
     def projx(self, x: Tensor) -> Tensor:
         r"""Wrap ``x`` modulo :math:`2\pi` into half-open :math:`[0, 2\pi)^D`.
@@ -98,6 +149,26 @@ class FlatTorus(Manifold):
             else torch.float32
         )
         if both_float:
+            needs_grad_path = (
+                _is_compiling()
+                or torch.jit.is_tracing()
+                or (torch.is_grad_enabled() and (x.requires_grad or y.requires_grad))
+                or torch._C._are_functorch_transforms_active()
+                or (torch.autograd.forward_ad.unpack_dual(x).tangent is not None)
+                or (torch.autograd.forward_ad.unpack_dual(y).tangent is not None)
+            )
+            if (
+                not needs_grad_path
+                and FlatTorus._class_uses_default_logmap(type(self))
+                and not self._has_instance_logmap
+            ):
+                # Eager non-differentiated fast path: skip broadcast copies and
+                # non-finite masking (atan2(sin(d), cos(d)) propagates NaN/inf).
+                diff = y.to(dtype=acc_dtype) - x.to(dtype=acc_dtype)
+                sin_d = torch.sin(diff)
+                cos_d = torch.cos(diff)
+                del diff
+                return torch.atan2(sin_d, cos_d)
             x_acc, y_acc = torch.broadcast_tensors(
                 x.to(dtype=acc_dtype), y.to(dtype=acc_dtype)
             )
@@ -143,7 +214,9 @@ class FlatTorus(Manifold):
 
         Evaluates :math:`x_t = (x_0 + \alpha_t u) \bmod 2\pi` and
         :math:`\dot{x}_t = \dot{\alpha}_t u` where :math:`u = \log_{x_0}(x_1)`
-        (falling back to ``super().geodesic_and_velocity`` for subclasses).
+        (falling back to ``super().geodesic_and_velocity`` for subclasses that
+        override ``expmap`` or ``logmap`` and for instances that override
+        ``expmap``).
 
         Args:
             x_0 (Tensor): Source point on the flat torus.
@@ -160,9 +233,57 @@ class FlatTorus(Manifold):
             manifold point or does not broadcast cleanly to the point batch
             shape.
         """
-        if type(self) is not FlatTorus:
+        # Only expmap enters the time derivative: x_t is affine in u for the
+        # default expmap, so the closed form is exact for any logmap override.
+        if (
+            not FlatTorus._class_uses_default_exp_log(type(self))
+            or self._has_instance_expmap
+        ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        if (
+            not self._has_instance_logmap
+            and x_0.is_floating_point()
+            and x_1.is_floating_point()
+            and _promoted_float_dtype(x_0, x_1) in (torch.float16, torch.bfloat16)
+        ):
+            # Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and
+            # ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).
+            xt_dtype = (
+                _promoted_float_dtype(alpha_t, x_0)
+                if alpha_t.ndim > 0 and alpha_t.is_floating_point()
+                else x_0.dtype
+            )
+            out_dtype = (
+                _promoted_float_dtype(d_alpha_t, x_0)
+                if d_alpha_t.ndim > 0 and d_alpha_t.is_floating_point()
+                else x_0.dtype
+            )
+            acc_dtype = (
+                torch.float64
+                if torch.float64 in (xt_dtype, out_dtype)
+                else torch.float32
+            )
+            x0_w = x_0.to(dtype=acc_dtype)
+            x1_w = x_1.to(dtype=acc_dtype)
+            diff_w = x1_w - x0_w
+            sin_w = torch.sin(diff_w)
+            cos_w = torch.cos(diff_w)
+            del diff_w
+            u_w = torch.atan2(sin_w, cos_w)
+            del sin_w, cos_w
+            a_w = alpha_t.to(dtype=acc_dtype)
+            da_w = d_alpha_t.to(dtype=acc_dtype)
+            x_t_w = self._wrap_to_half_open(x0_w + a_w * u_w)
+            x_t = (
+                x_t_w
+                if xt_dtype == acc_dtype
+                else self._wrap_to_half_open(x_t_w.to(dtype=xt_dtype))
+            )
+            dx_t = (da_w * u_w).to(dtype=out_dtype)
+            if alpha_t.requires_grad and not d_alpha_t.requires_grad:
+                dx_t = dx_t + 0.0 * alpha_t
+            return x_t, dx_t
         u = self.logmap(x_0, x_1)
         x_t = self.expmap(x_0, alpha_t * u)
         dx_t = d_alpha_t * u
