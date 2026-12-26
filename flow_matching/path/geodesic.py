@@ -4,14 +4,26 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import torch
 from torch import Tensor
 
 from flow_matching.path.path import ProbPath
 
 from flow_matching.path.path_sample import PathSample
-from flow_matching.path.scheduler import ConvexScheduler
+from flow_matching.path.scheduler import CondOTScheduler, ConvexScheduler
 from flow_matching.utils import unsqueeze_to_match
 from flow_matching.utils.manifolds import Manifold
+
+
+def _is_unmodified_condot(scheduler: ConvexScheduler) -> bool:
+    """Return True when ``scheduler`` uses unmodified ``CondOTScheduler.__call__``."""
+    sched_cls = scheduler.__class__
+    if sched_cls is CondOTScheduler:
+        return True
+    return (
+        isinstance(scheduler, CondOTScheduler)
+        and sched_cls.__call__ is CondOTScheduler.__call__
+    )
 
 
 class GeodesicProbPath(ProbPath[PathSample]):
@@ -91,12 +103,61 @@ class GeodesicProbPath(ProbPath[PathSample]):
         scheduler_output = self.scheduler(t_sample.squeeze(-1))
         alpha_t = unsqueeze_to_match(scheduler_output.alpha_t, x_0_aligned)
         d_alpha_t = unsqueeze_to_match(scheduler_output.d_alpha_t, x_0_aligned)
-        x_t, dx_t = self.manifold.geodesic_and_velocity(
-            x_0=x_0_aligned,
-            x_1=x_1_aligned,
-            alpha_t=alpha_t,
-            d_alpha_t=d_alpha_t,
-        )
+        if _is_unmodified_condot(self.scheduler) or d_alpha_t.dtype.is_complex:
+            x_t, dx_t = self.manifold.geodesic_and_velocity(
+                x_0=x_0_aligned,
+                x_1=x_1_aligned,
+                alpha_t=alpha_t,
+                d_alpha_t=d_alpha_t,
+            )
+        else:
+            bad_da = ~torch.isfinite(d_alpha_t)
+            safe_d_alpha_t = torch.where(bad_da, torch.ones_like(d_alpha_t), d_alpha_t)
+            x_t, dx_t = self.manifold.geodesic_and_velocity(
+                x_0=x_0_aligned,
+                x_1=x_1_aligned,
+                alpha_t=alpha_t,
+                d_alpha_t=safe_d_alpha_t,
+            )
+            # On non-finite d_alpha_t rows (e.g. Poly(n < 1) at t = 0),
+            # safe_d_alpha_t = 1 returns the finite geometric tangent
+            # v_alpha = d(geodesic)/d(alpha). Map 0 * +-inf -> 0 strictly on
+            # coincident endpoints (v_alpha == 0 across all event axes, where
+            # the constant curve X_t == X_0 has exact velocity 0 on every
+            # manifold), while isolating unselected singular rows from
+            # reverse-mode gradients.
+            dx_det = dx_t.detach()
+            if dx_det.ndim >= 2:
+                is_coincident = unsqueeze_to_match(
+                    (dx_det == 0).flatten(start_dim=1).all(dim=1), dx_det
+                )
+            else:
+                is_coincident = dx_det == 0
+            bad_da_dx = (
+                bad_da
+                if bad_da.device == dx_det.device
+                else bad_da.to(device=dx_det.device)
+            )
+            if dx_det.dtype.is_complex:
+                da_real = d_alpha_t.detach().to(
+                    device=dx_det.device, dtype=dx_det.real.dtype
+                )
+                zero_mask = torch.isinf(da_real) & is_coincident
+                sing_r = torch.where(
+                    zero_mask, torch.zeros_like(dx_det.real), da_real * dx_det.real
+                )
+                sing_i = torch.where(
+                    zero_mask, torch.zeros_like(dx_det.imag), da_real * dx_det.imag
+                )
+                sing_dx = torch.complex(sing_r, sing_i)
+            else:
+                da_det = d_alpha_t.detach().to(device=dx_det.device, dtype=dx_det.dtype)
+                sing_dx = torch.where(
+                    torch.isinf(da_det) & is_coincident,
+                    torch.zeros_like(dx_det),
+                    da_det * dx_det,
+                )
+            dx_t = torch.where(bad_da_dx, sing_dx, dx_t)
         if x_t.shape == x_1_aligned.shape:
             x_t = x_t.reshape_as(x_1)
             dx_t = dx_t.reshape_as(x_1)
