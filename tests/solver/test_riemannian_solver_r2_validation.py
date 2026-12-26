@@ -1104,9 +1104,18 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 class _CondLinRiem(ModelWrapper):
                     def __init__(self) -> None:
                         super().__init__(torch.nn.Identity())
-                        self.lin = torch.nn.Linear(
-                            1, 1, bias=False, device=dev, dtype=torch.bfloat16
-                        )
+                        with torch.random.fork_rng(
+                            devices=(
+                                [] if dev == "cpu" else [torch.cuda.current_device()]
+                            )
+                        ):
+                            if dev == "cpu":
+                                torch.default_generator.manual_seed(0)
+                            else:
+                                torch.cuda.manual_seed(0)
+                            self.lin = torch.nn.Linear(
+                                1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                            )
                         with torch.no_grad():
                             self.lin.weight.fill_(2.0**-10)
 
@@ -1212,6 +1221,40 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         preserve_time_dtype=True,
                     )
                     torch.testing.assert_close(y_m.item(), 2.0, rtol=1e-4, atol=1e-4)
+                # ProductManifold(Euclidean, PoincareBall) FP16 midpoint with preserve_time_dtype=True
+                # keeps ball norm strictly < 1 on narrowed first call and integrates exact 3 + 2 = 5!
+                from flow_matching.utils.manifolds import PoincareBall, ProductManifold
+
+                pm_m = ProductManifold((Euclidean(), 1), (PoincareBall(), 2))
+                seen_ball_norms: list[float] = []
+
+                class _PMField(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        seen_ball_norms.append(float(x[..., 1:].float().norm().item()))
+                        base = torch.tensor(
+                            [[1.0, 0.0, 0.0]], device=x.device, dtype=torch.float32
+                        )
+                        return base.expand_as(x) / (1.0 - t.float())
+
+                y_pm = RiemannianODESolver(pm_m, _PMField()).sample(
+                    torch.tensor([[3.0, 1.0, 0.0]], device=dev, dtype=torch.float16),
+                    step_size=None,
+                    time_grid=torch.tensor(
+                        [1.0 - 2.0**-11, 1.0], device=dev, dtype=torch.float16
+                    ),
+                    method="midpoint",
+                    preserve_time_dtype=True,
+                )
+                self.assertTrue(all(n < 1.0 for n in seen_ball_norms))
+                self.assertTrue(torch.isfinite(y_pm).all())
+                torch.testing.assert_close(
+                    float(y_pm[0, 0].item()), 5.0, rtol=1e-3, atol=1e-3
+                )
                 with self.assertRaises(TypeError):
                     RiemannianODESolver(Euclidean(), _StrictNoExtras()).sample(
                         torch.ones((1, 2), device=dev),

@@ -551,8 +551,10 @@ class RiemannianODESolver(Solver):
             xt = x_init.to(dtype=torch.float32) if promote_half else x_init
             if not xt.is_floating_point() and (projx or all_skipped_cpu):
                 if t_discretization.dtype.is_floating_point:
-                    promo_dt = torch.promote_types(
-                        t_discretization.dtype, torch.float32
+                    promo_dt = (
+                        torch.float32
+                        if t_discretization.dtype in (torch.float16, torch.bfloat16)
+                        else t_discretization.dtype
                     )
                 else:
                     promo_dt = torch.get_default_dtype()
