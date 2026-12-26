@@ -23,6 +23,27 @@ def _are_functorch_transforms_active() -> bool:
     return bool(torch._C._are_functorch_transforms_active())
 
 
+def _is_fake_or_proxy(tensor: Tensor) -> bool:
+    """Return True when ``tensor`` is a FakeTensor/meta tensor or inside a Python dispatch mode (e.g. ``make_fx``)."""
+    if tensor.device.type == "meta" or isinstance(tensor, torch._subclasses.FakeTensor):
+        return True
+    get_mode = getattr(torch.utils._python_dispatch, "_get_current_dispatch_mode", None)
+    return get_mode is not None and get_mode() is not None
+
+
+def _is_eager_no_grad(*tensors: Tensor) -> bool:
+    """Return True for eager, untraced calls on concrete tensors that build no autograd graph."""
+    if _is_compiling() or torch.jit.is_tracing() or _are_functorch_transforms_active():
+        return False
+    if any(_is_fake_or_proxy(t) for t in tensors):
+        return False
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        return False
+    return all(
+        torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in tensors
+    )
+
+
 class Sphere(_TrackedOverrideMixin, Manifold):
     r"""Represents the unit hypersphere :math:`\mathbb{S}^{D-1} \subset \mathbb{R}^D`.
 
@@ -271,6 +292,15 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             return (x32 / x32.norm(dim=-1, keepdim=True)).to(dtype=torch.float16)
         if x.device.type != "mps" and x.dtype in (torch.bfloat16, torch.float32):
             n64 = torch.linalg.vector_norm(x, dim=-1, keepdim=True, dtype=torch.float64)
+            if (
+                x.device.type == "cuda"
+                and not _is_compiling()
+                and x.numel() >= 1 << 20
+                and _is_eager_no_grad(x)
+            ):
+                # Same float64 division as below, rounded once into the float32/bfloat16
+                # output inside the kernel: avoids a full (B, D) float64 quotient buffer.
+                return torch.div(x, n64, out=torch.empty_like(x))
             return (x / n64).to(dtype=x.dtype)
         if x.dtype == torch.float64:
             return x / x.norm(dim=-1, keepdim=True)
@@ -304,9 +334,23 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 dtype=torch.float16
             )
         if x.device.type != "mps" and out_dtype in (torch.bfloat16, torch.float32):
-            x32 = x.to(dtype=torch.float32)
-            u32 = u.to(dtype=torch.float32)
+            x32 = x if x.dtype == torch.float32 else x.to(dtype=torch.float32)
+            u32 = u if u.dtype == torch.float32 else u.to(dtype=torch.float32)
             dot64 = (x32 * u32).sum(dim=-1, keepdim=True, dtype=torch.float64)
+            if (
+                x32.device.type == "cuda"
+                and not _is_compiling()
+                and max(x32.numel(), u32.numel()) >= 1 << 20
+                and _is_eager_no_grad(x32, u32)
+            ):
+                # Same float64 product and subtraction as below, rounded once into the
+                # output dtype inside the kernel (avoids one full float64 buffer).
+                out = torch.empty(
+                    torch.broadcast_shapes(u32.shape, x32.shape),
+                    dtype=out_dtype,
+                    device=u32.device,
+                )
+                return torch.sub(u32, dot64 * x32, out=out)
             return (u32 - dot64 * x32).to(dtype=out_dtype)
         if out_dtype == torch.float64:
             return u - (x * u).sum(dim=-1, keepdim=True) * x
