@@ -1026,6 +1026,32 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 torch.testing.assert_close(
                     p_ulp_ng, p_ulp_rg.detach(), rtol=0.0, atol=1e-7
                 )
+                # Unified chunked reduction also keeps cost="euclidean" bitwise identical between no_grad and grad!
+                h_eu = 2.0**-24
+                x_eu = torch.zeros((2, 12), device=dev, dtype=torch.float32)
+                x_eu[0, 0], x_eu[1, 0] = -1.0, 1.0
+                y_eu = torch.full_like(x_eu, 2.0**-12)
+                y_eu[1, 0], y_eu[1, 1] = h_eu, 1.0
+                y_eu[0] = -y_eu[1]
+                with torch.no_grad():
+                    pe_ng = sinkhorn_plan(
+                        x_eu, y_eu, reg=h_eu, num_iters=3, cost="euclidean"
+                    )
+                pe_rg = sinkhorn_plan(
+                    x_eu.clone().requires_grad_(True),
+                    y_eu,
+                    reg=h_eu,
+                    num_iters=3,
+                    cost="euclidean",
+                )
+                torch.testing.assert_close(pe_ng, pe_rg.detach(), rtol=0.0, atol=0.0)
+                if dev == "cpu":
+                    torch.testing.assert_close(
+                        pe_ng[0, 0],
+                        torch.tensor(0.36552930, device=dev, dtype=torch.float32),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
 
                 x1_vm = x1_g.detach().unsqueeze(0).clone().requires_grad_(True)
                 y1_vm = y1_g.detach().unsqueeze(0).clone().requires_grad_(True)
