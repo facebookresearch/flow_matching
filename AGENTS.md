@@ -12,7 +12,7 @@ Read the nearest subdirectory `AGENTS.md` before editing code.
 | `tests/` | `unittest` / `pytest` tests for paths, solvers, loss, utilities, and examples. See `tests/test_compile_and_device.py` for device and compilation checks. | [tests/AGENTS.md](tests/AGENTS.md) |
 | `examples/` | 2D Jupyter notebooks (`examples/*.ipynb`), CIFAR-10 / ImageNet image trainer (`examples/image/`), and FineWeb-EDU / WikiText-103 discrete text trainer (`examples/text/`). | [examples/AGENTS.md](examples/AGENTS.md) |
 | `docs/` | Sphinx + KaTeX + `nbsphinx` API reference and notebook docs deployed to GitHub Pages. | [docs/AGENTS.md](docs/AGENTS.md) |
-| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests with `pytest` on 3.12, `.[dev]` resolution, ≥95% combined line and branch coverage, tightened core & test `mypy`, PEP 517 packaging, strict Sphinx `-W` docs, and stale-guarded serialized `deploy-docs`), `gpu-tests.yaml` (T4 `sm_75` CUDA tests on PyTorch `>=2.16` `cu132` with zero skips, randomized-order and warning guards, and compilation checks), `notebooks.yaml` (T4 runner for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, offline W&B SDK check, DDP, `MANIFEST.in`/sdist, doc snippets, `tqdm`-free `torch>=2.1.2` min-deps, `flake8`/`ruff` Bandit & idiom checks, `ResourceWarning`/env/logging isolation, repo hygiene), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks), and `ci-python-optimized.yaml` (`python -O` with full deps and zero non-CUDA skips). | — |
+| `.github/workflows/` | `ci.yaml` (lint, Python 3.10–3.13 CPU tests constrained via `.github/ci-constraints.txt` with `pytest` on 3.12, `.[dev]` resolution, ≥95% combined line and branch coverage at `--precision=2`, tightened core & test `mypy`, PEP 517 packaging with `$RUNNER_TEMP` `mktemp -d` smoke venvs, strict Sphinx `-W` docs, and stale-guarded serialized `deploy-docs`), `gpu-tests.yaml` (T4 `sm_75` CUDA tests pinned via `.github/ci-constraints.txt` to `torch==2.16.0` `cu132`, deduplicated single-pass 14 required CUDA tests, 40m timeout, zero skips, randomized-order and warning guards, and compilation checks), `notebooks.yaml` (T4 runner pinned via `.github/ci-constraints.txt` for `examples/*.ipynb`, 600s per cell), `ci-extended.yaml` (real examples, offline W&B SDK check, DDP, `MANIFEST.in`/sdist with `$RUNNER_TEMP` smoke venv, doc snippets, real `pip` floor `tqdm`-free `torch>=2.1.2` min-deps, `flake8`/`ruff` Bandit & idiom checks, `ResourceWarning`/env/logging/`sys.path` isolation, weekly `latest-deps-drift`, repo hygiene, constrained via `.github/ci-constraints.txt`), `ci-rng-isolation.yaml` (zero CPU/CUDA RNG leaks, constrained via `.github/ci-constraints.txt`), and `ci-python-optimized.yaml` (`python -O` with full deps constrained via `.github/ci-constraints.txt` and zero non-CUDA skips). | — |
 
 ## Core Mathematical Conventions
 
@@ -25,12 +25,12 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`pyproject.toml` specifies PEP 517 `[build-system]` metadata (`setuptools>=66.1`), while `setup.py` declares Python `>=3.10.0` and runtime requirements `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md`. `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`PyTorch >= 2.16` `cu132`).
+`pyproject.toml` specifies PEP 517 `[build-system]` metadata (`setuptools>=66.1`), while `setup.py` declares Python `>=3.10.0` and runtime requirements `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (required for `heun3`). Use PyTorch 2.1.2 or newer per `README.md` (`numpy<2` on PyTorch `2.1.2–2.2.x`). `tqdm` is optional for installation but required for `verbose=True`. CI tests Python 3.10–3.13 on CPU (including `.[dev]` resolution) and Python 3.11 on CUDA T4 (`gpu-tests.yaml`, `notebooks.yaml`, and the GPU job of `ci-rng-isolation.yaml`, with `cu132` wheels). `.github/ci-constraints.txt` pins `torch==2.14.1` (for Python `< 3.11`), `torch==2.16.0` and `torchvision==0.29.2` (for Python `>= 3.11`), `mypy==2.5.0`, and `ruff==0.17.8` across all six PR-lane workflows (`ci.yaml`, `ci-extended.yaml`, `gpu-tests.yaml`, `ci-rng-isolation.yaml`, `ci-python-optimized.yaml`, and `notebooks.yaml`).
 
 ```bash
 # Run full unit test suite with whole-package branch coverage (exact CI command)
 coverage run --source=flow_matching --branch -m unittest discover tests -v
-coverage report -m --fail-under=95
+coverage report -m --precision=2 --fail-under=95
 
 # Run with pytest (exact CI command)
 pytest -q tests

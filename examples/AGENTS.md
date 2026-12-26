@@ -20,7 +20,7 @@ examples/
     ├── run_train.py            # Hydra + torch.multiprocessing entrypoint
     ├── train.py                # DDP training loop
     ├── configs/config.yaml     # Hydra config (defaults, optim, flow, model, submitit_slurm)
-    ├── environment.yml         # Python 3.10, torch>=2.5, hydra, datasets, transformers, wandb, einops
+    ├── environment.yml         # Python 3.10, torch>=2.5, editable -e ../.., hydra, datasets, transformers, wandb, einops
     ├── data/                   # data.py (HF datasets), tokenizer.py (wt_detokenizer), utils.py (StatefulDistributedSampler)
     ├── logic/                  # flow.py, training.py, evaluate.py, generate.py, state.py
     ├── model/                  # transformer.py (Transformer, DDiTBlock), timestep_embedder.py (TimestepEmbedder), rotary.py
@@ -30,7 +30,7 @@ examples/
 
 ## Notebooks (`examples/*.ipynb`)
 
-- **GPU CI contract:** On `push` to `main` or `pull_request` when any of `flow_matching/**`, `examples/*.ipynb`, or `.github/workflows/notebooks.yaml` changes (plus `workflow_dispatch`), `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4` (`PyTorch >= 2.16` `cu132`), verifies CUDA availability and GPU architecture support, and enforces a 600-second timeout per executed cell (60-minute job timeout).
+- **GPU CI contract:** On `push` to `main` or `pull_request` when any of `flow_matching/**`, `examples/*.ipynb`, `.github/workflows/notebooks.yaml`, or `.github/ci-constraints.txt` changes (plus `workflow_dispatch`), `.github/workflows/notebooks.yaml` runs the top-level `examples/*.ipynb` files sequentially on `4-core-ubuntu-gpu-t4` (pinned via `.github/ci-constraints.txt` to `torch==2.16.0` `cu132`), verifies CUDA availability and GPU architecture support, and enforces a 600-second timeout per executed cell (60-minute job timeout).
 - **Rules for notebook edits:**
   - Always use `device = "cuda:0" if torch.cuda.is_available() else "cpu"` — **never** hardcode `cuda:6` or multi-GPU indices.
   - Keep end-to-end runtime well under 600s on a single T4 GPU.
@@ -44,7 +44,7 @@ examples/
 - **PyTorch version note:** `examples/image/training/grad_scaler.py` uses `torch.amp.GradScaler(device_type, ...)` (absent on the `2.1.2` core floor; CI verifies the image trainer with `torch==2.5.1` + `torchvision==0.20.1` in `.github/workflows/ci-extended.yaml`).
 - **Model constraints:**
   - `UNetModel` uses `GroupNorm32(32, channels)` (`models/nn.py:normalization`), so `model_channels * mult` must be divisible by `32`.
-  - `DiscreteUNetModel` additionally raises `ValueError` unless `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:DiscreteUNetModel.__post_init__`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`.
+  - `DiscreteUNetModel` additionally raises `ValueError` unless `(model_channels * channel_mult[0]) % in_channels == 0` (`models/discrete_unet.py:DiscreteUNetModel.__post_init__`), so for RGB (`in_channels=3`), `model_channels * channel_mult[0]` must be divisible by `lcm(32, 3) = 96`; `model_channels` defaults to `None` (resolving to `128` when `(128 * channel_mult[0]) % in_channels == 0`, else `96`) and supports `dims` in `{1, 2, 3}` (`#235`).
   - `zero_module` (`models/nn.py:zero_module`) zeros residual/attention/output projections at init; gradients reach early layers only after weights move off zero.
   - `MODEL_CONFIGS` (`models/model_configs.py`) defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`; `instantiate_model` accepts `architecture=` (plus legacy `architechture=` alias).
 - **Known traps to be aware of before editing:**
@@ -54,7 +54,7 @@ examples/
 
 - **Import style:** Scripts assume `examples/text/` is on `sys.path` (`from data...`, `from logic...`, `from model...`, `from utils...`). Note `data/__init__.py` imports `.data`, which pulls in `datasets` at package import time.
 - **Precision & ELBO notes:**
-  - `Transformer.forward` (`model/transformer.py`) uses CUDA `bfloat16` autocast on FP32 models (preserving explicit half/bfloat16/float64 dtypes and any outer CPU or CUDA autocast context). Both `logic/training.py` and `WrappedModel.forward` (`logic/evaluate.py`) cast logits to `float32` before `MixturePathGeneralizedKL` so near-one probabilities do not round to `1.0`.
+  - `Transformer.forward` (`model/transformer.py`) uses CUDA `bfloat16` autocast on FP32 models (preserving explicit half/bfloat16/float64 dtypes and any outer CPU or CUDA autocast context). Both `logic/training.py` (hook-preserving `CrossEntropyLoss` upcast and temporary-copy `MixturePathGeneralizedKL` upcast) and `WrappedModel.forward` (`logic/evaluate.py`) upcast `float16`/`bfloat16` logits to `float32` while preserving `float64`, and `train.py` disables `GradScaler` (`enabled=False`) under CUDA `bfloat16` autocast (`#237`).
   - `run_eval` (`scripts/eval.py`) prints both the mean generalized KL (`nats/token`) and `exp(KL)` (an exponentiated per-token generalized KL estimate; a finite, truncated estimate need not upper-bound true perplexity on every run).
 - **Known traps to be aware of before editing:**
   - `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103` regardless of `cfg.data.valid`.
