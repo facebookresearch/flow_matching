@@ -1631,7 +1631,10 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         self.assertTrue(torch.isfinite(out_jv_ng).all())
 
                         def _jvp_vmap_grad(
-                            x_: Tensor, ub_: Tensor, dub_: Tensor
+                            x_: Tensor,
+                            ub_: Tensor,
+                            dub_: Tensor,
+                            ptd: bool | None,
                         ) -> Tensor:
                             def _inner(u_b: Tensor) -> Tensor:
                                 return torch.func.vmap(
@@ -1646,14 +1649,35 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                                             ]
                                         ),
                                         enable_grad=True,
-                                        preserve_time_dtype=True,
+                                        preserve_time_dtype=ptd,
                                     )[0, 0]
                                 )(u_b)
 
                             return torch.func.jvp(_inner, (ub_,), (dub_,))[1]
 
+                        # Documented compiled batched-JVP default vs explicit True control:
+                        # default preserve_time_dtype=None does not assume BatchedTensor is
+                        # dual (matching plain vmap), while preserve_time_dtype=True yields
+                        # the exact analytic tangent -1.0 at u = 0.5 + 2^-13.
+                        c_jv_def = torch.compile(
+                            lambda x_, ub_, dub_: _jvp_vmap_grad(x_, ub_, dub_, None),
+                            fullgraph=True,
+                            backend="aot_eager",
+                        )
+                        out_jv_def = c_jv_def(x, ub, dub)
+                        self.assertEqual(out_jv_def.shape, (2,))
+                        self.assertTrue(torch.isfinite(out_jv_def).all())
+                        torch.testing.assert_close(
+                            out_jv_def[1],
+                            torch.tensor(-0.5, device=dev, dtype=torch.float16),
+                            rtol=1e-3,
+                            atol=1e-3,
+                        )
+
                         c_jv_g = torch.compile(
-                            _jvp_vmap_grad, fullgraph=True, backend="aot_eager"
+                            lambda x_, ub_, dub_: _jvp_vmap_grad(x_, ub_, dub_, True),
+                            fullgraph=True,
+                            backend="aot_eager",
                         )
                         out_jv_g = c_jv_g(x, ub, dub)
                         torch.testing.assert_close(

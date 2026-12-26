@@ -1288,6 +1288,12 @@ class SDESolver(Solver):
                 differentiable ``time_grid`` whose floating-point dtype is wider
                 than ``x_init.dtype``, in which case ``t`` preserves the wider
                 accumulation dtype to avoid low-precision gradient overflow.
+                Auto-detection covers reverse-mode ``time_grid.requires_grad``
+                everywhere, eager forward-mode AD (``dual_level`` / ``jvp``)
+                everywhere, and compiled unbatched ``torch.func.jvp`` on
+                PyTorch ``>= 2.8``; pass explicit ``preserve_time_dtype=True``
+                for compiled batched time-grid JVP (``compile(jvp(vmap))``) or
+                for compiled time-grid JVP on PyTorch ``2.4–2.7``.
                 Note that casting near-endpoint times to ``bfloat16`` /
                 ``float16`` can round values such as ``0.999`` up to ``1.0``
                 (causing singularities or marginal bias for endpoint-sensitive
