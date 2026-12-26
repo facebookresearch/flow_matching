@@ -22,20 +22,35 @@ from flow_matching.path.scheduler.scheduler import (
 )
 from flow_matching.utils import ModelWrapper, unsqueeze_to_match
 
+_BUILTIN_SCHEDULERS: tuple[tuple[type[Scheduler], str], ...] = (
+    (VPScheduler, "vp"),
+    (LinearVPScheduler, "linear_vp"),
+    (PolynomialConvexScheduler, "poly"),
+    (CondOTScheduler, "condot"),
+    (CosineScheduler, "cosine"),
+)
 
-def _exact_builtin_kind(scheduler: Scheduler) -> str:
-    """Return a string tag for exact built-in scheduler classes (empty for subclasses)."""
+
+def _builtin_kind(scheduler: Scheduler, *, check_inverse: bool = False) -> str:
+    """Return a tag for built-in schedulers or unmodified subclasses (empty if overridden)."""
     sched_type = type(scheduler)
-    if sched_type is VPScheduler:
-        return "vp"
-    if sched_type is LinearVPScheduler:
-        return "linear_vp"
-    if sched_type is PolynomialConvexScheduler:
-        return "poly"
-    if sched_type is CondOTScheduler:
-        return "condot"
-    if sched_type is CosineScheduler:
-        return "cosine"
+    inst_dict = getattr(scheduler, "__dict__", {})
+    if check_inverse and "snr_inverse" in inst_dict:
+        return ""
+    for cls, tag in _BUILTIN_SCHEDULERS:
+        if sched_type is cls or (
+            isinstance(scheduler, cls) and sched_type.__call__ is cls.__call__
+        ):
+            if check_inverse:
+                if sched_type.snr_inverse is not cls.snr_inverse:
+                    return ""
+                if issubclass(cls, ConvexScheduler) and (
+                    "kappa_inverse" in inst_dict
+                    or getattr(sched_type, "kappa_inverse", None)
+                    is not cls.kappa_inverse
+                ):
+                    return ""
+            return tag
     return ""
 
 
@@ -348,7 +363,7 @@ class ScheduleTransformedModel(ModelWrapper):
             elif name in self.__dict__ and isinstance(value, torch.nn.Module):
                 del self.__dict__[name]
             super().__setattr__(name, value)
-            self._orig_kind = _exact_builtin_kind(value)
+            self._orig_kind = _builtin_kind(value, check_inverse=True)
             self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(
                 value
             )
@@ -360,7 +375,7 @@ class ScheduleTransformedModel(ModelWrapper):
             elif name in self.__dict__ and isinstance(value, torch.nn.Module):
                 del self.__dict__[name]
             super().__setattr__(name, value)
-            self._new_kind = _exact_builtin_kind(value)
+            self._new_kind = _builtin_kind(value, check_inverse=False)
             self._new_power_kind = _new_power_kind(value)
             self._refresh_vp_pair_cache()
             return
@@ -371,12 +386,12 @@ class ScheduleTransformedModel(ModelWrapper):
         orig_sched = getattr(self, "original_scheduler", None)
         new_sched = getattr(self, "new_scheduler", None)
         if orig_sched is not None:
-            self._orig_kind = _exact_builtin_kind(orig_sched)
+            self._orig_kind = _builtin_kind(orig_sched, check_inverse=True)
             self._uses_default_convex_snr_inverse = _uses_default_convex_snr_inverse(
                 orig_sched
             )
         if new_sched is not None:
-            self._new_kind = _exact_builtin_kind(new_sched)
+            self._new_kind = _builtin_kind(new_sched, check_inverse=False)
             self._new_power_kind = _new_power_kind(new_sched)
         self._refresh_vp_pair_cache()
 
@@ -419,11 +434,15 @@ class ScheduleTransformedModel(ModelWrapper):
         ``float32`` to avoid reduced-precision cancellation and overflow during
         backward reductions. Floating-point ``t`` is passed to the wrapped model in
         ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per
-        ``torch.get_default_dtype()``) and ``x`` is passed in the promoted dtype of
-        ``(x.dtype, t.dtype)``. A half-precision model therefore expects ``t`` in
-        the same half dtype; passing ``t`` in ``float32`` promotes ``x`` to
-        ``float32`` and should only be used with models that accept ``float32``
-        inputs. The direct identity pass-through applies when
+        ``torch.get_default_dtype()``), while floating-point or complex ``x`` is
+        passed to the wrapped model in ``x.dtype`` (integer ``x`` is promoted to
+        ``t``'s floating dtype), so the model sees ``x / s_r`` rounded to ``x.dtype``
+        (pass ``x`` in the wider dtype to evaluate a model that accepts it at the
+        precision of ``t``). For a 0-D ``t`` (one solver step) the output stays in
+        the promoted dtype of ``(x.dtype, u_t.dtype)``, so solvers do not widen
+        half-precision model inputs; for a batched ``t`` it is promoted to
+        ``(x.dtype, t.dtype, u_t.dtype)`` (note that a 0-D ``float16`` transformed
+        velocity above 65504 overflows ``float16``). The direct identity pass-through applies when
         ``original_scheduler is new_scheduler`` or both are equal built-in
         schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).
 
@@ -460,7 +479,11 @@ class ScheduleTransformedModel(ModelWrapper):
         )
         if is_identity:
             r_out_dtype = r_dtype if r_dtype.is_floating_point else acc_dtype
-            x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
+            x_in_dtype = (
+                x.dtype
+                if (x.dtype.is_floating_point or x.dtype.is_complex)
+                else r_out_dtype
+            )
             t_model_raw = (
                 r_orig if r_dtype.is_floating_point else r_orig.to(dtype=acc_dtype)
             )
@@ -468,7 +491,12 @@ class ScheduleTransformedModel(ModelWrapper):
             invalid_t = ~torch.isfinite(t_model_raw)
             t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
             u_t = self.model(x=x_in, t=t_model, **extras)
-            out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+            base_dtype = (
+                _promote_float_dtypes(x_in_dtype, r_out_dtype)
+                if r_orig.ndim > 0
+                else x_in_dtype
+            )
+            out_dtype = _promote_float_dtypes(base_dtype, u_t.dtype)
             u_out = torch.broadcast_tensors(u_t.to(dtype=out_dtype), x_in)[0]
             # Keep x and r connected to the autograd graph for constant or
             # time-independent models via boolean-true torch.where, which
@@ -1148,7 +1176,11 @@ class ScheduleTransformedModel(ModelWrapper):
         r_out_dtype = r_dtype if r_dtype.is_floating_point else acc_dtype
         t_model_raw = t_acc.to(dtype=r_dtype) if r_dtype.is_floating_point else t_acc
         comb_dtype = _promote_float_dtypes(x.dtype, acc_dtype)
-        x_in_dtype = _promote_float_dtypes(x.dtype, r_out_dtype)
+        x_in_dtype = (
+            x.dtype
+            if (x.dtype.is_floating_point or x.dtype.is_complex)
+            else r_out_dtype
+        )
 
         # Identify rows with nonfinite schedule coefficients before computing x_in
         # or calling self.model so singular derivatives (e.g. LinearVP at r = 1.0
@@ -1166,7 +1198,15 @@ class ScheduleTransformedModel(ModelWrapper):
         x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
         t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
         u_t = self.model(x=x_in, t=t_model, **extras)
-        out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+        # A 0-d t (solver steps) keeps the velocity in the model's dtype (matching
+        # PyTorch scalar-tensor type promotion) so solvers do not widen half-precision
+        # model inputs; a batched t promotes with t.dtype as before.
+        base_dtype = (
+            _promote_float_dtypes(x_in_dtype, r_out_dtype)
+            if r_orig.ndim > 0
+            else x_in_dtype
+        )
+        out_dtype = _promote_float_dtypes(base_dtype, u_t.dtype)
         u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
         dt_u = dt_r.to(dtype=u_comb_dtype)
         dlog_u = d_log_s_r.to(dtype=u_comb_dtype)
