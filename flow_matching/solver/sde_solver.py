@@ -77,27 +77,18 @@ def _align_time_to_state(t: Tensor, state: Tensor) -> Tensor:
 def _scheduler_score_terms(
     scheduler: Scheduler, t_b: Tensor, acc_dtype: torch.dtype
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Return ``(alpha_t, sigma_sq, d_alpha_t, denom)`` without ``0 * inf`` at ``t = 1``.
+    """Return ``(alpha_t, sigma_sq, d_alpha_t, denom)`` for general schedulers.
 
     Here ``denom = sigma_t * (d_alpha_t * sigma_t - alpha_t * d_sigma_t)``.
-    For variance-preserving schedules (:math:`\\alpha_t^2 + \\sigma_t^2 = 1`),
-    :math:`\\dot{\\alpha}_t \\alpha_t + \\dot{\\sigma}_t \\sigma_t = 0`, so
-    ``denom`` simplifies identically to ``d_alpha_t`` without evaluating
-    ``sigma_t * d_sigma_t`` as ``0 * (-inf)`` at ``t = 1``.
+    Concrete ``VPScheduler`` and ``LinearVPScheduler`` instances use exact
+    closed-form ``alpha_t``-free formulas directly.
     """
     sched_out = scheduler(t_b)
     alpha_t = sched_out.alpha_t.to(dtype=acc_dtype)
     sigma_t = sched_out.sigma_t.to(dtype=acc_dtype)
     d_alpha_t = sched_out.d_alpha_t.to(dtype=acc_dtype)
-    sigma_sq = sigma_t.square()
-
-    cls = scheduler.__class__
-    if cls is LinearVPScheduler:
-        return alpha_t, sigma_sq, d_alpha_t, torch.ones_like(alpha_t)
-    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
-        return alpha_t, sigma_sq, d_alpha_t, d_alpha_t
-
     d_sigma_t = sched_out.d_sigma_t.to(dtype=acc_dtype)
+    sigma_sq = sigma_t.square()
     denom = sigma_t * (d_alpha_t * sigma_t - alpha_t * d_sigma_t)
     return alpha_t, sigma_sq, d_alpha_t, denom
 
@@ -111,14 +102,47 @@ def _is_terminal_nonsingular(scheduler: Scheduler) -> bool:
     return False
 
 
-def _safe_surrogate_t(scheduler: Scheduler) -> float:
-    """Return an interior time in ``(0, 1)`` where ``scheduler`` stays well-conditioned in FP32."""
-    if isinstance(scheduler, VPScheduler) and scheduler.__class__ is VPScheduler:
-        b_scale = max(
-            abs(float(scheduler.beta_min)), abs(float(scheduler.beta_max)), 1.0
+def _vp_beta_and_masks(
+    scheduler: VPScheduler, t_b: Tensor, acc_dtype: torch.dtype
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Return ``(beta_t, is_src_inf, is_sing)`` for concrete ``VPScheduler``.
+
+    Evaluates ``beta_t`` in ``float64`` (non-MPS) when ``max(beta_min, beta_max)``
+    can overflow ``acc_dtype`` (e.g. ``beta_max = 1e40`` in ``float32``), so
+    ``(1 - t) * beta_max`` at ``t = 1.0`` gives exact ``0.0`` rather than ``NaN``.
+    """
+    b_min = float(scheduler.beta_min)
+    b_max = float(scheduler.beta_max)
+    t_det = t_b.detach()
+    is_src_inf = (
+        torch.isneginf(t_det)
+        if b_max > b_min
+        else torch.zeros_like(t_det, dtype=torch.bool)
+    )
+    if b_min == 0.0 and b_max > 0.0:
+        is_src_inf = is_src_inf | torch.isposinf(t_det)
+    non_fin = ~torch.isfinite(t_det)
+    t_clean = torch.where(non_fin, t_b.new_full((), 0.5), t_b)
+    if (
+        acc_dtype != torch.float64
+        and t_b.device.type != "mps"
+        and max(abs(b_min), abs(b_max)) > 0.25 * float(torch.finfo(acc_dtype).max)
+    ):
+        t_w = t_clean.to(dtype=torch.float64)
+        beta_w = b_min + (1.0 - t_w) * (b_max - b_min)
+        is_sing = (
+            (non_fin & (~is_src_inf))
+            | (beta_w.detach() == 0.0)
+            | (~torch.isfinite(beta_w.detach()))
         )
-        return max(0.5, 1.0 - 1.0 / max(1.0, math.sqrt(b_scale)))
-    return 0.5
+        return beta_w, is_src_inf, is_sing
+    beta_t = b_min + (1.0 - t_clean) * (b_max - b_min)
+    is_sing = (
+        (non_fin & (~is_src_inf))
+        | (beta_t.detach() == 0.0)
+        | (~torch.isfinite(beta_t.detach()))
+    )
+    return beta_t, is_src_inf, is_sing
 
 
 def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
@@ -153,21 +177,170 @@ def _exact_poly_exponent(scheduler: Scheduler) -> Optional[float]:
     return None
 
 
+def _poly_score_from_precomputed(
+    u: Tensor,
+    x: Tensor,
+    t_b: Tensor,
+    n: float,
+    acc_dtype: torch.dtype,
+    one_minus_t_pow: Tensor,
+    is_cusp_zero: Tensor,
+    is_sing_one: Tensor,
+    active_mask: Optional[Tensor] = None,
+    *,
+    t_known_le_half: bool = False,
+    inv_omt_pre: Optional[Tensor] = None,
+    t_over_n_omt_pre: Optional[Tensor] = None,
+    one_m_t_over_omt_pre: Optional[Tensor] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Evaluate cancellation-free & overflow-safe polynomial score for any ``n > 0``."""
+    skip = is_cusp_zero | is_sing_one
+    if active_mask is not None:
+        skip = skip | (~active_mask)
+        singular_mask = active_mask & is_sing_one
+    else:
+        singular_mask = is_sing_one
+
+    needs_grad_mask = (
+        _is_compiling()
+        or (
+            torch.is_grad_enabled()
+            and (u.requires_grad or x.requires_grad or t_b.requires_grad)
+        )
+        or torch._C._are_functorch_transforms_active()
+    )
+    if not needs_grad_mask and t_known_le_half and inv_omt_pre is not None:
+        # For t <= 0.5 under no_grad, direct ((t / n) * u - x) * inv_omt has zero
+        # near-1 cancellation and subtracts BEFORE scaling so 0.65 * fmax stays finite.
+        numer = (t_b * u - x) if n == 1.0 else ((t_b / n) * u - x)
+        score_poly = numer * inv_omt_pre
+        return torch.where(is_cusp_zero, -x, score_poly), singular_mask
+
+    t_safe = torch.where(skip, t_b.new_full((), 0.5), t_b)
+    omt_safe = torch.where(skip, one_minus_t_pow.new_full((), 0.5), one_minus_t_pow)
+
+    # Use cancellation-free (t*(u - n*x))/(n*(1 - t^n)) - ((1 - t)/(1 - t^n))*x
+    # near t = 1 when u is close to n*x AND neither n*x nor the quotient can
+    # overflow finfo.max; otherwise use direct ((t/n)*u - x)/(1 - t^n).
+    fmax = float(torch.finfo(acc_dtype).max)
+    t_d = t_safe.detach()
+    u_d = u.detach()
+    x_d = x.detach()
+    nx_d = x_d if n == 1.0 else (n * x_d)
+    diff_d = (u_d - nx_d).abs()
+    omt_d = omt_safe.detach()
+    n_omt_d = n * omt_d
+    # Divide diff_d * t_d by n rather than multiplying 0.25 * fmax by n so n > 4 never overflows,
+    # and require positive finite n * omt_d so tiny n (e.g. 1e-25 in fp32) avoids 0 / 0 = NaN.
+    use_cancel = (
+        (t_d > 0.5)
+        & torch.isfinite(nx_d)
+        & torch.isfinite(diff_d)
+        & (n_omt_d > 0.0)
+        & torch.isfinite(n_omt_d)
+        & (diff_d <= 0.25 * (nx_d.abs() + u_d.abs()))
+        & ((diff_d * t_d) / n <= (0.25 * fmax) * omt_d)
+    )
+    if not needs_grad_mask:
+        # Under no_grad, unselected torch.where branches cannot leak backward NaN,
+        # eliminating 8 full-state masking temporaries per SDE step.
+        inv_omt = inv_omt_pre if inv_omt_pre is not None else (1.0 / omt_safe)
+        t_n_omt = (
+            t_over_n_omt_pre
+            if t_over_n_omt_pre is not None
+            else ((t_safe if n == 1.0 else (t_safe / n)) * inv_omt)
+        )
+        if n == 1.0:
+            score_cancel = t_n_omt * (u - x) - x
+            score_direct = (t_safe * u - x) * inv_omt
+        else:
+            omt_ratio = (
+                one_m_t_over_omt_pre
+                if one_m_t_over_omt_pre is not None
+                else ((1.0 - t_safe) * inv_omt)
+            )
+            # Fall back to dividing by (n * omt_safe) if t_n_omt overflowed for tiny n (e.g. n=1e-20).
+            t_n_omt_ok = torch.isfinite(t_n_omt.detach())
+            cancel_pre = t_n_omt * (u - n * x) - omt_ratio * x
+            cancel_div = (t_safe * (u - n * x)) / (n * omt_safe) - (
+                (1.0 - t_safe) / omt_safe
+            ) * x
+            score_cancel = torch.where(t_n_omt_ok, cancel_pre, cancel_div)
+            score_direct = ((t_safe / n) * u - x) * inv_omt
+        score_poly = torch.where(use_cancel, score_cancel, score_direct)
+        return torch.where(is_cusp_zero, -x, score_poly), singular_mask
+
+    zero_x = u.new_zeros(())
+    half_t = t_safe.new_full((), 0.5)
+    t_c = torch.where(use_cancel, t_safe, half_t)
+    u_c = torch.where(use_cancel, u, zero_x)
+    x_c = torch.where(use_cancel, x, zero_x)
+    t_r = torch.where(use_cancel, t_safe.new_zeros(()), t_safe)
+    u_r = torch.where(use_cancel, zero_x, u)
+    x_r = torch.where(use_cancel, zero_x, x)
+    if n == 1.0:
+        score_cancel = (t_c * (u_c - x_c)) / (1.0 - t_c) - x_c
+        score_direct = (t_r * u_r - x_r) / (1.0 - t_r)
+    else:
+        omt_c = torch.where(use_cancel, omt_safe, half_t)
+        omt_r = torch.where(use_cancel, omt_safe.new_ones(()), omt_safe)
+        score_cancel = (t_c * (u_c - n * x_c)) / (n * omt_c) - (
+            (1.0 - t_c) / omt_c
+        ) * x_c
+        score_direct = ((t_r / n) * u_r - x_r) / omt_r
+    score_poly = torch.where(use_cancel, score_cancel, score_direct)
+    score_poly = torch.where(is_cusp_zero, -x, score_poly)
+    return score_poly, singular_mask
+
+
+def _vp_score_from_beta(
+    u: Tensor,
+    x: Tensor,
+    beta_t: Tensor,
+    is_src_inf: Tensor,
+    is_sing: Tensor,
+    active_mask: Optional[Tensor] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Evaluate exact alpha-cancellation-free VPScheduler score ``(2 / beta(t)) * u - x``."""
+    skip = is_src_inf | is_sing
+    if active_mask is not None:
+        skip = skip | (~active_mask)
+        singular_mask = active_mask & is_sing
+    else:
+        singular_mask = is_sing
+    beta_safe = torch.where(skip, beta_t.new_ones(()), beta_t)
+    inv_beta = (2.0 / beta_safe).to(dtype=u.dtype)
+    score_vp = inv_beta * u - x
+    score_vp = torch.where(is_src_inf, -x, score_vp)
+    return score_vp, singular_mask
+
+
 def _compute_score_from_velocity(
     u: Tensor,
     x: Tensor,
     t_b: Tensor,
     scheduler: Scheduler,
     acc_dtype: torch.dtype,
-    active_mask: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
-    """Unified score-from-velocity computation shared by ``velocity_to_score`` and ``SDESolver._drift``.
+    """Unified score-from-velocity computation for ``velocity_to_score``.
 
-    Returns ``(score, singular_mask)`` where ``singular_mask`` flags active
-    elements at a singular schedule point (``denom == 0`` or non-finite).
-    Inactive elements (where ``active_mask`` is ``False``) are masked before
-    differentiation so vanishing ``g(t) == 0`` never introduces ``0 * inf`` NaN.
+    Returns ``(score, singular_mask)`` where ``singular_mask`` flags elements
+    at a singular schedule point (``denom == 0`` or non-finite), masking
+    singular rows before differentiation so sibling gradients stay finite.
     """
+    cls = scheduler.__class__
+    if cls is LinearVPScheduler:
+        is_sing = ~torch.isfinite(t_b.detach())
+        t_safe = torch.where(is_sing, t_b.new_full((), 0.5), t_b)
+        return t_safe * u - x, is_sing
+
+    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
+        # On VPScheduler, d_alpha_t = 0.5 * beta(1 - t) * alpha_t and denom = d_alpha_t,
+        # so alpha_t cancels identically: (alpha_t * u - d_alpha_t * x) / denom == (2/beta)*u - x.
+        # Avoids alpha_t underflow to 0 in float32 at large beta_max (e.g. beta_max=1000, t=0).
+        beta_t, is_src_inf, is_sing = _vp_beta_and_masks(scheduler, t_b, acc_dtype)
+        return _vp_score_from_beta(u, x, beta_t, is_src_inf, is_sing)
+
     n_poly = _exact_poly_exponent(scheduler)
     if n_poly is not None:
         n = n_poly
@@ -175,41 +348,18 @@ def _compute_score_from_velocity(
         is_cusp_zero = (t_det == 0.0) & (n < 1.0)
         is_sing_one = t_det == 1.0
         skip = is_cusp_zero | is_sing_one
-        if active_mask is not None:
-            skip = skip | (~active_mask)
-            singular_mask = active_mask & is_sing_one
-        else:
-            singular_mask = is_sing_one
-        t_safe = torch.where(skip, torch.full_like(t_b, 0.5), t_b)
-        if n == 1.0:
-            # Use cancellation-free t*(u - x)/(1 - t) - x ONLY near t = 1 when u is close
-            # to x AND the intermediate quotient cannot overflow finfo.max; otherwise use
-            # range-safe direct (t*u - x)/(1 - t) (handles both x=0.65*max, u=-x, t=0 AND
-            # x=0.55*max, u=1.7*x, t=0.75 without overflow while keeping u==x near t=1 exact!).
-            fmax = float(torch.finfo(acc_dtype).max)
-            t_d = t_safe.detach()
-            u_d = u.detach()
-            x_d = x.detach()
-            diff_d = (u_d - x_d).abs()
-            use_cancel = (
-                (t_d > 0.5)
-                & (diff_d <= 0.25 * (x_d.abs() + u_d.abs()))
-                & (diff_d * t_d <= 0.25 * fmax * (1.0 - t_d))
-            )
-            t_c = torch.where(use_cancel, t_safe, torch.full_like(t_safe, 0.5))
-            u_c = torch.where(use_cancel, u, torch.zeros_like(u))
-            x_c = torch.where(use_cancel, x, torch.zeros_like(x))
-            t_r = torch.where(use_cancel, torch.zeros_like(t_safe), t_safe)
-            u_r = torch.where(use_cancel, torch.zeros_like(u), u)
-            x_r = torch.where(use_cancel, torch.zeros_like(x), x)
-            score_cancel = (t_c * (u_c - x_c)) / (1.0 - t_c) - x_c
-            score_direct = (t_r * u_r - x_r) / (1.0 - t_r)
-            score_poly = torch.where(use_cancel, score_cancel, score_direct)
-        else:
-            one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
-            score_poly = ((t_safe / n) * u - x) / one_minus_t_pow
-        score_poly = torch.where(is_cusp_zero, -x, score_poly)
-        return score_poly, singular_mask
+        t_safe = torch.where(skip, t_b.new_full((), 0.5), t_b)
+        one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
+        return _poly_score_from_precomputed(
+            u,
+            x,
+            t_b,
+            n,
+            acc_dtype,
+            one_minus_t_pow,
+            is_cusp_zero,
+            is_sing_one,
+        )
 
     with torch.no_grad():
         a_probe, _, da_probe, d_probe = _scheduler_score_terms(
@@ -223,25 +373,17 @@ def _compute_score_from_velocity(
         )
 
     skip_non_src = needs_source | singular_non_src
-    src_active = needs_source
-    if active_mask is not None:
-        skip_non_src = skip_non_src | (~active_mask)
-        src_active = needs_source & active_mask
-        singular_mask = active_mask & singular_non_src
-    else:
-        singular_mask = singular_non_src
-
-    t_surr = _safe_surrogate_t(scheduler)
-    t_safe_non_src = torch.where(skip_non_src, torch.full_like(t_b, t_surr), t_b)
+    surr_t = t_b.new_full((), 0.5)
+    t_safe_non_src = torch.where(skip_non_src, surr_t, t_b)
     alpha_t, _, d_alpha_t, denom = _scheduler_score_terms(
         scheduler, t_safe_non_src, acc_dtype
     )
-    t_safe_src = torch.where(src_active, t_b, torch.full_like(t_b, t_surr))
+    t_safe_src = torch.where(needs_source, t_b, surr_t)
     sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
-    safe_sigma_sq = torch.where(src_active, sigma_sq_src, torch.ones_like(sigma_sq_src))
+    safe_sigma_sq = torch.where(needs_source, sigma_sq_src, sigma_sq_src.new_ones(()))
     score_reg = (alpha_t * u - d_alpha_t * x) / denom
     score = torch.where(needs_source, -x / safe_sigma_sq, score_reg)
-    return score, singular_mask
+    return score, singular_non_src
 
 
 def velocity_to_score(
@@ -374,20 +516,63 @@ def score_to_velocity(
     s = score.to(dtype=acc_dtype)
     x = x_t.to(dtype=acc_dtype)
     t_b = _align_time_to_state(t, x).to(dtype=acc_dtype)
+    cls = scheduler.__class__
+    if cls is LinearVPScheduler:
+        is_zero = t_b.detach() == 0.0
+        t_safe = torch.where(is_zero, t_b.new_full((), 0.5), t_b)
+        vel_lvp = (x + s) / t_safe
+        vel_lvp = torch.where(is_zero, vel_lvp.new_full((), float("nan")), vel_lvp)
+        return vel_lvp.to(dtype=out_dtype)
+
+    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
+        # Exact alpha_t-cancellation-free formula: (d_alpha_t * (x + s)) / alpha_t
+        # == 0.5 * beta(1 - t) * (x + s). Stays finite even when alpha_t underflows
+        # to 0 in float32 at large beta_max (e.g. beta_max=1000, t=0), while
+        # masking non-finite t BEFORE multiplying so sibling rows keep finite grads.
+        non_fin = ~torch.isfinite(t_b.detach())
+        beta_t, _, _ = _vp_beta_and_masks(scheduler, t_b, acc_dtype)
+        beta_safe = torch.where(non_fin, beta_t.new_zeros(()), beta_t)
+        if beta_safe.dtype != acc_dtype:
+            vel_vp = (
+                (0.5 * beta_safe)
+                * (x.to(dtype=beta_safe.dtype) + s.to(dtype=beta_safe.dtype))
+            ).to(dtype=acc_dtype)
+        else:
+            vel_vp = (0.5 * beta_safe) * (x + s)
+        vel_vp = torch.where(non_fin, vel_vp.new_full((), float("nan")), vel_vp)
+        return vel_vp.to(dtype=out_dtype)
+
     n_poly = _exact_poly_exponent(scheduler)
     if n_poly is not None:
         n = n_poly
         is_zero = t_b.detach() == 0.0
-        t_surr = _safe_surrogate_t(scheduler)
-        t_safe = torch.where(is_zero, torch.full_like(t_b, t_surr), t_b)
+        t_safe = torch.where(is_zero, t_b.new_full((), 0.5), t_b)
         t_pow = t_safe.pow(n)
         one_minus_t_pow = _poly_one_minus_t_pow(t_safe, n)
         small_pow = t_pow < 0.5
         numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
         vel_poly = (n / t_safe) * numer
-        vel_poly = torch.where(
-            is_zero, torch.full_like(vel_poly, float("nan")), vel_poly
-        )
+        if n > 1.0:
+            # Guard against t^n underflow (e.g. Poly(2) at float32 t = 2^-80 where
+            # t^2 = 2^-160 -> 0) ONLY when t^n is tiny and neither split term can
+            # overflow finfo.max (keeping large x/s finite via the unsplit form).
+            fmax = float(torch.finfo(acc_dtype).max)
+            uf_thresh = 1e-10 if acc_dtype == torch.float32 else 1e-100
+            t_d = t_safe.detach()
+            s_d = s.detach()
+            xs_d = (x.detach() + s_d).abs()
+            t_nm1_d = t_d.pow(n - 1.0)
+            use_split = (
+                (t_pow.detach() < uf_thresh)
+                & (xs_d <= (0.25 * fmax / n) * t_d)
+                & (s_d.abs() * t_nm1_d <= (0.25 * fmax / n))
+            )
+            t_sp = torch.where(use_split, t_safe, t_safe.new_ones(()))
+            x_sp = torch.where(use_split, x, x.new_zeros(()))
+            s_sp = torch.where(use_split, s, s.new_zeros(()))
+            vel_split = (n / t_sp) * (x_sp + s_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
+            vel_poly = torch.where(use_split, vel_split, vel_poly)
+        vel_poly = torch.where(is_zero, vel_poly.new_full((), float("nan")), vel_poly)
         return vel_poly.to(dtype=out_dtype)
 
     with torch.no_grad():
@@ -444,6 +629,12 @@ def _singular_times_mask_eager(
 ) -> Tensor:
     """Fast pre-flight mask (0 model evaluations) for singular endpoints on ``eval_times``."""
     t_det = eval_times.detach().to(dtype=acc_dtype)
+    cls = scheduler.__class__
+    if cls is LinearVPScheduler:
+        return ~torch.isfinite(t_det)
+    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
+        _, _, is_sing = _vp_beta_and_masks(scheduler, t_det, acc_dtype)
+        return is_sing
     if _exact_poly_exponent(scheduler) is not None:
         return t_det == 1.0
     with torch.no_grad():
@@ -452,6 +643,147 @@ def _singular_times_mask_eager(
             (d_p == 0.0) | (~torch.isfinite(da_p)) | (~torch.isfinite(d_p))
         )
         return (~needs_src) & ((d_p == 0.0) | (~torch.isfinite(d_p)))
+
+
+def _precompute_schedule_table(
+    scheduler: Scheduler,
+    eval_times: Tensor,
+    acc_dtype: torch.dtype,
+    t_le_half_list: Optional[List[bool]] = None,
+    active_steps: Optional[Tensor] = None,
+) -> Tuple[str, Tuple[Any, ...]]:
+    """Vectorized one-shot precomputation of score-inference schedule terms for ``eval_times``."""
+    cls = scheduler.__class__
+    if cls is LinearVPScheduler:
+        is_sing = ~torch.isfinite(eval_times.detach())
+        t_safe = torch.where(is_sing, eval_times.new_full((), 0.5), eval_times)
+        return ("linear_vp", (t_safe, is_sing))
+    if isinstance(scheduler, VPScheduler) and cls is VPScheduler:
+        beta_all, is_src_inf, is_sing = _vp_beta_and_masks(
+            scheduler, eval_times, acc_dtype
+        )
+        return ("vp", (beta_all, is_src_inf, is_sing))
+    n_poly = _exact_poly_exponent(scheduler)
+    if n_poly is not None:
+        t_det = eval_times.detach()
+        is_cusp_zero = (t_det == 0.0) & (n_poly < 1.0)
+        is_sing_one = t_det == 1.0
+        t_safe = torch.where(
+            is_cusp_zero | is_sing_one, eval_times.new_full((), 0.5), eval_times
+        )
+        omt_all = _poly_one_minus_t_pow(t_safe, n_poly)
+        inv_omt_all = 1.0 / omt_all
+        t_over_n_omt_all = (
+            t_safe if n_poly == 1.0 else (t_safe / n_poly)
+        ) * inv_omt_all
+        one_m_t_over_omt_all = (1.0 - t_safe) * inv_omt_all
+        return (
+            "poly",
+            (
+                n_poly,
+                omt_all,
+                is_cusp_zero,
+                is_sing_one,
+                t_le_half_list,
+                inv_omt_all,
+                t_over_n_omt_all,
+                one_m_t_over_omt_all,
+            ),
+        )
+
+    with torch.no_grad():
+        a_p, _, da_p, d_p = _scheduler_score_terms(
+            scheduler, eval_times.detach(), acc_dtype
+        )
+        needs_src = (a_p == 0.0) & (
+            (d_p == 0.0) | (~torch.isfinite(da_p)) | (~torch.isfinite(d_p))
+        )
+        sing_non_src = (~needs_src) & ((d_p == 0.0) | (~torch.isfinite(d_p)))
+    # Mask skipped g(t) == 0 steps to the interior surrogate BEFORE evaluating
+    # scheduler(eval_times) so an inactive cusp at t = 0 cannot leak 0 * (-inf)
+    # into time_grid.grad via select_backward on another active step.
+    skip_non_src = needs_src | sing_non_src
+    src_active = needs_src
+    if active_steps is not None:
+        skip_non_src = skip_non_src | (~active_steps)
+        src_active = needs_src & active_steps
+    surr_t = eval_times.new_full((), 0.5)
+    t_safe_non_src = torch.where(skip_non_src, surr_t, eval_times)
+    alpha_all, _, d_alpha_all, denom_all = _scheduler_score_terms(
+        scheduler, t_safe_non_src, acc_dtype
+    )
+    t_safe_src = torch.where(src_active, eval_times, surr_t)
+    sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
+    safe_sigma_sq = torch.where(src_active, sigma_sq_src, sigma_sq_src.new_ones(()))
+    return (
+        "general",
+        (alpha_all, d_alpha_all, denom_all, needs_src, safe_sigma_sq, sing_non_src),
+    )
+
+
+def _score_from_precomputed_step(
+    u: Tensor,
+    x: Tensor,
+    t_step: Tensor,
+    step_idx: int,
+    sched_table: Tuple[str, Tuple[Any, ...]],
+    acc_dtype: torch.dtype,
+    active_mask: Optional[Tensor],
+) -> Tuple[Tensor, Tensor]:
+    """Compute score for step ``step_idx`` from a vectorized ``_precompute_schedule_table`` result."""
+    kind, data = sched_table
+    if kind == "linear_vp":
+        t_safe_all, is_sing_all = data
+        is_sing = is_sing_all[step_idx]
+        singular_mask = (active_mask & is_sing) if active_mask is not None else is_sing
+        return t_safe_all[step_idx] * u - x, singular_mask
+    if kind == "vp":
+        beta_all, is_neg_inf_all, is_sing_all = data
+        return _vp_score_from_beta(
+            u,
+            x,
+            beta_all[step_idx],
+            is_neg_inf_all[step_idx],
+            is_sing_all[step_idx],
+            active_mask,
+        )
+    if kind == "poly":
+        (
+            n_poly,
+            omt_all,
+            is_cusp_all,
+            is_sing_all,
+            t_le_half_list,
+            inv_omt_all,
+            t_over_n_omt_all,
+            one_m_t_over_omt_all,
+        ) = data
+        return _poly_score_from_precomputed(
+            u,
+            x,
+            t_step,
+            n_poly,
+            acc_dtype,
+            omt_all[step_idx],
+            is_cusp_all[step_idx],
+            is_sing_all[step_idx],
+            active_mask,
+            t_known_le_half=(
+                t_le_half_list[step_idx] if t_le_half_list is not None else False
+            ),
+            inv_omt_pre=inv_omt_all[step_idx],
+            t_over_n_omt_pre=t_over_n_omt_all[step_idx],
+            one_m_t_over_omt_pre=one_m_t_over_omt_all[step_idx],
+        )
+    alpha_all, d_alpha_all, denom_all, needs_src_all, safe_ssq_all, sing_all = data
+    needs_src = needs_src_all[step_idx]
+    sing_ns = sing_all[step_idx]
+    singular_mask = (active_mask & sing_ns) if active_mask is not None else sing_ns
+    score_reg = (alpha_all[step_idx] * u - d_alpha_all[step_idx] * x) / denom_all[
+        step_idx
+    ]
+    score = torch.where(needs_src, -x / safe_ssq_all[step_idx], score_reg)
+    return score, singular_mask
 
 
 class SDESolver(Solver):
@@ -484,11 +816,11 @@ class SDESolver(Solver):
     deterministic ODE without consuming RNG or evaluating the score.
 
     Note:
-        When supplying an explicit ``score_model``, in eager mode with
-        ``enable_grad=True`` calls are skipped whenever ``g(t) == 0`` for all
-        batch elements at that step; under ``torch.compile`` (or mixed-batch
-        ``g`` where some rows are non-zero), ``score_model`` must remain finite
-        and differentiable wherever evaluated. When inferring the score from
+        When supplying an explicit ``score_model``, in eager mode calls are
+        skipped whenever ``g(t) == 0`` for all batch elements at that step
+        (both with ``enable_grad=False`` and ``enable_grad=True``); under
+        ``torch.compile`` (or mixed-batch ``g`` where some rows are non-zero),
+        ``score_model`` must remain finite and differentiable wherever evaluated. When inferring the score from
         ``velocity_model`` and a terminal-singular scheduler whose denominator
         :math:`\sigma_t(\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t)`
         vanishes at :math:`t = 1` (such as ``CondOTScheduler`` or
@@ -566,6 +898,8 @@ class SDESolver(Solver):
         preserve_time_dtype: bool,
         skip_score_call: bool,
         model_extras: dict[str, Any],
+        step_idx: Optional[int] = None,
+        sched_table: Optional[Tuple[str, Tuple[Any, ...]]] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         x_model = x.to(dtype=state_dtype) if x.dtype != state_dtype else x
         t_model = (
@@ -584,14 +918,12 @@ class SDESolver(Solver):
                 f"velocity_model must return a Tensor with shape {tuple(x.shape)}, got {got}."
             )
         u_t = u_raw.to(dtype=acc_dtype)
-        if is_zero_diffusion:
+        if is_zero_diffusion or skip_score_call:
             return u_t, None
 
         has_g = g_aligned > 0.0
 
         if self.score_model is not None:
-            if skip_score_call:
-                return u_t, None
             s_raw = self.score_model(x=x_model, t=t_model, **model_extras)
             if not isinstance(s_raw, Tensor) or s_raw.shape != x.shape:
                 got = (
@@ -603,10 +935,11 @@ class SDESolver(Solver):
                     f"score_model must return a Tensor with shape {tuple(x.shape)}, got {got}."
                 )
             s_t = s_raw.to(dtype=acc_dtype)
-            # Associate as (0.5 * g) * (g * s) so large g with s == 0 does not overflow g^2 * 0 to NaN.
-            score_term = torch.where(
-                has_g, (0.5 * g_aligned) * (g_aligned * s_t), torch.zeros_like(u_t)
-            )
+            # Mask inactive g == 0 rows BEFORE multiplying by g so g = 0 * s = inf
+            # never produces NaN in forward or backward on mixed-batch schedules, and
+            # associate as (0.5 * g) * (g * s_safe) to prevent g^2 * 0 overflow.
+            s_safe = torch.where(has_g, s_t, s_t.new_zeros(()))
+            score_term = (0.5 * g_aligned) * (g_aligned * s_safe)
             return u_t + score_term, None
 
         sched = self.scheduler
@@ -614,16 +947,29 @@ class SDESolver(Solver):
             raise ValueError(
                 "Either scheduler or score_model must be provided when diffusion_coeff is non-zero."
             )
-        t_b = _align_time_to_state(t, u_t).to(dtype=acc_dtype)
-        score_t, singular_mask = _compute_score_from_velocity(
-            u_t, x, t_b, sched, acc_dtype, active_mask=has_g
+        # Match velocity_model's rounded input state when integrating half-precision
+        # states in float32 so (t * u(x_model) - x_score) / (1 - t) does not amplify
+        # half-precision state rounding error by 1 / (1 - t) near t = 1.
+        x_score = x_model.to(dtype=acc_dtype) if x.dtype != state_dtype else x
+        score_t, singular_mask = _score_from_precomputed_step(
+            u_t,
+            x_score,
+            t,
+            step_idx if step_idx is not None else 0,
+            (
+                sched_table
+                if sched_table is not None
+                else _precompute_schedule_table(sched, t.reshape(1), acc_dtype)
+            ),
+            acc_dtype,
+            active_mask=has_g,
         )
+        active_ok = has_g & (~singular_mask)
+        score_safe = torch.where(active_ok, score_t, score_t.new_zeros(()))
         score_term = torch.where(
             singular_mask,
-            torch.full_like(u_t, float("nan")),
-            torch.where(
-                has_g, (0.5 * g_aligned) * (g_aligned * score_t), torch.zeros_like(u_t)
-            ),
+            u_t.new_full((), float("nan")),
+            (0.5 * g_aligned) * (g_aligned * score_safe),
         )
         return u_t + score_term, singular_mask.any()
 
@@ -827,52 +1173,120 @@ class SDESolver(Solver):
 
             # Eager pre-evaluation for callable diffusion_coeff: evaluates g(t) EXACTLY ONCE
             # per unique grid point, validates non-negativity/finiteness and singular endpoints
-            # at 0 model evaluations, and precomputes a single batched has_g plan (0 per-step syncs!).
+            # at 0 model evaluations, and precomputes skip_score_steps for both enable_grad=False
+            # and enable_grad=True in one single batched host sync (0 per-step syncs!).
             eval_count = t_steps.shape[0] if method == "heun" else t_steps.shape[0] - 1
             precomputed_g: Optional[List[Tensor]] = None
             skip_score_steps: Optional[List[bool]] = None
+            t_le_half_cpu: Optional[List[bool]] = None
+            active_steps_mask: Optional[Tensor] = None
+            g_const_t: Optional[Tensor] = (
+                None
+                if callable(diffusion_arg)
+                else torch.full(
+                    (), float(diffusion_arg), device=x_init.device, dtype=acc_dtype
+                )
+            )
             if not compiling and not is_zero_diffusion:
                 if callable(diffusion_arg):
                     g_list: List[Tensor] = [
                         self._eval_diffusion_coeff(diffusion_arg, t_steps[k], acc_dtype)
                         for k in range(eval_count)
                     ]
-                    bad_any = torch.stack(
+                    bad_vec = torch.stack(
                         [(~torch.isfinite(g)).any() | (g < 0.0).any() for g in g_list]
-                    ).any()
-                    if bool(bad_any.item()):
-                        raise ValueError(
-                            "diffusion_coeff(t) must return finite non-negative values."
-                        )
+                    )
+                    has_g_vec = torch.stack([(g > 0.0).any() for g in g_list])
+                    active_steps_mask = has_g_vec
                     if self.score_model is None and self.scheduler is not None:
                         sing_mask = _singular_times_mask_eager(
                             self.scheduler, t_steps[:eval_count], acc_dtype
                         )
-                        has_g_vec = torch.stack([(g > 0.0).any() for g in g_list])
-                        if bool((sing_mask & has_g_vec).any().item()):
+                        t_le_half_vec = t_steps[:eval_count].detach() <= 0.5
+                        flags_cpu = (
+                            torch.cat(
+                                (
+                                    bad_vec.any().unsqueeze(0),
+                                    (sing_mask & has_g_vec).any().unsqueeze(0),
+                                    has_g_vec,
+                                    t_le_half_vec,
+                                )
+                            )
+                            .cpu()
+                            .tolist()
+                        )
+                        if flags_cpu[0]:
+                            raise ValueError(
+                                "diffusion_coeff(t) must return finite non-negative values."
+                            )
+                        if flags_cpu[1]:
                             raise ValueError(
                                 "Score cannot be inferred from velocity at a singular schedule endpoint "
                                 "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
                                 "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                             )
-                    elif self.score_model is not None and torch.is_grad_enabled():
-                        has_g_list = (
-                            torch.stack([(g > 0.0).any() for g in g_list])
+                        skip_score_steps = [
+                            not flag for flag in flags_cpu[2 : 2 + eval_count]
+                        ]
+                        t_le_half_cpu = [bool(f) for f in flags_cpu[2 + eval_count :]]
+                    else:
+                        flags_cpu = (
+                            torch.cat((bad_vec.any().unsqueeze(0), has_g_vec))
                             .cpu()
                             .tolist()
                         )
-                        skip_score_steps = [not flag for flag in has_g_list]
+                        if flags_cpu[0]:
+                            raise ValueError(
+                                "diffusion_coeff(t) must return finite non-negative values."
+                            )
+                        skip_score_steps = [not flag for flag in flags_cpu[1:]]
                     precomputed_g = g_list
                 elif self.score_model is None and self.scheduler is not None:
                     sing_mask = _singular_times_mask_eager(
                         self.scheduler, t_steps[:eval_count], acc_dtype
                     )
-                    if bool(sing_mask.any().item()):
+                    t_le_half_vec = t_steps[:eval_count].detach() <= 0.5
+                    flags_cpu = (
+                        torch.cat((sing_mask.any().unsqueeze(0), t_le_half_vec))
+                        .cpu()
+                        .tolist()
+                    )
+                    if flags_cpu[0]:
                         raise ValueError(
                             "Score cannot be inferred from velocity at a singular schedule endpoint "
                             "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
                             "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                         )
+                    t_le_half_cpu = [bool(f) for f in flags_cpu[1:]]
+            elif compiling and not is_zero_diffusion and callable(diffusion_arg):
+                # Under torch.compile, precompute g(t) once per unique grid point
+                # (zero host syncs) so inactive g(t) == 0 cusp steps are masked
+                # inside _precompute_schedule_table too.
+                g_list = [
+                    self._eval_diffusion_coeff(diffusion_arg, t_steps[k], acc_dtype)
+                    for k in range(eval_count)
+                ]
+                precomputed_g = g_list
+                active_steps_mask = torch.stack([(g > 0.0).any() for g in g_list])
+
+            # Vectorized one-shot precomputation of dt, sqrt(dt), and schedule score
+            # coefficients across t_steps[:eval_count] (preserves time_grid autograd
+            # and fullgraph=True while eliminating per-step scheduler calls).
+            dts = t_steps[1:] - t_steps[:-1]
+            sqrt_dts = torch.sqrt(dts)
+            sched_table: Optional[Tuple[str, Tuple[Any, ...]]] = None
+            if (
+                not is_zero_diffusion
+                and self.score_model is None
+                and self.scheduler is not None
+            ):
+                sched_table = _precompute_schedule_table(
+                    self.scheduler,
+                    t_steps[:eval_count],
+                    acc_dtype,
+                    t_le_half_list=t_le_half_cpu,
+                    active_steps=active_steps_mask,
+                )
 
             x = x_init.to(dtype=acc_dtype)
             snapshots: List[Tensor] = []
@@ -892,13 +1306,15 @@ class SDESolver(Solver):
             for i in range(n_intervals):
                 t0 = t_steps[i]
                 t1 = t_steps[i + 1]
-                dt = t1 - t0
-                g0 = (
-                    precomputed_g[i]
-                    if precomputed_g is not None
-                    else self._eval_diffusion_coeff(diffusion_arg, t0, acc_dtype)
-                )
-                g0_a = _align_time_to_state(g0, x)
+                dt = dts[i]
+                if g_const_t is not None:
+                    g0_a = g_const_t
+                elif precomputed_g is not None:
+                    g0_a = _align_time_to_state(precomputed_g[i], x)
+                else:
+                    g0_a = _align_time_to_state(
+                        self._eval_diffusion_coeff(diffusion_arg, t0, acc_dtype), x
+                    )
                 skip0 = skip_score_steps[i] if skip_score_steps is not None else False
                 b0, sing0 = self._drift(
                     x,
@@ -910,6 +1326,8 @@ class SDESolver(Solver):
                     preserve_time_dtype,
                     skip0,
                     model_extras,
+                    step_idx=i,
+                    sched_table=sched_table,
                 )
                 if not compiling and sing0 is not None:
                     singular_hit = (
@@ -940,18 +1358,21 @@ class SDESolver(Solver):
                         device=x.device,
                         dtype=acc_dtype,
                     )
-                    sqrt_dt = torch.sqrt(dt)
+                    sqrt_dt = sqrt_dts[i]
                     if method == "euler_maruyama":
                         x = x + dt * b0 + g0_a * sqrt_dt * eps
                     else:
-                        g1 = (
-                            precomputed_g[i + 1]
-                            if precomputed_g is not None
-                            else self._eval_diffusion_coeff(
-                                diffusion_arg, t1, acc_dtype
+                        if g_const_t is not None:
+                            g1_a = g_const_t
+                        elif precomputed_g is not None:
+                            g1_a = _align_time_to_state(precomputed_g[i + 1], x)
+                        else:
+                            g1_a = _align_time_to_state(
+                                self._eval_diffusion_coeff(
+                                    diffusion_arg, t1, acc_dtype
+                                ),
+                                x,
                             )
-                        )
-                        g1_a = _align_time_to_state(g1, x)
                         x_pred = x + dt * b0 + g0_a * sqrt_dt * eps
                         skip1 = (
                             skip_score_steps[i + 1]
@@ -968,6 +1389,8 @@ class SDESolver(Solver):
                             preserve_time_dtype,
                             skip1,
                             model_extras,
+                            step_idx=i + 1,
+                            sched_table=sched_table,
                         )
                         if not compiling and sing1 is not None:
                             singular_hit = (
@@ -975,17 +1398,20 @@ class SDESolver(Solver):
                                 if singular_hit is None
                                 else (singular_hit | sing1)
                             )
-                        # Scale-safe RMS via hypot(g0 / sqrt(2), g1 / sqrt(2)) avoids both g^2
-                        # underflow at 1e-24 and hypot overflow near finfo.max, with dead-zero
-                        # masking for exact 0 gradient at g = 0.
-                        pos_g = (g0_a > 0.0) | (g1_a > 0.0)
-                        safe_g0 = torch.where(pos_g, g0_a, torch.ones_like(g0_a))
-                        safe_g1 = torch.where(pos_g, g1_a, torch.zeros_like(g1_a))
-                        g_rms = torch.where(
-                            pos_g,
-                            torch.hypot(safe_g0 * inv_sqrt2, safe_g1 * inv_sqrt2),
-                            torch.zeros_like(g0_a),
-                        )
+                        if g_const_t is not None:
+                            g_rms = g_const_t
+                        else:
+                            # Scale-safe RMS via hypot(g0 / sqrt(2), g1 / sqrt(2)) avoids both g^2
+                            # underflow at 1e-24 and hypot overflow near finfo.max, with dead-zero
+                            # masking for exact 0 gradient at g = 0.
+                            pos_g = (g0_a > 0.0) | (g1_a > 0.0)
+                            safe_g0 = torch.where(pos_g, g0_a, g0_a.new_ones(()))
+                            safe_g1 = torch.where(pos_g, g1_a, g1_a.new_zeros(()))
+                            g_rms = torch.where(
+                                pos_g,
+                                torch.hypot(safe_g0 * inv_sqrt2, safe_g1 * inv_sqrt2),
+                                g0_a.new_zeros(()),
+                            )
                         x = x + 0.5 * dt * (b0 + b1) + g_rms * sqrt_dt * eps
 
                 if (

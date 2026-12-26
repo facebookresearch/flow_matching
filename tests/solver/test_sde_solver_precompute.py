@@ -1,0 +1,463 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the CC-by-NC license found in the
+# LICENSE file in the root directory of this source tree.
+
+import unittest
+
+import torch
+
+from flow_matching.path.scheduler import (
+    CondOTScheduler,
+    CosineScheduler,
+    LinearVPScheduler,
+    PolynomialConvexScheduler,
+    Scheduler,
+    SchedulerOutput,
+    VPScheduler,
+)
+from flow_matching.solver import score_to_velocity, SDESolver, velocity_to_score
+from torch import Tensor
+
+
+class _RawSqrtCuspScheduler(Scheduler):
+    """Custom scheduler with a singular derivative cusp at t = 0."""
+
+    def __call__(self, t: Tensor) -> SchedulerOutput:
+        a = t**0.5
+        d = 0.5 * (t ** (-0.5))
+        return SchedulerOutput(alpha_t=a, sigma_t=1.0 - a, d_alpha_t=d, d_sigma_t=-d)
+
+    def snr_inverse(self, snr: Tensor) -> Tensor:
+        return snr
+
+
+class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
+    """Regression suite for SDESolver schedule precomputation, zero-diffusion score skipping, and numerics."""
+
+    def test_score_skip_no_grad_mixed_batch_vp_poly_and_bf16_consistency(
+        self,
+    ) -> None:
+        """Verify precomputed schedule score inference, zero-diffusion skipping, and endpoint stability."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Eager score_model calls are skipped at g(t) == 0 even when
+                #    enable_grad=False (e.g. deterministic tail & Heun g(1) == 0).
+                score_calls = 0
+
+                def _counting_score(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    nonlocal score_calls
+                    score_calls += 1
+                    if float(t.item()) >= 0.75:
+                        raise AssertionError(f"score_model must be skipped at t={t}")
+                    return -x
+
+                grid5 = torch.tensor(
+                    [0.0, 0.25, 0.5, 0.75, 1.0], dtype=torch.float32, device=dev
+                )
+                s_skip = SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    score_model=_counting_score,
+                )
+                out_skip = s_skip.sample(
+                    torch.ones((2, 3), dtype=torch.float32, device=dev),
+                    step_size=None,
+                    method="heun",
+                    diffusion_coeff=lambda t: torch.where(
+                        t < 0.75, t.new_full((), 0.2), t.new_zeros(())
+                    ),
+                    time_grid=grid5,
+                    enable_grad=False,
+                    generator=torch.Generator(device=dev).manual_seed(0),
+                )
+                self.assertTrue(torch.isfinite(out_skip).all())
+                self.assertEqual(score_calls, 5)
+
+                # Invalid callable diffusion_coeff with explicit score_model must raise ValueError.
+                with self.assertRaisesRegex(ValueError, "finite non-negative"):
+                    s_skip.sample(
+                        torch.ones((2, 2), dtype=torch.float32, device=dev),
+                        step_size=None,
+                        diffusion_coeff=lambda t: t.new_full((), -0.1),
+                        time_grid=torch.tensor(
+                            [0.0, 0.5], dtype=torch.float32, device=dev
+                        ),
+                    )
+
+                # 2. Mixed-batch g == 0 row with score == +inf must not leak 0 * inf = NaN
+                #    in forward or backward (mask score BEFORE g * s).
+                x_mb = torch.ones(
+                    (2, 2), dtype=torch.float64, device=dev, requires_grad=True
+                )
+                g_scale = torch.tensor(
+                    [0.0, 0.5], dtype=torch.float64, device=dev, requires_grad=True
+                )
+
+                def _bad_row_score(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    return torch.stack(
+                        (
+                            torch.full_like(x[0], float("inf")),
+                            -x[1],
+                        ),
+                        dim=0,
+                    )
+
+                s_mb = SDESolver(
+                    velocity_model=lambda x, t, **kw: torch.zeros_like(x),
+                    score_model=_bad_row_score,
+                )
+                out_mb = s_mb.sample(
+                    x_mb,
+                    step_size=None,
+                    method="euler_maruyama",
+                    diffusion_coeff=lambda _t: g_scale,
+                    time_grid=torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev),
+                    enable_grad=True,
+                    generator=torch.Generator(device=dev).manual_seed(1),
+                )
+                self.assertTrue(torch.isfinite(out_mb).all())
+                gx_mb, gg_mb = torch.autograd.grad(out_mb.sum(), (x_mb, g_scale))
+                self.assertTrue(torch.isfinite(gx_mb).all())
+                self.assertTrue(torch.isfinite(gg_mb).all())
+
+                # 3. score_to_velocity Poly(2) at float32 t = 2^-80 with s = -x must not
+                #    underflow t^2 = 2^-160 to 0.0, and large near-finfo.max s/x must stay finite.
+                t_tiny = torch.tensor([2.0**-80], dtype=torch.float32, device=dev)
+                x_t80 = torch.tensor([[1.5]], dtype=torch.float32, device=dev)
+                v_t80 = score_to_velocity(
+                    -x_t80, x_t80, t_tiny, PolynomialConvexScheduler(2.0)
+                )
+                torch.testing.assert_close(
+                    v_t80,
+                    2.0 * t_tiny.unsqueeze(-1) * x_t80,
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                for dt_ov in (torch.float32, torch.float64):
+                    fmax = float(torch.finfo(dt_ov).max)
+                    s_big = torch.tensor([[0.99 * fmax]], dtype=dt_ov, device=dev)
+                    self.assertTrue(
+                        torch.isfinite(
+                            score_to_velocity(
+                                s_big,
+                                -(1.0 - 0.6**2) * s_big,
+                                torch.tensor([0.6], dtype=dt_ov, device=dev),
+                                PolynomialConvexScheduler(2.0),
+                            )
+                        ).all()
+                    )
+                    self.assertTrue(
+                        torch.isfinite(
+                            score_to_velocity(
+                                s_big,
+                                -(1.0 - 0.01**0.5) * s_big,
+                                torch.tensor([0.01], dtype=dt_ov, device=dev),
+                                PolynomialConvexScheduler(0.5),
+                            )
+                        ).all()
+                    )
+                    self.assertTrue(
+                        torch.isfinite(
+                            score_to_velocity(
+                                torch.tensor([[fmax]], dtype=dt_ov, device=dev),
+                                torch.tensor(
+                                    [[-0.9959 * fmax]], dtype=dt_ov, device=dev
+                                ),
+                                torch.tensor([0.004], dtype=dt_ov, device=dev),
+                                CondOTScheduler(),
+                            )
+                        ).all()
+                    )
+
+                # 4. velocity_to_score Poly(n != 1) near t = 1 - 1e-6 with u = n * x keeps
+                #    cancellation-free score, while n > 4 near finfo.max and tiny n = 1e-20 stay finite.
+                t_n1 = torch.tensor([1.0 - 1e-6], dtype=torch.float32, device=dev)
+                x_n1 = torch.tensor([[2.0, -3.0]], dtype=torch.float32, device=dev)
+                for n_p in (2.0, 3.0):
+                    sc_p = PolynomialConvexScheduler(n_p)
+                    u_n1 = n_p * x_n1
+                    got_s = velocity_to_score(u_n1, x_n1, t_n1, sc_p)
+                    ref_s = velocity_to_score(
+                        u_n1.double(), x_n1.double(), t_n1.double(), sc_p
+                    )
+                    torch.testing.assert_close(
+                        got_s.double(), ref_s, rtol=1e-5, atol=1e-5
+                    )
+                fmax32 = float(torch.finfo(torch.float32).max)
+                s_n5 = velocity_to_score(
+                    torch.tensor([[0.99 * fmax32]], dtype=torch.float32, device=dev),
+                    torch.tensor([[0.21 * fmax32]], dtype=torch.float32, device=dev),
+                    torch.tensor([0.99], dtype=torch.float32, device=dev),
+                    PolynomialConvexScheduler(5.0),
+                )
+                self.assertTrue(torch.isfinite(s_n5).all())
+                for dt_tn, n_tn in (
+                    (torch.float32, 1e-20),
+                    (torch.float32, 1e-25),
+                    (torch.float64, 1e-170),
+                ):
+                    sc_tiny = PolynomialConvexScheduler(n_tn)
+                    u_tn = torch.tensor([[n_tn]], dtype=dt_tn, device=dev)
+                    x_tn = torch.tensor([[1.0]], dtype=dt_tn, device=dev)
+                    t_tn = torch.tensor([0.75], dtype=dt_tn, device=dev)
+                    with torch.no_grad():
+                        s_tn_ng = velocity_to_score(u_tn, x_tn, t_tn, sc_tiny)
+                    s_tn_rg = velocity_to_score(
+                        u_tn.clone().requires_grad_(True), x_tn, t_tn, sc_tiny
+                    )
+                    self.assertTrue(
+                        torch.isfinite(s_tn_ng).all() and torch.isfinite(s_tn_rg).all()
+                    )
+
+                # 5. VPScheduler & LinearVPScheduler exact closed-form conversions:
+                #    beta_max=1000 underflow at t=0, beta_max=1e40 at t=1 raises in sample(),
+                #    declining VP at t=-inf -> nan, and +-inf sibling gradient isolation.
+                vp_hi = VPScheduler(beta_min=0.1, beta_max=1000.0)
+                t0_f32 = torch.tensor([0.0], dtype=torch.float32, device=dev)
+                u_vp = torch.tensor([[500.0, -250.0]], dtype=torch.float32, device=dev)
+                x_vp = torch.tensor([[1.0, -2.0]], dtype=torch.float32, device=dev)
+                s_vp = velocity_to_score(u_vp, x_vp, t0_f32, vp_hi)
+                torch.testing.assert_close(
+                    s_vp, (2.0 / 1000.0) * u_vp - x_vp, rtol=1e-6, atol=1e-6
+                )
+                v_vp_rt = score_to_velocity(s_vp, x_vp, t0_f32, vp_hi)
+                torch.testing.assert_close(v_vp_rt, u_vp, rtol=1e-5, atol=1e-4)
+
+                t_inf = torch.tensor(
+                    [float("-inf"), 0.5],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                x_inf = torch.tensor(
+                    [[1.5], [1.2]], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                s_inf = torch.tensor(
+                    [[2.0], [0.8]], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                v_inf = score_to_velocity(s_inf, x_inf, t_inf, VPScheduler(0.1, 20.0))
+                self.assertTrue(torch.isnan(v_inf[0]).all())
+                gs_i, gx_i, gt_i = torch.autograd.grad(
+                    v_inf[1].sum(), (s_inf, x_inf, t_inf)
+                )
+                self.assertTrue(
+                    torch.isfinite(gs_i).all()
+                    and torch.isfinite(gx_i).all()
+                    and torch.isfinite(gt_i).all()
+                )
+                self.assertTrue(
+                    torch.isnan(
+                        score_to_velocity(
+                            s_inf[:1],
+                            x_inf[:1],
+                            torch.tensor(
+                                [float("inf")], dtype=torch.float64, device=dev
+                            ),
+                            VPScheduler(0.1, 20.0),
+                        )
+                    ).all()
+                )
+                self.assertTrue(
+                    torch.isnan(
+                        velocity_to_score(
+                            s_inf[:1],
+                            x_inf[:1],
+                            torch.tensor(
+                                [float("-inf")], dtype=torch.float64, device=dev
+                            ),
+                            VPScheduler(20.0, 0.0),
+                        )
+                    ).all()
+                )
+                t_linf = torch.tensor(
+                    [float("inf"), 0.5],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                u_linf = torch.tensor(
+                    [[2.0], [0.8]], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                sc_linf = velocity_to_score(
+                    u_linf, x_inf.detach(), t_linf, LinearVPScheduler()
+                )
+                (gu_linf,) = torch.autograd.grad(sc_linf[1].sum(), (u_linf,))
+                self.assertTrue(torch.isfinite(gu_linf).all())
+
+                with self.assertRaisesRegex(ValueError, "singular schedule endpoint"):
+                    SDESolver(
+                        lambda x, t, **kw: 0.5 * x,
+                        scheduler=VPScheduler(beta_min=0.0, beta_max=1e40),
+                    ).sample(
+                        torch.ones((2, 2), dtype=torch.float32, device=dev),
+                        step_size=None,
+                        method="heun",
+                        diffusion_coeff=0.2,
+                        time_grid=torch.tensor(
+                            [0.0, 1.0], dtype=torch.float32, device=dev
+                        ),
+                        generator=torch.Generator(device=dev).manual_seed(0),
+                    )
+
+                # 6. BF16 SDESolver.sample near t = 1 with u(x) = x avoids 1/(1-t)
+                #    amplification of (x - x_model) rounding mismatch.
+                bf_grid = torch.tensor(
+                    [0.0, 0.99, 0.9999], dtype=torch.float32, device=dev
+                )
+                s_bf = SDESolver(
+                    velocity_model=lambda x, t, **kw: x,
+                    scheduler=CondOTScheduler(),
+                )
+                out_bf = s_bf.sample(
+                    torch.tensor([[1.0]], dtype=torch.bfloat16, device=dev),
+                    step_size=None,
+                    method="euler_maruyama",
+                    diffusion_coeff=0.05,
+                    time_grid=bf_grid,
+                    preserve_time_dtype=True,
+                    generator=torch.Generator(device=dev).manual_seed(7),
+                )
+                self.assertTrue(torch.isfinite(out_bf).all())
+                self.assertLess(abs(float(out_bf.item())), 10.0)
+
+                # 7. Precomputed vectorized schedule table preserves time_grid autograd
+                #    (including skipped g(0) == 0 cusp step on custom scheduler) and compile parity.
+                tg_cusp = torch.tensor(
+                    [0.0, 0.5, 0.75],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                x_cusp = torch.tensor(
+                    [[1.1, -0.7]], dtype=torch.float64, device=dev, requires_grad=True
+                )
+                out_cusp = SDESolver(
+                    lambda x, t, **kw: 0.5 * x, scheduler=_RawSqrtCuspScheduler()
+                ).sample(
+                    x_cusp,
+                    step_size=None,
+                    method="heun",
+                    diffusion_coeff=lambda t: torch.where(
+                        t > 0.0, t.new_full((), 0.2), t.new_zeros(())
+                    ),
+                    time_grid=tg_cusp,
+                    enable_grad=True,
+                    generator=torch.Generator(device=dev).manual_seed(3),
+                )
+                (gt_cusp,) = torch.autograd.grad(out_cusp.sum(), (tg_cusp,))
+                self.assertTrue(torch.isfinite(gt_cusp).all())
+                # Same skipped g(0) == 0 cusp step must keep finite time_grid.grad under torch.compile too!
+                s_cusp_c = SDESolver(
+                    lambda x, t, **kw: 0.5 * x, scheduler=_RawSqrtCuspScheduler()
+                )
+                try:
+                    c_cusp = torch.compile(
+                        lambda xx, tt: s_cusp_c.sample(
+                            xx,
+                            step_size=None,
+                            method="heun",
+                            diffusion_coeff=lambda t_in: torch.where(
+                                t_in > 0.0, t_in.new_full((), 0.2), t_in.new_zeros(())
+                            ),
+                            time_grid=tt,
+                            enable_grad=True,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    tg_cc = tg_cusp.detach().clone().requires_grad_(True)
+                    x_cc = x_cusp.detach().clone().requires_grad_(True)
+                    rng_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+                    with torch.random.fork_rng(devices=rng_devs):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(5)
+                        else:
+                            torch.default_generator.manual_seed(5)
+                        out_cc = c_cusp(x_cc, tg_cc)
+                    (gt_cc,) = torch.autograd.grad(out_cc.sum(), (tg_cc,))
+                    self.assertTrue(torch.isfinite(gt_cc).all())
+                finally:
+                    torch._dynamo.reset()
+
+                for sched_obj in (
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(2.0),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    LinearVPScheduler(),
+                    CosineScheduler(),
+                ):
+                    tg_g = torch.tensor(
+                        [0.0, 0.25, 0.5, 0.75],
+                        dtype=torch.float64,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    s_pre = SDESolver(
+                        velocity_model=lambda x, t, **kw: 0.5 * x,
+                        scheduler=sched_obj,
+                    )
+                    out_tg = s_pre.sample(
+                        torch.ones((2, 2), dtype=torch.float64, device=dev),
+                        step_size=None,
+                        method="heun",
+                        diffusion_coeff=0.2,
+                        time_grid=tg_g,
+                        enable_grad=True,
+                        generator=torch.Generator(device=dev).manual_seed(3),
+                    )
+                    (gtg,) = torch.autograd.grad(out_tg.sum(), (tg_g,))
+                    self.assertTrue(torch.isfinite(gtg).all())
+
+                for sched_c in (
+                    PolynomialConvexScheduler(2.0),
+                    VPScheduler(beta_min=0.1, beta_max=20.0),
+                    CosineScheduler(),
+                ):
+                    s_cmp = SDESolver(
+                        velocity_model=lambda x, t, **kw: 0.5 * x,
+                        scheduler=sched_c,
+                    )
+                    xc = torch.ones((2, 2), dtype=torch.float32, device=dev)
+                    tc = torch.tensor([0.0, 0.5, 0.9], dtype=torch.float32, device=dev)
+                    try:
+                        c_fn = torch.compile(
+                            lambda xx, tt: s_cmp.sample(
+                                xx,
+                                step_size=None,
+                                method="heun",
+                                diffusion_coeff=lambda t_in: 0.2 * (1.0 - t_in),
+                                time_grid=tt,
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        rng_devs = (
+                            [torch.cuda.current_device()] if dev == "cuda" else []
+                        )
+                        with torch.random.fork_rng(devices=rng_devs):
+                            if dev == "cuda":
+                                torch.cuda.manual_seed(11)
+                            else:
+                                torch.default_generator.manual_seed(11)
+                            o_c = c_fn(xc, tc)
+                        with torch.random.fork_rng(devices=rng_devs):
+                            if dev == "cuda":
+                                torch.cuda.manual_seed(11)
+                            else:
+                                torch.default_generator.manual_seed(11)
+                            o_e = s_cmp.sample(
+                                xc,
+                                step_size=None,
+                                method="heun",
+                                diffusion_coeff=lambda t_in: 0.2 * (1.0 - t_in),
+                                time_grid=tc,
+                            )
+                        torch.testing.assert_close(o_c, o_e, rtol=1e-5, atol=1e-5)
+                    finally:
+                        torch._dynamo.reset()
+
+
+if __name__ == "__main__":
+    unittest.main()
