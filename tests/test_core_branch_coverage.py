@@ -272,7 +272,9 @@ class TestCoreBranchCoverage(unittest.TestCase):
         x_1 = torch.tensor([[0, 1], [2, 0]], dtype=torch.long)
         x_t = torch.tensor([[0, 2], [1, 0]], dtype=torch.long)
 
-        # Compiled posterior_to_velocity in float16 (widened_fp16) and float32 with grad.
+        # Compiled posterior_to_velocity with mixed float16 logits + float32 t (widening
+        # to float32 so PyTorch 2.1.2 CPU avoids unsupported Half softmax), bfloat16
+        # (exercising low-precision tail_diag), and float32 with grad.
         try:
             c_p2v = torch.compile(
                 dpath.posterior_to_velocity, backend="aot_eager", fullgraph=True
@@ -284,10 +286,16 @@ class TestCoreBranchCoverage(unittest.TestCase):
                 ],
                 dtype=torch.float16,
             )
-            t_fp16 = torch.tensor([0.25, 0.75], dtype=torch.float16)
-            vel_fp16 = c_p2v(logits_fp16, x_t, t_fp16)
-            self.assertEqual(vel_fp16.dtype, torch.float16)
-            self.assertTrue(bool(torch.isfinite(vel_fp16).all()))
+            t_mixed = torch.tensor([0.25, 0.75], dtype=torch.float32)
+            vel_mixed = c_p2v(logits_fp16, x_t, t_mixed)
+            self.assertEqual(vel_mixed.dtype, torch.float32)
+            self.assertTrue(bool(torch.isfinite(vel_mixed).all()))
+
+            logits_bf16 = logits_fp16.to(dtype=torch.bfloat16)
+            t_bf16 = torch.tensor([0.25, 0.75], dtype=torch.bfloat16)
+            vel_bf16 = c_p2v(logits_bf16, x_t, t_bf16)
+            self.assertEqual(vel_bf16.dtype, torch.bfloat16)
+            self.assertTrue(bool(torch.isfinite(vel_bf16).all()))
 
             logits_f32 = logits_fp16.float().requires_grad_(True)
             t_f32 = torch.tensor([0.25, 0.75], dtype=torch.float32, requires_grad=True)
@@ -336,8 +344,9 @@ class TestCoreBranchCoverage(unittest.TestCase):
         self,
     ) -> None:
         # For PolynomialConvexScheduler(n=4): d_alpha_t = 4 t^3, d^2_alpha_t/dt^2 = 12 t^2.
-        # At t=0.25 with grad_output=32768.0 in float16, unscaled intermediate squaring overflows
-        # to inf while the scaled backward computes exact +-24576.0.
+        # At t=0.25 with grad_output=32768.0 in float16, the unscaled backward product
+        # 32768 * 4 overflows float16 to inf before multiplying by t^2, while the scaled
+        # backward computes exact +-24576.0.
         sched = PolynomialConvexScheduler(n=4.0)
         t = torch.tensor([0.25], dtype=torch.float16, requires_grad=True)
         out = sched(t)
