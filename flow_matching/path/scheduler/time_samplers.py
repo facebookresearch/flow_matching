@@ -24,6 +24,11 @@ from flow_matching.utils.manifolds.manifold import _is_compiling
 ShapeLike = Union[int, Sequence[int]]
 
 
+def _is_finite_real(val: float) -> bool:
+    """IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""
+    return val == val and abs(val) < float("inf")
+
+
 def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
     if isinstance(shape, int) and not isinstance(shape, bool):
         if shape < 0:
@@ -52,7 +57,7 @@ def _validate_float(value: Any, name: str) -> float:
         out = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} must be finite, got {value}.") from exc
-    if not math.isfinite(out):
+    if not _is_finite_real(out):
         raise ValueError(f"{name} must be finite, got {value}.")
     return out
 
@@ -78,12 +83,15 @@ def _resolve_float_dtype(dtype: Optional[torch.dtype]) -> torch.dtype:
         raise TypeError(
             f"dtype must be a floating-point torch.dtype, got {out_dtype!r}."
         )
-    return out_dtype
+    raise ValueError(
+        f"Unsupported floating-point dtype {out_dtype}; supported dtypes are "
+        "float16, bfloat16, float32, and float64."
+    )
 
 
 def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
     """Pure-Python IEEE round-to-nearest-even matching PyTorch casts (Dynamo-safe on PyTorch 2.1+)."""
-    if dtype == torch.float64 or value == 0.0 or not math.isfinite(value):
+    if dtype == torch.float64 or value == 0.0 or not _is_finite_real(value):
         return float(value)
     if dtype == torch.float16:
         prec, emin = 11, -14
@@ -103,7 +111,7 @@ def _round_py_float_to_dtype(value: float, dtype: torch.dtype) -> float:
 def _round_up_to_dtype(value: float, dtype: torch.dtype) -> float:
     """Return the smallest representable ``dtype`` value ``>= value``."""
     v = _round_py_float_to_dtype(value, dtype)
-    if v >= value or dtype == torch.float64 or not math.isfinite(v):
+    if v >= value or dtype == torch.float64 or not _is_finite_real(v):
         return v
     if dtype == torch.float16:
         prec, emin = 11, -14
@@ -121,7 +129,7 @@ def _round_up_to_dtype(value: float, dtype: torch.dtype) -> float:
 def _round_down_to_dtype(value: float, dtype: torch.dtype) -> float:
     """Return the largest representable ``dtype`` value ``<= value``."""
     v = _round_py_float_to_dtype(value, dtype)
-    if v <= value or dtype == torch.float64 or not math.isfinite(v):
+    if v <= value or dtype == torch.float64 or not _is_finite_real(v):
         return v
     if dtype == torch.float16:
         prec, emin = 11, -14
@@ -179,11 +187,26 @@ def _validate_strictly_increasing_py(
     eps64 = float(torch.finfo(torch.float64).eps)
     for idx, raw in enumerate(values):
         v = _round_py_float_to_dtype(raw, out_dtype)
-        if not math.isfinite(v):
+        if not _is_finite_real(v):
             raise ValueError(f"{name} produced non-finite grid point in {out_dtype}.")
         tol = ulp_margin * eps64 * max(abs(raw), 2.0**-1074)
         v_lo = _round_py_float_to_dtype(raw - tol, out_dtype)
         v_hi = _round_py_float_to_dtype(raw + tol, out_dtype)
+        # Older PyTorch backends (2.1-2.5) double-round float64 -> float32 -> bf16/fp16;
+        # include the double-rounded enclosure so grids stay strictly increasing on all versions!
+        if out_dtype in (torch.bfloat16, torch.float16):
+            v_lo = min(
+                v_lo,
+                _round_py_float_to_dtype(
+                    _round_py_float_to_dtype(raw - tol, torch.float32), out_dtype
+                ),
+            )
+            v_hi = max(
+                v_hi,
+                _round_py_float_to_dtype(
+                    _round_py_float_to_dtype(raw + tol, torch.float32), out_dtype
+                ),
+            )
         if require_positive_start and idx == 0 and not (v_lo > 0.0):
             raise ValueError(
                 f"{name} first grid point underflowed to 0.0 in {out_dtype} "
@@ -277,7 +300,9 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
     ):
         return math.exp(-_py_softplus(-0.5 * logsnr) / sched.n)
     if cls is CosineScheduler:
-        half = max(-700.0, min(700.0, 0.5 * logsnr))
+        # Only clamp the upper side (+700) to avoid exp overflow; negative values
+        # down to -744 remain representable in float64 (avoiding 148x error at -1410).
+        half = min(700.0, 0.5 * logsnr)
         return (2.0 / math.pi) * math.atan(math.exp(half))
     if cls is LinearVPScheduler:
         return math.exp(-0.5 * _py_softplus(-logsnr))
@@ -313,7 +338,7 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     ):
         return torch.exp(-torch.logaddexp(zeros, -0.5 * logsnrs) / sched.n)
     if cls is CosineScheduler:
-        half = (0.5 * logsnrs).clamp(min=-700.0, max=700.0)
+        half = (0.5 * logsnrs).clamp(max=700.0)
         return (2.0 / math.pi) * torch.atan(torch.exp(half))
     if cls is LinearVPScheduler:
         return torch.exp(-0.5 * torch.logaddexp(zeros, -logsnrs))
@@ -324,6 +349,29 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
         denom = b + torch.sqrt(b * b + 2.0 * (B - b) * T)
         return 1.0 - (2.0 * T) / denom
     return sched.snr_inverse(torch.exp(0.5 * logsnrs))
+
+
+def _randn(
+    shape: Tuple[int, ...],
+    generator: Optional[torch.Generator],
+    device: Optional[Union[torch.device, str]],
+    dtype: torch.dtype,
+) -> Tensor:
+    # Omit generator kwarg when None so PyTorch dispatches to the SymInt-capable overload under dynamic=True.
+    if generator is None:
+        return torch.randn(shape, device=device, dtype=dtype)
+    return torch.randn(shape, generator=generator, device=device, dtype=dtype)
+
+
+def _rand(
+    shape: Tuple[int, ...],
+    generator: Optional[torch.Generator],
+    device: Optional[Union[torch.device, str]],
+    dtype: torch.dtype,
+) -> Tensor:
+    if generator is None:
+        return torch.rand(shape, device=device, dtype=dtype)
+    return torch.rand(shape, generator=generator, device=device, dtype=dtype)
 
 
 def sample_logit_normal(
@@ -359,7 +407,9 @@ def sample_logit_normal(
         eps (float): Boundary clamp margin in ``[0, 0.5)``. When ``eps > 0``,
             samples are clamped strictly inside ``(0, 1)`` at representable
             ``dtype`` bounds (at least ``eps`` inward where representable).
-            Defaults to ``1e-5``.
+            Passing ``eps=0.0`` disables clamping and allows finite-precision
+            tail draws to round to exact ``0.0`` or ``1.0``. Defaults to
+            ``1e-5``.
         generator (Optional[torch.Generator]): Optional RNG for deterministic
             sampling. Defaults to ``None``.
 
@@ -386,7 +436,7 @@ def sample_logit_normal(
         else torch.float32
     )
 
-    z = torch.randn(norm_shape, generator=generator, device=device, dtype=work_dtype)
+    z = _randn(norm_shape, generator, device, work_dtype)
     t = torch.sigmoid(z * std_f + mean_f)
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
@@ -429,8 +479,9 @@ def sample_u_shaped(
             ``None``.
         dtype (Optional[torch.dtype]): Target floating-point dtype. Defaults to
             ``torch.get_default_dtype()``.
-        eps (float): Boundary clamp margin in ``[0, 0.5)``. Defaults to
-            ``1e-5``.
+        eps (float): Boundary clamp margin in ``[0, 0.5)``. Passing ``eps=0.0``
+            disables clamping and allows tail draws to round to exact ``0.0``
+            or ``1.0`` (common for small ``alpha``). Defaults to ``1e-5``.
         generator (Optional[torch.Generator]): Optional RNG for deterministic
             sampling. Defaults to ``None``.
 
@@ -456,9 +507,9 @@ def sample_u_shaped(
     )
 
     if alpha_f == 1.0:
-        t = torch.rand(norm_shape, generator=generator, device=device, dtype=work_dtype)
+        t = _rand(norm_shape, generator, device, work_dtype)
     elif alpha_f == 0.5:
-        u = torch.rand(norm_shape, generator=generator, device=device, dtype=work_dtype)
+        u = _rand(norm_shape, generator, device, work_dtype)
         t = torch.sin(0.5 * math.pi * u).square()
     elif alpha_f < 1.0:
         # Exact log-space Gamma(alpha + 1) shape boost:
@@ -467,12 +518,8 @@ def sample_u_shaped(
         conc = torch.full(norm_shape, alpha_f + 1.0, device=device, dtype=work_dtype)
         g1, g2 = _sample_standard_gamma_pair(conc, generator)
         tiny = float(torch.finfo(work_dtype).tiny)
-        u1 = torch.rand(
-            norm_shape, generator=generator, device=device, dtype=work_dtype
-        ).clamp_min(tiny)
-        u2 = torch.rand(
-            norm_shape, generator=generator, device=device, dtype=work_dtype
-        ).clamp_min(tiny)
+        u1 = _rand(norm_shape, generator, device, work_dtype).clamp_min(tiny)
+        u2 = _rand(norm_shape, generator, device, work_dtype).clamp_min(tiny)
         log_ratio = (torch.log(g1.clamp_min(tiny)) - torch.log(g2.clamp_min(tiny))) + (
             torch.log(u1) - torch.log(u2)
         ) / alpha_f
@@ -495,7 +542,21 @@ def _eval_builtin_logsnrs_py(
     out: List[float] = []
     for lam in logsnrs:
         tv = _builtin_logsnr_inverse_py(sched, lam)
-        if tv is None or not (math.isfinite(tv) and 0.0 <= tv <= 1.0):
+        if tv is None or not (_is_finite_real(tv) and 0.0 <= tv <= 1.0):
+            if isinstance(sched, VPScheduler) and sched.__class__ is VPScheduler:
+                t0 = 0.5 * (float(sched.beta_min) + float(sched.beta_max))
+                if t0 > 0.0:
+                    min_logsnr = (
+                        -(t0 + math.log(-math.expm1(-t0)))
+                        if t0 > 1.0
+                        else -math.log(math.expm1(t0))
+                    )
+                    if lam < min_logsnr:
+                        raise ValueError(
+                            f"VPScheduler(beta_min={sched.beta_min}, beta_max={sched.beta_max}) "
+                            f"reaches minimum log-SNR {min_logsnr:.6g} at t=0; requested {context} "
+                            f"is outside [0, 1] (produced t={tv}). Use logsnr_min > {min_logsnr:.6g}."
+                        )
             raise ValueError(
                 f"scheduler.snr_inverse produced invalid time {tv} for {context}."
             )
@@ -516,7 +577,7 @@ def _edm_logsnrs_py(
         raise ValueError(
             f"edm_time_grid parameters overflowed float64 (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
         ) from exc
-    if not (math.isfinite(s_max_inv) and math.isfinite(s_min_inv)):
+    if not (_is_finite_real(s_max_inv) and _is_finite_real(s_min_inv)):
         raise ValueError(
             f"edm_time_grid parameters overflowed float64 (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
         )
@@ -527,7 +588,7 @@ def _edm_logsnrs_py(
         # Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling
         # s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).
         base = (1.0 - frac) * s_max_inv + frac * s_min_inv
-        if not (math.isfinite(base) and base > 0.0):
+        if not (_is_finite_real(base) and base > 0.0):
             raise ValueError(
                 f"edm_time_grid produced invalid noise scale at step {i} (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
             )
@@ -555,7 +616,7 @@ def _edm_logsnrs_tensor(
             f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
             "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
         ) from exc
-    if not (math.isfinite(s_max_inv) and math.isfinite(s_min_inv)):
+    if not (_is_finite_real(s_max_inv) and _is_finite_real(s_min_inv)):
         raise ValueError(
             f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
             "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
@@ -597,7 +658,10 @@ def edm_time_grid(
 
     Args:
         num_steps (int): Number of solver intervals :math:`N` (must be
-            ``>= 1``). Output has length ``num_steps + 1``.
+            ``>= 1``). Output has length ``num_steps + 1``. Under
+            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``
+            requires PyTorch ``>= 2.6`` (older builds require static
+            ``num_steps``).
         scheduler (Optional[Scheduler]): Scheduler mapping SNR
             :math:`\alpha_t / \sigma_t = 1 / \sigma_i` to time ``t``. Defaults
             to ``CondOTScheduler()``.
@@ -789,7 +853,10 @@ def logsnr_time_grid(
 
     Args:
         num_steps (int): Number of solver intervals (must be ``>= 1``). Output
-            has length ``num_steps + 1``.
+            has length ``num_steps + 1``. Under
+            ``torch.compile(..., dynamic=True)``, symbolic ``num_steps``
+            requires PyTorch ``>= 2.6`` (older builds require static
+            ``num_steps``).
         scheduler (Optional[Scheduler]): Scheduler providing ``snr_inverse``.
             Defaults to ``CondOTScheduler()``.
         logsnr_min (float): Minimum log-SNR :math:`\lambda_{\min}`. Defaults to

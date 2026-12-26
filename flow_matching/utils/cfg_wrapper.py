@@ -4,7 +4,6 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-import math
 import numbers
 from typing import Any, Dict, FrozenSet, Mapping, Optional, Sequence, Tuple
 
@@ -12,6 +11,7 @@ import torch
 from torch import nn, Tensor
 
 from flow_matching.utils.manifolds.manifold import _is_compiling
+from flow_matching.utils.manifolds.so3 import _TORCH_MAJOR_MINOR
 from flow_matching.utils.model_wrapper import ModelWrapper
 
 _VALID_CFG_MODES = ("linear", "log_prob")
@@ -21,6 +21,11 @@ _IS_BATCHED_TENSOR = getattr(
 )
 
 
+def _is_finite_real(val: float) -> bool:
+    """IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""
+    return val == val and abs(val) < float("inf")
+
+
 def _validate_real_float(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}.")
@@ -28,7 +33,7 @@ def _validate_real_float(value: Any, name: str) -> float:
         out = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} must be finite, got {value}.") from exc
-    if not math.isfinite(out):
+    if not _is_finite_real(out):
         raise ValueError(f"{name} must be finite, got {value}.")
     return out
 
@@ -63,11 +68,27 @@ def _blend_cfg(
     uc = u_cond.to(dtype=acc_dtype)
     uu = u_uncond.to(dtype=acc_dtype)
     if mode == "log_prob":
+        # Exact power-product semantics p_guided(i) \propto p_u(i)^(1-w) * p_c(i)^w:
+        # - For 0 < w < 1, any token with p_c == 0 OR p_u == 0 has exact 0 mass whenever
+        #   the support intersection is non-empty; on disjoint-support rows, fall back to
+        #   masking only mutually-zero tokens (keeping all-zero rows uniform).
+        # - For w > 1, tokens with p_c == 0 stay exact 0 whenever cond has positive support.
+        # - For w < 0, tokens with p_u == 0 stay exact 0 whenever uncond has positive support.
+        # Genuine NaNs are never masked so invalid inputs always propagate NaN.
         both_zero = (uc == 0.0) & (uu == 0.0)
-        # Only mask mutually-zero entries to -inf on rows that have at least one positive
-        # entry; an all-zero row (e.g. a padded position) stays uniform rather than NaN.
-        row_has_pos = (~both_zero).any(dim=-1, keepdim=True)
-        mask_zero = both_zero & row_has_pos
+        union_has_pos = (~both_zero).any(dim=-1, keepdim=True)
+        any_nan = torch.isnan(uc) | torch.isnan(uu)
+        if 0.0 < scale < 1.0:
+            zero_entry = (uc == 0.0) | (uu == 0.0)
+        elif scale > 1.0:
+            zero_entry = uc == 0.0
+        elif scale < 0.0:
+            zero_entry = uu == 0.0
+        else:
+            zero_entry = both_zero
+        pref_zero = zero_entry & (~any_nan)
+        pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
+        mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
         log_c = torch.log(uc.clamp_min(tiny))
         log_u = torch.log(uu.clamp_min(tiny))
@@ -76,14 +97,27 @@ def _blend_cfg(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
-    # Preserve common masked -inf / +inf entries (e.g. masked discrete logits)
-    # without creating (-inf) - (-inf) = NaN, while letting genuine NaNs propagate.
+    # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
+    # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
+    # fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign
+    # infs and genuine NaNs propagate unchanged.
     both_neginf = torch.isneginf(uc) & torch.isneginf(uu)
     both_posinf = torch.isposinf(uc) & torch.isposinf(uu)
-    same_inf = both_neginf | both_posinf
-    safe_uc = torch.where(same_inf, torch.zeros_like(uc), uc)
-    safe_uu = torch.where(same_inf, torch.zeros_like(uu), uu)
-    blended = safe_uu + scale * (safe_uc - safe_uu)
+    uncond_only_inf = torch.isinf(uu) & torch.isfinite(uc)
+    cond_only_inf = torch.isinf(uc) & torch.isfinite(uu)
+    special_inf = both_neginf | both_posinf | uncond_only_inf | cond_only_inf
+    safe_uc = torch.where(special_inf, torch.zeros_like(uc), uc)
+    safe_uu = torch.where(special_inf, torch.zeros_like(uu), uu)
+    # For convex weights 0 <= w <= 1, (1 - w)*uu + w*uc avoids (uc - uu) overflow on large
+    # opposite-sign finite inputs (e.g. -3e38 and +3e38 at w=0.5 -> 0.0, not +inf).
+    if 0.0 <= scale <= 1.0:
+        blended = (1.0 - scale) * safe_uu + scale * safe_uc
+    else:
+        blended = safe_uu + scale * (safe_uc - safe_uu)
+    uncond_inf_val = uc if scale == 1.0 else (uu if scale < 1.0 else -uu)
+    cond_inf_val = uu if scale == 0.0 else (uc if scale > 0.0 else -uc)
+    blended = torch.where(uncond_only_inf, uncond_inf_val, blended)
+    blended = torch.where(cond_only_inf, cond_inf_val, blended)
     blended = torch.where(both_neginf, torch.full_like(blended, float("-inf")), blended)
     blended = torch.where(both_posinf, torch.full_like(blended, float("inf")), blended)
     return blended.to(dtype=out_dtype)
@@ -286,11 +320,12 @@ class CFGModelWrapper(ModelWrapper):
     ) -> Optional[Tuple[Tensor, Tensor]]:
         if x.ndim == 0:
             return None
-        if (
-            not _is_compiling()
-            and _IS_BATCHED_TENSOR is not None
-            and _IS_BATCHED_TENSOR(x)
-        ):
+        if _is_compiling() and _TORCH_MAJOR_MINOR < (2, 8):
+            # PyTorch 2.1-2.7 cannot trace is_batchedtensor(x) under TorchDynamo,
+            # which would silently concatenate along feature dim 0 under
+            # torch.compile(vmap(cfg)); fall back to sequential forward instead.
+            return None
+        if _IS_BATCHED_TENSOR is not None and _IS_BATCHED_TENSOR(x):
             return None
         if set(extras.keys()) != set(uncond_extras.keys()):
             return None
