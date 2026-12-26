@@ -1172,6 +1172,65 @@ class TestODESolverInputValidation(unittest.TestCase):
                 out_21[0, 1].item(), math.exp(4.0), rtol=1e-3, atol=1e-3
             )
 
+            # Stateful half-Conv1d never replays a step, and flattened (6,) zero scale raises ValueError
+            class _CountingHalfLinear(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.calls = 0
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        self.lin = torch.nn.Linear(
+                            2, 2, bias=False, device=dev, dtype=torch.bfloat16
+                        )
+                    with torch.no_grad():
+                        self.lin.weight.zero_()
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    self.calls += 1
+                    return self.lin(x).float() + float(self.calls)
+
+            mod_cc = _CountingHalfLinear()
+            y_cc = ODESolver(mod_cc).sample(
+                torch.zeros((2, 2), device=dev, dtype=torch.bfloat16),
+                step_size=0.5,
+                method="euler",
+            )
+            self.assertEqual(mod_cc.calls, 2)
+            torch.testing.assert_close(
+                y_cc.float(),
+                torch.full((2, 2), 1.5, device=dev),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+            with self.assertRaises(ValueError):
+                ODESolver(lambda x, t: x).compute_likelihood(
+                    torch.tensor(
+                        [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    ),
+                    lambda z: torch.zeros(
+                        z.shape[0], device=z.device, dtype=torch.float64
+                    ),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(
+                        torch.tensor(
+                            [0.0, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5],
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        1e-5,
+                    ),
+                    rtol=1e-5,
+                    exact_divergence=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

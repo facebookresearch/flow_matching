@@ -281,20 +281,23 @@ def _check_initial_adaptive_scale(
         if y_i.numel() == 0 or _is_in_transform(y_i):
             continue
         a_m = _tolerance_zero_mask(a_i)
-        r_m = _tolerance_zero_mask(r_i)
-        if a_m is None or r_m is None:
+        if a_m is None or a_m is False:
             continue
-        a_t = (
-            torch.tensor(a_m, dtype=torch.bool, device="cpu")
-            if isinstance(a_m, bool)
-            else a_m
-        )
-        y_zero = y_i.detach().to(device="cpu") == 0
-        try:
-            zero_scale = a_t & y_zero
-        except RuntimeError:
+        if isinstance(a_m, Tensor) and not bool(a_m.any()):
             continue
-        if bool(zero_scale.any()):
+        y_zero = y_i.detach() == 0
+        if a_m is True:
+            has_zero = bool(y_zero.any())
+        else:
+            a_dev = a_m.to(device=y_i.device)
+            try:
+                has_zero = bool((a_dev & y_zero).any())
+            except RuntimeError:
+                if a_dev.numel() == y_zero.numel():
+                    has_zero = bool((a_dev.reshape(-1) & y_zero.reshape(-1)).any())
+                else:
+                    continue
+        if has_zero:
             part = "augmented log_det" if idx == 1 else "state"
             raise ValueError(
                 f"Adaptive solver {method!r} requires positive initial error scale "
@@ -307,14 +310,56 @@ def _promote_ode_time_grid(time_grid: Tensor, device: torch.device) -> Tensor:
     return time_grid.to(device=device, dtype=t_dtype)
 
 
-def _is_dtype_mismatch_error(exc: RuntimeError) -> bool:
-    msg = str(exc).lower()
-    return (
-        "same dtype" in msg
-        or "expected scalar type" in msg
-        or "expected mat1 and mat2" in msg
-        or "expected type" in msg
-    )
+_BATCHNORM_LAYER_TYPES = (
+    torch.nn.BatchNorm1d,
+    torch.nn.BatchNorm2d,
+    torch.nn.BatchNorm3d,
+)
+_HALF_INPUT_LAYER_TYPES: Tuple[type, ...] = (
+    torch.nn.Linear,
+    torch.nn.Bilinear,
+    torch.nn.Conv1d,
+    torch.nn.Conv2d,
+    torch.nn.Conv3d,
+    torch.nn.ConvTranspose1d,
+    torch.nn.ConvTranspose2d,
+    torch.nn.ConvTranspose3d,
+    *_BATCHNORM_LAYER_TYPES,
+    torch.nn.LayerNorm,
+    torch.nn.GroupNorm,
+    torch.nn.InstanceNorm1d,
+    torch.nn.InstanceNorm2d,
+    torch.nn.InstanceNorm3d,
+    torch.nn.MultiheadAttention,
+    torch.nn.RNNBase,
+) + ((torch.nn.RMSNorm,) if hasattr(torch.nn, "RMSNorm") else ())
+
+
+def _has_half_parametric_layer(model: object, dtype: torch.dtype) -> bool:
+    owner = getattr(model, "__self__", None)
+    root = model if isinstance(model, torch.nn.Module) else owner
+    if not isinstance(root, torch.nn.Module):
+        return False
+    visited: dict[int, None] = {}
+    stack: list[torch.nn.Module] = [root]
+    while stack:
+        mod = stack.pop()
+        mod_id = id(mod)
+        if mod_id in visited:
+            continue
+        visited[mod_id] = None
+        if isinstance(mod, _HALF_INPUT_LAYER_TYPES):
+            for param in mod._parameters.values():
+                if param is not None and param.dtype == dtype:
+                    return True
+            if isinstance(mod, _BATCHNORM_LAYER_TYPES):
+                for buf in mod._buffers.values():
+                    if buf is not None and buf.dtype == dtype:
+                        return True
+        for child in mod._modules.values():
+            if child is not None:
+                stack.append(child)
+    return False
 
 
 def _validate_method_for_empty(method: str) -> None:
@@ -815,41 +860,29 @@ class ODESolver(Solver):
                 return x_empty.clone()
 
         if state_dtype != compute_dtype:
-            can_widen_input = True
+            can_widen_input = not _has_half_parametric_layer(
+                self.velocity_model, state_dtype
+            )
             saw_wider_velocity = False
 
             def ode_func(t, x):
-                nonlocal can_widen_input, saw_wider_velocity
-                use_wide = saw_wider_velocity and can_widen_input
-                x_model = x if use_wide else x.to(dtype=state_dtype)
+                nonlocal saw_wider_velocity
+                x_model = (
+                    x
+                    if (saw_wider_velocity and can_widen_input)
+                    else x.to(dtype=state_dtype)
+                )
                 if preserve_time_dtype is True:
                     t_model = t
                 elif preserve_time_dtype is False:
                     t_model = t.to(dtype=state_dtype)
                 else:
                     t_model = t.to(dtype=x_model.dtype)
-                try:
-                    ut = self.velocity_model(
-                        x=x_model,
-                        t=t_model,
-                        **model_extras,
-                    )
-                except RuntimeError as exc:
-                    if not (use_wide and _is_dtype_mismatch_error(exc)):
-                        raise
-                    # Model has half-precision layers despite returning float32;
-                    # keep feeding state_dtype inputs for this and remaining steps.
-                    can_widen_input = False
-                    saw_wider_velocity = False
-                    x_model = x.to(dtype=state_dtype)
-                    t_model = (
-                        t if preserve_time_dtype is True else t.to(dtype=state_dtype)
-                    )
-                    ut = self.velocity_model(
-                        x=x_model,
-                        t=t_model,
-                        **model_extras,
-                    )
+                ut = self.velocity_model(
+                    x=x_model,
+                    t=t_model,
+                    **model_extras,
+                )
                 if isinstance(ut, Tensor):
                     if can_widen_input and ut.dtype != state_dtype:
                         saw_wider_velocity = True
