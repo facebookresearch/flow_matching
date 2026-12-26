@@ -22,58 +22,6 @@ from flow_matching.utils.manifolds import (
     ProductManifold,
 )
 
-_BATCHNORM_LAYER_TYPES = (
-    torch.nn.BatchNorm1d,
-    torch.nn.BatchNorm2d,
-    torch.nn.BatchNorm3d,
-)
-_HALF_INPUT_LAYER_TYPES: Tuple[type, ...] = (
-    torch.nn.Linear,
-    torch.nn.Bilinear,
-    torch.nn.Conv1d,
-    torch.nn.Conv2d,
-    torch.nn.Conv3d,
-    torch.nn.ConvTranspose1d,
-    torch.nn.ConvTranspose2d,
-    torch.nn.ConvTranspose3d,
-    *_BATCHNORM_LAYER_TYPES,
-    torch.nn.LayerNorm,
-    torch.nn.GroupNorm,
-    torch.nn.InstanceNorm1d,
-    torch.nn.InstanceNorm2d,
-    torch.nn.InstanceNorm3d,
-    torch.nn.MultiheadAttention,
-    torch.nn.RNNBase,
-) + ((torch.nn.RMSNorm,) if hasattr(torch.nn, "RMSNorm") else ())
-
-
-def _has_half_parametric_layer(model: object, dtype: torch.dtype) -> bool:
-    """Return True if ``model`` (or bound method owner) contains a standard layer in ``dtype``."""
-    owner = getattr(model, "__self__", None)
-    root = model if isinstance(model, torch.nn.Module) else owner
-    if not isinstance(root, torch.nn.Module):
-        return False
-    visited: dict[int, None] = {}
-    stack: list[torch.nn.Module] = [root]
-    while stack:
-        mod = stack.pop()
-        mod_id = id(mod)
-        if mod_id in visited:
-            continue
-        visited[mod_id] = None
-        if isinstance(mod, _HALF_INPUT_LAYER_TYPES):
-            for param in mod._parameters.values():
-                if param is not None and param.dtype == dtype:
-                    return True
-            if isinstance(mod, _BATCHNORM_LAYER_TYPES):
-                for buf in mod._buffers.values():
-                    if buf is not None and buf.dtype == dtype:
-                        return True
-        for child in mod._modules.values():
-            if child is not None:
-                stack.append(child)
-    return False
-
 
 def _reproj_half_open_domain(manifold: Manifold, x: Tensor) -> Tensor:
     """Re-project narrowed fp16/bf16 points on open-domain manifolds (PoincareBall)."""
@@ -168,6 +116,7 @@ class RiemannianODESolver(Solver):
         verbose: bool = False,
         enable_grad: bool = False,
         preserve_time_dtype: Optional[bool] = None,
+        widen_model_input: bool = True,
         **model_extras,
     ) -> Tensor:
         r"""Solve the ODE with ``velocity_model`` on the manifold.
@@ -182,7 +131,8 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
-            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Standard neural layers with half-precision weights/BatchNorm stats keep receiving ``x_init.dtype`` inputs even when returning ``float32``. Defaults to None.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Defaults to None.
+            widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
         Returns:
@@ -223,6 +173,7 @@ class RiemannianODESolver(Solver):
             ("return_intermediates", return_intermediates),
             ("verbose", verbose),
             ("enable_grad", enable_grad),
+            ("widen_model_input", widen_model_input),
         ):
             if type(flag_val) is not bool:
                 raise TypeError(
@@ -235,18 +186,13 @@ class RiemannianODESolver(Solver):
 
         state_dtype = x_init.dtype
         promote_half = state_dtype in (torch.float16, torch.bfloat16)
-        can_widen_input = (
-            not _has_half_parametric_layer(self.velocity_model, state_dtype)
-            if promote_half
-            else True
-        )
         saw_wider_velocity = False
 
         if promote_half:
 
             def velocity_func(x, t):
                 nonlocal saw_wider_velocity
-                if saw_wider_velocity and can_widen_input:
+                if saw_wider_velocity and widen_model_input:
                     x_m = x
                 else:
                     x_m = x.to(dtype=state_dtype)
@@ -604,11 +550,12 @@ class RiemannianODESolver(Solver):
         with torch.set_grad_enabled(enable_grad):
             xt = x_init.to(dtype=torch.float32) if promote_half else x_init
             if not xt.is_floating_point() and (projx or all_skipped_cpu):
-                promo_dt = (
-                    t_discretization.dtype
-                    if t_discretization.dtype.is_floating_point
-                    else torch.get_default_dtype()
-                )
+                if t_discretization.dtype.is_floating_point:
+                    promo_dt = torch.promote_types(
+                        t_discretization.dtype, torch.float32
+                    )
+                else:
+                    promo_dt = torch.get_default_dtype()
                 xt = xt.to(dtype=promo_dt)
             if projx:
                 xt = self.manifold.projx(xt)
@@ -775,15 +722,7 @@ class RiemannianODESolver(Solver):
                                 )
                                 xts.append(snap + (interp_q - interp_b))
                             elif plan_zero_width[step_idx]:
-                                out_dt = (
-                                    xt_next.new_empty(1)
-                                    + (t0 / torch.ones_like(t0)).reshape(1)
-                                ).dtype
-                                xts.append(
-                                    xt_next.to(dtype=out_dt)
-                                    if xt_next.dtype != out_dt
-                                    else xt_next.clone()
-                                )
+                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
                             else:
                                 xts.append(
                                     interp(

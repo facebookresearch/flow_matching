@@ -1069,6 +1069,62 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+                # Large int64 [[98304, 131072]] + FP16 grid promotes to >= float32 (no FP16 overflow!)
+                out_i_big = RiemannianODESolver(Sphere(), _StrictNoExtras()).sample(
+                    torch.tensor([[98304, 131072]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    projx=True,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float16),
+                )
+                torch.testing.assert_close(
+                    out_i_big,
+                    torch.tensor([[0.6, 0.8]], device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                # FlatTorus projx=False on [0, 0, 1] wraps all intermediate snapshots via interp
+                from flow_matching.utils.manifolds import FlatTorus
+
+                out_ft_dup = RiemannianODESolver(FlatTorus(), _StrictNoExtras()).sample(
+                    torch.tensor([[7.0, -1.0]], device=dev),
+                    step_size=None,
+                    projx=False,
+                    time_grid=torch.tensor([0.0, 0.0, 1.0], device=dev),
+                    return_intermediates=True,
+                )
+                exp_ft = FlatTorus().projx(torch.tensor([[7.0, -1.0]], device=dev))
+                torch.testing.assert_close(
+                    out_ft_dup,
+                    exp_ft.unsqueeze(0).expand(3, 1, 2),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Default widen_model_input=True keeps main's fp32 state accuracy with BF16 conditioning Linear
+                class _CondLinRiem(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        self.lin = torch.nn.Linear(
+                            1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                        )
+                        with torch.no_grad():
+                            self.lin.weight.fill_(2.0**-10)
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        c = self.lin(torch.ones_like(x, dtype=torch.bfloat16)).float()
+                        return c + 8.0 * (x.float() - 1.0)
+
+                y_cr = RiemannianODESolver(Euclidean(), _CondLinRiem()).sample(
+                    torch.ones((1, 1), device=dev, dtype=torch.bfloat16),
+                    step_size=None,
+                    method="euler",
+                    time_grid=torch.linspace(0.0, 1.0, 9, device=dev),
+                )
+                torch.testing.assert_close(
+                    y_cr.float().item(), 1.03112793, rtol=1e-3, atol=1e-3
+                )
 
             # 3. make_fx & torch.func.grad over x_init + bfloat16 torch.compile(fullgraph=True) work cleanly
             with self.subTest(device=dev, case="make_fx_grad_and_bf16_compile_over_x"):
@@ -1174,6 +1230,7 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         torch.ones((1, 3), device=dev, dtype=h_dt),
                         step_size=0.25,
                         method="euler",
+                        widen_model_input=False,
                     )
                     self.assertEqual(y_hl.dtype, torch.float32)
                     torch.testing.assert_close(
@@ -1200,6 +1257,7 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                 torch.ones((2, 3), device=dev, dtype=torch.bfloat16),
                 step_size=0.25,
                 method="euler",
+                widen_model_input=False,
             )
             self.assertEqual(y_bn.dtype, torch.float32)
             self.assertTrue(torch.isfinite(y_bn).all())
@@ -1219,6 +1277,7 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     {"return_intermediates": 1},
                     {"verbose": 1},
                     {"enable_grad": 1},
+                    {"widen_model_input": 1},
                 ):
                     with self.assertRaises(TypeError):
                         s_val.sample(
