@@ -1265,6 +1265,58 @@ class TestCFGModelWrapper(unittest.TestCase):
                         rtol=1e-5,
                         atol=1e-5,
                     )
+                # Complex tensors in mode="linear" promote complex64+float64 -> complex128
+                # cleanly without real-only isneginf crashes, while mode="log_prob" raises TypeError!
+                c_cx = torch.tensor(
+                    [[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex64, device=dev
+                )
+                u_f64 = torch.tensor([[0.5, -0.5]], dtype=torch.float64, device=dev)
+                out_cx = _blend_cfg(c_cx, u_f64, 0.5, "linear")
+                self.assertEqual(out_cx.dtype, torch.complex128)
+                torch.testing.assert_close(
+                    out_cx,
+                    0.5 * u_f64.to(torch.complex128) + 0.5 * c_cx.to(torch.complex128),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                out_cx_ext = _blend_cfg(c_cx, u_f64, 2.0, "linear")
+                self.assertEqual(out_cx_ext.dtype, torch.complex128)
+                with self.assertRaises(TypeError):
+                    _blend_cfg(c_cx, u_f64, 2.0, "log_prob")
+
+                # Nested dict/list/tuple tensors in uncond_kwargs register as persistent
+                # buffers so .to(device) moves them cleanly (e.g. UNetModel extra={"label": ...})!
+                class _ExtraDictModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                        return x + extra["label"].to(dtype=x.dtype) + extra["pair"][0]
+
+                cfg_nested = CFGModelWrapper(
+                    _ExtraDictModel(),
+                    uncond_kwargs={
+                        "extra": {
+                            "label": torch.zeros(1, 2),
+                            "pair": (torch.zeros(1, 2), "tag"),
+                        }
+                    },
+                    guidance_scale=2.0,
+                ).to(dev)
+                out_nested = cfg_nested(
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor(0.5, device=dev),
+                    extra={
+                        "label": torch.ones(1, 2, device=dev),
+                        "pair": (torch.ones(1, 2, device=dev), "tag"),
+                    },
+                )
+                torch.testing.assert_close(
+                    out_nested,
+                    torch.full((1, 2), 5.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                self.assertEqual(
+                    cfg_nested.uncond_kwargs["extra"]["label"].device.type, dev
+                )
 
 
 if __name__ == "__main__":

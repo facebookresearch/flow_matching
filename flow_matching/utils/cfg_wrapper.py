@@ -45,7 +45,10 @@ def _promote_cfg_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     if d1.is_complex or d2.is_complex:
         return (
             torch.complex128
-            if (d1 == torch.complex128 or d2 == torch.complex128)
+            if (
+                d1 in (torch.complex128, torch.float64)
+                or d2 in (torch.complex128, torch.float64)
+            )
             else torch.complex64
         )
     if d1 == torch.float64 or d2 == torch.float64:
@@ -68,6 +71,10 @@ def _blend_cfg(
     uc = u_cond.to(dtype=acc_dtype)
     uu = u_uncond.to(dtype=acc_dtype)
     if mode == "log_prob":
+        if uc.dtype.is_complex:
+            raise TypeError(
+                f"mode='log_prob' requires real-valued probability tensors, got {out_dtype}."
+            )
         # Exact power-product semantics p_guided(i) \propto p_u(i)^(1-w) * p_c(i)^w:
         # - For 0 < w < 1, any token with p_c == 0 OR p_u == 0 has exact 0 mass whenever
         #   the support intersection is non-empty; on disjoint-support rows, fall back to
@@ -132,6 +139,21 @@ def _blend_cfg(
                 )
             guided_logits = torch.where(row_has_dom, dom_logits, guided_logits)
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
+    if uc.dtype.is_complex:
+        # Complex tensors do not support real-only isneginf/isposinf; blend cleanly
+        # while keeping equal endpoints bitwise exact for convex weights.
+        if 0.0 <= scale <= 1.0:
+            eq_c = uu == uc
+            if scale <= 0.5:
+                eq_d = torch.where(eq_c, uc - uu, torch.zeros_like(uu))
+                eq_v = uu + scale * eq_d
+            else:
+                eq_d = torch.where(eq_c, uu - uc, torch.zeros_like(uc))
+                eq_v = uc + (1.0 - scale) * eq_d
+            blended_c = torch.where(eq_c, eq_v, (1.0 - scale) * uu + scale * uc)
+        else:
+            blended_c = uu + scale * (uc - uu)
+        return blended_c.to(dtype=out_dtype)
     # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
     # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
     # fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign
@@ -173,6 +195,15 @@ def _blend_cfg(
     return blended.to(dtype=out_dtype)
 
 
+class _BufferRef:
+    """Placeholder pointing to a registered nested tensor buffer name."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
 def _contains_tensor(obj: Any) -> bool:
     if isinstance(obj, Tensor):
         return True
@@ -181,6 +212,18 @@ def _contains_tensor(obj: Any) -> bool:
     if isinstance(obj, (list, tuple)):
         return any(_contains_tensor(v) for v in obj)
     return False
+
+
+def _materialize_nested(obj: Any, buffers: Mapping[str, Optional[Tensor]]) -> Any:
+    if isinstance(obj, _BufferRef):
+        return buffers[obj.name]
+    if isinstance(obj, dict):
+        return {k: _materialize_nested(v, buffers) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_materialize_nested(v, buffers) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_materialize_nested(v, buffers) for v in obj)
+    return obj
 
 
 class CFGModelWrapper(ModelWrapper):
@@ -320,13 +363,38 @@ class CFGModelWrapper(ModelWrapper):
         self._batched_extras: FrozenSet[str] = batched_extra_set
 
         self._uncond_buffer_map: Dict[str, str] = {}
+        self._uncond_nested_templates: Dict[str, Any] = {}
         self._uncond_non_tensor_kwargs: Dict[str, Any] = {}
         for key in sorted(uncond_kwargs):
             val = uncond_kwargs[key]
+            key_hex = key.encode("utf-8").hex()
             if isinstance(val, Tensor):
-                buf_name = f"_cfg_uncond_buf_{key.encode('utf-8').hex()}"
+                buf_name = f"_cfg_uncond_buf_{key_hex}"
                 self.register_buffer(buf_name, val.detach().clone())
                 self._uncond_buffer_map[key] = buf_name
+            elif _contains_tensor(val):
+                leaf_idx = [0]
+
+                def _reg_leaf(node: Any) -> Any:
+                    if isinstance(node, Tensor):
+                        bname = f"_cfg_uncond_buf_{key_hex}_leaf_{leaf_idx[0]}"
+                        leaf_idx[0] += 1
+                        self.register_buffer(bname, node.detach().clone())
+                        return _BufferRef(bname)
+                    if isinstance(node, dict):
+                        out_d: Dict[Any, Any] = {}
+                        for dk in sorted(
+                            node.keys(), key=lambda x: (type(x).__name__, str(x))
+                        ):
+                            out_d[dk] = _reg_leaf(node[dk])
+                        return out_d
+                    if isinstance(node, list):
+                        return [_reg_leaf(v) for v in node]
+                    if isinstance(node, tuple):
+                        return tuple(_reg_leaf(v) for v in node)
+                    return node
+
+                self._uncond_nested_templates[key] = _reg_leaf(val)
             else:
                 self._uncond_non_tensor_kwargs[key] = val
 
@@ -356,6 +424,8 @@ class CFGModelWrapper(ModelWrapper):
         out: Dict[str, Any] = dict(self._uncond_non_tensor_kwargs)
         for key, buf_name in self._uncond_buffer_map.items():
             out[key] = self._buffers[buf_name]
+        for key, tmpl in self._uncond_nested_templates.items():
+            out[key] = _materialize_nested(tmpl, self._buffers)
         return out
 
     def _build_uncond_extras(self, extras: Dict[str, Any]) -> Dict[str, Any]:
@@ -364,6 +434,8 @@ class CFGModelWrapper(ModelWrapper):
             uncond_extras[key] = val
         for key, buf_name in self._uncond_buffer_map.items():
             uncond_extras[key] = self._buffers[buf_name]
+        for key, tmpl in self._uncond_nested_templates.items():
+            uncond_extras[key] = _materialize_nested(tmpl, self._buffers)
         return uncond_extras
 
     def _try_batched_forward(
