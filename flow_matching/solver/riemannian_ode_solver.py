@@ -547,14 +547,16 @@ class RiemannianODESolver(Solver):
         with torch.set_grad_enabled(enable_grad):
             xt = x_init.to(dtype=torch.float32) if promote_half else x_init
             if not xt.is_floating_point():
-                if t_discretization.dtype.is_floating_point:
-                    promo_dt = (
-                        torch.float32
-                        if t_discretization.dtype in (torch.float16, torch.bfloat16)
-                        else t_discretization.dtype
-                    )
-                else:
-                    promo_dt = torch.get_default_dtype()
+                base_dt = (
+                    t_discretization.dtype
+                    if t_discretization.dtype.is_floating_point
+                    else torch.get_default_dtype()
+                )
+                promo_dt = (
+                    torch.float32
+                    if base_dt in (torch.float16, torch.bfloat16)
+                    else base_dt
+                )
                 xt = xt.to(dtype=promo_dt)
             if projx:
                 xt = self.manifold.projx(xt)

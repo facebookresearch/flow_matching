@@ -1367,6 +1367,36 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     atol=1e-6,
                 )
 
+                # Integer x_init=100000 + integer time_grid under half default_dtype clamps to >= float32
+                class _ZeroFp32(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.zeros_like(x, dtype=torch.float32)
+
+                prev_dt = torch.get_default_dtype()
+                for half_def in (torch.float16, torch.bfloat16):
+                    try:
+                        torch.set_default_dtype(half_def)
+                        y_hd = RiemannianODESolver(
+                            Euclidean(),
+                            _ZeroFp32(),
+                        ).sample(
+                            torch.tensor([[100000]], device=dev, dtype=torch.int64),
+                            step_size=None,
+                            projx=False,
+                            time_grid=torch.tensor(
+                                [0, 1], device=dev, dtype=torch.int64
+                            ),
+                        )
+                    finally:
+                        torch.set_default_dtype(prev_dt)
+                    self.assertEqual(y_hd.dtype, torch.float32)
+                    self.assertEqual(y_hd.item(), 100000.0)
+
             with self.subTest(device=dev, case="default_none_cat_x_t_half_model"):
 
                 class _CatXT(ModelWrapper):
