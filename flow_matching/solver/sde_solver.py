@@ -93,32 +93,9 @@ def _validate_step_size(step_size: Any) -> float:
             out = float(step_size)
         except OverflowError as exc:
             raise ValueError(f"step_size must be finite, got {step_size}.") from exc
-    if not _is_finite_real(out) or out <= 0.0:
+    if not math.isfinite(out) or out <= 0.0:
         raise ValueError(f"step_size must be positive and finite, got {step_size}.")
     return out
-
-
-_TORCH_MAJOR_MINOR = tuple(
-    int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
-)
-
-
-def _has_forward_ad_tangent(tensor: Tensor) -> bool:
-    """Return True if ``tensor`` carries an active forward-AD tangent (Dynamo-safe)."""
-    if torch.autograd.forward_ad._current_level < 0:
-        return False
-    if not _is_compiling():
-        unwrapped = tensor
-        while torch._C._functorch.is_batchedtensor(unwrapped):
-            unwrapped = torch._C._functorch.get_unwrapped(unwrapped)
-        return torch.autograd.forward_ad.unpack_dual(unwrapped).tangent is not None
-    if _TORCH_MAJOR_MINOR < (2, 8):
-        # PyTorch < 2.8 Dynamo cannot trace is_batchedtensor to guard aten::_unpack_dual
-        # (which lacks a vmap batching rule), so avoid dual probing under compile there.
-        return False
-    if torch._C._functorch.is_batchedtensor(tensor):
-        return False
-    return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
 
 def _align_time_to_state(t: Tensor, state: Tensor) -> Tensor:
@@ -1279,21 +1256,16 @@ class SDESolver(Solver):
                 Brownian increments. Defaults to ``None``.
             preserve_time_dtype (Optional[bool]): Controls the dtype of scalar
                 step times ``t`` passed to ``velocity_model`` / ``score_model``.
-                When ``False``, always casts ``t`` to ``x_init.dtype`` (matching
-                models that concatenate ``x`` and ``t`` into a low-precision
-                layer). When ``True``, always keeps ``t`` in the solver's
-                accumulation dtype (at least ``float32``, preserving ``float64``
-                ``time_grid``). When ``None`` (default), casts ``t`` to
-                ``x_init.dtype`` except when ``enable_grad=True`` with a
-                differentiable ``time_grid`` whose floating-point dtype is wider
-                than ``x_init.dtype``, in which case ``t`` preserves the wider
-                accumulation dtype to avoid low-precision gradient overflow.
-                Auto-detection covers reverse-mode ``time_grid.requires_grad``
-                everywhere, eager forward-mode AD (``dual_level`` / ``jvp``)
-                everywhere, and compiled unbatched ``torch.func.jvp`` on
-                PyTorch ``>= 2.8``; pass explicit ``preserve_time_dtype=True``
-                for compiled batched time-grid JVP (``compile(jvp(vmap))``) or
-                for compiled time-grid JVP on PyTorch ``2.4–2.7``.
+                When ``None`` (default) or ``False``, casts ``t`` to
+                ``x_init.dtype`` (matching models that concatenate ``x`` and
+                ``t`` into a low-precision layer). When ``True``, keeps ``t`` in
+                the solver's accumulation dtype (at least ``float32``,
+                preserving ``float64`` ``time_grid``). Pass
+                ``preserve_time_dtype=True`` to differentiate with respect to a
+                ``time_grid`` wider than ``x_init.dtype`` (for example a
+                ``float32`` grid with ``float16`` states): through the cast, the
+                model's backward pass rounds the time gradient to
+                ``x_init.dtype``, which can overflow to ``inf`` in ``float16``.
                 Note that casting near-endpoint times to ``bfloat16`` /
                 ``float16`` can round values such as ``0.999`` up to ``1.0``
                 (causing singularities or marginal bias for endpoint-sensitive
@@ -1336,6 +1308,7 @@ class SDESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
+        preserve_time_flag = bool(preserve_time_dtype)
         if not isinstance(x_init, Tensor) or not x_init.is_floating_point():
             raise TypeError(
                 f"x_init must be a floating-point tensor, got {type(x_init).__name__ if not isinstance(x_init, Tensor) else x_init.dtype}."
@@ -1416,21 +1389,6 @@ class SDESolver(Solver):
             )
             raw_grid = time_grid
             skip_grid_check = False
-
-        if preserve_time_dtype is None:
-            grid_is_wider = (
-                time_grid is not None
-                and time_grid.is_floating_point()
-                and torch.finfo(time_grid.dtype).bits > torch.finfo(state_dtype).bits
-            )
-            if enable_grad and grid_is_wider and time_grid is not None:
-                preserve_time_flag = bool(
-                    time_grid.requires_grad or _has_forward_ad_tangent(time_grid)
-                )
-            else:
-                preserve_time_flag = False
-        else:
-            preserve_time_flag = preserve_time_dtype
 
         with torch.set_grad_enabled(enable_grad):
             if step_size_f is None:

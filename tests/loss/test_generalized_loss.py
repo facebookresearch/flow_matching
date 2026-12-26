@@ -13,6 +13,7 @@ from flow_matching.loss import MixturePathGeneralizedKL
 from flow_matching.path import MixtureDiscreteProbPath
 from flow_matching.path.scheduler import CondOTScheduler, PolynomialConvexScheduler
 from torch.overrides import TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 
 class _ExpInputObserver(TorchFunctionMode):
@@ -551,6 +552,47 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                 )
                 self.assertGreater(float(tg_got.abs().max().item()), 0.0)
 
+            # Exactly one full-vocabulary masking pass in backward (no masked_fill_,
+            # no out-of-place where): fails if the two-pass form comes back.
+            with self.subTest(device=dev, case="one_full_vocab_masking_pass"):
+
+                class _FullVocabOps(TorchDispatchMode):
+                    def __init__(self, numel: int) -> None:
+                        super().__init__()
+                        self.numel = numel
+                        self.names: List[str] = []
+
+                    def __torch_dispatch__(
+                        self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+                    ) -> Any:
+                        out = func(*args, **(kwargs or {}))
+                        if isinstance(out, torch.Tensor) and out.numel() == self.numel:
+                            self.names.append(str(func.__name__))
+                        return out
+
+                kl_mean_ops = MixturePathGeneralizedKL(path=path, reduction="mean")
+                for dt in (torch.float16, torch.bfloat16, torch.float32):
+                    lg_ops = torch.zeros(
+                        (2, 3, 257), device=dev, dtype=dt, requires_grad=True
+                    )
+                    loss_ops = kl_mean_ops(
+                        lg_ops,
+                        torch.zeros((2, 3), device=dev, dtype=torch.long),
+                        torch.ones((2, 3), device=dev, dtype=torch.long),
+                        torch.full((2,), 0.5, device=dev, dtype=dt),
+                    )
+                    rec = _FullVocabOps(lg_ops.numel())
+                    with rec:
+                        loss_ops.backward()
+                    self.assertEqual(
+                        [
+                            n
+                            for n in rec.names
+                            if n.startswith(("masked_fill", "where"))
+                        ],
+                        ["where.self_out"],
+                    )
+
             if dev == "cuda":
                 with self.subTest(device=dev, case="cuda_bwd_hbm_and_zero_syncs"):
                     kl_mean = MixturePathGeneralizedKL(path=path, reduction="mean")
@@ -577,9 +619,10 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         loss.backward()
                         torch.cuda.synchronize(dev)
                         peak = torch.cuda.max_memory_allocated(dev) - base
-                        # Backward writes logits.grad (~1x) using private scratch p (~1x),
-                        # so forward+backward delta stays <= 2.3x logits bytes (0 extra where buffer).
-                        self.assertLess(peak, int(2.3 * logits_bytes))
+                        # Backward returns its private softmax scratch p as logits.grad (no
+                        # copy for float32/bfloat16), so the peak above the inputs is ~1x
+                        # logits bytes; an extra full-vocabulary buffer would make it ~2x.
+                        self.assertLess(peak, int(1.3 * logits_bytes))
 
 
 if __name__ == "__main__":
