@@ -456,9 +456,27 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
     _TRACKED_ATTR = "logmap"
     _TRACKED_FLAG = "_has_instance_logmap"
     _has_instance_logmap: bool = False
+    _has_instance_expmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
 
     def _has_default_logmap(self) -> bool:
         return type(self).logmap is Euclidean.logmap and not self._has_instance_logmap
+
+    def _has_default_expmap_logmap(self) -> bool:
+        return (
+            self._has_default_logmap()
+            and type(self).expmap is Euclidean.expmap
+            and not self._has_instance_expmap
+        )
 
     def _build_geodesic_endpoints(
         self, start_point: Tensor, end_point: Tensor
@@ -600,23 +618,18 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
             manifold point or does not broadcast cleanly to the point batch
             shape.
         """
-        if type(self) is not Euclidean or not self._has_default_logmap():
+        if type(self) is not Euclidean or not self._has_default_expmap_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if not x_0.is_floating_point() or not x_1.is_floating_point():
             acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
             u = _exact_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
             x_0_base = x_0.to(dtype=acc_dtype)
-            x_t = x_0_base + alpha_t * u
-            dx_t = d_alpha_t * u
-        elif x_0.dtype in (torch.float16, torch.bfloat16) or x_1.dtype in (
-            torch.float16,
-            torch.bfloat16,
-        ):
-            # Promote half-precision endpoints to float32 before subtracting x_1 - x_0
-            # so fp16 opposite-sign spans (e.g. -60000 -> +60000) never overflow u to inf
-            # and bf16 keeps full float32 mantissa precision, while matching exact PyTorch
-            # scalar-tensor dtype promotion rules.
+            x_1_base = x_1.to(dtype=acc_dtype)
+            a_w = alpha_t.to(dtype=acc_dtype)
+            x_t = torch.where(a_w > 0.5, x_1_base - (1.0 - a_w) * u, x_0_base + a_w * u)
+            dx_t = d_alpha_t.to(dtype=acc_dtype) * u
+        else:
             pt_dtype = _promoted_float_dtype(x_0, x_1)
             out_x_dtype = (
                 _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), alpha_t)
@@ -628,19 +641,37 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 if d_alpha_t.ndim > 0 or pt_dtype == torch.float64
                 else pt_dtype
             )
-            work_dtype = (
-                torch.float64
-                if (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
-                else torch.float32
+            need_promote = (
+                x_0.dtype in (torch.float16, torch.bfloat16)
+                or x_1.dtype in (torch.float16, torch.bfloat16)
+                or (
+                    pt_dtype != torch.float64
+                    and (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
+                )
             )
-            x_0_f = x_0.to(dtype=work_dtype)
-            u_f = x_1.to(dtype=work_dtype) - x_0_f
-            x_t = (x_0_f + alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_x_dtype)
-            dx_t = (d_alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_dx_dtype)
-        else:
-            u = x_1 - x_0
-            x_t = x_0 + alpha_t * u
-            dx_t = d_alpha_t * u
+            if need_promote:
+                # Promote before subtracting x_1 - x_0 when endpoints are half precision
+                # (preventing fp16 -60000 -> +60000 overflow) or when float64 schedule
+                # coefficients widen float32 endpoints (preventing -3e38 -> +3e38 overflow).
+                work_dtype = (
+                    torch.float64
+                    if (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
+                    else torch.float32
+                )
+                x_0_f = x_0.to(dtype=work_dtype)
+                x_1_f = x_1.to(dtype=work_dtype)
+                a_f = alpha_t.to(dtype=work_dtype)
+                u_f = x_1_f - x_0_f
+                x_t = torch.where(
+                    a_f > 0.5, x_1_f - (1.0 - a_f) * u_f, x_0_f + a_f * u_f
+                ).to(dtype=out_x_dtype)
+                dx_t = (d_alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_dx_dtype)
+            else:
+                u = x_1 - x_0
+                x_t = torch.where(
+                    alpha_t > 0.5, x_1 - (1.0 - alpha_t) * u, x_0 + alpha_t * u
+                )
+                dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t

@@ -1263,6 +1263,80 @@ class TestManifoldNumerics(unittest.TestCase):
                     torch.tensor([[1.0]], device=dev),
                 )
                 self.assertTrue(torch.equal(xt_eq, x_eq))
+                # 1b. Euclidean exact endpoint t=1.0 (a=1e8 -> b=1.0), FP32 -3e38 -> +3e38
+                #     with FP64 t (no premature FP32 subtraction overflow), instance expmap
+                #     override dispatch, and complex t rejection across manifolds!
+                a_1e8 = torch.full((3, 1), 1e8, device=dev)
+                b_1 = torch.ones_like(a_1e8)
+                t_051 = torch.tensor([0.0, 0.5, 1.0], device=dev)
+                g_euc = GeodesicProbPath(CondOTScheduler(), euc)
+                s_1e8 = g_euc.sample(a_1e8, b_1, t_051)
+                self.assertEqual(float(s_1e8.x_t[-1, 0].item()), 1.0)
+                self.assertEqual(float(s_1e8.x_t[0, 0].item()), 1e8)
+                geo_1e8 = geodesic(euc, a_1e8[0], b_1[0])(t_051)
+                self.assertEqual(float(geo_1e8[-1, 0].item()), 1.0)
+                self.assertEqual(float(geo_1e8[0, 0].item()), 1e8)
+
+                a_3e38 = torch.full((3, 1), -3e38, dtype=torch.float32, device=dev)
+                b_3e38 = torch.full((3, 1), 3e38, dtype=torch.float32, device=dev)
+                t_64 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64, device=dev)
+                s_3e38 = g_euc.sample(a_3e38, b_3e38, t_64)
+                torch.testing.assert_close(
+                    s_3e38.x_t.flatten(),
+                    torch.tensor([-3e38, 0.0, 3e38], dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    s_3e38.dx_t.flatten(),
+                    torch.full(
+                        (3,),
+                        float(
+                            b_3e38[0, 0].double().item() - a_3e38[0, 0].double().item()
+                        ),
+                        dtype=torch.float64,
+                        device=dev,
+                    ),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                geo_3e38 = geodesic(euc, a_3e38[0], b_3e38[0])(t_64)
+                torch.testing.assert_close(
+                    geo_3e38.flatten(),
+                    torch.tensor([-3e38, 0.0, 3e38], dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+
+                m_ex = Euclidean()
+                setattr(m_ex, "expmap", lambda x, u: x + 2.0 * u)
+                s_ex = GeodesicProbPath(CondOTScheduler(), m_ex).sample(
+                    torch.zeros(1, 2, device=dev),
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor([0.25], device=dev),
+                )
+                torch.testing.assert_close(
+                    s_ex.x_t, torch.full((1, 2), 0.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    s_ex.dx_t, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
+                geo_ex = geodesic(
+                    m_ex, torch.zeros(2, device=dev), torch.ones(2, device=dev)
+                )(torch.tensor([0.25], device=dev))
+                torch.testing.assert_close(
+                    geo_ex, torch.full((1, 2), 0.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                delattr(m_ex, "expmap")
+                self.assertNotIn("_has_instance_expmap", m_ex.__dict__)
+
+                for man_ct in (euc, FlatTorus(), sp, ball):
+                    p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
+                    p1_ct = man_ct.projx(torch.tensor([0.2, 0.1, 0.3], device=dev))
+                    with self.assertRaises(TypeError):
+                        geodesic(man_ct, p0_ct, p1_ct)(
+                            torch.tensor([0.5 + 1j], device=dev)
+                        )
 
                 # 2. Sphere.proju FP16 & FP32 large tangent vectors + small-component & grad preservation!
                 x_sp = torch.full((4,), 0.5, dtype=torch.float16, device=dev)
