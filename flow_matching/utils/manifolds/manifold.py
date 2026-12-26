@@ -463,6 +463,19 @@ def _euclidean_interp(x_0: Tensor, x_1: Tensor, alpha: Tensor, u: Tensor) -> Ten
     return torch.where(need_convex, one_minus_a * x_0 + a * x_1, anchored)
 
 
+def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, u: Tensor) -> Tensor:
+    """Compute ``d_alpha * (x_1 - x_0)`` with overflow-safe fallback and grad isolation.
+
+    When ``u = x_1 - x_0`` overflows on large opposite-sign finite endpoints (e.g.
+    ``+-0.75 * finfo.max``), evaluates ``d_alpha * x_1 - d_alpha * x_0`` so small
+    ``|d_alpha|`` yields exact finite velocities and zero NaN leaks into sibling rows.
+    """
+    da = d_alpha if d_alpha.is_floating_point() else d_alpha.to(dtype=u.dtype)
+    u_fin = torch.isfinite(u)
+    safe_u = torch.where(u_fin, u, torch.zeros_like(u))
+    return torch.where(u_fin, da * safe_u, da * x_1 - da * x_0)
+
+
 class Euclidean(_TrackedOverrideMixin, Manifold):
     """The Euclidean manifold.
 
@@ -681,11 +694,13 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 a_f = alpha_t.to(dtype=work_dtype)
                 u_f = x_1_f - x_0_f
                 x_t = _euclidean_interp(x_0_f, x_1_f, a_f, u_f).to(dtype=out_x_dtype)
-                dx_t = (d_alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_dx_dtype)
+                dx_t = _euclidean_vel(
+                    x_0_f, x_1_f, d_alpha_t.to(dtype=work_dtype), u_f
+                ).to(dtype=out_dx_dtype)
             else:
                 u = x_1 - x_0
                 x_t = _euclidean_interp(x_0, x_1, alpha_t, u)
-                dx_t = d_alpha_t * u
+                dx_t = _euclidean_vel(x_0, x_1, d_alpha_t, u)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t

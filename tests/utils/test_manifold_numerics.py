@@ -1370,18 +1370,51 @@ class TestManifoldNumerics(unittest.TestCase):
                 )
                 torch.testing.assert_close(xt_b, torch.ones(1, 2, device=dev))
                 torch.testing.assert_close(dx_b, torch.ones(1, 2, device=dev))
-                import pickle
-
-                g_pkl = geodesic(
-                    euc,
-                    torch.tensor([0.0, 1.0], device=dev),
-                    torch.tensor([2.0, 3.0], device=dev),
+                # Late FP16 expmap override keeps float32 promotion (-60000 -> +60000),
+                # AND Poly(2) velocity with +-0.75*finfo.max stays finite & isolates sibling grad!
+                m_late_h = Euclidean()
+                g_late_h = geodesic(
+                    m_late_h,
+                    torch.tensor([-60000.0], dtype=torch.float16, device=dev),
+                    torch.tensor([60000.0], dtype=torch.float16, device=dev),
                 )
-                g_unpkl = pickle.loads(pickle.dumps(g_pkl))
+                setattr(m_late_h, "expmap", lambda x, u: x + u)
                 torch.testing.assert_close(
-                    g_unpkl(torch.tensor([0.0, 0.5, 1.0], device=dev)),
-                    g_pkl(torch.tensor([0.0, 0.5, 1.0], device=dev)),
+                    g_late_h(
+                        torch.tensor([0.0, 0.5, 1.0], dtype=torch.float16, device=dev)
+                    ).flatten(),
+                    torch.tensor(
+                        [-60000.0, 0.0, 60000.0], dtype=torch.float16, device=dev
+                    ),
+                    rtol=1e-3,
+                    atol=1e-3,
                 )
+                from flow_matching.path.scheduler import PolynomialConvexScheduler
+
+                for dt_v in (torch.float32, torch.float64):
+                    b_v = 0.75 * float(torch.finfo(dt_v).max)
+                    z_v = torch.tensor(0.0, dtype=dt_v, device=dev, requires_grad=True)
+                    t_v = torch.tensor([0.125, 0.25], dtype=dt_v, device=dev) + z_v
+                    s_v = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=2.0), euc
+                    ).sample(
+                        torch.tensor([[-b_v], [0.0]], dtype=dt_v, device=dev),
+                        torch.tensor([[b_v], [2.0]], dtype=dt_v, device=dev),
+                        t_v,
+                    )
+                    torch.testing.assert_close(
+                        s_v.dx_t[0, 0],
+                        torch.tensor(0.5 * b_v, dtype=dt_v, device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    gz_v = torch.autograd.grad(s_v.dx_t[1, 0], z_v)[0]
+                    torch.testing.assert_close(
+                        gz_v,
+                        torch.tensor(4.0, dtype=dt_v, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))

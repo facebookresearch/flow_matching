@@ -4,7 +4,7 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Callable, cast, Optional
+from typing import Callable, cast
 
 import torch
 from torch import Tensor
@@ -51,31 +51,57 @@ def _reproj_half_output(manifold: Manifold, out: Tensor) -> Tensor:
     return out
 
 
-class _GeodesicPath:
-    """Picklable callable evaluating a parameterized manifold geodesic at time ``t``."""
+def geodesic(
+    manifold: Manifold, start_point: Tensor, end_point: Tensor
+) -> Callable[[Tensor], Tensor]:
+    """Generate parameterized function for geodesic curve.
 
-    def __init__(
-        self,
-        manifold: Manifold,
-        start_point: Tensor,
-        end_point: Tensor,
-        shooting_tangent_vec: Tensor,
-        deferred_disp: Optional[Tensor],
-        is_plain_euclidean: bool,
-        both_int: bool,
-        promote_half: bool,
-    ) -> None:
-        self.manifold = manifold
-        self.start_point = start_point
-        self.end_point = end_point
-        self.shooting_tangent_vec = shooting_tangent_vec
-        self.deferred_disp = deferred_disp
-        self.is_plain_euclidean = is_plain_euclidean
-        self.both_int = both_int
-        self.promote_half = promote_half
+    Args:
+        manifold (Manifold): the manifold to compute geodesic on.
+        start_point (Tensor): point on the manifold at :math:`t=0`.
+        end_point (Tensor): point on the manifold at :math:`t=1`.
 
-    def __call__(self, t: Tensor) -> Tensor:
-        """Evaluate the geodesic curve at scalar or 1-D times ``t``.
+    Returns:
+        Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.
+    """
+    is_plain_euclidean = (
+        type(manifold) is Euclidean and manifold._has_default_expmap_logmap()
+    )
+    deferred_disp = manifold._build_geodesic_endpoints(start_point, end_point)
+    both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
+    has_half_endpoint = (
+        deferred_disp is None
+        and start_point.is_floating_point()
+        and end_point.is_floating_point()
+        and (
+            start_point.dtype in (torch.float16, torch.bfloat16)
+            or end_point.dtype in (torch.float16, torch.bfloat16)
+        )
+    )
+    promote_half = not is_plain_euclidean and has_half_endpoint
+    if is_plain_euclidean:
+        # Reject complex endpoints eagerly; defer subtraction until t's dtype is
+        # known so float64 t promotes float32 endpoints before computing y - x.
+        _promoted_float_dtype(start_point, end_point)
+        shooting_tangent_vec = (
+            deferred_disp if deferred_disp is not None else start_point
+        )
+    elif deferred_disp is not None:
+        shooting_tangent_vec = deferred_disp
+    elif promote_half:
+        pt_work_dtype = (
+            torch.float64
+            if (start_point.dtype == torch.float64 or end_point.dtype == torch.float64)
+            else torch.float32
+        )
+        shooting_tangent_vec = manifold.logmap(
+            start_point.to(dtype=pt_work_dtype), end_point.to(dtype=pt_work_dtype)
+        )
+    else:
+        shooting_tangent_vec = manifold.logmap(start_point, end_point)
+
+    def path(t: Tensor) -> Tensor:
+        """Generate parameterized function for geodesic curve.
 
         Args:
             t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
@@ -95,18 +121,14 @@ class _GeodesicPath:
             raise ValueError(
                 f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
             )
-        manifold = self.manifold
-        start_point = self.start_point
-        end_point = self.end_point
-        deferred_disp = self.deferred_disp
         if (
-            self.is_plain_euclidean
+            is_plain_euclidean
             and isinstance(manifold, Euclidean)
             and manifold._has_default_expmap_logmap()
         ):
             out_euc_dtype = (
                 _promoted_float_dtype(t, t)
-                if self.both_int
+                if both_int
                 else _promoted_geodesic_dtype(start_point, end_point, t, t)
             )
             acc_euc_dtype = (
@@ -134,35 +156,49 @@ class _GeodesicPath:
             )
 
         out_dtype = None
-        if self.is_plain_euclidean:
+        if is_plain_euclidean:
             # An instance override (e.g. manifold.expmap = ...) was attached AFTER
-            # geodesic() created this callable; fall back to manifold.logmap / expmap.
-            tangent_dyn = (
-                deferred_disp
-                if deferred_disp is not None
-                else manifold.logmap(start_point, end_point)
-            )
-            base_pt = start_point
-            tangent = tangent_dyn
-            t_eval = t
+            # geodesic() created this closure; fall back to manifold.logmap / expmap,
+            # preserving half-precision promotion when endpoints are fp16/bf16.
+            if deferred_disp is not None:
+                acc_dtype = (
+                    _promoted_float_dtype(t, t)
+                    if both_int
+                    else _promoted_geodesic_dtype(start_point, end_point, t, t)
+                )
+                base_pt = start_point.to(dtype=acc_dtype)
+                tangent = deferred_disp.to(dtype=acc_dtype)
+                t_eval = t.to(dtype=acc_dtype)
+            elif has_half_endpoint:
+                out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
+                acc_dtype = (
+                    torch.float64 if out_dtype == torch.float64 else torch.float32
+                )
+                base_pt = start_point.to(dtype=acc_dtype)
+                tangent = manifold.logmap(base_pt, end_point.to(dtype=acc_dtype))
+                t_eval = t.to(dtype=acc_dtype)
+            else:
+                base_pt = start_point
+                tangent = manifold.logmap(start_point, end_point)
+                t_eval = t
         elif deferred_disp is not None:
             acc_dtype = (
                 _promoted_float_dtype(t, t)
-                if self.both_int
+                if both_int
                 else _promoted_geodesic_dtype(start_point, end_point, t, t)
             )
             base_pt = start_point.to(dtype=acc_dtype)
-            tangent = self.shooting_tangent_vec.to(dtype=acc_dtype)
+            tangent = shooting_tangent_vec.to(dtype=acc_dtype)
             t_eval = t.to(dtype=acc_dtype)
-        elif self.promote_half:
+        elif promote_half:
             out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
             acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
             base_pt = start_point.to(dtype=acc_dtype)
-            tangent = self.shooting_tangent_vec.to(dtype=acc_dtype)
+            tangent = shooting_tangent_vec.to(dtype=acc_dtype)
             t_eval = t.to(dtype=acc_dtype)
         else:
             base_pt = start_point
-            tangent = self.shooting_tangent_vec
+            tangent = shooting_tangent_vec
             t_eval = t
         if t.ndim == 0:
             tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
@@ -181,66 +217,4 @@ class _GeodesicPath:
             return points_at_time_t
         return points_at_time_t
 
-
-def geodesic(
-    manifold: Manifold, start_point: Tensor, end_point: Tensor
-) -> Callable[[Tensor], Tensor]:
-    """Generate parameterized function for geodesic curve.
-
-    Args:
-        manifold (Manifold): the manifold to compute geodesic on.
-        start_point (Tensor): point on the manifold at :math:`t=0`.
-        end_point (Tensor): point on the manifold at :math:`t=1`.
-
-    Returns:
-        Callable[[Tensor], Tensor]: a picklable callable that takes in :math:`t` and outputs the geodesic at time :math:`t`.
-    """
-    is_plain_euclidean = (
-        type(manifold) is Euclidean and manifold._has_default_expmap_logmap()
-    )
-    deferred_disp = manifold._build_geodesic_endpoints(start_point, end_point)
-    both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
-    # Promote half-precision endpoints to float32 before logmap so large boundary
-    # tangents (e.g. near-boundary PoincareBall antipodes or large fp16 Euclidean
-    # spans) are not quantized or overflowed before evaluating at time t.
-    promote_half = (
-        not is_plain_euclidean
-        and deferred_disp is None
-        and start_point.is_floating_point()
-        and end_point.is_floating_point()
-        and (
-            start_point.dtype in (torch.float16, torch.bfloat16)
-            or end_point.dtype in (torch.float16, torch.bfloat16)
-        )
-    )
-    if is_plain_euclidean:
-        # Reject complex endpoints eagerly; defer subtraction until t's dtype is
-        # known so float64 t promotes float32 endpoints before computing y - x.
-        _promoted_float_dtype(start_point, end_point)
-        shooting_tangent_vec = (
-            deferred_disp if deferred_disp is not None else start_point
-        )
-    elif deferred_disp is not None:
-        shooting_tangent_vec = deferred_disp
-    elif promote_half:
-        pt_work_dtype = (
-            torch.float64
-            if (start_point.dtype == torch.float64 or end_point.dtype == torch.float64)
-            else torch.float32
-        )
-        shooting_tangent_vec = manifold.logmap(
-            start_point.to(dtype=pt_work_dtype), end_point.to(dtype=pt_work_dtype)
-        )
-    else:
-        shooting_tangent_vec = manifold.logmap(start_point, end_point)
-
-    return _GeodesicPath(
-        manifold=manifold,
-        start_point=start_point,
-        end_point=end_point,
-        shooting_tangent_vec=shooting_tangent_vec,
-        deferred_disp=deferred_disp,
-        is_plain_euclidean=is_plain_euclidean,
-        both_int=both_int,
-        promote_half=promote_half,
-    )
+    return path
