@@ -154,11 +154,28 @@ def _check_tolerance_pair_nonzero(a_item: Any, r_item: Any) -> None:
         raise ValueError("atol and rtol cannot both be zero at the same coordinate.")
 
 
+def _normalize_single_state_tol(val: Any, name: str) -> Any:
+    if not isinstance(val, tuple):
+        return val
+    if len(val) == 1:
+        return val[0]
+    if all(isinstance(elem, float) for elem in val):
+        return torch.tensor(val, dtype=torch.float64)
+    raise ValueError(
+        f"{name} tuple for single-tensor state must contain scalar values or have length 1."
+    )
+
+
 def _validate_tolerances(
-    atol: Any, rtol: Any, *, expected_tuple_len: int
+    atol: Any, rtol: Any, *, expected_tuple_len: Optional[int]
 ) -> Tuple[Any, Any]:
     atol_v, _ = _validate_one_tolerance(atol, "atol")
     rtol_v, _ = _validate_one_tolerance(rtol, "rtol")
+    if expected_tuple_len is None:
+        atol_v = _normalize_single_state_tol(atol_v, "atol")
+        rtol_v = _normalize_single_state_tol(rtol_v, "rtol")
+        _check_tolerance_pair_nonzero(atol_v, rtol_v)
+        return atol_v, rtol_v
     if isinstance(atol_v, tuple) and len(atol_v) != expected_tuple_len:
         raise ValueError(
             f"atol tuple must have length {expected_tuple_len}, got {len(atol_v)}."
@@ -185,12 +202,23 @@ def _promote_ode_time_grid(time_grid: Tensor, device: torch.device) -> Tensor:
 def _has_dtype_weights(model: Any, dtype: torch.dtype) -> bool:
     if not isinstance(model, torch.nn.Module):
         return False
-    for param in model.parameters():
-        if param.dtype == dtype:
-            return True
-    for buf in model.buffers():
-        if buf.dtype == dtype:
-            return True
+    # Walk _parameters/_modules via id() rather than model.parameters() so
+    # unhashable @dataclass nn.Module subclasses work and unrelated metadata
+    # buffers do not suppress fp32 accumulator widening.
+    visited: set[int] = set()
+    stack: list[torch.nn.Module] = [model]
+    while stack:
+        mod = stack.pop()
+        mod_id = id(mod)
+        if mod_id in visited:
+            continue
+        visited.add(mod_id)
+        for param in mod._parameters.values():
+            if param is not None and param.dtype == dtype:
+                return True
+        for child in mod._modules.values():
+            if child is not None:
+                stack.append(child)
     return False
 
 
@@ -265,6 +293,30 @@ class ODESolver(Solver):
             if state_dtype in (torch.float16, torch.bfloat16)
             else state_dtype
         )
+
+        if x_start.numel() == 0:
+            _validate_method_for_empty(method)
+            with torch.set_grad_enabled(enable_grad):
+                x_init_compute = (
+                    x_start.to(dtype=compute_dtype)
+                    if state_dtype != compute_dtype
+                    else x_start
+                )
+                if enable_grad and x_init_compute.requires_grad:
+                    x_init_compute = x_init_compute + 0
+                elif not enable_grad:
+                    x_init_compute = x_init_compute.detach()
+                sol = (
+                    x_init_compute.unsqueeze(0)
+                    .expand(time_grid.numel(), *x_start.shape)
+                    .clone()
+                )
+                log_det = torch.zeros(
+                    (time_grid.numel(), x_start.shape[0]),
+                    device=x_start.device,
+                    dtype=compute_dtype,
+                )
+            return sol, log_det, compute_dtype
 
         # Fix the random projection for the Hutchinson divergence estimator
         if not exact_divergence:
@@ -358,30 +410,6 @@ class ODESolver(Solver):
                 ut = ut.detach()
                 div = div.detach()
             return ut, div
-
-        if x_start.numel() == 0:
-            _validate_method_for_empty(method)
-            with torch.set_grad_enabled(enable_grad):
-                x_init_compute = (
-                    x_start.to(dtype=compute_dtype)
-                    if state_dtype != compute_dtype
-                    else x_start
-                )
-                if enable_grad and x_init_compute.requires_grad:
-                    x_init_compute = x_init_compute + 0
-                elif not enable_grad:
-                    x_init_compute = x_init_compute.detach()
-                sol = (
-                    x_init_compute.unsqueeze(0)
-                    .expand(time_grid.numel(), *x_start.shape)
-                    .clone()
-                )
-                log_det = torch.zeros(
-                    (time_grid.numel(), x_start.shape[0]),
-                    device=x_start.device,
-                    dtype=compute_dtype,
-                )
-            return sol, log_det, compute_dtype
 
         ode_opts = {"step_size": step_size} if step_size is not None else {}
 
@@ -610,7 +638,7 @@ class ODESolver(Solver):
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
         atol, rtol = _validate_tolerances(
-            atol, rtol, expected_tuple_len=2 if log_p0 is not None else 1
+            atol, rtol, expected_tuple_len=2 if log_p0 is not None else None
         )
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)

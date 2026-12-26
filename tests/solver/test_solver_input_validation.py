@@ -836,7 +836,16 @@ class TestODESolverInputValidation(unittest.TestCase):
         class _HalfWeightFloatOut(torch.nn.Module):
             def __init__(self, dtype: torch.dtype, device: str) -> None:
                 super().__init__()
-                self.lin = torch.nn.Linear(4, 4, bias=False, device=device, dtype=dtype)
+                with torch.random.fork_rng(
+                    devices=[] if device == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if device == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    self.lin = torch.nn.Linear(
+                        4, 4, bias=False, device=device, dtype=dtype
+                    )
                 with torch.no_grad():
                     self.lin.weight.copy_(
                         torch.eye(4, device=device).to(dtype=dtype) * 0.5
@@ -877,6 +886,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                         step_size=None,
                         method="dopri5",
                         time_grid=torch.tensor([1.0, 0.0], device=dev),
+                        exact_divergence=True,
                         allow_unused_x=True,
                     )
                     self.assertEqual(tuple(sol_l.shape), e_shape)
@@ -904,8 +914,8 @@ class TestODESolverInputValidation(unittest.TestCase):
                         torch.tensor([1e-5, 1e-5], device=dev),
                         torch.tensor([1e-5, 1e-5, 1e-5], device=dev),
                     ),
-                    ((1e-5, 1e-5), 1e-5),
-                    (1e-5, (1e-5, 1e-5)),
+                    ((0.0, 1e-5), (0.0, 1e-5)),
+                    ((torch.tensor([1e-5]), torch.tensor([1e-5])), 1e-5),
                 ):
                     with self.assertRaises(ValueError):
                         zero_solver.sample(
@@ -924,6 +934,29 @@ class TestODESolverInputValidation(unittest.TestCase):
                     rtol=torch.tensor([1e-5, 0.0], device=dev),
                 )
                 torch.testing.assert_close(ok_disjoint, x_tol)
+                # Coordinate scalar tuple & length-1 unwrapped tensor/scalar tuples work on plain sample
+                ok_coord_t = ODESolver(lambda x, t: x).sample(
+                    torch.ones((3, 2), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(1e-5, 2e-5),
+                )
+                ok_coord_ref = ODESolver(lambda x, t: x).sample(
+                    torch.ones((3, 2), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=torch.tensor([1e-5, 2e-5], device=dev),
+                )
+                torch.testing.assert_close(
+                    ok_coord_t, ok_coord_ref, rtol=1e-5, atol=1e-5
+                )
+                ok_1t = ODESolver(lambda x, t: 0.5 * x).sample(
+                    torch.ones((2, 3), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(torch.tensor([1e-5, 1e-5, 1e-5], device=dev),),
+                )
+                self.assertEqual(tuple(ok_1t.shape), (2, 3))
                 # Likelihood (2 state tensors) rejects length-1 or length-3 tuples and slot-0 both-zero
                 for bad_la, bad_lr in (
                     ((0.0, 1e-5), (0.0, 1e-5)),
@@ -970,6 +1003,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                     torch.ones((1, 2), device=dev, dtype=torch.float32),
                     lambda z: torch.tensor(-1.5, device=z.device, dtype=torch.float64),
                     step_size=0.5,
+                    exact_divergence=True,
                     allow_unused_x=True,
                 )
                 self.assertEqual(tuple(ll_b1.shape), (1,))
@@ -994,6 +1028,39 @@ class TestODESolverInputValidation(unittest.TestCase):
                         rtol=2e-2,
                         atol=2e-2,
                     )
+
+            # 6. Unrelated half metadata buffer & unhashable @dataclass nn.Module keep fp32 widening
+            from dataclasses import dataclass
+
+            class _BufModule(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.register_buffer(
+                        "stats", torch.ones(1, device=dev, dtype=torch.float16)
+                    )
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    return 2.0**-11 + 8.0 * (x.float() - 1.0)
+
+            @dataclass
+            class _DataclassModule(_BufModule):
+                scale: float = 1.0
+
+                def __post_init__(self) -> None:
+                    super().__init__()
+
+            for mod_w in (_BufModule(), _DataclassModule()):
+                y_mw = ODESolver(mod_w).sample(
+                    torch.ones((2, 1), device=dev, dtype=torch.float16),
+                    step_size=0.25,
+                    method="euler",
+                )
+                torch.testing.assert_close(
+                    y_mw.float(),
+                    torch.full((2, 1), 1.0048828125, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
 
 
 if __name__ == "__main__":
