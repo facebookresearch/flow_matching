@@ -569,6 +569,395 @@ class TestScheduler(unittest.TestCase):
             atol=1e-12,
         )
 
+    def test_dynamic_compile_extreme_exponents_vp_2nd_order_uint8_and_complex_snr_inverse(
+        self,
+    ) -> None:
+        """Verify dynamic fullgraph compile, extreme Poly/VP exponents, 2nd-order VP snr_inverse, uint8, and complex inverses."""
+        # 1. Dynamic fullgraph compile on Poly(0.5/1.5/2.0/1e-30) & inline Poly/VP construction
+        for fn, inp in (
+            (
+                lambda t: PolynomialConvexScheduler(0.5)(t).alpha_t,
+                torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
+            ),
+            (
+                lambda t: PolynomialConvexScheduler(1.5)(t).d_alpha_t,
+                torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
+            ),
+            (
+                lambda k: PolynomialConvexScheduler(2.0).kappa_inverse(k),
+                torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
+            ),
+            (
+                lambda s: PolynomialConvexScheduler(2.0).snr_inverse(s),
+                torch.tensor([0.0, 1.0, float("inf")], dtype=torch.float64),
+            ),
+        ):
+            try:
+                cf = torch.compile(
+                    fn, fullgraph=True, dynamic=True, backend="aot_eager"
+                )
+                xe = inp.clone().requires_grad_(True)
+                xc = inp.clone().requires_grad_(True)
+                (ge,) = torch.autograd.grad(fn(xe)[1], (xe,))
+                (gc,) = torch.autograd.grad(cf(xc)[1], (xc,))
+                torch.testing.assert_close(gc, ge, rtol=1e-12, atol=1e-12)
+                self.assertEqual(float(gc[0].item()), 0.0)
+            finally:
+                torch._dynamo.reset()
+
+        try:
+            s30 = PolynomialConvexScheduler(1e-30)
+            cf30 = torch.compile(
+                lambda t: s30(t).d_alpha_t,
+                fullgraph=True,
+                dynamic=True,
+                backend="aot_eager",
+            )
+            t30 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32, requires_grad=True)
+            out30 = cf30(t30)
+            self.assertTrue(torch.isfinite(out30[1:]).all())
+
+            cf_init_p = torch.compile(
+                lambda t, n: PolynomialConvexScheduler(n)(t).alpha_t,
+                fullgraph=True,
+                dynamic=True,
+                backend="aot_eager",
+            )
+            cf_init_v = torch.compile(
+                lambda t, b, B: VPScheduler(b, B)(t).alpha_t,
+                fullgraph=True,
+                dynamic=True,
+                backend="aot_eager",
+            )
+            t_in = torch.tensor([0.2, 0.5])
+            torch.testing.assert_close(
+                cf_init_p(t_in, 2.0), PolynomialConvexScheduler(2.0)(t_in).alpha_t
+            )
+            torch.testing.assert_close(
+                cf_init_v(t_in, 0.1, 20.0), VPScheduler(0.1, 20.0)(t_in).alpha_t
+            )
+        finally:
+            torch._dynamo.reset()
+
+        # 2. VP.snr_inverse 2nd-order AD at unselected snr=+inf / 1e20 / 1e155 and tiny-beta T/scale overflow
+        for dt, hi_s in (
+            (torch.float32, [1.0, 1e20, 1e38, float("inf")]),
+            (torch.float64, [1.0, 1e155, 1e300, float("inf")]),
+        ):
+            s_vp = torch.tensor(hi_s, dtype=dt, requires_grad=True)
+            y_vp = VPScheduler().snr_inverse(s_vp)
+            (g1,) = torch.autograd.grad(y_vp[0], (s_vp,), create_graph=True)
+            (g2,) = torch.autograd.grad(g1[0], (s_vp,))
+            self.assertTrue(torch.isfinite(g2).all())
+            torch.testing.assert_close(
+                g2[1:], torch.zeros_like(g2[1:]), rtol=0.0, atol=0.0
+            )
+        # Tiny-beta VP.snr_inverse: b=B=1e-38 overflows float32 -> -inf; b=0 keeps finite exact value; snr=+inf -> 1.0
+        r_v_eq = VPScheduler(1e-38, 1e-38).snr_inverse(
+            torch.tensor([0.01], dtype=torch.float32)
+        )
+        self.assertTrue(torch.isneginf(r_v_eq).all())
+        for B_v, dt in ((1e-38, torch.float32), (1e-307, torch.float64)):
+            r_v = VPScheduler(0.0, B_v).snr_inverse(torch.tensor([0.01], dtype=dt))
+            exp_t = 1.0 - (math.sqrt(2.0) / math.sqrt(B_v)) * math.sqrt(
+                math.log1p(1.0 / (0.01 * 0.01))
+            )
+            self.assertTrue(torch.isfinite(r_v).all())
+            torch.testing.assert_close(
+                r_v, torch.tensor([exp_t], dtype=dt), rtol=1e-5, atol=0.0
+            )
+        for sched_inf, dt in (
+            (VPScheduler(1e-80, 0.0), torch.float32),
+            (VPScheduler(0.0, 1e-40), torch.float32),
+            (VPScheduler(0.0, 1e-309), torch.float64),
+        ):
+            r_inf = sched_inf.snr_inverse(torch.tensor([float("inf")], dtype=dt))
+            torch.testing.assert_close(
+                r_inf, torch.tensor([1.0], dtype=dt), rtol=0.0, atol=0.0
+            )
+
+        # Declining VP(1, 0) derivative avoids cancellation near t = 0, and VP(0.1, 20)
+        # tail t = 1e38 isolates sibling gradients cleanly.
+        t_tiny = torch.tensor([1e-30], dtype=torch.float64)
+        da_dec = VPScheduler(1.0, 0.0)(t_tiny).d_alpha_t
+        self.assertGreater(da_dec.item(), 0.0)
+        torch.testing.assert_close(
+            da_dec,
+            torch.tensor([0.5 * 1e-30 * math.exp(-0.25)], dtype=torch.float64),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        t_tail_g = torch.tensor([1e38, 0.5], dtype=torch.float32, requires_grad=True)
+        out_tail_g = VPScheduler(0.1, 20.0)(t_tail_g)
+        (g_tail_a,) = torch.autograd.grad(out_tail_g.alpha_t[1], (t_tail_g,))
+        self.assertEqual(float(g_tail_a[0].item()), 0.0)
+        self.assertTrue(torch.isfinite(g_tail_a[1]))
+
+        # bfloat16 Poly non-dyadic exponent accuracy (1.1, 257), extreme Poly(1e-310)
+        # kappa_inverse reverse AD & JVP, integer snr_inverse, and default=fp16 int64.
+        t_bf = torch.tensor([0.5], dtype=torch.bfloat16)
+        torch.testing.assert_close(
+            PolynomialConvexScheduler(1.1)(t_bf).alpha_t.float(),
+            torch.tensor([0.5**1.1], dtype=torch.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        k_u = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64, requires_grad=True)
+        y_u = PolynomialConvexScheduler(1e-310).kappa_inverse(k_u)
+        torch.testing.assert_close(
+            y_u, torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        (g_u,) = torch.autograd.grad(y_u[1], (k_u,))
+        torch.testing.assert_close(g_u, torch.zeros_like(g_u), rtol=0.0, atol=0.0)
+        jvp_u = torch.func.jvp(
+            PolynomialConvexScheduler(1e-310).kappa_inverse,
+            (torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),),
+            (torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64),),
+        )[1]
+        torch.testing.assert_close(jvp_u, torch.zeros_like(jvp_u), rtol=0.0, atol=0.0)
+        s_39 = torch.tensor([1e38], dtype=torch.float32, requires_grad=True)
+        y_39 = PolynomialConvexScheduler(1e-39).snr_inverse(s_39)
+        (g_39,) = torch.autograd.grad(y_39.sum(), (s_39,))
+        self.assertTrue(torch.isfinite(y_39).all() and torch.isfinite(g_39).all())
+        torch.testing.assert_close(
+            CondOTScheduler().snr_inverse(torch.tensor([0, 1], dtype=torch.int64)),
+            torch.tensor([0.0, 0.5]),
+        )
+        orig_def = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float16)
+            for n_int in (1e-5, 1e-40, 1e39):
+                ki = PolynomialConvexScheduler(n_int).kappa_inverse(
+                    torch.tensor([0, 1], dtype=torch.int64)
+                )
+                torch.testing.assert_close(
+                    ki,
+                    torch.tensor([0.0, 1.0], dtype=torch.float16),
+                    rtol=0.0,
+                    atol=0.0,
+                )
+        finally:
+            torch.set_default_dtype(orig_def)
+        self.assertTrue(
+            torch.isnan(
+                LinearVPScheduler()(torch.tensor([2], dtype=torch.uint8)).sigma_t
+            ).all()
+        )
+        # Tiny-beta VP.snr_inverse reverse AD & JVP (CPU & CUDA), Poly(1e-310).snr_inverse,
+        # bool input on Poly(0.5), and large-beta VP(1e200, 2e200) tail isolation.
+        devs = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devs:
+            for b_t, B_t, dt_t in (
+                (0.0, 1e-40, torch.float32),
+                (0.0, 1e-50, torch.float32),
+                (1e-40, 1e-40, torch.float32),
+                (0.0, 1e-309, torch.float64),
+            ):
+                x_t = torch.tensor(
+                    [0.01, 1.0, float("inf")],
+                    dtype=dt_t,
+                    device=dev,
+                    requires_grad=True,
+                )
+                y_t = VPScheduler(b_t, B_t).snr_inverse(x_t)
+                (g_inf,) = torch.autograd.grad(y_t[2], (x_t,), retain_graph=True)
+                self.assertTrue(torch.isfinite(g_inf).all())
+                if b_t == 0.0:
+                    (g_mid,) = torch.autograd.grad(y_t[1], (x_t,))
+                    self.assertTrue(torch.isfinite(g_mid).all())
+                    self.assertGreater(g_mid[1].item(), 0.0)
+            x_j64 = torch.tensor(
+                [0.01, 1.0, float("inf")], dtype=torch.float64, device=dev
+            )
+            j_64 = torch.func.jvp(
+                VPScheduler(0.0, 1e-308).snr_inverse,
+                (x_j64,),
+                (torch.tensor([1.0, 1.0, 0.0], dtype=torch.float64, device=dev),),
+            )[1]
+            self.assertTrue(torch.isfinite(j_64).all())
+            x_p310 = torch.tensor(
+                [0.5, 1.0, 1e300, 1.7e308],
+                dtype=torch.float64,
+                device=dev,
+                requires_grad=True,
+            )
+            y_p310 = PolynomialConvexScheduler(1e-310).snr_inverse(x_p310)
+            self.assertGreater(y_p310[3].item(), 1e-26)
+            (g_p310,) = torch.autograd.grad(y_p310[0], (x_p310,))
+            self.assertTrue(torch.isfinite(g_p310).all())
+            j_p310 = torch.func.jvp(
+                PolynomialConvexScheduler(1e-310).snr_inverse,
+                (x_p310.detach(),),
+                (torch.ones_like(x_p310),),
+            )[1]
+            self.assertTrue(torch.isfinite(j_p310).all())
+            out_bool = PolynomialConvexScheduler(0.5)(
+                torch.tensor([False, True], dtype=torch.bool, device=dev)
+            )
+            self.assertTrue(torch.isposinf(out_bool.d_alpha_t[0]))
+            self.assertAlmostEqual(out_bool.d_alpha_t[1].item(), 0.5, places=6)
+            t_huge_vp = torch.tensor(
+                [1e150, 0.5], dtype=torch.float64, device=dev, requires_grad=True
+            )
+            out_hvp = VPScheduler(1e200, 2e200)(t_huge_vp)
+            (g_hvp,) = torch.autograd.grad(out_hvp.alpha_t[1], (t_huge_vp,))
+            self.assertEqual(g_hvp[0].item(), 0.0)
+            # NaN/negative snr stays NaN when scale < tiny; b==0 with B=1e-77 avoids sqrt(2/B) fp32 overflow
+            y_nan_tiny = VPScheduler(1e-40, 1e-40).snr_inverse(
+                torch.tensor(
+                    [float("nan"), -1.0, float("-inf")], dtype=torch.float32, device=dev
+                )
+            )
+            self.assertTrue(torch.isnan(y_nan_tiny).all())
+            x_77 = torch.tensor(
+                [1.0, 1e20, float("inf")],
+                dtype=torch.float32,
+                device=dev,
+                requires_grad=True,
+            )
+            y_77 = VPScheduler(0.0, 1e-77).snr_inverse(x_77)
+            self.assertTrue(torch.isfinite(y_77[1]))
+            (g_77_inf,) = torch.autograd.grad(y_77[2], (x_77,), retain_graph=True)
+            torch.testing.assert_close(
+                g_77_inf, torch.zeros_like(g_77_inf), rtol=0.0, atol=0.0
+            )
+            (g_77_mid,) = torch.autograd.grad(y_77[1], (x_77,))
+            torch.testing.assert_close(
+                g_77_mid[1].item(), 0.04472136, rtol=1e-4, atol=1e-5
+            )
+            j_77 = torch.func.jvp(
+                VPScheduler(0.0, 1e-77).snr_inverse,
+                (x_77.detach(),),
+                (torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev),),
+            )[1]
+            torch.testing.assert_close(j_77[1].item(), 0.04472136, rtol=1e-4, atol=1e-5)
+        orig_def2 = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            a_i64 = PolynomialConvexScheduler(1.5)(
+                torch.tensor([2], dtype=torch.int64)
+            ).alpha_t
+            self.assertAlmostEqual(a_i64.item(), 2.0**1.5, places=15)
+        finally:
+            torch.set_default_dtype(orig_def2)
+
+        # 3. Poly extreme exponents (1/n > finfo.max, n > finfo.max, small-t grad isolation, large-snr grad)
+        k16 = PolynomialConvexScheduler(1e-5).kappa_inverse(
+            torch.tensor([0.0, 0.5, 1.0], dtype=torch.float16)
+        )
+        torch.testing.assert_close(
+            k16, torch.tensor([0.0, 0.0, 1.0], dtype=torch.float16), rtol=0.0, atol=0.0
+        )
+        k32 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32, requires_grad=True)
+        y32 = PolynomialConvexScheduler(1e-40).kappa_inverse(k32)
+        (gk32,) = torch.autograd.grad(y32[1], (k32,))
+        torch.testing.assert_close(gk32, torch.zeros_like(gk32), rtol=0.0, atol=0.0)
+        for dt_p in (torch.float32, torch.bfloat16):
+            o39 = PolynomialConvexScheduler(1e39)(
+                torch.tensor([0.0, 0.5, 1.0], dtype=dt_p)
+            )
+            torch.testing.assert_close(
+                o39.alpha_t, torch.tensor([0.0, 0.0, 1.0], dtype=dt_p)
+            )
+            torch.testing.assert_close(
+                o39.d_alpha_t[:2], torch.zeros((2,), dtype=dt_p), rtol=0.0, atol=0.0
+            )
+            self.assertTrue(torch.isposinf(o39.d_alpha_t[2]))
+
+        t_small = torch.tensor([1e-26, 0.5], dtype=torch.float32, requires_grad=True)
+        (g_small,) = torch.autograd.grad(
+            PolynomialConvexScheduler(0.5)(t_small).d_alpha_t[1], (t_small,)
+        )
+        self.assertEqual(float(g_small[0].item()), 0.0)
+        t_sub = torch.tensor([1e-40, 0.5], dtype=torch.float32, requires_grad=True)
+        out_sub = PolynomialConvexScheduler(1e-30)(t_sub)
+        torch.testing.assert_close(
+            out_sub.d_alpha_t[0],
+            torch.tensor(1e10, dtype=torch.float32),
+            rtol=1e-5,
+            atol=0.0,
+        )
+        (g_sub,) = torch.autograd.grad(out_sub.alpha_t[1], (t_sub,))
+        self.assertEqual(float(g_sub[0].item()), 0.0)
+
+        for n_v, sv in ((2.0**-80, 2.0**80), (1e-30, 1e30)):
+            s_hi = torch.tensor([sv], dtype=torch.float32, requires_grad=True)
+            y_hi = PolynomialConvexScheduler(n_v).snr_inverse(s_hi)
+            (g_hi,) = torch.autograd.grad(y_hi.sum(), (s_hi,))
+            exp_g = (
+                (1.0 / n_v) * math.exp(-math.log1p(1.0 / sv) / n_v) / (sv * (1.0 + sv))
+            )
+            torch.testing.assert_close(
+                g_hi, torch.tensor([exp_g], dtype=torch.float32), rtol=1e-4, atol=0.0
+            )
+
+        # 4. VP extreme beta_max, declining 1e308, constant t=-1e20, tail t=1e38, b=0 tiny B, uint8
+        o_big = VPScheduler(0.1, 1e40)(torch.tensor([1.0], dtype=torch.float32))
+        self.assertEqual((o_big.alpha_t.item(), o_big.sigma_t.item()), (1.0, 0.0))
+        o_dec = VPScheduler(1e308, 0.0)(torch.tensor([1.0], dtype=torch.float64))
+        self.assertEqual((o_dec.alpha_t.item(), o_dec.sigma_t.item()), (1.0, 0.0))
+        o_const = VPScheduler(5.0, 5.0)(torch.tensor([-1e20], dtype=torch.float32))
+        self.assertEqual(
+            (
+                o_const.alpha_t.item(),
+                o_const.sigma_t.item(),
+                o_const.d_alpha_t.item(),
+                o_const.d_sigma_t.item(),
+            ),
+            (0.0, 1.0, 0.0, 0.0),
+        )
+        o_tail = VPScheduler(0.1, 20.0)(torch.tensor([1e38], dtype=torch.float32))
+        self.assertEqual(
+            (
+                o_tail.alpha_t.item(),
+                o_tail.sigma_t.item(),
+                o_tail.d_alpha_t.item(),
+                o_tail.d_sigma_t.item(),
+            ),
+            (0.0, 1.0, 0.0, 0.0),
+        )
+        o_b0 = VPScheduler(0.0, 1e-40)(torch.tensor([1e20], dtype=torch.float32))
+        torch.testing.assert_close(
+            o_b0.alpha_t, torch.tensor([math.exp(-0.25)], dtype=torch.float32)
+        )
+        torch.testing.assert_close(
+            o_b0.sigma_t,
+            torch.tensor([math.sqrt(-math.expm1(-0.5))], dtype=torch.float32),
+        )
+
+        # 5. uint8 inputs (CondOT, LinearVP, VP) never wrap -1 to 255
+        t_u8 = torch.tensor([0, 1], dtype=torch.uint8)
+        torch.testing.assert_close(
+            CondOTScheduler()(t_u8).d_sigma_t, torch.tensor([-1.0, -1.0])
+        )
+        lvp_u8 = LinearVPScheduler()(t_u8)
+        self.assertEqual(lvp_u8.d_sigma_t[0].item(), 0.0)
+        self.assertTrue(torch.isneginf(lvp_u8.d_sigma_t[1]))
+        vp_u8 = VPScheduler(0.1, 20.0)(t_u8)
+        self.assertGreater(vp_u8.d_alpha_t[0].item(), 0.0)
+        self.assertLess(vp_u8.d_sigma_t[0].item(), 0.0)
+
+        # 6. Complex snr_inverse (CondOT, Poly, LinearVP) and Poly(0.5) jvp at snr=-1
+        zc = torch.tensor([1.0 + 0.5j], dtype=torch.complex64)
+        for sched in (
+            CondOTScheduler(),
+            PolynomialConvexScheduler(2.0),
+            LinearVPScheduler(),
+        ):
+            tc = sched.snr_inverse(zc)
+            self.assertEqual(tc.dtype, torch.complex64)
+            out_c = sched(tc)
+            torch.testing.assert_close(
+                out_c.alpha_t / out_c.sigma_t, zc, rtol=1e-4, atol=1e-4
+            )
+        tang_m1 = torch.func.jvp(
+            PolynomialConvexScheduler(0.5).snr_inverse,
+            (torch.tensor([0.5, -1.0], dtype=torch.float64),),
+            (torch.tensor([1.0, 0.0], dtype=torch.float64),),
+        )[1]
+        self.assertEqual(float(tang_m1[1].item()), 0.0)
+        self.assertTrue(torch.isfinite(tang_m1[0]))
+
 
 if __name__ == "__main__":
     unittest.main()
