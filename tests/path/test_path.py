@@ -1950,6 +1950,77 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     o_adj3.item(), 0.75 * 2.0**-23, rtol=1e-6, atol=0.0
                 )
 
+                # Global default dtype float64 must never promote all-float32 e2t / t2e
+                prev_dt = torch.get_default_dtype()
+                try:
+                    torch.set_default_dtype(torch.float64)
+                    for rg_d64 in (False, True):
+                        a32 = torch.tensor(
+                            [1.0], device=dev, dtype=torch.float32, requires_grad=rg_d64
+                        )
+                        b32 = torch.tensor(
+                            [2.0], device=dev, dtype=torch.float32, requires_grad=rg_d64
+                        )
+                        t32 = torch.tensor(
+                            [0.25],
+                            device=dev,
+                            dtype=torch.float32,
+                            requires_grad=rg_d64,
+                        )
+                        self.assertEqual(
+                            CondOTProbPath().epsilon_to_target(a32, b32, t32).dtype,
+                            torch.float32,
+                        )
+                        self.assertEqual(
+                            CondOTProbPath().target_to_epsilon(a32, b32, t32).dtype,
+                            torch.float32,
+                        )
+                finally:
+                    torch.set_default_dtype(prev_dt)
+
+                # Large grad_outputs VJPs stay finite on residual (d=1/32) and |scale|<1 branches
+                b_v1 = torch.tensor([2.0], device=dev, requires_grad=True)
+                x_v1 = torch.tensor([2.0], device=dev, requires_grad=True)
+                y_v1 = CondOTProbPath().epsilon_to_target(
+                    b_v1, x_v1, torch.tensor([1.0 / 32.0], device=dev)
+                )
+                gb_v1, gx_v1 = torch.autograd.grad(
+                    y_v1,
+                    (b_v1, x_v1),
+                    grad_outputs=torch.tensor([0.75 / 32.0 * fmax], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(gb_v1).all() and torch.isfinite(gx_v1).all()
+                )
+
+                b_v2 = torch.tensor([2.0], device=dev, requires_grad=True)
+                x_v2 = torch.tensor([1.0], device=dev, requires_grad=True)
+                y_v2 = AffineProbPath(
+                    PolynomialConvexScheduler(2.0)
+                ).target_to_velocity(b_v2, x_v2, torch.tensor([0.375], device=dev))
+                gb_v2, gx_v2 = torch.autograd.grad(
+                    y_v2,
+                    (b_v2, x_v2),
+                    grad_outputs=torch.tensor([0.75 * fmax], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(gb_v2).all() and torch.isfinite(gx_v2).all()
+                )
+
+                e_v3 = torch.tensor([1.0], device=dev, requires_grad=True)
+                x_v3 = torch.tensor([2.0], device=dev, requires_grad=True)
+                y_v3 = AffineProbPath(
+                    PolynomialConvexScheduler(0.375)
+                ).epsilon_to_velocity(e_v3, x_v3, torch.tensor([0.5], device=dev))
+                ge_v3, gx_v3 = torch.autograd.grad(
+                    y_v3,
+                    (e_v3, x_v3),
+                    grad_outputs=torch.tensor([0.875 * fmax], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(ge_v3).all() and torch.isfinite(gx_v3).all()
+                )
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))

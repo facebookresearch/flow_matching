@@ -294,9 +294,12 @@ def _combine_diff_div(
         safe_d = torch.where(bad, torch.ones_like(d_w), d_w)
         if x_w.dtype.is_floating_point:
             scale_safe = _safe_div_grad(safe_n, safe_d)
-            use_split = (~bad) & (scale_safe.detach().abs() < 1.0)
-            one = torch.ones_like(scale_safe)
-            pre = torch.where(use_split, torch.full_like(scale_safe, 0.5), one)
+            ovf_thr = 0.25 * torch.finfo(x_w.dtype).max
+            near_ovf = (x_w.detach().abs() > ovf_thr) | (y_w.detach().abs() > ovf_thr)
+            use_split = (~bad) & (scale_safe.detach().abs() < 1.0) & near_ovf
+            one_x = torch.ones_like(x_w)
+            half_x = torch.full_like(x_w, 0.5)
+            pre = torch.where(use_split, half_x, one_x)
             post = torch.where(use_split, 2.0 * scale_safe, scale_safe)
             diff_g = x_w * pre - y_w * pre
             bad_diff = ~torch.isfinite(diff_g.detach())
@@ -314,9 +317,13 @@ def _combine_diff_div(
     ):
         scale_raw = n_w / d_w
         use_ratio = torch.isfinite(scale_raw)
-        use_split = use_ratio & (scale_raw.abs() < 1.0)
+        ovf_thr = 0.25 * torch.finfo(x_w.dtype).max
+        near_ovf = (x_w.abs() > ovf_thr) | (y_w.abs() > ovf_thr)
+        use_split = use_ratio & (scale_raw.abs() < 1.0) & near_ovf
         one = torch.ones_like(scale_raw)
-        pre = torch.where(use_split, torch.full_like(scale_raw, 0.5), one)
+        one_x = torch.ones_like(x_w)
+        half_x = torch.full_like(x_w, 0.5)
+        pre = torch.where(use_split, half_x, one_x)
         post = torch.where(
             use_split, 2.0 * scale_raw, torch.where(use_ratio, scale_raw, n_w)
         )
@@ -340,7 +347,7 @@ def _combine_convex_div(
 
     Uses classical ``(x - comp * base) / denom`` when ``denom >= 0.5`` (exact ``x``
     at ``denom == 1``, avoiding cancellation/overflow on large ``base``) and
-    residual ``base + (x - base) / denom`` when ``denom < 0.5`` (preserving exact
+    residual ``base + (x - base) / denom`` when ``denom < 0.05`` (preserving exact
     ``base`` and ``dt == 0`` when ``x == base`` and ``comp`` rounds to ``1``).
     """
     x, base = _align_conversion_axes(x, base, t)
@@ -375,9 +382,11 @@ def _combine_convex_div(
         # before +b, while subnormal operands with |b| <= 1 stay unscaled).
         use_res_c = d_w < 0.05
         m_c = torch.where(use_res_c, torch.ones_like(c_w), c_w)
-        use_half = use_res_c & (b_w.abs() > 1.0)
-        s = torch.where(use_half, 0.5, 1.0)
-        inv_s = torch.where(use_half, 2.0, 1.0)
+        ovf_thr = 0.25 * torch.finfo(b_w.dtype).max
+        use_half = use_res_c & (b_w.abs() > ovf_thr)
+        one_b = torch.ones_like(b_w)
+        s = torch.where(use_half, torch.full_like(b_w, 0.5), one_b)
+        inv_s = torch.where(use_half, torch.full_like(b_w, 2.0), one_b)
         q = (x_w * s - (m_c * s) * b_w) / d_w
         res = torch.where(use_res_c, q + b_w * s, q) * inv_s
     else:
@@ -389,9 +398,11 @@ def _combine_convex_div(
         safe_c = torch.where(bad, torch.zeros_like(c_w), c_w)
         use_res_c = safe_d < 0.05
         m_c = torch.where(use_res_c, one, safe_c)
-        use_half = use_res_c & (b_w.detach().abs() > 1.0)
-        s = torch.where(use_half, 0.5, 1.0)
-        inv_s = torch.where(use_half, 2.0, 1.0)
+        ovf_thr = 0.25 * torch.finfo(b_w.dtype).max
+        use_half = use_res_c & (b_w.detach().abs() > ovf_thr)
+        one_b = torch.ones_like(b_w)
+        s = torch.where(use_half, torch.full_like(b_w, 0.5), one_b)
+        inv_s = torch.where(use_half, torch.full_like(b_w, 2.0), one_b)
         inv_d = _safe_div_grad(one, safe_d)
         num_g = x_w * s - (m_c * s) * b_w
         bad_num = ~torch.isfinite(num_g.detach())
@@ -402,9 +413,9 @@ def _combine_convex_div(
         # Poly(65) t = 0.25 -> d = 2^-130) so forward matches no_grad identically.
         use_res_raw = d_w.detach() < 0.05
         m_raw = torch.where(use_res_raw, one, c_w.detach())
-        use_half_raw = use_res_raw & (b_w.detach().abs() > 1.0)
-        s_raw = torch.where(use_half_raw, 0.5, 1.0)
-        inv_s_raw = torch.where(use_half_raw, 2.0, 1.0)
+        use_half_raw = use_res_raw & (b_w.detach().abs() > ovf_thr)
+        s_raw = torch.where(use_half_raw, torch.full_like(b_w, 0.5), one_b)
+        inv_s_raw = torch.where(use_half_raw, torch.full_like(b_w, 2.0), one_b)
         q_sing = (x_w.detach() * s_raw - (m_raw * s_raw) * b_w.detach()) / d_w.detach()
         sing_res = (
             torch.where(use_res_raw, q_sing + b_w.detach() * s_raw, q_sing) * inv_s_raw
