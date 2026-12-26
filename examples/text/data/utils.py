@@ -38,35 +38,48 @@ def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
 
     def _iter_batches():
         consecutive_empty_epochs = 0
-        while True:
-            started_mid_epoch = (
-                isinstance(tracked_sampler, StatefulDistributedSampler)
-                and tracked_sampler.consumed > 0
-            )
-            yielded_any = False
-            for data in dataloader:
-                yielded_any = True
-                consecutive_empty_epochs = 0
+        try:
+            while True:
+                started_mid_epoch = (
+                    isinstance(tracked_sampler, StatefulDistributedSampler)
+                    and tracked_sampler.consumed > 0
+                )
+                yielded_any = False
+                for data in dataloader:
+                    yielded_any = True
+                    consecutive_empty_epochs = 0
+                    if isinstance(tracked_sampler, StatefulDistributedSampler):
+                        tracked_sampler.mark_consumed(_batch_sample_count(data))
+                    yield data
+                if not yielded_any:
+                    consecutive_empty_epochs += 1
+                    # Allow one wrap only when a resumed StatefulDistributedSampler
+                    # started past the end of its previous epoch (consumed > 0).
+                    if not started_mid_epoch or consecutive_empty_epochs > 1:
+                        raise ValueError(
+                            "DataLoader yielded zero batches; check dataset length and batch_size/drop_last."
+                        )
                 if isinstance(tracked_sampler, StatefulDistributedSampler):
-                    tracked_sampler.mark_consumed(_batch_sample_count(data))
-                yield data
-            if not yielded_any:
-                consecutive_empty_epochs += 1
-                # Allow one wrap only when a resumed StatefulDistributedSampler
-                # started past the end of its previous epoch (consumed > 0).
-                if not started_mid_epoch or consecutive_empty_epochs > 1:
-                    raise ValueError(
-                        "DataLoader yielded zero batches; check dataset length and batch_size/drop_last."
-                    )
-            if isinstance(tracked_sampler, StatefulDistributedSampler):
-                if tracked_sampler._epoch_advanced_on_consume:
-                    tracked_sampler._epoch_advanced_on_consume = False
-                else:
-                    tracked_sampler.consumed = 0
-                    tracked_sampler.set_epoch(tracked_sampler.epoch + 1)
-            elif tracked_sampler is not None and hasattr(tracked_sampler, "set_epoch"):
-                next_epoch = getattr(tracked_sampler, "epoch", 0) + 1
-                tracked_sampler.set_epoch(next_epoch)
+                    if tracked_sampler._epoch_advanced_on_consume:
+                        tracked_sampler._epoch_advanced_on_consume = False
+                    else:
+                        tracked_sampler.consumed = 0
+                        tracked_sampler.set_epoch(tracked_sampler.epoch + 1)
+                elif tracked_sampler is not None and hasattr(
+                    tracked_sampler, "set_epoch"
+                ):
+                    next_epoch = getattr(tracked_sampler, "epoch", 0) + 1
+                    tracked_sampler.set_epoch(next_epoch)
+        finally:
+            dl_iter = getattr(dataloader, "_iterator", None)
+            if dl_iter is not None:
+                shutdown = getattr(dl_iter, "_shutdown_workers", None)
+                if callable(shutdown):
+                    shutdown()
+                try:
+                    dataloader._iterator = None
+                except AttributeError:
+                    pass
 
     return _iter_batches()
 
@@ -79,6 +92,7 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
     _YIELDED = "yielded"
     _EPOCH = "epoch"
     _SEED = "seed"
+    _DATASET_LEN = "dataset_len"
 
     def __init__(
         self,
@@ -129,11 +143,24 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
             self._YIELDED: cursor,
             self._EPOCH: int(self.epoch),
             self._SEED: int(self.seed),
+            self._DATASET_LEN: len(self.dataset),
         }
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         if not isinstance(state_dict, Mapping) or self._YIELDED not in state_dict:
             raise ValueError("Invalid state_dict")
+        if self._DATASET_LEN in state_dict:
+            raw_ds_len = state_dict[self._DATASET_LEN]
+            if type(raw_ds_len) is not int or raw_ds_len < 0:
+                raise ValueError(
+                    f"Sampler dataset_len must be a non-negative exact int, got {raw_ds_len!r}"
+                )
+            cur_ds_len = len(self.dataset)
+            if raw_ds_len != cur_ds_len:
+                raise ValueError(
+                    f"Sampler dataset_len mismatch: checkpoint had {raw_ds_len} "
+                    f"items, but current dataset has {cur_ds_len} items."
+                )
         raw = state_dict[self._YIELDED]
         if type(raw) is not int:
             raise ValueError(

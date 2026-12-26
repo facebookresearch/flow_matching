@@ -72,8 +72,10 @@ def run_eval(
         cfg=cfg.model,
         vocab_size=vocab_size,
     )
-    # Unwrap DDP for evaluation so uneven per-rank shards cannot hang DDP collectives.
+    # Unwrap DDP for evaluation so uneven per-rank shards cannot hang DDP collectives,
+    # and release the outer DDP wrapper immediately to free unused Reducer buckets.
     eval_model = model.module if isinstance(model, DDP) else model
+    del model
     eval_model.eval()
 
     if cfg.model.compile:

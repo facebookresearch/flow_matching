@@ -257,14 +257,24 @@ class Transformer(nn.Module):
         self.time_embedding._check_time_factor_state_dict(
             state_dict, "time_embedding.", strict=(strict and not has_user_hooks)
         )
+        orig_rotary_out_dtype = self.rotary_emb._out_dtype
         if not has_user_hooks:
-            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+            try:
+                return super().load_state_dict(state_dict, strict=strict, assign=assign)
+            except BaseException:
+                self.rotary_emb._out_dtype = orig_rotary_out_dtype
+                self.rotary_emb._clear_cache()
+                raise
         swap_active = bool(assign and _is_swap_module_params_enabled())
         snapshot = _snapshot_module_for_rollback(self, state_dict, swap_active)
         try:
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
         except BaseException:
-            _restore_module_after_failed_load(self, snapshot, swap_active)
+            try:
+                _restore_module_after_failed_load(self, snapshot, swap_active)
+            finally:
+                self.rotary_emb._out_dtype = orig_rotary_out_dtype
+                self.rotary_emb._clear_cache()
             raise
         finally:
             _cleanup_temp_handles(self.time_embedding)
