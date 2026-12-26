@@ -127,11 +127,12 @@ class GeodesicProbPath(ProbPath[PathSample]):
             # manifold), while isolating unselected singular rows from
             # reverse-mode gradients.
             dx_det = dx_t.detach()
-            is_coincident = (
-                (dx_det == 0).all(dim=-1, keepdim=True)
-                if dx_det.ndim >= 2
-                else (dx_det == 0)
-            )
+            if dx_det.ndim >= 2:
+                is_coincident = unsqueeze_to_match(
+                    (dx_det == 0).reshape(dx_det.shape[0], -1).all(dim=1), dx_det
+                )
+            else:
+                is_coincident = dx_det == 0
             if dx_det.dtype.is_complex:
                 da_real = d_alpha_t.detach().to(dtype=dx_det.real.dtype)
                 zero_mask = torch.isinf(da_real) & is_coincident

@@ -969,6 +969,20 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
             self.assertEqual(ps_h.dx_t.dtype, ps_h.x_t.dtype)
             self.assertTrue(torch.equal(ps_h.dx_t, torch.zeros_like(ps_h.dx_t)))
 
+            # Transpose-invariant whole-example coincidence on 4-D (1, 1, 2, 2)
+            x_tr0 = torch.zeros((1, 1, 2, 2), device=dev, dtype=torch.float64)
+            y_tr1 = torch.tensor(
+                [[[[0.0, 0.0], [1.0, 2.0]]]], device=dev, dtype=torch.float64
+            )
+            for m_tr in (Euclidean(), FlatTorus()):
+                gp_tr = GeodesicProbPath(sched, m_tr)
+                dx_n = gp_tr.sample(x_tr0, y_tr1, t0).dx_t
+                dx_t = gp_tr.sample(
+                    x_tr0.transpose(-1, -2), y_tr1.transpose(-1, -2), t0
+                ).dx_t.transpose(-1, -2)
+                self.assertTrue(torch.equal(torch.isnan(dx_n), torch.isnan(dx_t)))
+                self.assertTrue(torch.equal(torch.isinf(dx_n), torch.isinf(dx_t)))
+
             gp_c = GeodesicProbPath(sched, _CustomDirectComplex())
             xc0 = torch.tensor(
                 [[1.0 + 2.0j, 3.0 + 4.0j]], device=dev, dtype=torch.complex64
