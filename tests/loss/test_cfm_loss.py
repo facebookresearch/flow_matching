@@ -1305,6 +1305,147 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     0.0,
                 )
 
+                # 4. Extreme-scale float masks (1e38, 1e-40, float64 +/-1e-100) stay
+                #    strictly scale-invariant across Euclidean (1-D/2-D), Riemannian,
+                #    and differentiable masks, and complex x_t raises TypeError!
+                z4 = torch.zeros(1, 4, device=dev)
+                smp4 = PathSample(
+                    x_t=z4,
+                    dx_t=z4,
+                    x_0=z4,
+                    x_1=z4,
+                    t=torch.tensor([0.5], device=dev),
+                )
+                p4_base = torch.tensor([[1.0, 2.0, 3.0, 4.0]], device=dev)
+                cfm_none = ConditionalFlowMatchingLoss(reduction="none")
+                for mval, mdt in (
+                    (1e38, torch.float32),
+                    (1e-40, torch.float32),
+                    (1e-100, torch.float64),
+                ):
+                    p4 = p4_base.clone().requires_grad_(True)
+                    l4 = cfm_none(
+                        p4, smp4, mask=torch.full((1, 4), mval, dtype=mdt, device=dev)
+                    )
+                    g4 = torch.autograd.grad(l4.sum(), p4)[0]
+                    torch.testing.assert_close(
+                        l4, torch.tensor([7.5], device=dev), rtol=1e-5, atol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        g4,
+                        torch.tensor([[0.5, 1.0, 1.5, 2.0]], device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                # 1-D (B,) tiny float64 positive & negative masks validated in source precision!
+                l_1d_pos = cfm_none(
+                    p4_base,
+                    smp4,
+                    mask=torch.tensor([1e-100], dtype=torch.float64, device=dev),
+                )
+                torch.testing.assert_close(
+                    l_1d_pos, torch.tensor([7.5], device=dev), rtol=1e-5, atol=1e-5
+                )
+                for neg_shape in ((1,), (1, 4)):
+                    l_neg_tiny = cfm_none(
+                        p4_base,
+                        smp4,
+                        mask=torch.full(
+                            neg_shape, -1e-100, dtype=torch.float64, device=dev
+                        ),
+                    )
+                    self.assertTrue(torch.isnan(l_neg_tiny).all().item())
+                # Riemannian extreme-scale float mask invariance (PoincareBall)!
+                pb_m = PoincareBall()
+                x_pbm = pb_m.projx(
+                    torch.tensor([[[0.1, 0.2], [0.2, -0.1]]], device=dev)
+                )
+                s_pbm = PathSample(
+                    x_t=x_pbm,
+                    dx_t=torch.zeros_like(x_pbm),
+                    x_0=x_pbm,
+                    x_1=x_pbm,
+                    t=torch.tensor([0.5], device=dev),
+                )
+                p_pbm = torch.tensor([[[1.0, 0.0], [0.0, 2.0]]], device=dev)
+                cfm_pbm = ConditionalFlowMatchingLoss(manifold=pb_m, reduction="none")
+                ref_pbm = cfm_pbm(p_pbm, s_pbm, mask=torch.ones(1, 2, device=dev))
+                for mval, mdt in (
+                    (1e38, torch.float32),
+                    (1e-40, torch.float32),
+                    (1e-100, torch.float64),
+                ):
+                    p_var = p_pbm.clone().requires_grad_(True)
+                    l_pbm = cfm_pbm(
+                        p_var,
+                        s_pbm,
+                        mask=torch.full((1, 2), mval, dtype=mdt, device=dev),
+                    )
+                    g_pbm = torch.autograd.grad(l_pbm.sum(), p_var)[0]
+                    torch.testing.assert_close(l_pbm, ref_pbm, rtol=1e-5, atol=1e-5)
+                    self.assertTrue(torch.isfinite(g_pbm).all().item())
+                # Differentiable float mask gradcheck (pred, mask) & (B, 0) float mask!
+                p_gm = torch.tensor(
+                    [[1.0, 2.0, 3.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_gm = torch.tensor(
+                    [[0.5, 2.0, 1.5]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                s_gm = PathSample(
+                    x_t=torch.zeros_like(p_gm),
+                    dx_t=torch.zeros_like(p_gm),
+                    x_0=torch.zeros_like(p_gm),
+                    x_1=torch.zeros_like(p_gm),
+                    t=torch.tensor([0.5], dtype=torch.float64, device=dev),
+                )
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda pp, mm: ConditionalFlowMatchingLoss()(pp, s_gm, mask=mm),
+                        (p_gm, m_gm),
+                    )
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss()(
+                            torch.empty(2, 0, device=dev),
+                            PathSample(
+                                x_t=torch.empty(2, 0, device=dev),
+                                dx_t=torch.empty(2, 0, device=dev),
+                                x_0=torch.empty(2, 0, device=dev),
+                                x_1=torch.empty(2, 0, device=dev),
+                                t=torch.tensor([0.5, 0.5], device=dev),
+                            ),
+                            mask=torch.ones(2, 0, device=dev),
+                        ).item()
+                    ),
+                    0.0,
+                )
+                # Complex x_t rejected with TypeError on Riemannian loss (no silent cast)!
+                for man_c, d_c in (
+                    (Euclidean(), 3),
+                    (Sphere(), 3),
+                    (PoincareBall(), 3),
+                ):
+                    with self.assertRaises(TypeError):
+                        ConditionalFlowMatchingLoss(manifold=man_c)(
+                            torch.zeros(2, d_c, device=dev),
+                            PathSample(
+                                x_t=torch.zeros(
+                                    2, d_c, dtype=torch.complex64, device=dev
+                                ),
+                                dx_t=torch.zeros(2, d_c, device=dev),
+                                x_0=torch.zeros(2, d_c, device=dev),
+                                x_1=torch.zeros(2, d_c, device=dev),
+                                t=torch.tensor([0.5, 0.5], device=dev),
+                            ),
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

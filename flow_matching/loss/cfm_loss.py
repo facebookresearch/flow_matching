@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Any, Callable, cast, Optional, Union
+from typing import Any, Callable, cast, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -455,7 +455,14 @@ class ConditionalFlowMatchingLoss(_Loss):
         target_shape: torch.Size,
         device: torch.device,
         acc_dtype: torch.dtype,
-    ) -> Tensor:
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Validate ``mask`` in source precision and return ``(mask_w, denom, sample_valid, row_bad_mask)``.
+
+        Non-boolean positive masks are normalized per sample by their detached
+        maximum in source precision before casting to ``acc_dtype`` so extreme
+        row scales (e.g. ``1e38``, ``1e-40``, or ``float64`` ``±1e-100``) stay
+        scale-invariant without overflow, underflow, or lost negative detection.
+        """
         if not isinstance(mask, Tensor):
             raise TypeError(f"mask must be a Tensor, got {type(mask).__name__}.")
         if mask.dtype.is_complex:
@@ -482,7 +489,56 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"mask with shape {tuple(mask.shape)} cannot broadcast to "
                     f"loss shape {tuple(target_shape)} without expanding dimensions."
                 )
-        return m.expand(target_shape).to(dtype=acc_dtype)
+
+        m_exp = m.expand(target_shape)
+        batch_size = target_shape[0]
+        if batch_size == 0:
+            empty_w = m_exp.to(dtype=acc_dtype)
+            empty_d = torch.empty((0,), device=device, dtype=acc_dtype)
+            empty_b = torch.empty((0,), device=device, dtype=torch.bool)
+            return empty_w, empty_d, empty_b, empty_b
+
+        if m_exp.dtype == torch.bool:
+            mask_w = m_exp.to(dtype=acc_dtype)
+            row_bad = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+            denom = (
+                mask_w
+                if mask_w.ndim == 1
+                else mask_w.sum(dim=tuple(range(1, mask_w.ndim)))
+            )
+            return mask_w, denom, denom > 0.0, row_bad
+
+        # Validate finiteness and non-negativity in mask's source dtype before any cast!
+        bad_mask = (~torch.isfinite(m_exp)) | (m_exp < 0)
+        safe_src = torch.where(bad_mask, torch.zeros_like(m_exp), m_exp)
+        if m_exp.ndim == 1:
+            row_bad = bad_mask
+            pos = safe_src > 0
+            mask_w = pos.to(dtype=acc_dtype)
+            return mask_w, mask_w, pos & (~row_bad), row_bad
+
+        reduce_dims = tuple(range(1, m_exp.ndim))
+        row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
+        if m_exp.numel() == 0:
+            empty_w = safe_src.to(dtype=acc_dtype)
+            zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
+            false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+            return empty_w, zero_d, false_b, row_bad
+
+        src_work = (
+            safe_src
+            if safe_src.dtype.is_floating_point
+            else safe_src.to(dtype=torch.float64 if device.type != "mps" else acc_dtype)
+        )
+        row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
+        row_has_pos = row_max > 0.0
+        safe_max = unsqueeze_to_match(
+            torch.where(row_has_pos, row_max, torch.ones_like(row_max)), src_work
+        )
+        norm_m = src_work / safe_max
+        mask_w = norm_m.to(dtype=acc_dtype)
+        denom = mask_w.sum(dim=reduce_dims)
+        return mask_w, denom, (denom > 0.0) & (~row_bad), row_bad
 
     def forward(
         self,
@@ -575,6 +631,10 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"path_sample.x_t shape {getattr(x_t, 'shape', None)} must match "
                     f"prediction shape {tuple(prediction.shape)}."
                 )
+            if x_t.dtype.is_complex:
+                raise TypeError(
+                    f"path_sample.x_t must be real-valued, got {x_t.dtype}."
+                )
             if x_t.device != prediction.device:
                 raise ValueError(
                     f"path_sample.x_t must be on device {prediction.device}, "
@@ -657,25 +717,9 @@ class ConditionalFlowMatchingLoss(_Loss):
                     if self.manifold is not None
                     else prediction.shape
                 )
-                mask_w = self._prepare_mask(
+                mask_w, denom, sample_valid, row_bad_mask = self._prepare_mask(
                     mask, mask_target, prediction.device, acc_dtype
                 )
-                bad_mask = (~torch.isfinite(mask_w)) | (mask_w < 0.0)
-                if mask_w.ndim == 1:
-                    row_bad_mask = bad_mask
-                    safe_mask_w = torch.where(
-                        bad_mask, torch.zeros_like(mask_w), mask_w
-                    )
-                    denom = safe_mask_w
-                else:
-                    reduce_dims = tuple(range(1, mask_w.ndim))
-                    row_bad_mask = bad_mask.flatten(start_dim=1).any(dim=1)
-                    safe_mask_w = torch.where(
-                        bad_mask, torch.zeros_like(mask_w), mask_w
-                    )
-                    denom = safe_mask_w.sum(dim=reduce_dims)
-                sample_valid = (denom > 0.0) & (~row_bad_mask)
-                mask_w = safe_mask_w
 
             weights: Optional[Tensor] = (
                 self._compute_time_weight(
