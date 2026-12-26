@@ -2113,6 +2113,22 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         CondOTProbPath().target_to_velocity(xm, zm, 1.0 - tm),
                     ):
                         self.assertTrue(torch.isfinite(out_m).all())
+                # Sibling _combine_convex_div check: Poly(1) & Poly(2) x = t^n * finfo.max stays finite under t.requires_grad
+                for n_pm, k_pm in ((1.0, 2039), (2.0, 1320)):
+                    t_pm = torch.tensor(
+                        [k_pm / 4096.0],
+                        device=dev,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    x_pm = (
+                        (t_pm.detach() ** n_pm) * torch.finfo(torch.float32).max
+                    ).clone()
+                    z_pm = torch.zeros_like(x_pm)
+                    out_pm = AffineProbPath(
+                        PolynomialConvexScheduler(n_pm)
+                    ).epsilon_to_target(z_pm, x_pm, t_pm)
+                    self.assertTrue(torch.isfinite(out_pm).all())
 
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(

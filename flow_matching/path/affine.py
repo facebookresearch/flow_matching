@@ -497,7 +497,7 @@ def _combine_convex_div(
         bad_num = ~torch.isfinite(num_g.detach())
         safe_num = torch.where(bad_num, torch.zeros_like(num_g), num_g)
         if _needs_grad(safe_c, safe_d):
-            q = safe_num * _safe_div_grad(one, d_eff)
+            q = _safe_div_grad(safe_num, d_eff)
         else:
             q = safe_num / d_eff
         finite_res = torch.where(use_res_c, (q + b_w) + q, q)
