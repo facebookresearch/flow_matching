@@ -1622,6 +1622,9 @@ class TestManifoldNumerics(unittest.TestCase):
                 u_big[1, :4] = 2.0**127
                 x_big_u = torch.zeros((300, 4096), dtype=torch.float32, device=dev)
                 x_big_u[:, :4] = 0.5
+                prev_sync_mode = (
+                    torch.cuda.get_sync_debug_mode() if dev == "cuda" else None
+                )
                 if dev == "cuda":
                     torch.cuda.set_sync_debug_mode("error")
                 try:
@@ -1631,8 +1634,8 @@ class TestManifoldNumerics(unittest.TestCase):
                         # Broadcasted (1, D) vs (B, D) large proju must never fail in-place!
                         pu_bcast = sp.proju(x_big_u[:1], u_big)
                 finally:
-                    if dev == "cuda":
-                        torch.cuda.set_sync_debug_mode("default")
+                    if prev_sync_mode is not None:
+                        torch.cuda.set_sync_debug_mode(prev_sync_mode)
                 torch.testing.assert_close(
                     p_big[0, :2],
                     torch.full((2,), 0.5**0.5, dtype=torch.float32, device=dev),
@@ -1650,8 +1653,35 @@ class TestManifoldNumerics(unittest.TestCase):
                 )
                 self.assertTrue(torch.equal(pu_bcast[0, :4], exp_canc[0]))
 
-                # 4. Wide nonuniform event dimension (D=65536) must keep wide float64
-                #    norm accumulation on CPU so tail terms (2^-12)^2 are never dropped.
+                # 4. Nonuniform tail rows (both contiguous and transposed at D=2048 inside
+                #    the CPU D>=32 fast-path band, plus wide D=65536) must keep wide float64
+                #    norm accumulation so tail terms (2^-12)^2 are never dropped on any Torch build.
+                for x_tail in (
+                    torch.full((2, 2048), 2.0**-12, dtype=torch.float32, device=dev),
+                    torch.full(
+                        (2048, 2), 2.0**-12, dtype=torch.float32, device=dev
+                    ).t(),
+                ):
+                    x_tail[:, 0] = 1.0
+                    p_tail = sp.projx(x_tail)
+                    exp_p0 = 1.0 / ((1.0 + 2047.0 * (2.0**-24)) ** 0.5)
+                    torch.testing.assert_close(
+                        p_tail[0, 0],
+                        torch.tensor(exp_p0, dtype=torch.float32, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    torch.testing.assert_close(
+                        p_tail[0].double().norm(),
+                        torch.tensor(1.0, dtype=torch.float64, device=dev),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+                    self.assertLess(
+                        float(sp.proju(p_tail, p_tail)[0].double().norm().item()),
+                        1e-6,
+                    )
+
                 x_wide = torch.full(
                     (1, 65536), 2.0**-12, dtype=torch.float32, device=dev
                 )
