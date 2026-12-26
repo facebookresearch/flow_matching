@@ -22,7 +22,12 @@ from flow_matching.utils.manifolds import (
     ProductManifold,
 )
 
-_HALF_INPUT_LAYER_TYPES = (
+_BATCHNORM_LAYER_TYPES = (
+    torch.nn.BatchNorm1d,
+    torch.nn.BatchNorm2d,
+    torch.nn.BatchNorm3d,
+)
+_HALF_INPUT_LAYER_TYPES: Tuple[type, ...] = (
     torch.nn.Linear,
     torch.nn.Bilinear,
     torch.nn.Conv1d,
@@ -31,9 +36,7 @@ _HALF_INPUT_LAYER_TYPES = (
     torch.nn.ConvTranspose1d,
     torch.nn.ConvTranspose2d,
     torch.nn.ConvTranspose3d,
-    torch.nn.BatchNorm1d,
-    torch.nn.BatchNorm2d,
-    torch.nn.BatchNorm3d,
+    *_BATCHNORM_LAYER_TYPES,
     torch.nn.LayerNorm,
     torch.nn.GroupNorm,
     torch.nn.InstanceNorm1d,
@@ -41,7 +44,7 @@ _HALF_INPUT_LAYER_TYPES = (
     torch.nn.InstanceNorm3d,
     torch.nn.MultiheadAttention,
     torch.nn.RNNBase,
-)
+) + ((torch.nn.RMSNorm,) if hasattr(torch.nn, "RMSNorm") else ())
 
 
 def _has_half_parametric_layer(model: object, dtype: torch.dtype) -> bool:
@@ -50,18 +53,22 @@ def _has_half_parametric_layer(model: object, dtype: torch.dtype) -> bool:
     root = model if isinstance(model, torch.nn.Module) else owner
     if not isinstance(root, torch.nn.Module):
         return False
-    visited: set[int] = set()
+    visited: dict[int, None] = {}
     stack: list[torch.nn.Module] = [root]
     while stack:
         mod = stack.pop()
         mod_id = id(mod)
         if mod_id in visited:
             continue
-        visited.add(mod_id)
+        visited[mod_id] = None
         if isinstance(mod, _HALF_INPUT_LAYER_TYPES):
             for param in mod._parameters.values():
                 if param is not None and param.dtype == dtype:
                     return True
+            if isinstance(mod, _BATCHNORM_LAYER_TYPES):
+                for buf in mod._buffers.values():
+                    if buf is not None and buf.dtype == dtype:
+                        return True
         for child in mod._modules.values():
             if child is not None:
                 stack.append(child)
@@ -175,7 +182,7 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
-            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Defaults to None.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Standard neural layers with half-precision weights/BatchNorm stats keep receiving ``x_init.dtype`` inputs even when returning ``float32``. Defaults to None.
             **model_extras: Additional input for the model.
 
         Returns:
@@ -256,7 +263,7 @@ class RiemannianODESolver(Solver):
                     t_m = t
                 vt = self.velocity_model(x=x_m, t=t_m, **model_extras)
                 if isinstance(vt, Tensor):
-                    if can_widen_input and vt.dtype != state_dtype:
+                    if vt.dtype != state_dtype:
                         saw_wider_velocity = True
                     if vt.dtype in (torch.float16, torch.bfloat16):
                         return vt.to(dtype=torch.float32)
@@ -317,9 +324,18 @@ class RiemannianODESolver(Solver):
                 raise ValueError("time_grid must contain only finite values.")
 
         if step_size is None:
-            # If step_size is None then set the t discretization to time_grid.
-            t_discretization = time_grid
-            n_steps = len(time_grid) - 1
+            # If step_size is None then set the t discretization to time_grid
+            # (promoting half-precision grids to float32 when preserve_time_dtype=True
+            # so midpoint/RK4 stage times t0 + c*dt do not round to endpoints).
+            with torch.set_grad_enabled(enable_grad):
+                if preserve_time_dtype is True and time_grid.dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    t_discretization = time_grid.to(dtype=torch.float32)
+                else:
+                    t_discretization = time_grid
+            n_steps = len(t_discretization) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
             if isinstance(step_size, Tensor):
@@ -453,6 +469,8 @@ class RiemannianODESolver(Solver):
                     or torch.jit.is_tracing()
                     or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
                     or torch._C._functorch.is_functorch_wrapped_tensor(x_init)
+                    or _is_abstract_or_proxy(raw_time_grid)
+                    or _is_abstract_or_proxy(x_init)
                     or (
                         t_discretization.is_cuda
                         and torch.cuda.is_current_stream_capturing()

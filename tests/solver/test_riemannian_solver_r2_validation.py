@@ -1070,10 +1070,23 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     atol=1e-6,
                 )
 
-            # 3. torch.func.grad & vmap over x_init work cleanly without .tolist() errors
-            with self.subTest(device=dev, case="functorch_grad_over_x"):
+            # 3. make_fx & torch.func.grad over x_init + bfloat16 torch.compile(fullgraph=True) work cleanly
+            with self.subTest(device=dev, case="make_fx_grad_and_bf16_compile_over_x"):
+                from torch.fx.experimental.proxy_tensor import make_fx
+
                 s_fg = RiemannianODESolver(Sphere(), _StrictNoExtras())
                 x_fg = torch.tensor([[1.0, 0.0, 0.0]], device=dev)
+                traced_fx = make_fx(
+                    lambda xi: s_fg.sample(
+                        xi,
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                        return_intermediates=True,
+                    )
+                )(x_fg)
+                torch.testing.assert_close(
+                    traced_fx(x_fg), x_fg.unsqueeze(0).expand(3, 1, 3)
+                )
                 g_fg = torch.func.grad(
                     lambda xi: s_fg.sample(
                         xi,
@@ -1084,6 +1097,25 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                     ).sum()
                 )(x_fg)
                 self.assertTrue(torch.isfinite(g_fg).all())
+                s_c = RiemannianODESolver(Euclidean(), _StrictNoExtras())
+                try:
+                    c_bf = torch.compile(
+                        lambda xi, g: s_c.sample(
+                            xi,
+                            step_size=None,
+                            time_grid=g,
+                            return_intermediates=True,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    out_cbf = c_bf(
+                        torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                        torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.bfloat16),
+                    )
+                    self.assertEqual(tuple(out_cbf.shape), (3, 1, 2))
+                finally:
+                    torch._dynamo.reset()
 
             # 4. preserve_time_dtype is consumed (not forwarded in **model_extras) & respected
             with self.subTest(device=dev, case="preserve_time_dtype_param"):
@@ -1100,6 +1132,30 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         preserve_time_dtype=ptd,
                     )
                     self.assertEqual(m_st.seen_t_dtypes, [exp_t_dt])
+
+                # preserve_time_dtype=True promotes half grid BEFORE midpoint so t0 + 0.5*dt != 1.0
+                class _SingMid(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x, dtype=torch.float32) / (1.0 - t)
+
+                for h_dt_m in (torch.bfloat16, torch.float16):
+                    eps_m = torch.finfo(h_dt_m).eps
+                    tg_m = torch.tensor(
+                        [1.0 - eps_m / 2.0, 1.0], device=dev, dtype=h_dt_m
+                    )
+                    y_m = RiemannianODESolver(Euclidean(), _SingMid()).sample(
+                        torch.zeros((1, 1), device=dev, dtype=h_dt_m),
+                        step_size=None,
+                        method="midpoint",
+                        time_grid=tg_m,
+                        preserve_time_dtype=True,
+                    )
+                    torch.testing.assert_close(y_m.item(), 2.0, rtol=1e-4, atol=1e-4)
                 with self.assertRaises(TypeError):
                     RiemannianODESolver(Euclidean(), _StrictNoExtras()).sample(
                         torch.ones((1, 2), device=dev),
@@ -1119,13 +1175,34 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         step_size=0.25,
                         method="euler",
                     )
-                    self.assertEqual(y_hl.dtype, h_dt)
+                    self.assertEqual(y_hl.dtype, torch.float32)
                     torch.testing.assert_close(
-                        y_hl.float(),
+                        y_hl,
                         torch.full((1, 3), 1.125**4, device=dev),
                         rtol=2e-2,
                         atol=2e-2,
                     )
+
+            # Also verify BatchNorm1d(affine=False) with half running stats does not crash
+            class _HalfBNFloatOut(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(torch.nn.Identity())
+                    self.bn = torch.nn.BatchNorm1d(
+                        3, affine=False, device=dev, dtype=torch.bfloat16
+                    ).eval()
+
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                ) -> torch.Tensor:
+                    return self.bn(x).float()
+
+            y_bn = RiemannianODESolver(Euclidean(), _HalfBNFloatOut()).sample(
+                torch.ones((2, 3), device=dev, dtype=torch.bfloat16),
+                step_size=0.25,
+                method="euler",
+            )
+            self.assertEqual(y_bn.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(y_bn).all())
 
             # 6. Reject complex/bool x_init and non-bool flags with TypeError
             with self.subTest(device=dev, case="strict_x_init_and_flag_validation"):
