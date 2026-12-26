@@ -289,8 +289,18 @@ def _py_sigmoid(x: float) -> float:
     return ex / (1.0 + ex)
 
 
+def _has_instance_inverse_override(sched: Scheduler) -> bool:
+    """Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""
+    inst_dict = getattr(sched, "__dict__", None)
+    return isinstance(inst_dict, dict) and (
+        "snr_inverse" in inst_dict or "kappa_inverse" in inst_dict
+    )
+
+
 def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
     """Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""
+    if _has_instance_inverse_override(sched):
+        return None
     cls = sched.__class__
     if cls is CondOTScheduler:
         return _py_sigmoid(0.5 * logsnr)
@@ -310,20 +320,32 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
         b = sched.beta_min
         B = sched.beta_max
         T = _py_softplus(-logsnr)
-        disc = b * b + 2.0 * (B - b) * T
+        if T == 0.0:
+            return 1.0
+        # Scale by s = max(b, B) so b^2 never overflows (e.g. b = B = 1e155) or
+        # underflows (e.g. b = B = 1e-200) in float64!
+        s = max(b, B)
+        if s == 0.0:
+            return math.nan
+        b_s = b / s
+        d_s = (B - b) / s
+        T_s = T / s
+        disc = b_s * b_s + 2.0 * d_s * T_s
         if disc < 0.0:
             return math.nan
         # Cancellation-free rationalized quadratic root (works identically as B -> b):
-        # q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2T / (b + sqrt(b^2 + 2(B-b)T)).
-        denom = b + math.sqrt(disc)
+        # q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2(T/s) / (b/s + sqrt((b/s)^2 + 2((B-b)/s)(T/s))).
+        denom = b_s + math.sqrt(disc)
         if denom == 0.0:
             return math.nan
-        return 1.0 - (2.0 * T) / denom
+        return 1.0 - (2.0 * T_s) / denom
     return None
 
 
 def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space."""
+    if _has_instance_inverse_override(sched):
+        return sched.snr_inverse(torch.exp(0.5 * logsnrs))
     cls = sched.__class__
     zeros = torch.zeros_like(logsnrs)
     if cls is CondOTScheduler:
@@ -346,8 +368,16 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
         T = torch.logaddexp(zeros, -logsnrs)
         b = sched.beta_min
         B = sched.beta_max
-        denom = b + torch.sqrt(b * b + 2.0 * (B - b) * T)
-        return 1.0 - (2.0 * T) / denom
+        s = max(b, B)
+        b_s = b / s
+        d_s = (B - b) / s
+        T_s = T / s
+        denom = b_s + torch.sqrt(b_s * b_s + 2.0 * d_s * T_s)
+        is_zero = T_s == 0.0
+        safe_denom = torch.where(is_zero, torch.ones_like(denom), denom)
+        return torch.where(
+            is_zero, torch.ones_like(T_s), 1.0 - (2.0 * T_s) / safe_denom
+        )
     return sched.snr_inverse(torch.exp(0.5 * logsnrs))
 
 
@@ -437,7 +467,17 @@ def sample_logit_normal(
     )
 
     z = _randn(norm_shape, generator, device, work_dtype)
-    t = torch.sigmoid(z * std_f + mean_f)
+    logits = z * std_f + mean_f
+    # torch.sigmoid(x) overflows exp(-x) for large negative x (e.g. x < -88.72 in
+    # float32), flushing representable subnormal probabilities down to 2^-149 to
+    # exact 0.0. Below neg_thresh, exp(x) matches sigmoid(x) to < 0.05 ULP while
+    # preserving every representable subnormal draw!
+    neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
+    t = torch.where(
+        logits < neg_thresh,
+        torch.exp(logits.clamp(max=neg_thresh)),
+        torch.sigmoid(logits),
+    )
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
 
@@ -584,10 +624,12 @@ def _edm_logsnrs_py(
     denom = float(n_steps - 1)
     logsnrs: List[float] = []
     for i in range(n_steps):
-        frac = float(i) / denom
-        # Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling
-        # s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).
-        base = (1.0 - frac) * s_max_inv + frac * s_min_inv
+        w_max = 1.0 if i == 0 else float(n_steps - 1 - i) / denom
+        w_min = 1.0 if i == n_steps - 1 else float(i) / denom
+        # Exact complementary weights w_max = (N - 1 - i) / (N - 1), w_min = i / (N - 1)
+        # guarantee w_max == 0.0 at i = N - 1 and w_min == 0.0 at i = 0 without
+        # cancelling s_min_inv against s_max_inv at low rho (e.g. rho = 0.15, 0.25).
+        base = w_max * s_max_inv + w_min * s_min_inv
         if not (_is_finite_real(base) and base > 0.0):
             raise ValueError(
                 f"edm_time_grid produced invalid noise scale at step {i} (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
@@ -621,10 +663,15 @@ def _edm_logsnrs_tensor(
             f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
             "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
         )
-    ramp = torch.arange(n_steps, device=device, dtype=torch.float64) / float(
-        n_steps - 1
-    )
-    base = (1.0 - ramp) * s_max_inv + ramp * s_min_inv
+    steps_i = torch.arange(n_steps, device=device, dtype=torch.float64)
+    denom = float(n_steps - 1)
+    one = torch.ones((), device=device, dtype=torch.float64)
+    # Compute complementary weights directly from (N - 1 - i) / (N - 1) and
+    # i / (N - 1) with exact endpoint 1.0 so CUDA float64 division (e.g. 49/49 =
+    # 1 - 1.11e-16) never leaks huge s_max^(1/rho) into sigma_min at low rho!
+    w_max = torch.where(steps_i == 0.0, one, (denom - steps_i) / denom)
+    w_min = torch.where(steps_i == denom, one, steps_i / denom)
+    base = w_max * s_max_inv + w_min * s_min_inv
     return -2.0 * rho_f * torch.log(base)
 
 

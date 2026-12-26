@@ -867,10 +867,9 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                 edm_time_grid(4, dtype=float8_dt)
         with self.assertRaisesRegex(ValueError, "reaches minimum log-SNR"):
             logsnr_time_grid(8, scheduler=VPScheduler(0.0, 20.0))
-        # High-logSNR underflow on VP(0, 1) (lam >= min_logsnr) must NOT emit the low-logSNR hint!
-        with self.assertRaisesRegex(
-            ValueError, "scheduler.snr_inverse produced invalid time"
-        ):
+        # High-logSNR collapse on VP(0, 1) (T == 0 -> t == 1.0) must NOT emit the
+        # low-logSNR hint; it cleanly raises a collapsed-grid error instead of 0/0 NaN!
+        with self.assertRaisesRegex(ValueError, "not strictly increasing"):
             logsnr_time_grid(
                 3,
                 scheduler=VPScheduler(0.0, 1.0),
@@ -1035,6 +1034,163 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     c_cust()
             finally:
                 torch._dynamo.reset()
+
+    def test_vp_extreme_betas_logit_normal_subnormals_and_cuda_edm_endpoint(
+        self,
+    ) -> None:
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Constant-beta VPScheduler at huge (1e155) and tiny (1e-200)
+                #    betas must NOT overflow or underflow b^2 in logsnr_time_grid!
+                p_big = 1e155
+                g_big = logsnr_time_grid(
+                    2,
+                    scheduler=VPScheduler(beta_min=p_big, beta_max=p_big),
+                    logsnr_min=-0.75 * p_big,
+                    logsnr_max=-0.25 * p_big,
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                torch.testing.assert_close(
+                    g_big,
+                    torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                g_big_no_ep = logsnr_time_grid(
+                    2,
+                    scheduler=VPScheduler(beta_min=p_big, beta_max=p_big),
+                    logsnr_min=-0.75 * p_big,
+                    logsnr_max=-0.25 * p_big,
+                    include_endpoints=False,
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                torch.testing.assert_close(
+                    g_big_no_ep,
+                    torch.tensor([0.25, 0.5, 0.75], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                p_tiny = 1e-200
+                g_tiny = logsnr_time_grid(
+                    2,
+                    scheduler=VPScheduler(beta_min=p_tiny, beta_max=p_tiny),
+                    logsnr_min=-math.log(math.expm1(0.75 * p_tiny)),
+                    logsnr_max=-math.log(math.expm1(0.25 * p_tiny)),
+                    include_endpoints=False,
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                torch.testing.assert_close(
+                    g_tiny,
+                    torch.tensor(
+                        [0.25, 1.0 - math.sqrt(3.0) / 4.0, 0.75],
+                        device=dev,
+                        dtype=torch.float64,
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                # VP(beta_min=0, beta_max=20) at huge logsnr_max=1000 (T == 0 -> t = 1.0, no 0/0 NaN)!
+                g_vp_t0 = logsnr_time_grid(
+                    1,
+                    scheduler=VPScheduler(beta_min=0.0, beta_max=20.0),
+                    logsnr_min=-5.0,
+                    logsnr_max=1000.0,
+                    include_endpoints=False,
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                self.assertTrue(torch.isfinite(g_vp_t0).all().item())
+                self.assertEqual(float(g_vp_t0[-1].item()), 1.0)
+                self.assertTrue((g_vp_t0[1:] > g_vp_t0[:-1]).all().item())
+
+                # Instance override on built-in scheduler snr_inverse is respected (not bypassed)!
+                called = []
+                sched_ov = CondOTScheduler()
+                orig_inv = sched_ov.snr_inverse
+
+                def _custom_inv(snr: torch.Tensor) -> torch.Tensor:
+                    called.append(True)
+                    return orig_inv(snr)
+
+                sched_ov.snr_inverse = _custom_inv  # type: ignore[method-assign]
+                g_ov_log = logsnr_time_grid(
+                    4, scheduler=sched_ov, device=dev, dtype=torch.float64
+                )
+                g_ov_edm = edm_time_grid(
+                    4, scheduler=sched_ov, device=dev, dtype=torch.float64
+                )
+                self.assertEqual(len(called), 2)
+                torch.testing.assert_close(
+                    g_ov_log,
+                    logsnr_time_grid(4, device=dev, dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    g_ov_edm,
+                    edm_time_grid(4, device=dev, dtype=torch.float64),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # 2. sample_logit_normal preserves representable FP32 subnormals
+                #    at mean=-95, std=0.125 (eps=0 and eps=2^-145) with zero 0.0 draws!
+                gen = torch.Generator(device=dev).manual_seed(72)
+                s_sub = sample_logit_normal(
+                    (2000,),
+                    mean=-95.0,
+                    std=0.125,
+                    eps=0.0,
+                    device=dev,
+                    dtype=torch.float32,
+                    generator=gen,
+                )
+                self.assertEqual(int((s_sub == 0.0).sum().item()), 0)
+                self.assertTrue(torch.isfinite(s_sub).all().item())
+                gen_ref = torch.Generator(device=dev).manual_seed(72)
+                z_ref = (
+                    torch.randn(
+                        (2000,), device=dev, dtype=torch.float32, generator=gen_ref
+                    )
+                    * 0.125
+                    - 95.0
+                )
+                s_ref = torch.sigmoid(z_ref.double()).float()
+                torch.testing.assert_close(s_sub, s_ref, rtol=1e-3, atol=0.0)
+                gen_eps = torch.Generator(device=dev).manual_seed(72)
+                s_eps = sample_logit_normal(
+                    (2000,),
+                    mean=-95.0,
+                    std=0.125,
+                    eps=2.0**-145,
+                    device=dev,
+                    dtype=torch.float32,
+                    generator=gen_eps,
+                )
+                self.assertTrue((s_eps > 2.0**-145).all().item())
+
+                # 3. edm_time_grid exact sigma_min endpoint at low rho (0.15, 0.25)
+                #    for N=50 & N=99 on BOTH CPU and CUDA (immune to CUDA 49/49 = 1 - 1.11e-16)!
+                for n_edm, rho_v in ((50, 0.15), (50, 0.25), (99, 0.25)):
+                    g_edm = edm_time_grid(
+                        n_edm,
+                        sigma_min=0.002,
+                        sigma_max=80.0,
+                        rho=rho_v,
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    # CondOT: sigma / alpha = (1 - t) / t -> t[-2] = 1 / (1 + 0.002)
+                    t_last = g_edm[-2]
+                    sigma_last = (1.0 - t_last) / t_last
+                    self.assertAlmostEqual(float(sigma_last.item()), 0.002, delta=1e-12)
+                    t_first = g_edm[0]
+                    sigma_first = (1.0 - t_first) / t_first
+                    self.assertAlmostEqual(float(sigma_first.item()), 80.0, delta=1e-10)
 
 
 if __name__ == "__main__":
