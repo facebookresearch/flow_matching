@@ -1504,56 +1504,68 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
 
                 # 2. Forward mode at u = 0.5 + 2^-13: the analytic tangent is -1.0, while
                 #    a float16 t (0.5 + 2^-13 rounds to 0.5) gives -0.5. None and False
-                #    must agree in every mode, eager and compiled.
-                u_j = torch.tensor(0.5 + 2.0**-13, device=dev)
-                ub = torch.tensor([0.4, 0.5 + 2.0**-13], device=dev)
+                #    must agree in every mode, eager and compiled. Prebuild grids and
+                #    tangents outside transforms so compiled jvp(vmap) avoids torch.stack
+                #    inside functorch across PyTorch 2.4-2.16.
+                g_j = torch.tensor([0.0, 0.5 + 2.0**-13, 1.0], device=dev)
+                t_j = torch.tensor([0.0, 1.0, 0.0], device=dev)
+                gb = torch.tensor(
+                    [[0.0, 0.4, 1.0], [0.0, 0.5 + 2.0**-13, 1.0]], device=dev
+                )
+                tb = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], device=dev)
 
-                def _f(u_in: Tensor, ptd: Optional[bool]) -> Tensor:
+                def _f_grid(g_in: Tensor, ptd: Optional[bool]) -> Tensor:
                     return solver.sample(
                         x,
                         None,
-                        time_grid=_grid(u_in),
+                        time_grid=g_in,
                         enable_grad=True,
                         preserve_time_dtype=ptd,
                     )[0, 0].float()
 
-                def _jvp(u_in: Tensor, ptd: Optional[bool]) -> Tensor:
+                def _jvp(g_in: Tensor, tang_in: Tensor, ptd: Optional[bool]) -> Tensor:
                     return torch.func.jvp(
-                        lambda v: _f(v, ptd), (u_in,), (torch.ones_like(u_in),)
+                        lambda g_arg: _f_grid(g_arg, ptd), (g_in,), (tang_in,)
                     )[1]
 
-                def _jvp_vmap(u_in: Tensor, ptd: Optional[bool]) -> Tensor:
+                def _jvp_vmap(
+                    g_in: Tensor, tang_in: Tensor, ptd: Optional[bool]
+                ) -> Tensor:
                     return torch.func.jvp(
-                        torch.func.vmap(lambda v: _f(v, ptd)),
-                        (u_in,),
-                        (torch.ones_like(u_in),),
+                        torch.func.vmap(lambda g_arg: _f_grid(g_arg, ptd)),
+                        (g_in,),
+                        (tang_in,),
                     )[1][1]
 
                 for ptd, want_tan in ((None, -0.5), (False, -0.5), (True, -1.0)):
                     want = torch.tensor(want_tan, device=dev)
                     with torch.autograd.forward_ad.dual_level():
-                        u_dual = torch.autograd.forward_ad.make_dual(
-                            u_j, torch.ones_like(u_j)
-                        )
+                        g_dual = torch.autograd.forward_ad.make_dual(g_j, t_j)
                         tan_dual = torch.autograd.forward_ad.unpack_dual(
-                            _f(u_dual, ptd)
+                            _f_grid(g_dual, ptd)
                         ).tangent
                     self.assertIsNotNone(tan_dual)
                     if tan_dual is not None:
                         torch.testing.assert_close(tan_dual, want, rtol=0.0, atol=1e-3)
                     torch.testing.assert_close(
-                        _jvp(u_j, ptd), want, rtol=0.0, atol=1e-3
+                        _jvp(g_j, t_j, ptd), want, rtol=0.0, atol=1e-3
                     )
                     if torch_mm >= (2, 4):
                         try:
-                            for fn, arg in ((_jvp, u_j), (_jvp_vmap, ub)):
+                            for fn, g_arg, tang_arg in (
+                                (_jvp, g_j, t_j),
+                                (_jvp_vmap, gb, tb),
+                            ):
                                 compiled = torch.compile(
-                                    lambda a, fn=fn, ptd=ptd: fn(a, ptd),
+                                    lambda a, b, fn=fn, ptd=ptd: fn(a, b, ptd),
                                     backend="aot_eager",
                                     fullgraph=True,
                                 )
                                 torch.testing.assert_close(
-                                    compiled(arg), want, rtol=0.0, atol=1e-3
+                                    compiled(g_arg, tang_arg),
+                                    want,
+                                    rtol=0.0,
+                                    atol=1e-3,
                                 )
                         finally:
                             torch._dynamo.reset()
