@@ -968,3 +968,363 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         rtol=1e-6,
                         atol=1e-6,
                     )
+
+    def test_r4_duplicate_intermediates_int_projx_functorch_ptd_half_layers_and_flags(
+        self,
+    ) -> None:
+        """Verify duplicate-grid intermediates without NaN, int x_init pre-step projx, functorch grad, preserve_time_dtype, half layers, and strict validation."""
+
+        class _SingAt1(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return x / (1.0 - t)
+
+        class _RecordX(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen_x: list[torch.Tensor] = []
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                self.seen_x.append(x.detach().clone())
+                return torch.zeros_like(x)
+
+        class _StrictNoExtras(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen_t_dtypes: list[torch.dtype] = []
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                if extras:
+                    raise TypeError(f"Unexpected extras: {sorted(extras.keys())}")
+                self.seen_t_dtypes.append(t.dtype)
+                return torch.zeros_like(x)
+
+        class _HalfLinearFloatOut(ModelWrapper):
+            def __init__(self, dtype: torch.dtype, device: str) -> None:
+                super().__init__(torch.nn.Identity())
+                with torch.random.fork_rng(
+                    devices=[] if device == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if device == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    self.lin = torch.nn.Linear(
+                        3, 3, bias=False, device=device, dtype=dtype
+                    )
+                with torch.no_grad():
+                    self.lin.weight.copy_(
+                        torch.eye(3, device=device).to(dtype=dtype) * 0.5
+                    )
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return self.lin(x).float()
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. return_intermediates=True on all-duplicate time_grid = ones(2) avoids 0 * inf = NaN
+            for px in (True, False):
+                with self.subTest(
+                    device=dev, case="all_dup_ones2_intermediates", projx=px
+                ):
+                    out_dup = RiemannianODESolver(Euclidean(), _SingAt1()).sample(
+                        torch.zeros((1, 2), device=dev),
+                        step_size=None,
+                        projx=px,
+                        time_grid=torch.ones(2, device=dev),
+                        return_intermediates=True,
+                    )
+                    self.assertEqual(tuple(out_dup.shape), (2, 1, 2))
+                    self.assertTrue(torch.equal(out_dup, torch.zeros_like(out_dup)))
+
+            # 2. Integer x_init = [[3, 4]] on Sphere projects BEFORE step 0
+            with self.subTest(device=dev, case="int_x_init_pre_step_projx"):
+                rec = _RecordX()
+                out_i = RiemannianODESolver(Sphere(), rec).sample(
+                    torch.tensor([[3, 4]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    projx=True,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                )
+                self.assertTrue(rec.seen_x[0].is_floating_point())
+                torch.testing.assert_close(
+                    rec.seen_x[0],
+                    torch.tensor([[0.6, 0.8]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    out_i,
+                    torch.tensor([[0.6, 0.8]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # Large int64 [[98304, 131072]] + FP16 grid promotes to >= float32 (no FP16 overflow!)
+                out_i_big = RiemannianODESolver(Sphere(), _StrictNoExtras()).sample(
+                    torch.tensor([[98304, 131072]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    projx=True,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=torch.float16),
+                )
+                torch.testing.assert_close(
+                    out_i_big,
+                    torch.tensor([[0.6, 0.8]], device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                # FlatTorus projx=False on [0, 0, 1] wraps all intermediate snapshots via interp
+                from flow_matching.utils.manifolds import FlatTorus
+
+                out_ft_dup = RiemannianODESolver(FlatTorus(), _StrictNoExtras()).sample(
+                    torch.tensor([[7.0, -1.0]], device=dev),
+                    step_size=None,
+                    projx=False,
+                    time_grid=torch.tensor([0.0, 0.0, 1.0], device=dev),
+                    return_intermediates=True,
+                )
+                exp_ft = FlatTorus().projx(torch.tensor([[7.0, -1.0]], device=dev))
+                torch.testing.assert_close(
+                    out_ft_dup,
+                    exp_ft.unsqueeze(0).expand(3, 1, 2),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Default widen_model_input=True keeps main's fp32 state accuracy with BF16 conditioning Linear
+                class _CondLinRiem(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+                        with torch.random.fork_rng(
+                            devices=(
+                                [] if dev == "cpu" else [torch.cuda.current_device()]
+                            )
+                        ):
+                            if dev == "cpu":
+                                torch.default_generator.manual_seed(0)
+                            else:
+                                torch.cuda.manual_seed(0)
+                            self.lin = torch.nn.Linear(
+                                1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                            )
+                        with torch.no_grad():
+                            self.lin.weight.fill_(2.0**-10)
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        c = self.lin(torch.ones_like(x, dtype=torch.bfloat16)).float()
+                        return c + 8.0 * (x.float() - 1.0)
+
+                y_cr = RiemannianODESolver(Euclidean(), _CondLinRiem()).sample(
+                    torch.ones((1, 1), device=dev, dtype=torch.bfloat16),
+                    step_size=None,
+                    method="euler",
+                    time_grid=torch.linspace(0.0, 1.0, 9, device=dev),
+                )
+                torch.testing.assert_close(
+                    y_cr.float().item(), 1.03112793, rtol=1e-3, atol=1e-3
+                )
+
+            # 3. make_fx & torch.func.grad over x_init + bfloat16 torch.compile(fullgraph=True) work cleanly
+            with self.subTest(device=dev, case="make_fx_grad_and_bf16_compile_over_x"):
+                from torch.fx.experimental.proxy_tensor import make_fx
+
+                s_fg = RiemannianODESolver(Sphere(), _StrictNoExtras())
+                x_fg = torch.tensor([[1.0, 0.0, 0.0]], device=dev)
+                traced_fx = make_fx(
+                    lambda xi: s_fg.sample(
+                        xi,
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                        return_intermediates=True,
+                    )
+                )(x_fg)
+                torch.testing.assert_close(
+                    traced_fx(x_fg), x_fg.unsqueeze(0).expand(3, 1, 3)
+                )
+                g_fg = torch.func.grad(
+                    lambda xi: s_fg.sample(
+                        xi,
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    ).sum()
+                )(x_fg)
+                self.assertTrue(torch.isfinite(g_fg).all())
+                s_c = RiemannianODESolver(Euclidean(), _StrictNoExtras())
+                try:
+                    c_bf = torch.compile(
+                        lambda xi, g: s_c.sample(
+                            xi,
+                            step_size=None,
+                            time_grid=g,
+                            return_intermediates=True,
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    out_cbf = c_bf(
+                        torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                        torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.bfloat16),
+                    )
+                    self.assertEqual(tuple(out_cbf.shape), (3, 1, 2))
+                finally:
+                    torch._dynamo.reset()
+
+            # 4. preserve_time_dtype is consumed (not forwarded in **model_extras) & respected
+            with self.subTest(device=dev, case="preserve_time_dtype_param"):
+                for ptd, tg_dt, exp_t_dt in (
+                    (True, torch.bfloat16, torch.float32),
+                    (False, torch.float32, torch.bfloat16),
+                    (None, torch.float32, torch.float32),
+                ):
+                    m_st = _StrictNoExtras()
+                    RiemannianODESolver(Euclidean(), m_st).sample(
+                        torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=tg_dt),
+                        preserve_time_dtype=ptd,
+                    )
+                    self.assertEqual(m_st.seen_t_dtypes, [exp_t_dt])
+
+                # preserve_time_dtype=True promotes half grid BEFORE midpoint so t0 + 0.5*dt != 1.0
+                class _SingMid(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.ones_like(x, dtype=torch.float32) / (1.0 - t)
+
+                for h_dt_m in (torch.bfloat16, torch.float16):
+                    eps_m = torch.finfo(h_dt_m).eps
+                    tg_m = torch.tensor(
+                        [1.0 - eps_m / 2.0, 1.0], device=dev, dtype=h_dt_m
+                    )
+                    y_m = RiemannianODESolver(Euclidean(), _SingMid()).sample(
+                        torch.zeros((1, 1), device=dev, dtype=h_dt_m),
+                        step_size=None,
+                        method="midpoint",
+                        time_grid=tg_m,
+                        preserve_time_dtype=True,
+                    )
+                    torch.testing.assert_close(y_m.item(), 2.0, rtol=1e-4, atol=1e-4)
+                # ProductManifold(Euclidean, PoincareBall) FP16 midpoint with preserve_time_dtype=True
+                # keeps ball norm strictly < 1 on narrowed first call and integrates exact 3 + 2 = 5!
+                from flow_matching.utils.manifolds import PoincareBall, ProductManifold
+
+                pm_m = ProductManifold((Euclidean(), 1), (PoincareBall(), 2))
+                seen_ball_norms: list[float] = []
+
+                class _PMField(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        seen_ball_norms.append(float(x[..., 1:].float().norm().item()))
+                        base = torch.tensor(
+                            [[1.0, 0.0, 0.0]], device=x.device, dtype=torch.float32
+                        )
+                        return base.expand_as(x) / (1.0 - t.float())
+
+                y_pm = RiemannianODESolver(pm_m, _PMField()).sample(
+                    torch.tensor([[3.0, 1.0, 0.0]], device=dev, dtype=torch.float16),
+                    step_size=None,
+                    time_grid=torch.tensor(
+                        [1.0 - 2.0**-11, 1.0], device=dev, dtype=torch.float16
+                    ),
+                    method="midpoint",
+                    preserve_time_dtype=True,
+                )
+                self.assertTrue(all(n < 1.0 for n in seen_ball_norms))
+                self.assertTrue(torch.isfinite(y_pm).all())
+                torch.testing.assert_close(
+                    float(y_pm[0, 0].item()), 5.0, rtol=1e-3, atol=1e-3
+                )
+                with self.assertRaises(TypeError):
+                    RiemannianODESolver(Euclidean(), _StrictNoExtras()).sample(
+                        torch.ones((1, 2), device=dev),
+                        step_size=0.5,
+                        preserve_time_dtype=1,  # type: ignore[arg-type]
+                    )
+
+            # 5. Half-weight nn.Linear returning float32 does not crash on step 1+
+            for h_dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and h_dt == torch.float16:
+                    continue
+                with self.subTest(device=dev, case="half_linear_fp32_out", dtype=h_dt):
+                    y_hl = RiemannianODESolver(
+                        Euclidean(), _HalfLinearFloatOut(h_dt, dev)
+                    ).sample(
+                        torch.ones((1, 3), device=dev, dtype=h_dt),
+                        step_size=0.25,
+                        method="euler",
+                        widen_model_input=False,
+                    )
+                    self.assertEqual(y_hl.dtype, torch.float32)
+                    torch.testing.assert_close(
+                        y_hl,
+                        torch.full((1, 3), 1.125**4, device=dev),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+
+            # Also verify BatchNorm1d(affine=False) with half running stats does not crash
+            class _HalfBNFloatOut(ModelWrapper):
+                def __init__(self) -> None:
+                    super().__init__(torch.nn.Identity())
+                    self.bn = torch.nn.BatchNorm1d(
+                        3, affine=False, device=dev, dtype=torch.bfloat16
+                    ).eval()
+
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                ) -> torch.Tensor:
+                    return self.bn(x).float()
+
+            y_bn = RiemannianODESolver(Euclidean(), _HalfBNFloatOut()).sample(
+                torch.ones((2, 3), device=dev, dtype=torch.bfloat16),
+                step_size=0.25,
+                method="euler",
+                widen_model_input=False,
+            )
+            self.assertEqual(y_bn.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(y_bn).all())
+
+            # 6. Reject complex/bool x_init and non-bool flags with TypeError
+            with self.subTest(device=dev, case="strict_x_init_and_flag_validation"):
+                s_val = RiemannianODESolver(Euclidean(), _StrictNoExtras())
+                for bad_x in (
+                    torch.ones((1, 2), device=dev, dtype=torch.complex64),
+                    torch.ones((1, 2), device=dev, dtype=torch.bool),
+                ):
+                    with self.assertRaises(TypeError):
+                        s_val.sample(bad_x, step_size=0.5)
+                for flag_kw in (
+                    {"projx": 1},
+                    {"proju": 0},
+                    {"return_intermediates": 1},
+                    {"verbose": 1},
+                    {"enable_grad": 1},
+                    {"widen_model_input": 1},
+                ):
+                    with self.assertRaises(TypeError):
+                        s_val.sample(
+                            torch.ones((1, 2), device=dev),
+                            step_size=0.5,
+                            **flag_kw,  # type: ignore[arg-type]
+                        )

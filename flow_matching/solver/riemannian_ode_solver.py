@@ -115,6 +115,8 @@ class RiemannianODESolver(Solver):
         return_intermediates: bool = False,
         verbose: bool = False,
         enable_grad: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
+        widen_model_input: bool = True,
         **model_extras,
     ) -> Tensor:
         r"""Solve the ODE with ``velocity_model`` on the manifold.
@@ -129,6 +131,8 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the discretization dtype; ``True`` promotes half-precision ``t`` to ``float32``; ``False`` casts ``t`` to ``x_init.dtype``. Defaults to None.
+            widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
         Returns:
@@ -138,7 +142,9 @@ class RiemannianODESolver(Solver):
             AssertionError: If ``method`` is unknown or if ``step_size`` is not smaller
                 than the integration interval.
             ImportError: To run in verbose mode, tqdm must be installed.
-            TypeError: If ``time_grid`` has a boolean or complex dtype, or if
+            TypeError: If ``x_init`` is not a real numeric ``Tensor``, any boolean
+                flag is not a ``bool``, ``preserve_time_dtype`` is neither ``bool``
+                nor ``None``, ``time_grid`` has a boolean or complex dtype, or
                 ``step_size`` is a boolean or not a real number.
             ValueError: If ``time_grid`` is 0-D, empty, has non-singleton trailing
                 dimensions, or contains non-finite values where finite bounds are
@@ -152,6 +158,31 @@ class RiemannianODESolver(Solver):
         if method not in step_fns:
             raise AssertionError(f"Unknown method {method}")
         step_fn = step_fns[method]
+        if (
+            not isinstance(x_init, Tensor)
+            or x_init.dtype == torch.bool
+            or x_init.dtype.is_complex
+        ):
+            dtype_desc = (
+                x_init.dtype if isinstance(x_init, Tensor) else type(x_init).__name__
+            )
+            raise TypeError(f"x_init must be a real numeric Tensor, got {dtype_desc}.")
+        for flag_name, flag_val in (
+            ("projx", projx),
+            ("proju", proju),
+            ("return_intermediates", return_intermediates),
+            ("verbose", verbose),
+            ("enable_grad", enable_grad),
+            ("widen_model_input", widen_model_input),
+        ):
+            if type(flag_val) is not bool:
+                raise TypeError(
+                    f"{flag_name} must be a bool, got {type(flag_val).__name__}."
+                )
+        if preserve_time_dtype is not None and type(preserve_time_dtype) is not bool:
+            raise TypeError(
+                f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
+            )
 
         state_dtype = x_init.dtype
         promote_half = state_dtype in (torch.float16, torch.bfloat16)
@@ -161,13 +192,22 @@ class RiemannianODESolver(Solver):
 
             def velocity_func(x, t):
                 nonlocal saw_wider_velocity
-                if saw_wider_velocity:
+                if saw_wider_velocity and widen_model_input:
                     x_m = x
                 else:
                     x_m = x.to(dtype=state_dtype)
                     if projx:
                         x_m = _reproj_half_open_domain(self.manifold, x_m)
-                vt = self.velocity_model(x=x_m, t=t, **model_extras)
+                if preserve_time_dtype is False:
+                    t_m = t.to(dtype=state_dtype)
+                elif preserve_time_dtype is True and t.dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    t_m = t.to(dtype=torch.float32)
+                else:
+                    t_m = t
+                vt = self.velocity_model(x=x_m, t=t_m, **model_extras)
                 if isinstance(vt, Tensor):
                     if vt.dtype != state_dtype:
                         saw_wider_velocity = True
@@ -215,7 +255,10 @@ class RiemannianODESolver(Solver):
             is_compiling
             or torch.jit.is_tracing()
             or torch._C._functorch.is_functorch_wrapped_tensor(raw_time_grid)
+            or torch._C._functorch.is_functorch_wrapped_tensor(time_grid)
+            or torch._C._functorch.is_functorch_wrapped_tensor(x_init)
             or _is_abstract_or_proxy(raw_time_grid)
+            or _is_abstract_or_proxy(x_init)
             or (time_grid.is_cuda and torch.cuda.is_current_stream_capturing())
         )
         if is_eager_concrete:
@@ -227,9 +270,18 @@ class RiemannianODESolver(Solver):
                 raise ValueError("time_grid must contain only finite values.")
 
         if step_size is None:
-            # If step_size is None then set the t discretization to time_grid.
-            t_discretization = time_grid
-            n_steps = len(time_grid) - 1
+            # If step_size is None then set the t discretization to time_grid
+            # (promoting half-precision grids to float32 when preserve_time_dtype=True
+            # so midpoint/RK4 stage times t0 + c*dt do not round to endpoints).
+            with torch.set_grad_enabled(enable_grad):
+                if preserve_time_dtype is True and time_grid.dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    t_discretization = time_grid.to(dtype=torch.float32)
+                else:
+                    t_discretization = time_grid
+            n_steps = len(t_discretization) - 1
         else:
             # If step_size is float then t discretization is uniform with step size set by step_size.
             if isinstance(step_size, Tensor):
@@ -362,6 +414,9 @@ class RiemannianODESolver(Solver):
                     is_compiling
                     or torch.jit.is_tracing()
                     or torch._C._functorch.is_functorch_wrapped_tensor(t_discretization)
+                    or torch._C._functorch.is_functorch_wrapped_tensor(x_init)
+                    or _is_abstract_or_proxy(raw_time_grid)
+                    or _is_abstract_or_proxy(x_init)
                     or (
                         t_discretization.is_cuda
                         and torch.cuda.is_current_stream_capturing()
@@ -434,6 +489,7 @@ class RiemannianODESolver(Solver):
         # so #125's transform/capture/dual paths run untouched.
         use_cpu_plan = False
         step_checkpoints: List[List[Tuple[int, int]]] = []
+        plan_zero_width: List[bool] = []
         last_plan_step = -1
         if use_eager_while and is_eager_concrete and len(t_discretization) > 1:
             if step_size is None:
@@ -484,15 +540,26 @@ class RiemannianODESolver(Solver):
                 if entries:
                     last_plan_step = plan_idx
                 step_checkpoints.append(entries)
+                plan_zero_width.append(
+                    step_size is None and not time_diff_active and (a == b)
+                )
 
-        all_skipped_cpu = skip_zero_steps_cpu is not None and all(skip_zero_steps_cpu)
+        all_skipped_cpu = (
+            skip_zero_steps_cpu is not None and all(skip_zero_steps_cpu)
+        ) or (bool(plan_zero_width) and all(plan_zero_width))
         with torch.set_grad_enabled(enable_grad):
             xt = x_init.to(dtype=torch.float32) if promote_half else x_init
-            if all_skipped_cpu and not xt.is_floating_point():
-                xt = xt + (t_discretization[0] - t_discretization[0])
-            if projx and (
-                xt.is_floating_point() or len(t_discretization) == 1 or all_skipped_cpu
-            ):
+            if not xt.is_floating_point() and (projx or all_skipped_cpu):
+                if t_discretization.dtype.is_floating_point:
+                    promo_dt = (
+                        torch.float32
+                        if t_discretization.dtype in (torch.float16, torch.bfloat16)
+                        else t_discretization.dtype
+                    )
+                else:
+                    promo_dt = torch.get_default_dtype()
+                xt = xt.to(dtype=promo_dt)
+            if projx:
                 xt = self.manifold.projx(xt)
             xt_init_safe = xt.detach()
             if len(t_discretization) == 1 or all_skipped_cpu:
@@ -547,6 +614,22 @@ class RiemannianODESolver(Solver):
                     else:
                         proj_xt_step = xt
                     xt_next = torch.where(is_zero, proj_xt_step, xt_next)
+                elif use_cpu_plan and plan_zero_width[step_idx]:
+                    # Zero-width step on non-differentiable explicit grid:
+                    # skip step_fn so singular endpoints (e.g. time_grid=ones(2))
+                    # never compute 0 * inf = NaN, and project carried state if needed.
+                    xt_next = xt
+                    if correct_zero_width and projx:
+                        frac_zero_t = cast(Tensor, frac_zero)
+                        snap_dtype = (
+                            xt.new_empty(1) + frac_zero_t
+                            if xt.dtype != frac_zero_t.dtype
+                            else frac_zero_t
+                        ).dtype
+                        if xt.dtype != snap_dtype:
+                            xt_next = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
+                                dtype=xt.dtype
+                            )
                 else:
                     xt_next = step_fn(
                         velocity_func,
@@ -640,6 +723,8 @@ class RiemannianODESolver(Solver):
                                     self.manifold.projx(base) if step_idx == 0 else base
                                 )
                                 xts.append(snap + (interp_q - interp_b))
+                            elif plan_zero_width[step_idx]:
+                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
                             else:
                                 xts.append(
                                     interp(
