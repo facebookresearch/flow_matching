@@ -3231,6 +3231,31 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 )
                 self.assertTrue(torch.isfinite(dx_90_g).all())
                 self.assertTrue(torch.equal(dx_90_g, dx_90_ng))
+                # Subnormal half-factor mid-overflow isolation (x1=2^64 and x0=-2^127, x1=2^127)
+                t_mo = torch.tensor([2.0**-149, 0.5], device=dev, requires_grad=True)
+                x_mo = torch.tensor([2.0**64, 1.0], device=dev)
+                s_mo = AffineProbPath(PolynomialConvexScheduler(1.0 / 16.0)).sample(
+                    torch.zeros_like(x_mo), x_mo, t_mo
+                )
+                (gt_mo,) = torch.autograd.grad(s_mo.dx_t[1], (t_mo,))
+                self.assertEqual(gt_mo[0].item(), 0.0)
+                self.assertTrue(torch.isfinite(gt_mo).all())
+                x0_mo2 = torch.tensor(
+                    [[-(2.0**127)], [0.0]], device=dev, requires_grad=True
+                )
+                x1_mo2 = torch.tensor(
+                    [[2.0**127], [1.0]], device=dev, requires_grad=True
+                )
+                t_mo2 = torch.tensor([2.0**-149, 0.5], device=dev, requires_grad=True)
+                s_mo2 = AffineProbPath(PolynomialConvexScheduler(1.0 / 16.0)).sample(
+                    x0_mo2, x1_mo2, t_mo2
+                )
+                gx0_mo2, gx1_mo2, gt_mo2 = torch.autograd.grad(
+                    s_mo2.dx_t[1].sum(), (x0_mo2, x1_mo2, t_mo2)
+                )
+                self.assertEqual(gx0_mo2[0, 0].item(), 0.0)
+                self.assertEqual(gx1_mo2[0, 0].item(), 0.0)
+                self.assertEqual(gt_mo2[0].item(), 0.0)
 
 
 if __name__ == "__main__":

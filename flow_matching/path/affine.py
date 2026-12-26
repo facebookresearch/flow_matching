@@ -307,6 +307,15 @@ def _poly_scaled_subnormal_dx(
     half = half_w.to(dtype=safe_t.dtype) if wide else half_w
     use_row = pos_still_inf & torch.isfinite(half.detach())
     half = torch.where(use_row, half, torch.zeros_like(half))
+    if _needs_grad(t_r, diff_x):
+        mid_det = diff_x.detach() * half.detach()
+        fin_scaled = (
+            use_row & torch.isfinite(mid_det) & torch.isfinite(mid_det * half.detach())
+        )
+        safe_diff = torch.where(fin_scaled, diff_x, torch.zeros_like(diff_x))
+        safe_half = torch.where(fin_scaled, half, torch.zeros_like(half))
+        scaled_dx = (safe_diff * safe_half) * safe_half
+        return torch.where(fin_scaled, scaled_dx, finite_dx), is_sing & (~fin_scaled)
     scaled_dx = (diff_x * half) * half
     return torch.where(use_row, scaled_dx, finite_dx), is_sing & (~use_row)
 
