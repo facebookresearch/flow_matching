@@ -1020,6 +1020,98 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                 emp_jump = float((traj_q[1] == 2).float().mean().item())
                 expected_jump = -math.expm1(-0.25)
                 self.assertAlmostEqual(emp_jump, expected_jump, delta=0.04)
+                # Split-log product: c=2^-35 * q=2^-1040 underflows to 0 if multiplied before log,
+                # yet h * c * q / t = 0.5 * 2^-35 * 2^-1040 / 2^-1074 = 0.25!
+                src_p2 = torch.tensor(
+                    [1.0, 0.0, 2.0**-1040], device=dev, dtype=torch.float64
+                )
+                solver_q2 = MixtureDiscreteEulerSolver(
+                    model=model0,
+                    path=MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                    source_distribution_p=src_p2,
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(459)
+                    else:
+                        torch.cuda.manual_seed(459)
+                    traj_q2 = solver_q2.sample(
+                        x_init=x0_q,
+                        step_size=None,
+                        div_free=2.0**-35,
+                        time_grid=torch.tensor(
+                            [2.0**-1074, 0.5, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                self.assertAlmostEqual(
+                    float((traj_q2[1] == 2).float().mean().item()),
+                    expected_jump,
+                    delta=0.04,
+                )
+                # Direct regression check: h1_coef == inf sets check_fallback=True while c*q underflows
+                model_t1 = _ConstPointMassModel(target_tok=1, vocab_size=3)
+                solver_p01 = MixtureDiscreteEulerSolver(
+                    model=model_t1,
+                    path=MixtureDiscreteProbPath(PolynomialConvexScheduler(0.01)),
+                    vocabulary_size=3,
+                    source_distribution_p=torch.tensor(
+                        [1.0, 0.0, 1e-30], device=dev, dtype=torch.float64
+                    ),
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(460)
+                    else:
+                        torch.cuda.manual_seed(460)
+                    traj_p01 = solver_p01.sample(
+                        x_init=torch.zeros((256, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        div_free=1e-300,
+                        time_grid=torch.tensor(
+                            [2.0**-1074, 0.5, 1.0], device=dev, dtype=torch.float64
+                        ),
+                        return_intermediates=True,
+                    )
+                self.assertEqual(float((traj_p01[1] == 1).float().mean().item()), 1.0)
+                # Both h1_norm=0.5 and h0_norm~=0.1012 finite when c=1e-10, q=1e-314, t=2^-1074
+                solver_mix = MixtureDiscreteEulerSolver(
+                    model=model_t1,
+                    path=MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                    source_distribution_p=torch.tensor(
+                        [1.0, 0.0, 1e-314], device=dev, dtype=torch.float64
+                    ),
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(461)
+                    else:
+                        torch.cuda.manual_seed(461)
+                    traj_mix = solver_mix.sample(
+                        x_init=x0_q,
+                        step_size=None,
+                        div_free=1e-10,
+                        time_grid=torch.tensor(
+                            [2.0**-1074, 0.5 + 2.0**-1074, 1.0],
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        return_intermediates=True,
+                    )
+                self.assertAlmostEqual(
+                    float((traj_mix[1] == 1).float().mean().item()), 0.3757, delta=0.04
+                )
+                self.assertAlmostEqual(
+                    float((traj_mix[1] == 2).float().mean().item()), 0.0761, delta=0.03
+                )
 
             # 2. time_grid outside [0, 1] raises ValueError
             with self.subTest(device=dev, case="time_grid_out_of_unit_interval"):
@@ -1116,6 +1208,33 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                             x_b, step_size=None, div_free=1.0, time_grid=tg_b
                         )
                     self.assertTrue(torch.equal(out_sub, out_ref))
+                # Overridden __call__ subclass must NOT match built-in fast path
+                custom_called = False
+
+                class _CustomPoly(PolynomialConvexScheduler):
+                    def __call__(self, t: torch.Tensor):  # type: ignore[override]
+                        nonlocal custom_called
+                        custom_called = True
+                        return super().__call__(t)
+
+                s_cp = MixtureDiscreteEulerSolver(
+                    model=model1,
+                    path=MixtureDiscreteProbPath(_CustomPoly(2.0)),
+                    vocabulary_size=3,
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(78)
+                    else:
+                        torch.cuda.manual_seed(78)
+                    s_cp.sample(
+                        torch.zeros((2, 1), device=dev, dtype=torch.long),
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                    )
+                self.assertTrue(custom_called)
 
 
 if __name__ == "__main__":

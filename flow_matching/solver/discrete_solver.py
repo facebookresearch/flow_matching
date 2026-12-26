@@ -75,16 +75,22 @@ def _validate_div_free_value(val: Any) -> float:
 
 
 def _safe_hazard_coef(
-    h_r: Tensor, factor: Union[float, Tensor], num: Tensor, den: Tensor
+    h_r: Tensor,
+    factor: Union[float, Tensor],
+    num: Tensor,
+    den: Tensor,
+    extra_factor: Optional[Tensor] = None,
 ) -> Tensor:
-    """Compute non-negative dimensionless hazard ``h_r * factor * num / den`` safely.
+    """Compute non-negative dimensionless hazard ``h_r * factor * extra_factor * num / den`` safely.
 
-    Falls back to log-space arithmetic when all operands are positive and finite
-    yet direct multiplication overflows to ``+inf`` or underflows to ``0`` (for
-    example ``h = 0.5, factor = 2^-1025, den = 2^-1025`` or ``h = 2^-1040,
-    den = 2^-1040``).
+    Falls back to log-space arithmetic (summing separate logs of every factor so
+    products like ``2^-35 * 2^-1040`` do not underflow to ``0`` before taking
+    logs) when all operands are positive and finite yet direct multiplication
+    overflows, underflows, or produces ``0 * inf = NaN``.
     """
     direct = (h_r * factor) * (num / den)
+    if extra_factor is not None:
+        direct = direct * extra_factor
     if isinstance(factor, Tensor):
         pos_f: Optional[Tensor] = (factor > 0) & torch.isfinite(factor)
     else:
@@ -101,6 +107,8 @@ def _safe_hazard_coef(
     )
     if pos_f is not None:
         pos_all = pos_all & pos_f
+    if extra_factor is not None:
+        pos_all = pos_all & (extra_factor > 0) & torch.isfinite(extra_factor)
     need_log = pos_all & ((~torch.isfinite(direct)) | (direct == 0))
     safe_h = torch.where(need_log, h_r, torch.ones_like(h_r))
     safe_n = torch.where(need_log, num, torch.ones_like(num))
@@ -110,10 +118,11 @@ def _safe_hazard_coef(
         log_f: Union[float, Tensor] = torch.log(safe_f)
     else:
         log_f = math.log(factor)
-    log_val = torch.exp(
-        torch.log(safe_h) + log_f + torch.log(safe_n) - torch.log(safe_d)
-    )
-    return torch.where(need_log, log_val, direct)
+    log_sum = torch.log(safe_h) + log_f + torch.log(safe_n) - torch.log(safe_d)
+    if extra_factor is not None:
+        safe_ex = torch.where(need_log, extra_factor, torch.ones_like(extra_factor))
+        log_sum = log_sum + torch.log(safe_ex)
+    return torch.where(need_log, torch.exp(log_sum), direct)
 
 
 class MixtureDiscreteEulerSolver(Solver):
@@ -900,9 +909,10 @@ class MixtureDiscreteEulerSolver(Solver):
                                     other_mass > 0,
                                     _safe_hazard_coef(
                                         h.to(dtype=rate_dtype).reshape(()),
-                                        (div_free_scalar / scale_c) * other_mass_r,
+                                        div_free_scalar / scale_c,
                                         rev_num.to(dtype=rate_dtype).reshape(()),
                                         rev_den.to(dtype=rate_dtype).reshape(()),
+                                        extra_factor=other_mass_r,
                                     ).to(dtype=rate_dtype),
                                     zero_rate,
                                 )
