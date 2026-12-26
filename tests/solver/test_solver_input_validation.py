@@ -6,6 +6,7 @@
 
 import math
 import unittest
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -823,6 +824,495 @@ class TestODESolverInputValidation(unittest.TestCase):
         )
         self.assertEqual(tuple(out_interm.shape), (1, 2, 3))
         torch.testing.assert_close(out_interm[0], x, rtol=0.0, atol=0.0)
+
+    def test_r4_ode_empty_states_tolerances_half_time_grid_scalar_log_p0_and_half_module(
+        self,
+    ) -> None:
+        """Verify empty-state adaptive ODEs, pairwise/tuple tolerance checks, half time_grid promotion, B=1 0-D float64 log_p0, and half-weight fp32-output nn.Module."""
+
+        class _ZeroField(torch.nn.Module):
+            def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return torch.zeros_like(x)
+
+        class _HalfWeightFloatOut(torch.nn.Module):
+            def __init__(self, dtype: torch.dtype, device: str) -> None:
+                super().__init__()
+                with torch.random.fork_rng(
+                    devices=[] if device == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if device == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    self.lin = torch.nn.Linear(
+                        4, 4, bias=False, device=device, dtype=dtype
+                    )
+                with torch.no_grad():
+                    self.lin.weight.copy_(
+                        torch.eye(4, device=device).to(dtype=dtype) * 0.5
+                    )
+
+            def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return self.lin(x).float()
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            zero_solver = ODESolver(_ZeroField())
+
+            # 1. Empty states (0, 4) and (2, 0) work cleanly on adaptive dopri5 (sample + likelihood, no hang!)
+            for e_shape in ((0, 4), (2, 0)):
+                with self.subTest(device=dev, case="empty_dopri5", shape=e_shape):
+                    x_e = torch.empty(e_shape, device=dev, requires_grad=True)
+                    tg3 = torch.tensor([0.0, 0.5, 1.0], device=dev)
+                    out_e = zero_solver.sample(
+                        x_e,
+                        step_size=None,
+                        method="dopri5",
+                        time_grid=tg3,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    self.assertEqual(tuple(out_e.shape), (3, *e_shape))
+                    self.assertTrue(out_e.requires_grad)
+                    out_ef = zero_solver.sample(
+                        x_e, step_size=None, method="dopri5", time_grid=tg3
+                    )
+                    self.assertEqual(tuple(out_ef.shape), e_shape)
+                    self.assertFalse(out_ef.requires_grad)
+                    sol_l, ll_l = zero_solver.compute_likelihood(
+                        x_e,
+                        lambda z: torch.full(
+                            (z.shape[0],), -1.25, device=z.device, dtype=torch.float64
+                        ),
+                        step_size=None,
+                        method="dopri5",
+                        time_grid=torch.tensor([1.0, 0.0], device=dev),
+                        exact_divergence=True,
+                        allow_unused_x=True,
+                    )
+                    self.assertEqual(tuple(sol_l.shape), e_shape)
+                    self.assertEqual(tuple(ll_l.shape), (e_shape[0],))
+                    self.assertEqual(ll_l.dtype, torch.float64)
+                    # Invalid method still fails loudly even on empty states
+                    with self.assertRaises(ValueError):
+                        zero_solver.sample(x_e, step_size=None, method="nonexistent")
+
+            # 2. Pairwise/elementwise partial-zero tolerances & wrong tuple lengths raise ValueError
+            x_tol = torch.ones((2, 2), device=dev)
+            with self.subTest(device=dev, case="tolerance_partial_zero_and_tuple_len"):
+                for bad_a, bad_r in (
+                    (
+                        torch.tensor([0.0, 1e-5], device=dev),
+                        torch.tensor([0.0, 1e-5], device=dev),
+                    ),
+                    (
+                        np.array([0.0, 1e-5], dtype=np.float32),
+                        np.array([0.0, 1e-5], dtype=np.float32),
+                    ),
+                    (torch.tensor([0.0, 1e-5], device=dev), 0.0),
+                    (0.0, torch.tensor([0.0, 1e-5], device=dev)),
+                    (
+                        torch.tensor([1e-5, 1e-5], device=dev),
+                        torch.tensor([1e-5, 1e-5, 1e-5], device=dev),
+                    ),
+                    ((0.0, 1e-5), (0.0, 1e-5)),
+                    ((torch.tensor([1e-5, 1e-5]), torch.tensor([1e-5, 1e-5])), 1e-5),
+                ):
+                    with self.assertRaises(ValueError):
+                        zero_solver.sample(
+                            x_tol,
+                            step_size=None,
+                            method="dopri5",
+                            atol=bad_a,
+                            rtol=bad_r,
+                        )
+                # Disjoint zero coordinates (atol=[0, 1e-5], rtol=[1e-5, 0]) are valid!
+                ok_disjoint = zero_solver.sample(
+                    x_tol,
+                    step_size=None,
+                    method="dopri5",
+                    atol=torch.tensor([0.0, 1e-5], device=dev),
+                    rtol=torch.tensor([1e-5, 0.0], device=dev),
+                )
+                torch.testing.assert_close(ok_disjoint, x_tol)
+                # Coordinate scalar tuple & length-1 unwrapped tensor/scalar tuples work on plain sample
+                ok_coord_t = ODESolver(lambda x, t: x).sample(
+                    torch.ones((3, 2), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(1e-5, 2e-5),
+                )
+                ok_coord_ref = ODESolver(lambda x, t: x).sample(
+                    torch.ones((3, 2), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=torch.tensor([1e-5, 2e-5], device=dev),
+                )
+                torch.testing.assert_close(
+                    ok_coord_t, ok_coord_ref, rtol=1e-5, atol=1e-5
+                )
+                ok_1t = ODESolver(lambda x, t: 0.5 * x).sample(
+                    torch.ones((2, 3), device=dev),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(torch.tensor([1e-5, 1e-5, 1e-5], device=dev),),
+                )
+                self.assertEqual(tuple(ok_1t.shape), (2, 3))
+                for st_atol in (
+                    (torch.tensor(1e-5, device=dev), torch.tensor(2e-5, device=dev)),
+                    (
+                        torch.tensor([1e-5], device=dev),
+                        torch.tensor([2e-5], device=dev),
+                    ),
+                ):
+                    ok_st = ODESolver(lambda x, t: x).sample(
+                        torch.ones((3, 2), device=dev),
+                        step_size=None,
+                        method="dopri5",
+                        atol=st_atol,
+                    )
+                    torch.testing.assert_close(
+                        ok_st, ok_coord_ref, rtol=1e-5, atol=1e-5
+                    )
+                # Zero initial adaptive error scale (atol=0 where x0=0, or augmented log_det atol=0) raises ValueError
+                with self.assertRaises(ValueError):
+                    ODESolver(lambda x, t: x).sample(
+                        torch.tensor([[0.0, 1.0]], device=dev),
+                        step_size=None,
+                        method="dopri5",
+                        atol=(0.0, 1e-5),
+                        rtol=(1e-5, 0.0),
+                    )
+                with self.assertRaises(ValueError):
+                    ODESolver(lambda x, t: x).compute_likelihood(
+                        torch.ones((3, 2), device=dev),
+                        lambda z: z.sum(dim=-1),
+                        step_size=None,
+                        method="dopri5",
+                        atol=(1e-5, 0.0),
+                        rtol=(1e-5, 1e-5),
+                        exact_divergence=True,
+                    )
+                if dev == "cuda":
+                    with torch.device("cuda"):
+                        x_cd = torch.ones((3, 2))
+                        for cd_atol in (
+                            (1e-5, 2e-5),
+                            torch.full((2,), 1e-5),
+                            (1e-5, x_cd.new_tensor(2e-5)),
+                        ):
+                            out_cd = ODESolver(lambda x, t: x).sample(
+                                x_cd, step_size=None, method="dopri5", atol=cd_atol
+                            )
+                            self.assertEqual(out_cd.device.type, "cuda")
+                # Likelihood (2 state tensors) rejects length-1 or length-3 tuples and slot-0 both-zero
+                for bad_la, bad_lr in (
+                    ((0.0, 1e-5), (0.0, 1e-5)),
+                    ((1e-5,), 1e-5),
+                    ((1e-5, 1e-5, 1e-5), 1e-5),
+                ):
+                    with self.assertRaises(ValueError):
+                        zero_solver.compute_likelihood(
+                            x_tol,
+                            lambda z: torch.zeros(z.shape[0], device=z.device),
+                            step_size=None,
+                            method="dopri5",
+                            atol=bad_la,
+                            rtol=bad_lr,
+                            allow_unused_x=True,
+                        )
+
+            # 3. Half-precision time_grid promotes to float32 before odeint (no bf16 midpoint rounding to 1.0)
+            with self.subTest(device=dev, case="half_time_grid_promoted_for_odeint"):
+                seen_stage_t: list[tuple[torch.dtype, float]] = []
+
+                def _record_t(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    seen_stage_t.append((t.dtype, float(t.item())))
+                    return torch.ones_like(x) * (2.0 * t)
+
+                tg_bf = torch.tensor(
+                    [0.0, 0.99609375, 1.0], device=dev, dtype=torch.bfloat16
+                )
+                y_bf = ODESolver(_record_t).sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.float32),
+                    step_size=None,
+                    method="midpoint",
+                    time_grid=tg_bf,
+                )
+                self.assertTrue(all(dt == torch.float32 for dt, _ in seen_stage_t))
+                self.assertTrue(any(0.997 < tv < 0.999 for _, tv in seen_stage_t))
+                torch.testing.assert_close(
+                    y_bf, torch.ones((1, 2), device=dev), rtol=1e-4, atol=1e-4
+                )
+
+            # 4. B = 1 0-D float64 log_p0 reshapes to (1,) and preserves float64 promotion
+            with self.subTest(device=dev, case="b1_scalar_fp64_log_p0_promotion"):
+                _, ll_b1 = zero_solver.compute_likelihood(
+                    torch.ones((1, 2), device=dev, dtype=torch.float32),
+                    lambda z: torch.tensor(-1.5, device=z.device, dtype=torch.float64),
+                    step_size=0.5,
+                    exact_divergence=True,
+                    allow_unused_x=True,
+                )
+                self.assertEqual(tuple(ll_b1.shape), (1,))
+                self.assertEqual(ll_b1.dtype, torch.float64)
+                torch.testing.assert_close(ll_b1.item(), -1.5, rtol=0.0, atol=1e-12)
+
+            # 5. Half-weight nn.Module returning fp32 does not crash on step 2
+            for h_dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and h_dt == torch.float16:
+                    continue
+                with self.subTest(device=dev, case="half_weight_fp32_out", dtype=h_dt):
+                    mod_hf = _HalfWeightFloatOut(h_dt, dev)
+                    x_hf = torch.ones((2, 4), device=dev, dtype=h_dt)
+                    y_hf = ODESolver(mod_hf).sample(
+                        x_hf, step_size=0.25, method="euler", widen_model_input=False
+                    )
+                    self.assertEqual(y_hf.dtype, h_dt)
+                    # Exact 4-step Euler for dx/dt = 0.5*x: (1 + 0.125)^4 = 1.601806640625
+                    torch.testing.assert_close(
+                        y_hf.float(),
+                        torch.full((2, 4), 1.125**4, device=dev),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+
+            # 6. Unrelated half metadata buffer & unhashable @dataclass nn.Module keep fp32 widening
+            class _BufModule(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.register_buffer(
+                        "stats", torch.ones(1, device=dev, dtype=torch.float16)
+                    )
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    return 2.0**-11 + 8.0 * (x.float() - 1.0)
+
+            @dataclass
+            class _DataclassModule(_BufModule):
+                scale: float = 1.0
+
+                def __post_init__(self) -> None:
+                    super().__init__()
+
+            for mod_w in (_BufModule(), _DataclassModule()):
+                y_mw = ODESolver(mod_w).sample(
+                    torch.ones((2, 1), device=dev, dtype=torch.float16),
+                    step_size=0.25,
+                    method="euler",
+                )
+                torch.testing.assert_close(
+                    y_mw.float(),
+                    torch.full((2, 1), 1.0048828125, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
+            # 7. BF16 scalar-parameter model that upcasts via .float() keeps fp32 state/time precision,
+            #    empty-batch keeps time_grid gradient live, and likelihood/tuple shapes match torchdiffeq.
+            class _Bf16ScalarParamField(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.scale = torch.nn.Parameter(
+                        torch.tensor(1.0, device=dev, dtype=torch.bfloat16)
+                    )
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    return 0.0 * x.float() + self.scale.float() / (1.0 - t.float())
+
+            f_sp = _Bf16ScalarParamField()
+            y_sp = ODESolver(f_sp).sample(
+                torch.zeros((1, 1), device=dev, dtype=torch.bfloat16),
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor(
+                    [0.0, 1.0 - 2.0**-10, 1.0], device=dev, dtype=torch.float32
+                ),
+                enable_grad=True,
+            )
+            torch.testing.assert_close(y_sp.float().item(), 2.0, rtol=1e-2, atol=1e-2)
+            (g_sp,) = torch.autograd.grad(y_sp.float().sum(), (f_sp.scale,))
+            self.assertTrue(torch.isfinite(g_sp).all())
+
+            tg_eg = torch.tensor([0.0, 1.0], device=dev, requires_grad=True)
+            out_eg = zero_solver.sample(
+                torch.empty((0, 4), device=dev),
+                step_size=0.5,
+                method="euler",
+                time_grid=tg_eg,
+                enable_grad=True,
+            )
+            (g_tg_e,) = torch.autograd.grad(out_eg.sum(), (tg_eg,), allow_unused=True)
+            self.assertIsNotNone(g_tg_e)
+
+            # compute_likelihood per-state rtol tensor paired with tuple atol
+            _, ll_pt = ODESolver(lambda x, t: x).compute_likelihood(
+                torch.ones((2, 3), device=dev, dtype=torch.float64),
+                lambda z: torch.zeros(z.shape[0], device=z.device, dtype=torch.float64),
+                step_size=None,
+                method="dopri5",
+                atol=(0.0, 1e-5),
+                rtol=torch.tensor([1e-5, 0.0], device=dev, dtype=torch.float64),
+                exact_divergence=True,
+            )
+            self.assertTrue(torch.isfinite(ll_pt).all())
+
+            # Plain sample preserves (2, 1) shape of tuple of 1-element ndarrays
+            w_u = torch.tensor(
+                [[0.0, 4.0], [0.0, 0.0]], device=dev, dtype=torch.float64
+            )
+            out_21 = ODESolver(lambda x, t: x * w_u).sample(
+                torch.ones((2, 2), device=dev, dtype=torch.float64),
+                step_size=None,
+                method="dopri5",
+                atol=(np.array([1e-5]), np.array([1.0])),
+                rtol=0.0,
+            )
+            torch.testing.assert_close(
+                out_21[0, 1].item(), math.exp(4.0), rtol=1e-3, atol=1e-3
+            )
+
+            # Stateful half-Conv1d never replays a step, and flattened (6,) zero scale raises ValueError
+            class _CountingHalfLinear(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.calls = 0
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        self.lin = torch.nn.Linear(
+                            2, 2, bias=False, device=dev, dtype=torch.bfloat16
+                        )
+                    with torch.no_grad():
+                        self.lin.weight.zero_()
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    self.calls += 1
+                    return self.lin(x).float() + float(self.calls)
+
+            mod_cc = _CountingHalfLinear()
+            y_cc = ODESolver(mod_cc).sample(
+                torch.zeros((2, 2), device=dev, dtype=torch.bfloat16),
+                step_size=0.5,
+                method="euler",
+                widen_model_input=False,
+            )
+            self.assertEqual(mod_cc.calls, 2)
+            torch.testing.assert_close(
+                y_cc.float(),
+                torch.full((2, 2), 1.5, device=dev),
+                rtol=1e-2,
+                atol=1e-2,
+            )
+            with self.assertRaises(ValueError):
+                ODESolver(lambda x, t: x).compute_likelihood(
+                    torch.tensor(
+                        [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
+                        device=dev,
+                        dtype=torch.float64,
+                    ),
+                    lambda z: torch.zeros(
+                        z.shape[0], device=z.device, dtype=torch.float64
+                    ),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(
+                        torch.tensor(
+                            [0.0, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5],
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        1e-5,
+                    ),
+                    rtol=1e-5,
+                    exact_divergence=True,
+                )
+            # Valid flat augmented mask where atol=0 aligns only with nonzero x0=[1.] must succeed
+            x_fl = torch.tensor([[0.0], [1.0]], device=dev, dtype=torch.float64)
+            a_fl = torch.tensor([1e-5, 0.0], device=dev, dtype=torch.float64)
+            r_fl = torch.full_like(a_fl, 1e-5)
+            t1e5 = torch.tensor(1e-5, device=dev, dtype=torch.float64)
+            sol_fl, ll_fl = ODESolver(lambda x, t: 0.1 * x).compute_likelihood(
+                x_1=x_fl,
+                log_p0=lambda z: -z.square().flatten(1).sum(1),
+                step_size=None,
+                method="dopri5",
+                atol=(a_fl, t1e5),
+                rtol=(r_fl, t1e5),
+                exact_divergence=True,
+            )
+            self.assertTrue(
+                torch.isfinite(sol_fl).all() and torch.isfinite(ll_fl).all()
+            )
+            with self.assertRaises(ValueError):
+                ODESolver(lambda x, t: 0.1 * x).compute_likelihood(
+                    x_1=x_fl,
+                    log_p0=lambda z: -z.square().flatten(1).sum(1),
+                    step_size=None,
+                    method="dopri5",
+                    atol=(a_fl.flip(0), t1e5),
+                    rtol=(r_fl, t1e5),
+                    exact_divergence=True,
+                )
+
+            # Default widen_model_input=True preserves main's fp32 state/time precision even when
+            # the module holds a BF16 Linear used only on conditioning (no heuristic suppression)
+            class _CondLinearField(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(0)
+                        else:
+                            torch.cuda.manual_seed(0)
+                        self.proj = torch.nn.Linear(
+                            1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                        )
+                    with torch.no_grad():
+                        self.proj.weight.fill_(1.0)
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    c = self.proj(torch.ones_like(x, dtype=torch.bfloat16)).float()
+                    return c / (1.0 - x.float())
+
+            y_cl = ODESolver(_CondLinearField()).sample(
+                torch.zeros((2, 1), device=dev, dtype=torch.bfloat16),
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor(
+                    [0.0, 1.0 - 2.0**-10, 1.0], device=dev, dtype=torch.float32
+                ),
+                preserve_time_dtype=True,
+            )
+            torch.testing.assert_close(
+                y_cl.float(), torch.full((2, 1), 2.0, device=dev), rtol=2e-2, atol=2e-2
+            )
+            with self.assertRaises(TypeError):
+                zero_solver.sample(  # type: ignore[call-overload]
+                    torch.ones((1, 2), device=dev),
+                    step_size=0.5,
+                    widen_model_input=1,
+                )
+            # Empty likelihood still rejects wrong-length iterable tolerances (r5058307619)
+            for bad_el_tol in (
+                torch.tensor([1e-5], device=dev),
+                np.array([1e-5, 1e-5, 1e-5], dtype=np.float32),
+            ):
+                with self.assertRaises(ValueError):
+                    zero_solver.compute_likelihood(
+                        torch.empty((0, 4), device=dev),
+                        lambda z: torch.zeros(z.shape[0], device=z.device),
+                        step_size=None,
+                        method="dopri5",
+                        atol=bad_el_tol,
+                        exact_divergence=True,
+                    )
 
 
 if __name__ == "__main__":
