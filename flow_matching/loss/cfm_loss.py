@@ -425,15 +425,10 @@ class ConditionalFlowMatchingLoss(_Loss):
             denom = torch.maximum(a2 + s2, tiny_t)
             return torch.minimum(a2, gamma_t * s2) / denom
 
-        # Custom callable weight w(t) — sanitize wholly-masked rows' times to
-        # interior 0.5 before calling lw so singular endpoint times (e.g. t = 0
-        # in s / t) never leak NaN gradients into shared parameters or t.grad.
-        t_call = (
-            torch.where(sample_valid, t_1d, torch.full_like(t_1d, 0.5))
-            if sample_valid is not None
-            else t_1d
-        )
-        w = lw(t_call)
+        # Custom callable weight w(t) receives t_1d verbatim (callers may return
+        # batch-level scalars such as a * t.sum() or have interior singularities
+        # such as 1 / (t - 0.5) where substituting 0.5 would alter valid rows).
+        w = lw(t_1d)
         if not isinstance(w, Tensor):
             raise TypeError(
                 f"loss_weight callable must return a Tensor, got {type(w).__name__}."
@@ -512,44 +507,34 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
             return mask_w, denom, denom > 0.0, row_bad
 
-        # Promote to at least max(mask.dtype, acc_dtype) BEFORE comparisons, where,
-        # and selective per-sample scaling so:
-        # - unsigned integer masks (uint16/uint32/uint64) convert cleanly before `< 0`,
-        # - narrow masks (e.g. fp16 [[2^-10, 32768]] or fp32 [[2^-80, 2^80]]) never
-        #   underflow ratios or overflow mask gradients before widening,
-        # - well-scaled rows (including large dynamic ranges like [[2^-80, 2^80]] in
-        #   fp32 or [[2^-550, 2^550]] in fp64) stay bitwise unscaled (scale = 1.0),
-        # - extreme-scale rows (sum overflow > acc_max / 2 or underflow < acc_tiny * 2^16,
-        #   e.g. 1e38, 1e-40, fp64 +-1e-100) normalize cleanly without overflow/underflow,
-        # - 1-D differentiable masks retain an intact autograd connection (zero grad).
-        work_dtype = (
-            _promoted_float_dtype(m_exp.dtype, acc_dtype)
-            if m_exp.dtype.is_floating_point
-            else (torch.float64 if device.type != "mps" else acc_dtype)
-        )
+        # Accumulate non-boolean masks in float64 off MPS (acc_dtype on MPS) so
+        # unsigned integers convert cleanly before `< 0`, narrow float masks never
+        # underflow ratios or overflow gradients, and FP32 extreme masks (e.g.
+        # 1e38 * residual^2, 1e-40, or [[2^-26, 2^127]]) stay well inside the
+        # working exponent range without rescaling normal dynamic ranges.
+        work_dtype = torch.float64 if device.type != "mps" else acc_dtype
         m_work = m_exp.to(dtype=work_dtype)
         bad_mask = (~torch.isfinite(m_work)) | (m_work < 0.0)
         src_work = torch.where(bad_mask, torch.zeros_like(m_work), m_work)
-        acc_finfo = torch.finfo(acc_dtype)
-        acc_lo = float(acc_finfo.tiny) * 65536.0
+        work_finfo = torch.finfo(work_dtype)
+        work_lo = float(work_finfo.tiny) * 65536.0
         if m_work.ndim == 1:
             row_bad = bad_mask
             pos = src_work > 0.0
-            acc_hi_1d = float(acc_finfo.max) * 0.5
-            need_scale_1d = (src_work > acc_hi_1d) | (pos & (src_work < acc_lo))
+            work_hi_1d = float(work_finfo.max) * 0.5
+            need_scale_1d = (src_work > work_hi_1d) | (pos & (src_work < work_lo))
             safe_max = torch.where(
                 need_scale_1d, src_work.detach(), torch.ones_like(src_work)
             )
-            mask_w = (src_work / safe_max).to(dtype=acc_dtype)
+            mask_w = src_work / safe_max
             return mask_w, mask_w, pos & (~row_bad), row_bad
 
         reduce_dims = tuple(range(1, m_work.ndim))
         row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
         if m_work.numel() == 0:
-            empty_w = src_work.to(dtype=acc_dtype)
-            zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
+            zero_d = torch.zeros((batch_size,), device=device, dtype=work_dtype)
             false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
-            return empty_w, zero_d, false_b, row_bad
+            return src_work, zero_d, false_b, row_bad
 
         row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
         row_has_pos = row_max > 0.0
@@ -557,13 +542,12 @@ class ConditionalFlowMatchingLoss(_Loss):
         for dim_sz in m_work.shape[1:]:
             n_per_row = n_per_row * dim_sz
         n_t = torch.full((), n_per_row, device=device, dtype=work_dtype).clamp_min(1.0)
-        acc_hi = (float(acc_finfo.max) * 0.5) / n_t
-        need_scale = (row_max > acc_hi) | (row_has_pos & (row_max < acc_lo))
+        work_hi = (float(work_finfo.max) * 0.5) / n_t
+        need_scale = (row_max > work_hi) | (row_has_pos & (row_max < work_lo))
         safe_max = unsqueeze_to_match(
             torch.where(need_scale, row_max, torch.ones_like(row_max)), src_work
         )
-        norm_m = src_work / safe_max
-        mask_w = norm_m.to(dtype=acc_dtype)
+        mask_w = src_work / safe_max
         denom = mask_w.sum(dim=reduce_dims)
         return mask_w, denom, row_has_pos & (~row_bad), row_bad
 
@@ -758,14 +742,17 @@ class ConditionalFlowMatchingLoss(_Loss):
                 else None
             )
 
-            # Promote residual accumulation to match weights.dtype (e.g. float64 when
-            # min_snr_gamma=1e40 or float64 t) so backward through diff^2 never narrows
-            # huge finite weights to +inf and creates 0 * inf = NaN!
+            # Promote residual accumulation to match weights.dtype AND non-boolean
+            # mask_w.dtype (e.g. float64 for min_snr_gamma=1e40, float64 t, or
+            # non-boolean masks off MPS) so neither huge weights nor mask_w * diff^2
+            # overflow or underflow before reduction!
             err_dtype = (
                 _promoted_float_dtype(acc_dtype, weights.dtype)
                 if weights is not None
                 else acc_dtype
             )
+            if mask_w is not None:
+                err_dtype = _promoted_float_dtype(err_dtype, mask_w.dtype)
             if mask_w is not None and mask_w.dtype != err_dtype:
                 mask_w = mask_w.to(dtype=err_dtype)
             if denom is not None and denom.dtype != err_dtype:
