@@ -10,13 +10,20 @@ import ipaddress
 import os
 import re
 import socket
+import stat
 import string
 import tempfile
 import unicodedata
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import BinaryIO, Callable, Optional, Union
 from urllib.parse import quote, unquote, urljoin, urlparse, urlunparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 
@@ -27,6 +34,9 @@ _WHATWG_C0_AND_SPACE = "".join(chr(c) for c in range(33))
 _URL_STRIP_CTL_TABLE = {9: None, 10: None, 13: None}
 _SPECIAL_URL_SCHEMES = frozenset({"file", "ftp", "http", "https", "ws", "wss"})
 _URL_SCHEME_CHARS = frozenset(string.ascii_lowercase + string.digits + "+-.")
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {"proxy-authorization", "authorization", "cookie"}
+)
 # Verify the first explicit `-sha256-<8+ hex>.` segment, or else the first
 # torch.hub-style `-<8+ hex>.` segment (case-insensitive, failing closed even for
 # all-digit prefixes). Mark the hash as `-sha256-<hash>` when an earlier segment such
@@ -42,7 +52,7 @@ def _strip_scheme_userinfo(text: str) -> str:
     # WHATWG parsers read an authority after a special scheme even without `//`
     # (`https:/u:p@h`, `https:\\u:p@h`, `https:u:p@h`), and a stray control or space
     # in the scheme or before `//` hides it from urllib; drop any `userinfo@` there
-    # in linear time.
+    # in linear time (including NFKC look-alikes such as U+FF20 / U+FE6B).
     colon = text.find(":")
     if colon <= 0:
         return text
@@ -60,9 +70,21 @@ def _strip_scheme_userinfo(text: str) -> str:
         start += 1
     if slashes < 2 and scheme not in _SPECIAL_URL_SCHEMES:
         return text
-    stops = [i for i in (text.find(ch, start) for ch in "/\\?#") if i != -1]
-    at = text.rfind("@", start, min(stops, default=len(text)))
-    return text if at == -1 else text[:start] + text[at + 1 :]
+    tail = text[start:]
+    # Find the ASCII authority stop boundary FIRST so NFKC look-alike delimiters
+    # (e.g. U+FF0F '／', U+FF1F '？', U+FF03 '＃') inside userinfo cannot mask `@`.
+    stops = [i for i in (tail.find(ch) for ch in "/\\?#") if i != -1]
+    stop = min(stops, default=len(tail))
+    at = tail.rfind("@", 0, stop)
+    if at != -1:
+        return text[:start] + tail[at + 1 :]
+    auth_raw = tail[:stop]
+    if not auth_raw.isascii():
+        norm_auth = unicodedata.normalize("NFKC", auth_raw)
+        norm_at = norm_auth.rfind("@")
+        if norm_at != -1:
+            return text[:start] + norm_auth[norm_at + 1 :] + tail[stop:]
+    return text
 
 
 def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
@@ -85,10 +107,26 @@ def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
             parsed = urlparse(normalized)
             host = parsed.hostname or ""
         except ValueError:
-            # Split the NFKC form: urllib rejected the netloc because NFKC (as applied
-            # by IDNA) maps look-alikes such as U+FF20 to '@', '?', '#', '/' or ':'.
+            # Strip any raw ASCII `userinfo@` before NFKC splitting so look-alike
+            # delimiters inside userinfo (e.g. `//user:pw\uff0f@host`) cannot mask `@`,
+            # then split the NFKC form so look-alike `@`, `?`, `#`, `/` are redacted too.
+            raw_head = re.split(r"[?#]", normalized, maxsplit=1)[0]
+            if raw_head.startswith("//"):
+                raw_auth_start = 2
+            else:
+                raw_sep = raw_head.find("://")
+                raw_auth_start = raw_sep + 3 if raw_sep != -1 else 0
+            raw_path_start = raw_head.find("/", raw_auth_start)
+            raw_auth = (
+                raw_head[raw_auth_start:]
+                if raw_path_start == -1
+                else raw_head[raw_auth_start:raw_path_start]
+            )
+            raw_rest = "" if raw_path_start == -1 else raw_head[raw_path_start:]
+            raw_pre = raw_head[:raw_auth_start] + raw_auth.rsplit("@", 1)[-1] + raw_rest
+
             head = re.split(
-                r"[?#]", unicodedata.normalize("NFKC", normalized), maxsplit=1
+                r"[?#]", unicodedata.normalize("NFKC", raw_pre), maxsplit=1
             )[0]
             if head.startswith("//"):
                 auth_start = 2
@@ -133,8 +171,17 @@ def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 
 
+def _idna_ascii_host(host: str) -> str:
+    if ":" in host or host.isascii():
+        return host
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ValueError(f"Checkpoint hostname is not valid IDNA: {host!r}") from exc
+
+
 class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection that verifies the connected peer IP before TLS or request bytes."""
+    """HTTPSConnection that verifies resolved and connected peer IPs before TLS."""
 
     _ip_checker: Optional[Callable[[IPAddress], bool]] = None
 
@@ -143,38 +190,77 @@ class _PeerCheckedHTTPSConnection(http.client.HTTPSConnection):
         self._create_connection = self._checked_create_connection
 
     def _checked_create_connection(self, address, *args, **kwargs):
-        sock = socket.create_connection(address, *args, **kwargs)
         checker = self._ip_checker
-        if checker is not None:
-            if self._tunnel_host is None:
+        if checker is None:
+            return socket.create_connection(address, *args, **kwargs)
+
+        if self._tunnel_host is None:
+            host, port = address[0], address[1]
+            lookup_host = _idna_ascii_host(host)
+            # Fail closed on DNS errors so a transient failure (e.g. SERVFAIL) never
+            # falls back to an unchecked second lookup inside socket.create_connection.
+            infos = socket.getaddrinfo(lookup_host, port, type=socket.SOCK_STREAM)
+            if not infos:
+                raise OSError(f"Checkpoint host {host!r} resolved to no addresses.")
+
+            validated_ips: list[str] = []
+            seen: set[str] = set()
+            for info in infos:
+                raw_ip = str(info[4][0])
+                ip_obj = ipaddress.ip_address(raw_ip.split("%", 1)[0])
+                if checker(ip_obj):
+                    raise ValueError(
+                        f"Checkpoint host {host!r} resolved to disallowed IP {ip_obj}."
+                    )
+                if raw_ip not in seen:
+                    seen.add(raw_ip)
+                    validated_ips.append(raw_ip)
+
+            last_exc: Optional[OSError] = None
+            sock = None
+            for ip_str in validated_ips:
+                try:
+                    sock = socket.create_connection((ip_str, port), *args, **kwargs)
+                    break
+                except OSError as exc:
+                    last_exc = exc
+            if sock is None:
+                if last_exc is not None:
+                    raise last_exc
+                raise OSError(f"Failed to connect to checkpoint host {host!r}.")
+
+            try:
                 peer_ip_str = sock.getpeername()[0].split("%", 1)[0]
                 peer = ipaddress.ip_address(peer_ip_str)
                 if checker(peer):
-                    sock.close()
                     raise ValueError(
-                        f"Checkpoint host {address[0]!r} resolved to disallowed IP {peer}."
+                        f"Checkpoint host {host!r} resolved to disallowed IP {peer}."
                     )
-            else:
-                # Behind an HTTPS proxy the TCP peer is the proxy itself. This client-side
-                # check is best-effort: names the client cannot resolve are skipped so
-                # proxy-only DNS environments still work, and a remote proxy may resolve
-                # DNS independently (TOCTOU), so the proxy's own egress policy must still
-                # block internal addresses.
-                try:
-                    for info in socket.getaddrinfo(
-                        self._tunnel_host, self._tunnel_port
-                    ):
-                        target_ip_str = str(info[4][0]).split("%", 1)[0]
-                        target = ipaddress.ip_address(target_ip_str)
-                        if checker(target):
-                            sock.close()
-                            raise ValueError(
-                                f"Checkpoint host {self._tunnel_host!r} resolved to disallowed IP {target}."
-                            )
-                except ValueError:
-                    raise
-                except OSError:
-                    pass
+            except BaseException:
+                sock.close()
+                raise
+            return sock
+
+        # Behind an HTTPS proxy the TCP peer is the proxy itself. This client-side
+        # check is best-effort: names the client cannot resolve are skipped so
+        # proxy-only DNS environments still work, and a remote proxy may resolve
+        # DNS independently (TOCTOU), so the proxy's own egress policy must still
+        # block internal addresses.
+        sock = socket.create_connection(address, *args, **kwargs)
+        try:
+            lookup_tunnel = _idna_ascii_host(self._tunnel_host)
+            for info in socket.getaddrinfo(lookup_tunnel, self._tunnel_port):
+                target_ip_str = str(info[4][0]).split("%", 1)[0]
+                target = ipaddress.ip_address(target_ip_str)
+                if checker(target):
+                    raise ValueError(
+                        f"Checkpoint host {self._tunnel_host!r} resolved to disallowed IP {target}."
+                    )
+        except OSError:
+            pass
+        except BaseException:
+            sock.close()
+            raise
         return sock
 
 
@@ -207,63 +293,64 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._max_redirects = max_redirects
 
     def http_error_302(self, req, fp, code, msg, headers):
-        # Validate (with redacted messages) before urllib's own scheme check, whose
-        # HTTPError message would contain the full Location URL including query strings.
-        # Reject raw C0/DEL control characters BEFORE urljoin() (which strips \r, \n, \t),
-        # and percent-encode spaces / non-ASCII bytes into a header copy so super() handles
-        # both ISO-8859-1 and non-Latin-1 UTF-8 redirect targets cleanly without leaking fp.
+        # Validate (with redacted messages) and dispatch redirects directly without
+        # calling HTTPRedirectHandler.http_error_302's unbounded `fp.read()` (preventing
+        # OOM DoS on large 30x bodies), honoring self._max_redirects accurately and
+        # keeping headers untouched (never downgrading HTTPMessage to a dict).
         header_key = (
             "location"
             if "location" in headers
             else ("uri" if "uri" in headers else None)
         )
         newurl = headers[header_key] if header_key is not None else None
-        effective_headers = headers
-        if newurl is not None and header_key is not None:
-            try:
-                if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
-                    raise ValueError(
-                        "Checkpoint redirect Location must not contain control characters."
-                    )
-                try:
-                    urlparts = urlparse(newurl)
-                except ValueError:
-                    raise ValueError(
-                        "Invalid checkpoint redirect Location: "
-                        f"{redact_checkpoint_url(newurl, assume_url=True)!r}"
-                    ) from None
-                if not urlparts.path and urlparts.netloc:
-                    urlparts = urlparts._replace(path="/")
-                raw_target = urlunparse(urlparts)
-                try:
-                    encoded_target = quote(
-                        raw_target, encoding="iso-8859-1", safe=string.punctuation
-                    )
-                except UnicodeEncodeError:
-                    encoded_target = quote(
-                        raw_target, encoding="utf-8", safe=string.punctuation
-                    )
-                candidate = urljoin(req.full_url, encoded_target)
-                self._url_validator(candidate)
-                if encoded_target != newurl:
-                    if hasattr(headers, "copy"):
-                        effective_headers = headers.copy()
-                    else:
-                        effective_headers = dict(headers)
-                    if hasattr(effective_headers, "replace_header"):
-                        effective_headers.replace_header(header_key, encoded_target)
-                    else:
-                        effective_headers[header_key] = encoded_target
-            except BaseException:
-                if fp is not None:
-                    fp.close()
-                raise
+        if newurl is None or header_key is None:
+            if fp is not None:
+                fp.close()
+            raise urllib.error.HTTPError(
+                str(redact_checkpoint_url(req.full_url, assume_url=True)),
+                code,
+                msg,
+                headers,
+                None,
+            )
+
         try:
-            return super().http_error_302(req, fp, code, msg, effective_headers)
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in newurl):
+                raise ValueError(
+                    "Checkpoint redirect Location must not contain control characters."
+                )
+            try:
+                urlparts = urlparse(newurl)
+            except ValueError:
+                raise ValueError(
+                    "Invalid checkpoint redirect Location: "
+                    f"{redact_checkpoint_url(newurl, assume_url=True)!r}"
+                ) from None
+            if not urlparts.path and urlparts.netloc:
+                urlparts = urlparts._replace(path="/")
+            raw_target = urlunparse(urlparts)
+            try:
+                encoded_target = quote(
+                    raw_target, encoding="iso-8859-1", safe=string.punctuation
+                )
+            except UnicodeEncodeError:
+                encoded_target = quote(
+                    raw_target, encoding="utf-8", safe=string.punctuation
+                )
+            candidate = urljoin(req.full_url, encoded_target)
+            validated = self._url_validator(candidate)
+            new_req = self.redirect_request(req, fp, code, msg, headers, validated)
         except BaseException:
             if fp is not None and not getattr(fp, "closed", False):
                 fp.close()
             raise
+
+        if fp is not None and not getattr(fp, "closed", False):
+            fp.close()
+        if new_req is None:
+            return None
+        timeout = getattr(req, "timeout", CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS)
+        return self.parent.open(new_req, timeout=timeout)
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
@@ -278,10 +365,16 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             validated = self._url_validator(resolved)
             new_req = super().redirect_request(req, fp, code, msg, headers, validated)
         except BaseException:
-            if fp is not None:
+            if fp is not None and not getattr(fp, "closed", False):
                 fp.close()
             raise
         if new_req is not None:
+            # Never forward Proxy-Authorization, Authorization, or Cookie across redirects
+            # (prevents HTTPS_PROXY credentials leaking to a NO_PROXY origin server).
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_dict.keys()):
+                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        del hdr_dict[key]
             new_req._fm_redirect_count = redirect_count
         return new_req
 
@@ -296,8 +389,30 @@ def _sha256_stream(fp: BinaryIO) -> str:
     return digest.hexdigest()
 
 
+def _open_regular_file_readonly_nofollow(path: Path) -> BinaryIO:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Cached checkpoint {path} must be a regular file.")
+        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_flags & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _sha256_file(path: Path) -> str:
-    with open(path, "rb") as f:
+    with _open_regular_file_readonly_nofollow(path) as f:
         return _sha256_stream(f)
 
 
@@ -357,17 +472,26 @@ def download_https_checkpoint(
 
     # Serve from cache only when the filename pins content with a SHA-256 prefix so
     # mutable URLs (such as .../checkpoint.pth) always fetch the latest checkpoint.
-    if hash_prefix is not None and cached_file.is_file():
-        actual = _sha256_file(cached_file)
-        if not actual.startswith(hash_prefix):
-            raise RuntimeError(
-                f"Cached checkpoint {cached_file} failed SHA256 check "
-                f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
-                "File names of the form '<name>-<8+ hex digits>.<ext>' or "
-                "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
-                f"rename the file if '-{hash_prefix}' is a date or step number."
-            )
-        return cached_file
+    # Open directly with O_NOFOLLOW | O_NONBLOCK + S_ISREG (never is_file(), which
+    # follows symlinks and creates a SHA-256 oracle or blocks on a FIFO).
+    if hash_prefix is not None:
+        cached_fp: Optional[BinaryIO] = None
+        try:
+            cached_fp = _open_regular_file_readonly_nofollow(cached_file)
+        except FileNotFoundError:
+            cached_fp = None
+        if cached_fp is not None:
+            with cached_fp:
+                actual = _sha256_stream(cached_fp)
+            if not actual.startswith(hash_prefix):
+                raise RuntimeError(
+                    f"Cached checkpoint {cached_file} failed SHA256 check "
+                    f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
+                    "File names of the form '<name>-<8+ hex digits>.<ext>' or "
+                    "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "
+                    f"rename the file if '-{hash_prefix}' is a date or step number."
+                )
+            return cached_file
 
     if opener is not None:
         active_opener = opener
@@ -383,9 +507,19 @@ def download_https_checkpoint(
     tmp_name: Optional[str] = None
     try:
         digest = hashlib.sha256() if hash_prefix is not None else None
-        with active_opener.open(
-            req, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS
-        ) as resp:
+        try:
+            resp_cm = active_opener.open(
+                req, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SECONDS
+            )
+        except urllib.error.HTTPError as exc:
+            redacted_exc_url = str(redact_checkpoint_url(exc.url, assume_url=True))
+            exc.url = redacted_exc_url
+            exc.filename = redacted_exc_url
+            if getattr(exc, "fp", None) is not None and hasattr(exc.fp, "url"):
+                exc.fp.url = redacted_exc_url
+            exc.close()
+            raise
+        with resp_cm as resp:
             final_url = resp.geturl() if hasattr(resp, "geturl") else None
             if not isinstance(final_url, str) or not final_url:
                 raise ValueError("Checkpoint download response missing final URL.")
