@@ -210,47 +210,28 @@ def _pairwise_cost_matrix(
         half_d = 0.5 * delta.clamp(min=-6.0, max=6.0)
         a_w = a_u * torch.exp(half_d)
         b_w = b_u * torch.exp(-half_d)
-        in_ft = not _is_compiling() and torch._C._are_functorch_transforms_active()
-        has_fd = (
-            not _is_compiling()
-            and not in_ft
-            and (
-                _UNPACK_DUAL(a_w).tangent is not None
-                or _UNPACK_DUAL(b_w).tangent is not None
-            )
-        )
-        elem_w = batch_size * batch_size * x0_w.shape[1]
-        if (
-            not (a_w.requires_grad or b_w.requires_grad or has_fd)
-            and not _is_compiling()
-            and not in_ft
-            and (x_0.device.type == "cpu" or elem_w > 500_000)
-        ):
-            c_diff = torch.cdist(
-                a_w, b_w, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
-            ).square()
-        elif elem_w <= 2_000_000:
-            d_w = a_w.unsqueeze(1) - b_w.unsqueeze(0)
-            c_diff = (d_w * d_w).sum(dim=-1)
-        else:
-            r_ch = max(1, 2_000_000 // max(1, batch_size * x0_w.shape[1]))
-            c_diff = torch.cat(
-                [
-                    (a_w[i0 : i0 + r_ch].unsqueeze(1) - b_w.unsqueeze(0))
-                    .square()
-                    .sum(dim=-1)
-                    for i0 in range(0, batch_size, r_ch)
-                ],
-                dim=0,
-            )
+        # Subtract row & column minima per coordinate BEFORE summing across features
+        # (OT-equivalent because sum_d (r_{ijd} - f_d(i) - g_d(j)) == ||a_i - b_j||^2
+        # - F(i) - G(j)): eliminates cancellation from constant-norm orthogonal
+        # coordinates even inside multi-block batches, with identical no_grad and
+        # requires_grad values and bounded chunk memory.
+        feat_w = x0_w.shape[1]
+        d_chunk = max(1, 2_000_000 // max(1, batch_size * batch_size))
+        c_diff = x0_w.new_zeros((batch_size, batch_size))
+        for d0 in range(0, feat_w, d_chunk):
+            d1 = min(feat_w, d0 + d_chunk)
+            r_ch = (a_w[:, d0:d1].unsqueeze(1) - b_w[:, d0:d1].unsqueeze(0)).square()
+            r_ch = r_ch - r_ch.amin(dim=1, keepdim=True)
+            r_ch = r_ch - r_ch.amin(dim=0, keepdim=True)
+            c_diff = c_diff + r_ch.sum(dim=-1)
         c_diff = c_diff - c_diff.amin(dim=1, keepdim=True)
         c_diff = c_diff - c_diff.amin(dim=0, keepdim=True)
         # 5th-order C^2 smootherstep on max(|delta|, log_orth) in [4, 6]:
-        # - identically 0.0 for well-aligned similar scales (exact c_diff with zero
-        #   cross-term cancellation leakage on e.g. [0, 1e13, 1e13+1] / [0, 1e14, 1e14+1]);
-        # - identically 1.0 when either scale ratio |delta| >= 6 OR orthogonal self-norms
-        #   dominate the cross-cost (e.g. x=[[-1e8,-1,0],[1e8,1,0]], y=[[0,-1,-1e8],[0,1,1e8]]);
-        # - C^2 smooth everywhere with zero 1st/2nd derivatives at both boundaries.
+        # - identically 0.0 for well-aligned similar scales (exact per-coord c_diff
+        #   with zero cross-term cancellation leakage on [0, 1e13/14/15, +1] and
+        #   multi-block orthogonal batches);
+        # - identically 1.0 when scale mismatch |delta| >= 6 or global orthogonal
+        #   self-norms dominate; C^2 smooth everywhere with zero 1st/2nd boundary derivs.
         self_e = (a_sq.detach().amax() + b_sq.detach().amax()).clamp_min(1e-300)
         cross_e = c_cross.detach().abs().amax().clamp_min(1e-300)
         log_orth = torch.log(self_e) - torch.log(cross_e)
@@ -264,7 +245,10 @@ def _pairwise_cost_matrix(
                 metric >= 6.0, c_cross, (1.0 - blend) * c_diff + blend * c_cross
             ),
         )
-        return c_w.to(dtype=acc_dtype), (log_sa, log_sb)
+        # Return c_w in work_dtype (float64 off MPS) so sinkhorn_plan multiplies
+        # by exp(log_sa + log_sb - log(eps)) BEFORE narrowing to acc_dtype,
+        # avoiding float32 underflow when sa * sb > 1 / finfo(float32).tiny.
+        return c_w, (log_sa, log_sb)
 
     # Subtract raw shared mean 0.5*mean(x0) + 0.5*mean(x1) directly first so shifted
     # batches (e.g. FP32 [1e7, 1e7+1, 1e7+2]) keep full mantissa precision before scaling;
@@ -521,17 +505,13 @@ def sinkhorn_plan(
         reg_init = max(reg_f, 0.5)
         n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
         if deferred_log_scales is not None:
-            # Upper-cap log(factor) only against finfo(acc_dtype).max (minus headroom
-            # for max(|neg_cost|)) — NEVER lower-clamp, so tiny-scale inputs (e.g.
-            # x = [0, 1e-15]) keep exact small factor and gradients, and large-scale
-            # inputs (e.g. [0, 1e7, 1e7+1] or [0, 1e15, 1e15+1]) keep full ratio.
-            max_log_acc = 84.0 if acc_dtype == torch.float32 else 700.0
-            c_max = (
-                safe_cost.detach()
-                .amax()
-                .to(dtype=torch.float64 if x_0.device.type != "mps" else acc_dtype)
-            )
-            log_f_cap = max_log_acc - torch.log(c_max.clamp_min(1.0))
+            # Multiply neg_cost in work_dtype (float64 off MPS) by exp(lf) BEFORE
+            # clamping/narrowing to acc_dtype so tiny ratios (e.g. 10^2 / 2^160 on
+            # float32 [0, 2^80, 2^80+10]) never underflow float32 before rescaling,
+            # while upper-capping only against finfo(work_dtype).max (no lower clamp).
+            max_log_work = 700.0 if neg_cost.dtype == torch.float64 else 84.0
+            c_max = safe_cost.detach().amax()
+            log_f_cap = max_log_work - torch.log(c_max.clamp_min(1.0))
             log_sa_sb = deferred_log_scales[0] + deferred_log_scales[1]
             if n_anneal > 0:
                 ratio = (reg_f / reg_init) ** (1.0 / float(n_anneal))
@@ -540,8 +520,10 @@ def sinkhorn_plan(
                     rk = rk * ratio
                     lf_cur = (log_sa_sb - math.log(rk)).clamp(max=log_f_cap)
                     log_k_step = (
-                        neg_cost * torch.exp(lf_cur).to(dtype=acc_dtype)
-                    ).clamp_min(min_log_k)
+                        (neg_cost * torch.exp(lf_cur))
+                        .clamp_min(min_log_k)
+                        .to(dtype=acc_dtype)
+                    )
                     u = log_marginal - torch.logsumexp(
                         log_k_step + v.unsqueeze(0), dim=1
                     )
@@ -556,8 +538,10 @@ def sinkhorn_plan(
                         u = u * scale_uv
                         v = v * scale_uv
             lf_final = (log_sa_sb - math.log(reg_f)).clamp(max=log_f_cap)
-            log_k = (neg_cost * torch.exp(lf_final).to(dtype=acc_dtype)).clamp_min(
-                min_log_k
+            log_k = (
+                (neg_cost * torch.exp(lf_final))
+                .clamp_min(min_log_k)
+                .to(dtype=acc_dtype)
             )
         else:
             if n_anneal > 0:

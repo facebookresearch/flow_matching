@@ -862,6 +862,51 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                         atol=1e-5,
                     )
 
+                # Two isolated 2x2 orthogonal blocks sharing one batch (global cross large)
+                # AND float32 [0, 2^80, 2^80+10] (no premature float32 underflow before scaling)!
+                m_blk = 1e8
+                a_blk = torch.tensor(
+                    [[-m_blk, -1.0, 0.0], [m_blk, 1.0, 0.0]],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                q_blk = a_blk.new_tensor([[m_blk], [m_blk], [-m_blk], [-m_blk]])
+                x_blk = torch.cat([a_blk.repeat(2, 1), q_blk], dim=1)
+                y_blk = torch.cat([a_blk.flip(1).repeat(2, 1), q_blk], dim=1)
+                with torch.no_grad():
+                    pb_ng = sinkhorn_plan(x_blk, y_blk, reg=1.0, normalize_cost=False)
+                pb_rg = sinkhorn_plan(
+                    x_blk.clone().requires_grad_(True),
+                    y_blk,
+                    reg=1.0,
+                    normalize_cost=False,
+                )
+                torch.testing.assert_close(
+                    pb_ng[0, 0],
+                    torch.tensor(0.24550344751, device=dev, dtype=torch.float64),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                torch.testing.assert_close(
+                    pb_rg[0, 0].detach(), pb_ng[0, 0], rtol=1e-12, atol=1e-12
+                )
+                x_2p80 = torch.tensor(
+                    [[0.0, 0.0], [2.0**80, 0.0], [2.0**80, 10.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                )
+                p_2p80 = sinkhorn_plan(
+                    x_2p80, x_2p80.clone(), reg=1.0, normalize_cost=False
+                )
+                torch.testing.assert_close(
+                    p_2p80,
+                    torch.diag(
+                        torch.full((3,), 1.0 / 3.0, device=dev, dtype=torch.float32)
+                    ),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+
                 x_s16 = torch.tensor(
                     [[0.0], [1.0], [2.0]],
                     device=dev,
