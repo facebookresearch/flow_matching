@@ -4,6 +4,17 @@
 .. currentmodule:: flow_matching.loss
 
 
+ConditionalFlowMatchingLoss
+--------------------------------
+
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+   :template: classtemplate.rst
+
+   ConditionalFlowMatchingLoss
+
+
 MixturePathGeneralizedKL
 --------------------------------
 
@@ -13,4 +24,3 @@ MixturePathGeneralizedKL
    :template: classtemplate.rst
 
    MixturePathGeneralizedKL
-
