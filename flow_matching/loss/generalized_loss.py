@@ -24,10 +24,7 @@ if _TORCH_MM == (2, 3):
     # Work around an upstream PyTorch 2.3 bug where lazy-importing Dynamo inside
     # a custom autograd.Function jvp transform on a cold process raises
     # `clone is not supported by NestedIntSymNode` from nested_tensor.py.
-    try:
-        import torch.nested._internal.nested_tensor  # noqa: F401
-    except Exception:
-        pass
+    import torch.nested._internal.nested_tensor  # noqa: F401
 
 
 def _promoted_float_dtype(a: torch.dtype, b: torch.dtype) -> torch.dtype:
