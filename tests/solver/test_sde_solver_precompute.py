@@ -1224,6 +1224,122 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 )
                 torch.testing.assert_close(gt_eu, exp_g, rtol=1e-4, atol=1e-5)
 
+    def test_step_size_tensor_numpy_and_preserve_time_dtype_optional_parity(
+        self,
+    ) -> None:
+        """Verify SDESolver.sample accepts 0-D/1-elem Tensor/ndarray/NumPy step_size and Optional[bool] preserve_time_dtype."""
+        import numpy as np
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                seen_t_dtypes: list[torch.dtype] = []
+
+                def _rec_vel(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+                    seen_t_dtypes.append(t.dtype)
+                    return 0.5 * x
+
+                sol = SDESolver(_rec_vel, scheduler=CondOTScheduler())
+                x0 = torch.ones((2, 2), dtype=torch.float32, device=dev)
+                tg = torch.tensor([0.0, 0.5], dtype=torch.float32, device=dev)
+                ref = sol.sample(
+                    x0,
+                    step_size=0.25,
+                    method="heun",
+                    diffusion_coeff=0.2,
+                    time_grid=tg,
+                    generator=torch.Generator(device=dev).manual_seed(42),
+                )
+
+                # 1. Valid step_size scalar / 0-D / 1-element Tensor & NumPy variants match float 0.25 bitwise!
+                for ss in (
+                    torch.tensor(0.25, dtype=torch.float32, device=dev),
+                    torch.tensor([0.25], dtype=torch.float64, device=dev),
+                    torch.tensor(0.25, dtype=torch.float32, device="cpu"),
+                    np.float32(0.25),
+                    np.float64(0.25),
+                    np.array(0.25, dtype=np.float32),
+                    np.array([0.25], dtype=np.float64),
+                ):
+                    got = sol.sample(
+                        x0,
+                        step_size=ss,
+                        method="heun",
+                        diffusion_coeff=0.2,
+                        time_grid=tg,
+                        generator=torch.Generator(device=dev).manual_seed(42),
+                    )
+                    self.assertTrue(torch.equal(got, ref))
+
+                # Integer NumPy scalar & Tensor step_size (1 -> single step over [0, 0.5]).
+                ref_1 = sol.sample(
+                    x0,
+                    step_size=1.0,
+                    time_grid=tg,
+                    diffusion_coeff=0.0,
+                )
+                for ss_i in (np.int64(1), np.array(1, dtype=np.int32), torch.tensor(1)):
+                    got_i = sol.sample(
+                        x0, step_size=ss_i, time_grid=tg, diffusion_coeff=0.0
+                    )
+                    self.assertTrue(torch.equal(got_i, ref_1))
+
+                # 2. Invalid step_size variants raise TypeError / ValueError cleanly.
+                for bad_type in (
+                    torch.tensor([0.2, 0.3], device=dev),
+                    torch.empty((0,), device=dev),
+                    torch.tensor(True, device=dev),
+                    torch.tensor(0.2 + 1j, device=dev),
+                    np.array([0.2, 0.3]),
+                    np.array([], dtype=np.float32),
+                    np.array(True),
+                    np.array(0.2 + 1j),
+                    np.bool_(True),
+                    "0.25",
+                ):
+                    with self.assertRaises(TypeError):
+                        sol.sample(
+                            x0, step_size=bad_type, time_grid=tg  # type: ignore[arg-type]
+                        )
+                for bad_val in (
+                    torch.tensor(0.0, device=dev),
+                    torch.tensor(-0.1, device=dev),
+                    torch.tensor(float("nan"), device=dev),
+                    torch.tensor(float("inf"), device=dev),
+                    np.array(0.0),
+                    np.array(-0.2),
+                    np.array(np.nan),
+                    np.float32(np.inf),
+                ):
+                    with self.assertRaises(ValueError):
+                        sol.sample(x0, step_size=bad_val, time_grid=tg)
+
+                # 3. preserve_time_dtype: Optional[bool] = None (None & False cast t to x_init.dtype;
+                #    True preserves time_grid/acc_dtype; non-bool/non-None raises TypeError).
+                xh = torch.ones((2, 2), dtype=torch.bfloat16, device=dev)
+                tg64 = torch.tensor([0.0, 0.5], dtype=torch.float64, device=dev)
+                for ptd, exp_dt in (
+                    (None, torch.bfloat16),
+                    (False, torch.bfloat16),
+                    (True, torch.float64),
+                ):
+                    seen_t_dtypes.clear()
+                    _ = sol.sample(
+                        xh,
+                        step_size=None,
+                        diffusion_coeff=0.0,
+                        time_grid=tg64,
+                        preserve_time_dtype=ptd,
+                    )
+                    self.assertTrue(seen_t_dtypes)
+                    self.assertTrue(all(dt == exp_dt for dt in seen_t_dtypes))
+                with self.assertRaises(TypeError):
+                    sol.sample(
+                        xh,
+                        step_size=None,
+                        preserve_time_dtype=1,  # type: ignore[arg-type]
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
