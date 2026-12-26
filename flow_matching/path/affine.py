@@ -227,6 +227,142 @@ def _half_target_dtype(
     return half_dt
 
 
+def _poly_safe_da_sub1(
+    t_r: Tensor, da_raw: Optional[Tensor], n_poly: float
+) -> tuple[Tensor, Tensor]:
+    """Compute ``n * t^(n - 1)`` for ``0 < n < 1`` without pow/exp backward NaN on small positive ``t``."""
+    t_det = t_r.detach()
+    at_zero = t_det == 0.0
+    is_pos = t_det > 0.0
+    is_neg_or_nan = ~(at_zero | is_pos)
+    safe_t_pos_det = torch.where(is_pos, t_det, torch.ones_like(t_det))
+    if da_raw is None:
+        da_pow_det = n_poly * torch.pow(safe_t_pos_det, n_poly - 1.0)
+    else:
+        da_pow_det = da_raw.detach()
+    pos_da_ovf = is_pos & torch.isinf(da_pow_det)
+    need_grad_t = _needs_grad(t_r)
+    # PowBackward0 evaluates t^(n - 2) BEFORE multiplying by n, so even normal positive
+    # t (e.g. n=0.25, t=2^-74 FP32) overflows PowBackward0 unless routed through log-space.
+    pow_grad_ovf = (
+        is_pos & (~torch.isfinite(torch.pow(safe_t_pos_det, n_poly - 2.0)))
+        if need_grad_t
+        else torch.zeros_like(at_zero)
+    )
+    use_log = pos_da_ovf | pow_grad_ovf
+    safe_t_log = torch.where(use_log, t_r, torch.ones_like(t_r))
+    log_da = math.log(n_poly) + (n_poly - 1.0) * torch.log(safe_t_log)
+    exp_ok = torch.isfinite(torch.exp(log_da.detach()))
+    log_ok = use_log & exp_ok
+    safe_log_da = torch.where(log_ok, log_da, torch.zeros_like(log_da))
+    da_log = torch.exp(safe_log_da)
+    if da_raw is None or need_grad_t:
+        safe_t_pow = torch.where((~is_pos) | use_log, torch.ones_like(t_r), t_r)
+        da_pow = n_poly * torch.pow(safe_t_pow, n_poly - 1.0)
+    else:
+        da_pow = da_raw
+    still_inf = is_pos & use_log & (~exp_ok)
+    da_pos = torch.where(log_ok, da_log, da_pow)
+    da_out = torch.where(
+        is_neg_or_nan,
+        torch.full_like(da_pow, float("nan")),
+        torch.where(at_zero | still_inf, torch.full_like(da_pow, float("inf")), da_pos),
+    )
+    is_sing = at_zero | still_inf
+    return da_out, is_sing
+
+
+def _poly_scaled_subnormal_dx(
+    t_r: Tensor,
+    diff_x: Tensor,
+    is_sing: Tensor,
+    finite_dx: Tensor,
+    n_poly: float,
+    *,
+    allow_cpu_skip: bool,
+) -> tuple[Tensor, Tensor]:
+    """Recover finite ``n * t^(n - 1) * (x1 - x0)`` when ``n * t^(n - 1)`` itself overflows at positive subnormal ``t``."""
+    pos_still_inf = (t_r.detach() > 0.0) & is_sing
+    if allow_cpu_skip and not bool(pos_still_inf.any()):
+        return finite_dx, is_sing
+    abs_diff = diff_x.abs()
+    cand = pos_still_inf & (abs_diff.detach() > 0.0) & torch.isfinite(abs_diff.detach())
+    if allow_cpu_skip and not bool(cand.any()):
+        return finite_dx, is_sing
+    safe_t_sc = torch.where(cand, t_r, torch.ones_like(t_r))
+    safe_ad = torch.where(cand, abs_diff, torch.ones_like(abs_diff))
+    log_mag = (
+        math.log(n_poly) + (n_poly - 1.0) * torch.log(safe_t_sc) + torch.log(safe_ad)
+    )
+    exp_ok = torch.isfinite(torch.exp(log_mag.detach()))
+    use_scaled = cand & exp_ok
+    safe_log_mag = torch.where(use_scaled, log_mag, torch.zeros_like(log_mag))
+    scaled_dx = torch.copysign(torch.exp(safe_log_mag), diff_x)
+    return torch.where(use_scaled, scaled_dx, finite_dx), is_sing & (~use_scaled)
+
+
+class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
+    """Multiply ``(B, 1, ...)`` scale by ``x`` with zero-extra-HBM singular-row masking."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any, scale_r: Tensor, x: Tensor, skip_inf_mask: bool
+    ) -> Tensor:
+        out = scale_r * x
+        if not skip_inf_mask:
+            mask = x == 0
+            mask.bitwise_and_(torch.isinf(scale_r))
+            out.masked_fill_(mask, 0.0)
+        save_x = x if ctx.needs_input_grad[0] else None
+        ctx.save_for_backward(scale_r, save_x)
+        ctx.x_shape = x.shape
+        ctx.scale_shape = scale_r.shape
+        ctx.scale_dtype = scale_r.dtype
+        ctx.x_dtype = x.dtype
+        return out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_out: Tensor
+    ) -> tuple[Optional[Tensor], Optional[Tensor], None]:
+        scale_r, saved_x = ctx.saved_tensors
+        bad = ~torch.isfinite(scale_r)
+        safe_go = torch.where(bad, grad_out.new_zeros(()), grad_out)
+        grad_scale: Optional[Tensor] = None
+        grad_x: Optional[Tensor] = None
+        if ctx.needs_input_grad[0] and saved_x is not None:
+            safe_x = torch.where(bad, saved_x.new_zeros(()), saved_x)
+            prod = safe_go * safe_x
+            reduce_dims = tuple(
+                i
+                for i in range(prod.ndim)
+                if i >= len(ctx.scale_shape) or ctx.scale_shape[i] == 1
+            )
+            if reduce_dims:
+                grad_scale = prod.sum(dim=reduce_dims, keepdim=True)
+            else:
+                grad_scale = prod
+            if grad_scale.shape != ctx.scale_shape:
+                grad_scale = grad_scale.reshape(ctx.scale_shape)
+            if grad_scale.dtype != ctx.scale_dtype:
+                grad_scale = grad_scale.to(dtype=ctx.scale_dtype)
+        if ctx.needs_input_grad[1]:
+            safe_s = torch.where(bad, torch.zeros_like(scale_r), scale_r)
+            gx = safe_go * safe_s
+            if gx.shape != ctx.x_shape:
+                red_x = tuple(
+                    i
+                    for i, sz in enumerate(ctx.x_shape)
+                    if sz == 1 and gx.shape[i] != 1
+                )
+                if red_x:
+                    gx = gx.sum(dim=red_x, keepdim=True)
+            if gx.dtype != ctx.x_dtype:
+                gx = gx.to(dtype=ctx.x_dtype)
+            grad_x = gx
+        return grad_scale, grad_x, None
+
+
 def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:
     """Compute ``num / denom`` without squaring ``denom`` in ``div_backward``.
 
@@ -284,15 +420,19 @@ def _combine(
         b_w = b_r.to(dtype=torch.float32)
         y_w = y.to(dtype=torch.float32)
     else:
-        a_w, x_w, b_w, y_w = a_r, x, b_r, y
+        promo = _promote_dtype(a_r, x, b_r, y)
+        a_w = a_r if a_r.dtype == promo else a_r.to(dtype=promo)
+        x_w = x if x.dtype == promo else x.to(dtype=promo)
+        b_w = b_r if b_r.dtype == promo else b_r.to(dtype=promo)
+        y_w = y if y.dtype == promo else y.to(dtype=promo)
     # coefs_finite: closed forms whose a, b are finite for every finite t have no
     # singular row to isolate, keeping default CondOT grad speed at main's 5 kernels.
     if (
         not coefs_finite
         and _needs_grad(a_w, x_w, b_w, y_w)
-        and not (a_w.dtype.is_complex or b_w.dtype.is_complex)
+        and not (a_r.dtype.is_complex or b_r.dtype.is_complex)
     ):
-        bad = (~torch.isfinite(a_w)) | (~torch.isfinite(b_w))
+        bad = (~torch.isfinite(a_r)) | (~torch.isfinite(b_r))
         safe_a = torch.where(bad, torch.zeros_like(a_w), a_w)
         safe_b = torch.where(bad, torch.zeros_like(b_w), b_w)
         finite_res = safe_a * x_w + safe_b * y_w
@@ -317,15 +457,15 @@ def _combine_div(
         y_w = y.to(dtype=torch.float32)
         d_w = d_r.to(dtype=torch.float32)
     else:
-        c_w, d_w, y_w = c_r, d_r, y
-        if x.dtype == torch.bool:
-            x_w = x.to(dtype=(c_r.new_empty(()) + y.new_empty(())).dtype)
-        else:
-            x_w = x
+        promo = _promote_dtype(c_r, x, y, d_r)
+        c_w = c_r if c_r.dtype == promo else c_r.to(dtype=promo)
+        x_w = x if x.dtype == promo else x.to(dtype=promo)
+        y_w = y if y.dtype == promo else y.to(dtype=promo)
+        d_w = d_r if d_r.dtype == promo else d_r.to(dtype=promo)
     if _needs_grad(c_w, x_w, y_w, d_w) and not (
-        c_w.dtype.is_complex or d_w.dtype.is_complex
+        c_r.dtype.is_complex or d_r.dtype.is_complex
     ):
-        bad = (~torch.isfinite(c_w)) | (~torch.isfinite(d_w)) | (d_w == 0)
+        bad = (~torch.isfinite(c_r)) | (~torch.isfinite(d_r)) | (d_r == 0)
         safe_c = torch.where(bad, torch.zeros_like(c_w), c_w)
         safe_d = torch.where(bad, torch.ones_like(d_w), d_w)
         finite_res = (x_w - safe_c * y_w) / safe_d
@@ -371,7 +511,7 @@ def _condot_diff_div(
 ) -> Tensor:
     """Fast path for CondOT ``(x - y) / denom`` (2 full-size ops without grad)."""
     x_w, y_w, d_w, out_dt = _condot_operands(x, y, denom, t, half_source)
-    if d_w.dtype.is_complex or not x_w.dtype.is_floating_point:
+    if not (x_w.dtype.is_floating_point or x_w.dtype.is_complex):
         res = (x_w - y_w) / d_w
         return res.to(dtype=out_dt) if out_dt is not None else res
     diff = x_w - y_w
@@ -407,7 +547,9 @@ def _condot_convex_div(
     x_w, b_w, c_w, out_dt = _condot_operands(x, base, comp, t, half_source)
     d_w = _align_coef_to_rank(denom, _pair_shape(x_w, b_w)).to(dtype=c_w.dtype)
     num = torch.addcmul(x_w, b_w, c_w, value=-1.0)
-    if d_w.dtype.is_complex or not _needs_grad(x_w, b_w, c_w, d_w):
+    if not (x_w.dtype.is_floating_point or x_w.dtype.is_complex) or not _needs_grad(
+        x_w, b_w, c_w, d_w
+    ):
         res = num / d_w
     else:
         d_det = d_w.detach()
@@ -515,14 +657,14 @@ def _combine_diff_div(
             and not _is_proxy_or_fake(raw_diff, scale_raw)
             and not _has_forward_ad_tangent(raw_diff, scale_raw, mult, d2, x_w, y_w)
         )
-        if can_inplace and raw_diff.device.type == "cpu":
+        if (
+            can_inplace
+            and raw_diff.device.type == "cpu"
+            and not (bool(split.any()) and bool(raw_diff.isinf().any()))
+        ):
             # On eager CPU, checking small (B, 1) split and raw_diff.isinf() skips
             # allocating x_w * scale_raw - y_w * scale_raw on normal finite inputs.
-            if bool(split.any()) and bool(raw_diff.isinf().any()):
-                ov = raw_diff.isinf() & split
-                res = (raw_diff * mult) / d2
-                res = torch.where(ov, x_w * scale_raw - y_w * scale_raw, res)
-            elif _broadcasts_into(raw_diff.shape, mult, d2):
+            if _broadcasts_into(raw_diff.shape, mult, d2):
                 if bool(use_ratio.all()):
                     raw_diff.mul_(scale_raw)
                 else:
@@ -534,9 +676,9 @@ def _combine_diff_div(
         elif can_inplace and _broadcasts_into(
             raw_diff.shape, mult, d2, x_w, y_w, scale_raw
         ):
-            # Zero-sync CUDA/MPS fast path: mutate owned raw_diff in place, fuse
-            # overflow fallback via addcmul_, and write torch.where back into raw_diff
-            # (cuts peak HBM nearly in half with 0 host syncs).
+            # Zero-sync in-place path (CUDA/MPS and CPU overflow rows): mutate owned
+            # raw_diff in place, fuse overflow fallback via addcmul_, and write
+            # torch.where back into raw_diff (cuts peak HBM nearly in half, 0 syncs).
             ov = raw_diff.isinf() & split
             raw_diff.mul_(mult)
             raw_diff.div_(d2)
@@ -814,7 +956,6 @@ class AffineProbPath(ProbPath[PathSample]):
             )
         ):
             n_poly = float(sched.n)
-            t_exp = expand_tensor_like(t, x1)
             if (
                 t.dtype in (torch.float16, torch.bfloat16)
                 or x0.dtype in (torch.float16, torch.bfloat16)
@@ -831,11 +972,8 @@ class AffineProbPath(ProbPath[PathSample]):
                     if torch.float64 in (t.dtype, x0.dtype, x1.dtype)
                     else torch.float32
                 )
-                t_w = t_exp.to(dtype=work_dt)
-                at_sing = t_w == 0.0
-                safe_t_w = torch.where(at_sing, torch.ones_like(t_w), t_w)
-                da_w = n_poly * torch.pow(safe_t_w, n_poly - 1.0)
-                is_sing = at_sing | torch.isinf(da_w)
+                t_w = t.to(dtype=work_dt).reshape(-1, *([1] * (x1.ndim - 1)))
+                da_w, is_sing = _poly_safe_da_sub1(t_w, None, n_poly)
                 safe_da_w = torch.where(is_sing, torch.zeros_like(da_w), da_w)
                 x0_w = x0.to(dtype=work_dt)
                 x1_w = x1.to(dtype=work_dt)
@@ -849,36 +987,56 @@ class AffineProbPath(ProbPath[PathSample]):
                     safe_diff_w = torch.where(ov_w, torch.zeros_like(diff_w), diff_w)
                     x0_ov_w = torch.where(ov_w, x0_w, torch.zeros_like(x0_w))
                     x1_ov_w = torch.where(ov_w, x1_w, torch.zeros_like(x1_w))
-                    finite_dx = torch.where(
+                    finite_dx_w = torch.where(
                         ov_w,
                         safe_da_w * x1_ov_w - safe_da_w * x0_ov_w,
                         safe_da_w * safe_diff_w,
-                    ).to(dtype=out_dx_dt)
+                    )
                 else:
                     finite_dx_w = safe_da_w * diff_w
                     ov_w_ng = ov_w & (safe_da_w < 1.0)
-                    finite_dx = torch.where(
+                    finite_dx_w = torch.where(
                         ov_w_ng,
                         safe_da_w * x1_w - safe_da_w * x0_w,
                         finite_dx_w,
-                    ).to(dtype=out_dx_dt)
+                    )
+                finite_dx_w, is_sing = _poly_scaled_subnormal_dx(
+                    t_w,
+                    diff_w,
+                    is_sing,
+                    finite_dx_w,
+                    n_poly,
+                    allow_cpu_skip=(
+                        not _needs_grad(t_w, x0, x1)
+                        and _can_inplace_sample()
+                        and diff_w.device.type == "cpu"
+                    ),
+                )
+                finite_dx = finite_dx_w.to(dtype=out_dx_dt)
             else:
-                is_sing = (t_exp == 0.0) | torch.isinf(d_alpha_t)
-                safe_da = torch.where(is_sing, torch.zeros_like(d_alpha_t), d_alpha_t)
-                dx_promo = _promote_dtype(d_alpha_t, x0, x1)
+                t_r_p = t.reshape(-1, *([1] * (x1.ndim - 1)))
+                da_raw_r = scheduler_output.d_alpha_t.reshape(
+                    -1, *([1] * (x1.ndim - 1))
+                )
+                if t.dtype.is_floating_point:
+                    da_r_p, is_sing = _poly_safe_da_sub1(t_r_p, da_raw_r, n_poly)
+                else:
+                    da_r_p = da_raw_r
+                    is_sing = (t_r_p == 0.0) | torch.isinf(da_r_p)
+                ds_r_p = -da_r_p
+                safe_da = torch.where(is_sing, torch.zeros_like(da_r_p), da_r_p)
+                dx_promo = _promote_dtype(da_r_p, x0, x1)
                 x0_f = x0 if x0.dtype == dx_promo else x0.to(dtype=dx_promo)
                 x1_f = x1 if x1.dtype == dx_promo else x1.to(dtype=dx_promo)
                 diff_x = x1_f - x0_f
                 ov_diff = diff_x.detach().isinf() & (safe_da.detach() < 1.0)
-                if _needs_grad(d_alpha_t, d_sigma_t, x0, x1):
+                if _needs_grad(da_r_p, d_sigma_t, x0, x1):
                     ov_diff_grad = (
                         diff_x.detach().isinf()
                         & torch.isfinite(x0_f.detach())
                         & torch.isfinite(x1_f.detach())
                     )
-                    safe_ds = torch.where(
-                        is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
-                    )
+                    safe_ds = torch.where(is_sing, torch.zeros_like(ds_r_p), ds_r_p)
                     safe_diff = torch.where(
                         ov_diff_grad, torch.zeros_like(diff_x), diff_x
                     )
@@ -894,18 +1052,29 @@ class AffineProbPath(ProbPath[PathSample]):
                     if _can_inplace_sample() and diff_x.device.type == "cpu":
                         if bool(ov_diff.any()):
                             safe_ds = torch.where(
-                                is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
+                                is_sing, torch.zeros_like(ds_r_p), ds_r_p
                             )
                             finite_dx = torch.where(
                                 ov_diff, safe_ds * x0_f + safe_da * x1_f, finite_dx
                             )
                     else:
-                        safe_ds = torch.where(
-                            is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
-                        )
+                        safe_ds = torch.where(is_sing, torch.zeros_like(ds_r_p), ds_r_p)
                         finite_dx = torch.where(
                             ov_diff, safe_ds * x0_f + safe_da * x1_f, finite_dx
                         )
+                if t.dtype.is_floating_point:
+                    finite_dx, is_sing = _poly_scaled_subnormal_dx(
+                        t_r_p,
+                        diff_x,
+                        is_sing,
+                        finite_dx,
+                        n_poly,
+                        allow_cpu_skip=(
+                            not _needs_grad(t_r_p, x0, x1)
+                            and _can_inplace_sample()
+                            and diff_x.device.type == "cpu"
+                        ),
+                    )
             inf_pos = torch.full_like(finite_dx, float("inf"))
             nan_val = torch.full_like(finite_dx, float("nan"))
             eq_fin = (x1 == x0) & torch.isfinite(x0)
@@ -920,87 +1089,168 @@ class AffineProbPath(ProbPath[PathSample]):
             )
             dx_t = torch.where(is_sing, inf_dx, finite_dx)
         else:
-            if _needs_grad(d_sigma_t, x0, d_alpha_t, x1) and not (
-                d_sigma_t.dtype.is_complex or d_alpha_t.dtype.is_complex
-            ):
-                bad_ds = ~torch.isfinite(d_sigma_t)
-                bad_da = ~torch.isfinite(d_alpha_t)
-                safe_ds = torch.where(bad_ds, torch.zeros_like(d_sigma_t), d_sigma_t)
-                safe_da = torch.where(bad_da, torch.zeros_like(d_alpha_t), d_alpha_t)
-                ds_live = safe_ds * x0
-                da_live = safe_da * x1
-                ds_sing = torch.where(
-                    torch.isinf(d_sigma_t) & (x0 == 0),
-                    torch.zeros_like(ds_live),
-                    d_sigma_t.detach() * x0.detach(),
+            is_lvp = kind == "linear_vp"
+            # For non-declining VPScheduler (B > b >= 0), T(t) >= -b^2/(2*(B-b))
+            # for every real t, so d_alpha_t can never overflow to +-inf whenever
+            # 0.5 * B * exp(b^2/(4*(B-b))) fits in t.dtype (e.g. standard VP(0.1, 20)).
+            da_never_inf = is_lvp or (
+                kind == "vp"
+                and isinstance(sched, VPScheduler)
+                and t.dtype.is_floating_point
+                and sched.beta_max > sched.beta_min
+                and (sched.beta_min * sched.beta_min)
+                / (4.0 * (sched.beta_max - sched.beta_min))
+                < 20.0
+                and 0.5
+                * sched.beta_max
+                * math.exp(
+                    (sched.beta_min * sched.beta_min)
+                    / (4.0 * (sched.beta_max - sched.beta_min))
                 )
-                da_sing = torch.where(
-                    torch.isinf(d_alpha_t) & (x1 == 0),
-                    torch.zeros_like(da_live),
-                    d_alpha_t.detach() * x1.detach(),
-                )
-                dx_t = torch.where(bad_ds, ds_sing, ds_live) + torch.where(
-                    bad_da, da_sing, da_live
-                )
+                < 0.5 * torch.finfo(t.dtype).max
+            )
+            # Operate on the (B,) scheduler outputs reshaped to (B, 1, ...) rather
+            # than the stride-0 expanded (B, ...) views so isinf/isfinite checks
+            # touch only B scalars instead of B * event_numel elements.
+            if torch.is_grad_enabled() or torch.jit.is_tracing():
+                ds_small = scheduler_output.d_sigma_t.clone()
+                da_small = scheduler_output.d_alpha_t.clone()
             else:
-                is_lvp = kind == "linear_vp"
+                ds_small = scheduler_output.d_sigma_t
+                da_small = scheduler_output.d_alpha_t
+            ds_r = ds_small.reshape(-1, *([1] * (x0.ndim - 1)))
+            da_r = da_small.reshape(-1, *([1] * (x1.ndim - 1)))
+            can_eager_cpu = (
+                x0.device.type == "cpu"
+                and not _is_compiling()
+                and not torch._C._are_functorch_transforms_active()
+                and not torch.jit.is_tracing()
+                and not _is_proxy_or_fake(x0, x1, ds_small, da_small)
+                and not _has_forward_ad_tangent(x0, x1, ds_small, da_small)
+            )
+            if _needs_grad(ds_r, x0, da_r, x1) and not (
+                ds_r.dtype.is_complex or da_r.dtype.is_complex
+            ):
+                if (
+                    can_eager_cpu
+                    and bool(torch.isfinite(ds_small).all())
+                    and bool(torch.isfinite(da_small).all())
+                ):
+                    dx_t = ds_r * x0 + da_r * x1
+                else:
+                    can_custom_fn = (
+                        not _is_compiling()
+                        and not torch._C._are_functorch_transforms_active()
+                        and not torch.jit.is_tracing()
+                        and not _is_proxy_or_fake(x0, x1, ds_small, da_small)
+                        and not _has_forward_ad_tangent(x0, x1, ds_small, da_small)
+                        and not x0.dtype.is_complex
+                        and not x1.dtype.is_complex
+                    )
+                    ds_needs_g = _needs_grad(ds_r, x0)
+                    da_needs_g = _needs_grad(da_r, x1)
+                    if can_custom_fn:
+                        if ds_needs_g:
+                            ds_term = _ZeroSafeScaleMulSampleFn.apply(ds_r, x0, False)
+                        else:
+                            ds_term = ds_r * x0
+                            m_ds = x0 == 0
+                            m_ds.bitwise_and_(torch.isinf(ds_r))
+                            ds_term.masked_fill_(m_ds, 0.0)
+                        if is_lvp and not da_r.requires_grad and da_r.dtype == x1.dtype:
+                            da_term = x1
+                        elif da_needs_g:
+                            if is_lvp:
+                                da_term = da_r * x1
+                            else:
+                                da_term = _ZeroSafeScaleMulSampleFn.apply(
+                                    da_r, x1, da_never_inf
+                                )
+                        else:
+                            da_term = da_r * x1
+                            if not da_never_inf:
+                                m_da = x1 == 0
+                                m_da.bitwise_and_(torch.isinf(da_r))
+                                da_term.masked_fill_(m_da, 0.0)
+                        dx_t = ds_term + da_term
+                    else:
+                        bad_ds = ~torch.isfinite(ds_r)
+                        bad_da = ~torch.isfinite(da_r)
+                        safe_ds = torch.where(bad_ds, torch.zeros_like(ds_r), ds_r)
+                        safe_da = torch.where(bad_da, torch.zeros_like(da_r), da_r)
+                        ds_live = safe_ds * x0
+                        da_live = safe_da * x1
+                        ds_sing = torch.where(
+                            torch.isinf(ds_r) & (x0 == 0),
+                            ds_live.new_zeros(()),
+                            ds_r.detach() * x0.detach(),
+                        )
+                        da_sing = torch.where(
+                            torch.isinf(da_r) & (x1 == 0),
+                            da_live.new_zeros(()),
+                            da_r.detach() * x1.detach(),
+                        )
+                        dx_t = torch.where(bad_ds, ds_sing, ds_live) + torch.where(
+                            bad_da, da_sing, da_live
+                        )
+            else:
                 can_inplace_sample = _can_inplace_sample()
                 same_flat_dt = (
                     can_inplace_sample
                     and not x0.dtype.is_complex
-                    and d_sigma_t.dtype == x0.dtype == d_alpha_t.dtype == x1.dtype
+                    and ds_r.dtype == x0.dtype == da_r.dtype == x1.dtype
                     and x0.shape == x1.shape
                 )
-                if can_inplace_sample and x0.device.type == "cpu":
-                    # On eager CPU, checking small (B, 1) derivatives skips all
-                    # full-size mask allocations on normal finite timesteps.
-                    has_inf_ds = bool(torch.isinf(d_sigma_t).any())
-                    has_inf_da = False if is_lvp else bool(torch.isinf(d_alpha_t).any())
-                    if not has_inf_ds and not has_inf_da:
-                        dx_t = d_sigma_t * x0 + d_alpha_t * x1
+                if can_inplace_sample:
+                    if (
+                        x0.device.type == "cpu"
+                        and not bool(torch.isinf(ds_small).any())
+                        and (da_never_inf or not bool(torch.isinf(da_small).any()))
+                    ):
+                        if same_flat_dt and is_lvp:
+                            dx_t = ds_r * x0
+                            dx_t.add_(x1)
+                        else:
+                            dx_t = ds_r * x0 + da_r * x1
                     else:
-                        ds_term = d_sigma_t * x0
-                        if has_inf_ds:
-                            ds_term.masked_fill_(
-                                torch.isinf(d_sigma_t) & (x0 == 0), 0.0
-                            )
-                        da_term = d_alpha_t * x1
-                        if has_inf_da:
-                            da_term.masked_fill_(
-                                torch.isinf(d_alpha_t) & (x1 == 0), 0.0
-                            )
+                        ds_term = ds_r * x0
+                        m_ds = x0 == 0
+                        m_ds.bitwise_and_(torch.isinf(ds_r))
+                        ds_term.masked_fill_(m_ds, 0.0)
                         if same_flat_dt:
-                            ds_term.add_(da_term)
+                            if is_lvp:
+                                ds_term.add_(x1)
+                            elif da_never_inf:
+                                ds_term.add_(da_r * x1)
+                            else:
+                                da_term = da_r * x1
+                                m_da = x1 == 0
+                                m_da.bitwise_and_(torch.isinf(da_r))
+                                da_term.masked_fill_(m_da, 0.0)
+                                ds_term.add_(da_term)
                             dx_t = ds_term
                         else:
+                            da_term = (
+                                x1 if (is_lvp and da_r.dtype == x1.dtype) else da_r * x1
+                            )
+                            if not da_never_inf:
+                                m_da = x1 == 0
+                                m_da.bitwise_and_(torch.isinf(da_r))
+                                da_term.masked_fill_(m_da, 0.0)
                             dx_t = ds_term + da_term
-                elif can_inplace_sample:
-                    # Zero-sync CUDA/MPS fast path: mask in place without
-                    # broadcasting (B, 1) derivatives into 4 (B, D) temporaries,
-                    # and skip d_alpha_t isinf for concrete LinearVP.
-                    ds_term = d_sigma_t * x0
-                    ds_term.masked_fill_(torch.isinf(d_sigma_t) & (x0 == 0), 0.0)
-                    da_term = d_alpha_t * x1
-                    if not is_lvp:
-                        da_term.masked_fill_(torch.isinf(d_alpha_t) & (x1 == 0), 0.0)
-                    if same_flat_dt:
-                        ds_term.add_(da_term)
-                        dx_t = ds_term
-                    else:
-                        dx_t = ds_term + da_term
                 else:
-                    ds_raw = d_sigma_t * x0
+                    ds_raw = ds_r * x0
                     ds_term = torch.where(
-                        torch.isinf(d_sigma_t) & (x0 == 0),
+                        torch.isinf(ds_r) & (x0 == 0),
                         ds_raw.new_zeros(()),
                         ds_raw,
                     )
-                    if is_lvp:
-                        dx_t = ds_term + d_alpha_t * x1
+                    if da_never_inf:
+                        dx_t = ds_term + da_r * x1
                     else:
-                        da_raw = d_alpha_t * x1
+                        da_raw = da_r * x1
                         da_term = torch.where(
-                            torch.isinf(d_alpha_t) & (x1 == 0),
+                            torch.isinf(da_r) & (x1 == 0),
                             da_raw.new_zeros(()),
                             da_raw,
                         )
