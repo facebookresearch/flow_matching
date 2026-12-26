@@ -42,6 +42,11 @@ def _promote_float_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     return torch.float32
 
 
+def _is_finite_real(val: float) -> bool:
+    """IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""
+    return val == val and abs(val) < float("inf")
+
+
 def _validate_non_neg_float(value: Any, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}.")
@@ -49,7 +54,7 @@ def _validate_non_neg_float(value: Any, name: str) -> float:
         out = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} must be finite, got {value}.") from exc
-    if not math.isfinite(out):
+    if not _is_finite_real(out):
         raise ValueError(f"{name} must be finite, got {value}.")
     if out < 0.0:
         raise ValueError(f"{name} must be >= 0, got {value}.")
@@ -88,9 +93,25 @@ def _validate_step_size(step_size: Any) -> float:
             out = float(step_size)
         except OverflowError as exc:
             raise ValueError(f"step_size must be finite, got {step_size}.") from exc
-    if not math.isfinite(out) or out <= 0.0:
+    if not _is_finite_real(out) or out <= 0.0:
         raise ValueError(f"step_size must be positive and finite, got {step_size}.")
     return out
+
+
+_TORCH_MAJOR_MINOR = tuple(
+    int(v) for v in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
+def _has_forward_ad_tangent(tensor: Tensor) -> bool:
+    """Return True if ``tensor`` carries an active forward-AD tangent (Dynamo-safe)."""
+    if torch.autograd.forward_ad._current_level < 0:
+        return False
+    if (not _is_compiling() or _TORCH_MAJOR_MINOR >= (2, 8)) and (
+        torch._C._functorch.is_batchedtensor(tensor)
+    ):
+        return True
+    return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
 
 def _align_time_to_state(t: Tensor, state: Tensor) -> Tensor:
@@ -1251,15 +1272,20 @@ class SDESolver(Solver):
                 Brownian increments. Defaults to ``None``.
             preserve_time_dtype (Optional[bool]): Controls the dtype of scalar
                 step times ``t`` passed to ``velocity_model`` / ``score_model``.
-                When ``None`` (default) or ``False``, casts ``t`` to
-                ``x_init.dtype`` (matching models that concatenate ``x`` and
-                ``t`` into a low-precision layer). Note that casting
-                near-endpoint times to ``bfloat16`` / ``float16`` can round
-                values such as ``0.999`` up to ``1.0`` (causing singularities
-                or marginal bias for endpoint-sensitive half-precision models);
-                pass ``preserve_time_dtype=True`` to keep ``t`` in the solver's
+                When ``False``, always casts ``t`` to ``x_init.dtype`` (matching
+                models that concatenate ``x`` and ``t`` into a low-precision
+                layer). When ``True``, always keeps ``t`` in the solver's
                 accumulation dtype (at least ``float32``, preserving ``float64``
-                ``time_grid``). Defaults to ``None``.
+                ``time_grid``). When ``None`` (default), casts ``t`` to
+                ``x_init.dtype`` except when ``enable_grad=True`` with a
+                differentiable ``time_grid`` whose floating-point dtype is wider
+                than ``x_init.dtype``, in which case ``t`` preserves the wider
+                accumulation dtype to avoid low-precision gradient overflow.
+                Note that casting near-endpoint times to ``bfloat16`` /
+                ``float16`` can round values such as ``0.999`` up to ``1.0``
+                (causing singularities or marginal bias for endpoint-sensitive
+                half-precision models); pass ``preserve_time_dtype=True`` to
+                prevent that rounding. Defaults to ``None``.
             **model_extras (Any): Additional keyword arguments forwarded to
                 ``velocity_model`` (and ``score_model`` if provided).
 
@@ -1297,7 +1323,6 @@ class SDESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
-        preserve_time_flag = bool(preserve_time_dtype)
         if not isinstance(x_init, Tensor) or not x_init.is_floating_point():
             raise TypeError(
                 f"x_init must be a floating-point tensor, got {type(x_init).__name__ if not isinstance(x_init, Tensor) else x_init.dtype}."
@@ -1378,6 +1403,21 @@ class SDESolver(Solver):
             )
             raw_grid = time_grid
             skip_grid_check = False
+
+        if preserve_time_dtype is None:
+            grid_is_wider = (
+                time_grid is not None
+                and time_grid.is_floating_point()
+                and torch.finfo(time_grid.dtype).bits > torch.finfo(state_dtype).bits
+            )
+            if enable_grad and grid_is_wider and time_grid is not None:
+                preserve_time_flag = bool(
+                    time_grid.requires_grad or _has_forward_ad_tangent(time_grid)
+                )
+            else:
+                preserve_time_flag = False
+        else:
+            preserve_time_flag = preserve_time_dtype
 
         with torch.set_grad_enabled(enable_grad):
             if step_size_f is None:
@@ -1589,12 +1629,15 @@ class SDESolver(Solver):
                         )
                         x = x + 0.5 * dt * (b0 + b1)
                 else:
-                    eps = torch.randn(
-                        x.shape,
-                        generator=generator,
-                        device=x.device,
-                        dtype=acc_dtype,
-                    )
+                    if generator is None:
+                        eps = torch.randn(x.shape, device=x.device, dtype=acc_dtype)
+                    else:
+                        eps = torch.randn(
+                            x.shape,
+                            generator=generator,
+                            device=x.device,
+                            dtype=acc_dtype,
+                        )
                     sqrt_dt = sqrt_dts[i]
                     if method == "euler_maruyama":
                         x = x + dt * b0 + g0_a * sqrt_dt * eps

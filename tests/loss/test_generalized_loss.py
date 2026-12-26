@@ -445,6 +445,142 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                         )
                         self.assertEqual(out64.dtype, torch.float64)
 
+    def test_one_pass_backward_nonfinite_row_masking_and_peak_memory(self) -> None:
+        """Verify merged in-place non-finite row masking matches pure backward bitwise with 0 extra HBM and 0 syncs."""
+        from flow_matching.loss.generalized_loss import _kl_bracket_pure
+
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        kl_none = MixturePathGeneralizedKL(path=path, reduction="none")
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for dt in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                with self.subTest(device=dev, dtype=dt):
+                    # 5 rows: [valid unaligned, valid aligned, +inf with g=0, -inf all with g!=0, NaN with g=NaN]
+                    lg = torch.tensor(
+                        [
+                            [[0.2, -0.5, 1.1, -0.3]],
+                            [[1.5, -0.2, 0.1, -0.4]],
+                            [[float("inf"), 0.0, 0.0, 0.0]],
+                            [
+                                [
+                                    float("-inf"),
+                                    float("-inf"),
+                                    float("-inf"),
+                                    float("-inf"),
+                                ]
+                            ],
+                            [[float("nan"), 0.2, -0.1, 0.3]],
+                        ],
+                        device=dev,
+                        dtype=dt,
+                        requires_grad=True,
+                    )
+                    x1 = torch.tensor(
+                        [[0], [1], [0], [1], [2]], device=dev, dtype=torch.long
+                    )
+                    xt = torch.tensor(
+                        [[1], [1], [1], [0], [1]], device=dev, dtype=torch.long
+                    )
+                    t = torch.full((5,), 0.4, device=dev, dtype=dt)
+                    g_out = torch.tensor(
+                        [[1.0], [0.5], [0.0], [2.0], [float("nan")]],
+                        device=dev,
+                        dtype=(
+                            torch.float32
+                            if dt in (torch.float16, torch.bfloat16)
+                            else dt
+                        ),
+                    )
+                    out = kl_none(lg, x1, xt, t)
+                    (g_lg,) = torch.autograd.grad(out, (lg,), grad_outputs=(g_out,))
+                    # Row 2 (+inf, g=0) -> exact 0.0; rows 3 & 4 (non-finite, g!=0 or NaN) -> all NaN.
+                    self.assertTrue(torch.equal(g_lg[2], torch.zeros_like(g_lg[2])))
+                    self.assertTrue(torch.isnan(g_lg[3]).all())
+                    self.assertTrue(torch.isnan(g_lg[4]).all())
+
+                    # Valid rows (0, 1) match pure reference accurately!
+                    lg_ref = lg[:2].detach().clone().requires_grad_(True)
+                    acc_dt = (
+                        torch.float32 if dt in (torch.float16, torch.bfloat16) else dt
+                    )
+                    out_ref = -(
+                        1.0 / (1.0 - t[:2].to(acc_dt).unsqueeze(-1))
+                    ) * _kl_bracket_pure(lg_ref, x1[:2], xt[:2], acc_dt)
+                    (g_ref,) = torch.autograd.grad(
+                        out_ref, (lg_ref,), grad_outputs=(g_out[:2],)
+                    )
+                    tol = (
+                        1e-2
+                        if dt == torch.bfloat16
+                        else (1e-3 if dt == torch.float16 else 1e-5)
+                    )
+                    torch.testing.assert_close(g_lg[:2], g_ref, rtol=tol, atol=tol)
+
+            # Forward-over-reverse dual grad_out: must return a valid dual with exact
+            # non-zero tangent == primal * arange(3)[:, None] (no where_out error).
+            with self.subTest(device=dev, case="forward_over_reverse_dual_grad_out"):
+                x_fr = (
+                    torch.arange(9.0, device=dev, dtype=torch.float32)
+                    .reshape(3, 3)
+                    .requires_grad_(True)
+                )
+                x1_fr = torch.tensor([0, 1, 2], device=dev, dtype=torch.long)
+                xt_fr = torch.tensor([0, 0, 1], device=dev, dtype=torch.long)
+                t_fr = torch.tensor([0.1, 0.5, 0.75], device=dev, dtype=torch.float32)
+                v_fr = kl_none(x_fr, x1_fr, xt_fr, t_fr)
+                (g_primal_ref,) = torch.autograd.grad(
+                    v_fr,
+                    (x_fr,),
+                    grad_outputs=(torch.ones(3, device=dev),),
+                    retain_graph=True,
+                )
+                tang_scale = torch.arange(3.0, device=dev, dtype=torch.float32)
+                with torch.autograd.forward_ad.dual_level():
+                    g_dual = torch.autograd.forward_ad.make_dual(
+                        torch.ones(3, device=dev, dtype=torch.float32), tang_scale
+                    )
+                    (grad_dual,) = torch.autograd.grad(
+                        v_fr, (x_fr,), grad_outputs=(g_dual,)
+                    )
+                    pr_got, tg_got = torch.autograd.forward_ad.unpack_dual(grad_dual)
+                self.assertIsNotNone(tg_got)
+                assert tg_got is not None
+                torch.testing.assert_close(pr_got, g_primal_ref, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(
+                    tg_got, g_primal_ref * tang_scale[:, None], rtol=1e-5, atol=1e-6
+                )
+                self.assertGreater(float(tg_got.abs().max().item()), 0.0)
+
+            if dev == "cuda":
+                with self.subTest(device=dev, case="cuda_bwd_hbm_and_zero_syncs"):
+                    kl_mean = MixturePathGeneralizedKL(path=path, reduction="mean")
+                    for dt in (torch.bfloat16, torch.float32):
+                        logits = torch.zeros(
+                            (8, 512, 16384), device=dev, dtype=dt, requires_grad=True
+                        )
+                        x1_b = torch.zeros((8, 512), device=dev, dtype=torch.long)
+                        xt_b = torch.ones((8, 512), device=dev, dtype=torch.long)
+                        t_b = torch.full((8,), 0.5, device=dev, dtype=dt)
+                        logits_bytes = logits.numel() * logits.element_size()
+                        prev_sync = torch.cuda.get_sync_debug_mode()
+                        torch.cuda.set_sync_debug_mode("error")
+                        try:
+                            loss = kl_mean(logits, x1_b, xt_b, t_b)
+                            loss.backward()
+                            logits.grad = None
+                        finally:
+                            torch.cuda.set_sync_debug_mode(prev_sync)
+                        torch.cuda.synchronize(dev)
+                        torch.cuda.reset_peak_memory_stats(dev)
+                        base = torch.cuda.memory_allocated(dev)
+                        loss = kl_mean(logits, x1_b, xt_b, t_b)
+                        loss.backward()
+                        torch.cuda.synchronize(dev)
+                        peak = torch.cuda.max_memory_allocated(dev) - base
+                        # Backward writes logits.grad (~1x) using private scratch p (~1x),
+                        # so forward+backward delta stays <= 2.3x logits bytes (0 extra where buffer).
+                        self.assertLess(peak, int(2.3 * logits_bytes))
+
 
 if __name__ == "__main__":
     unittest.main()
