@@ -415,6 +415,23 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=0.0,
                     )
+                    # Masking inactive score_div prevents 0 * inf = NaN in t.grad when 2 * u overflows!
+                    t_d21 = torch.tensor(
+                        [1.0], dtype=dt_b, device=dev, requires_grad=True
+                    )
+                    y_d21 = velocity_to_score(
+                        5.0 * b_t,
+                        torch.zeros_like(b_t),
+                        t_d21,
+                        VPScheduler(beta_min=2.0, beta_max=1.0),
+                    )
+                    (gt_d21,) = torch.autograd.grad(y_d21.sum(), (t_d21,))
+                    torch.testing.assert_close(
+                        gt_d21,
+                        (-0.5 * 5.0 * b_t).reshape(1),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
                     torch.testing.assert_close(
                         score_to_velocity(6.0 * b_t, 6.0 * b_t, tb1, vp11),
                         6.0 * b_t,
@@ -677,6 +694,24 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                     ).sum()
                 )(torch.ones((1, 1), dtype=torch.float32, device=dev))
                 self.assertEqual(fg_score_calls, 0)
+                # Forward-mode torch.func.jvp also unwraps cleanly without .cpu() storage crashes!
+                jvp_res = torch.func.jvp(
+                    lambda xx: s_fg.sample(
+                        xx,
+                        step_size=None,
+                        diffusion_coeff=0.5,
+                        enable_grad=True,
+                        generator=torch.Generator(device=dev).manual_seed(0),
+                    ).sum(),
+                    (torch.ones((1, 1), dtype=torch.float32, device=dev),),
+                    (torch.ones((1, 1), dtype=torch.float32, device=dev),),
+                )
+                torch.testing.assert_close(
+                    jvp_res[1],
+                    torch.tensor(0.875, dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
                 t_550 = torch.tensor(
                     [2.0**-550], dtype=torch.float64, device=dev, requires_grad=True
                 )

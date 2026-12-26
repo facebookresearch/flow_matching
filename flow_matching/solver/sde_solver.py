@@ -444,11 +444,17 @@ def _vp_score_from_beta(
             - x.to(dtype=beta_safe.dtype)
         ).to(dtype=u.dtype)
     else:
-        inv_beta = 2.0 / beta_safe
+        # Write 1.0 / (0.5 * beta_safe) instead of 2.0 / beta_safe so DivBackward0
+        # evaluates -grad_out / (0.5 * beta)^2 instead of (-grad_out * 2.0) / beta^2,
+        # preventing 2 * grad_out overflow on e.g. u = 5 * 2^125, VP(2, 1)!
+        inv_beta = 1.0 / (0.5 * beta_safe)
         inv_ok = torch.isfinite(inv_beta.detach())
         safe_inv = torch.where(inv_ok, inv_beta, inv_beta.new_ones(()))
-        score_fma = torch.addcmul(-x, u, safe_inv)
-        score_div = (2.0 * u) / beta_safe - x
+        u_fma = torch.where(inv_ok, u, u.new_zeros(()))
+        score_fma = torch.addcmul(-x, u_fma, safe_inv)
+        u_div = torch.where(inv_ok, u.new_zeros(()), u)
+        beta_div = torch.where(inv_ok, beta_safe.new_ones(()), beta_safe)
+        score_div = (2.0 * u_div) / beta_div - x
         score_vp = torch.where(inv_ok, score_fma, score_div)
     score_vp = torch.where(is_src_inf, -x, score_vp)
     return score_vp, singular_mask
