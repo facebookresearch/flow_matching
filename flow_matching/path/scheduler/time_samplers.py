@@ -291,6 +291,9 @@ def _py_sigmoid(x: float) -> float:
 
 def _has_instance_inverse_override(sched: Scheduler) -> bool:
     """Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""
+    # Avoid __dict__ inspection under TorchDynamo (unsupported on PyTorch 2.1-2.11).
+    if _is_compiling():
+        return False
     inst_dict = getattr(sched, "__dict__", None)
     return isinstance(inst_dict, dict) and (
         "snr_inverse" in inst_dict or "kappa_inverse" in inst_dict
@@ -371,7 +374,10 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
         s = max(b, B)
         b_s = b / s
         d_s = (B - b) / s
-        T_s = T / s
+        # Divide by a tensor scalar rather than a Python float so CUDA float64
+        # does not rewrite T / s into T * (1.0 / s), which overflows to inf*T=NaN
+        # for subnormal s (e.g. beta = 1e-310)!
+        T_s = T / T.new_full((), s)
         denom = b_s + torch.sqrt(b_s * b_s + 2.0 * d_s * T_s)
         is_zero = T_s == 0.0
         safe_denom = torch.where(is_zero, torch.ones_like(denom), denom)

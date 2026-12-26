@@ -1073,26 +1073,45 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     rtol=1e-12,
                     atol=1e-12,
                 )
-                p_tiny = 1e-200
-                g_tiny = logsnr_time_grid(
-                    2,
-                    scheduler=VPScheduler(beta_min=p_tiny, beta_max=p_tiny),
-                    logsnr_min=-math.log(math.expm1(0.75 * p_tiny)),
-                    logsnr_max=-math.log(math.expm1(0.25 * p_tiny)),
-                    include_endpoints=False,
-                    device=dev,
-                    dtype=torch.float64,
-                )
-                torch.testing.assert_close(
-                    g_tiny,
-                    torch.tensor(
+                for p_tiny in (1e-200, 1e-310):
+                    sched_tiny = VPScheduler(beta_min=p_tiny, beta_max=p_tiny)
+                    l_lo = -math.log(0.75 * p_tiny)
+                    l_hi = -math.log(0.25 * p_tiny)
+                    g_tiny = logsnr_time_grid(
+                        2,
+                        scheduler=sched_tiny,
+                        logsnr_min=l_lo,
+                        logsnr_max=l_hi,
+                        include_endpoints=False,
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+                    exp_tiny = torch.tensor(
                         [0.25, 1.0 - math.sqrt(3.0) / 4.0, 0.75],
                         device=dev,
                         dtype=torch.float64,
-                    ),
-                    rtol=1e-12,
-                    atol=1e-12,
-                )
+                    )
+                    torch.testing.assert_close(g_tiny, exp_tiny, rtol=1e-12, atol=1e-12)
+                    try:
+                        torch._dynamo.reset()
+                        g_tiny_c = torch.compile(
+                            lambda: logsnr_time_grid(
+                                2,
+                                scheduler=sched_tiny,
+                                logsnr_min=l_lo,
+                                logsnr_max=l_hi,
+                                include_endpoints=False,
+                                device=dev,
+                                dtype=torch.float64,
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )()
+                        torch.testing.assert_close(
+                            g_tiny_c, exp_tiny, rtol=1e-12, atol=1e-12
+                        )
+                    finally:
+                        torch._dynamo.reset()
                 # VP(beta_min=0, beta_max=20) at huge logsnr_max=1000 (T == 0 -> t = 1.0, no 0/0 NaN)!
                 g_vp_t0 = logsnr_time_grid(
                     1,
