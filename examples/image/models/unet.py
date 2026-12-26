@@ -11,7 +11,7 @@ import math
 import sys
 from abc import abstractmethod
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -31,6 +31,45 @@ from models.nn import (
 _TORCH_IS_COMPILING: Optional[Callable[[], bool]] = getattr(
     getattr(torch, "compiler", None), "is_compiling", None
 )
+_AUTOGRAD_C = getattr(torch._C, "_autograd", None)
+_SAVED_TENSORS_HOOKS_IS_ENABLED: Optional[Callable[[], bool]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_is_enabled", None
+)
+_TOP_SAVED_TENSORS_HOOKS: Optional[Callable[[bool], Any]] = getattr(
+    _AUTOGRAD_C, "_top_saved_tensors_default_hooks", None
+)
+_SAVED_TENSORS_HOOKS_DISABLE: Optional[Callable[[str], None]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_disable", None
+)
+_SAVED_TENSORS_HOOKS_ENABLE: Optional[Callable[[], None]] = getattr(
+    _AUTOGRAD_C, "_saved_tensors_hooks_enable", None
+)
+
+
+def _has_active_saved_tensors_hooks() -> bool:
+    """Return True iff a saved-tensors default hook pair is active on the stack.
+
+    Note that ``_saved_tensors_hooks_is_enabled()`` returns True whenever hooks
+    are *permitted* (including normal eager mode); it returns False only inside
+    ``torch.autograd.graph.disable_saved_tensors_hooks(...)``.
+    """
+    if _SAVED_TENSORS_HOOKS_IS_ENABLED is None or not _SAVED_TENSORS_HOOKS_IS_ENABLED():
+        return False
+    if _TOP_SAVED_TENSORS_HOOKS is not None:
+        return _TOP_SAVED_TENSORS_HOOKS(False) is not None
+    if (
+        _SAVED_TENSORS_HOOKS_DISABLE is not None
+        and _SAVED_TENSORS_HOOKS_ENABLE is not None
+    ):
+        try:
+            _SAVED_TENSORS_HOOKS_DISABLE("")
+        except RuntimeError:
+            return True
+        finally:
+            _SAVED_TENSORS_HOOKS_ENABLE()
+    return False
+
+
 _TORCH_MAJOR_MINOR = tuple(
     int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
 )
@@ -125,6 +164,14 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
         ctx.save_for_backward(q, k, v)
         ctx.autocast_state = _capture_autocast_state(q.device.type)
         ctx.sdpa_backends = _capture_sdpa_backends()
+        # When saved-tensors hooks are active (e.g. torch.utils.checkpoint(...,
+        # use_reentrant=False) or save_on_cpu()), do not pin a Python-referenced
+        # forward_graph on ctx (which bypasses pack/unpack hooks and retains
+        # full SDPA activations across all checkpointed layers). Backward falls
+        # back to its recompute branch under the saved autocast/SDPA settings.
+        if _has_active_saved_tensors_hooks():
+            ctx.forward_graph = None
+            return F.scaled_dot_product_attention(q, k, v)
         # Record the SDPA graph once under the caller's exact autocast and
         # sdpa_kernel backend settings so 1st-order backward executes a single
         # forward pass and matches native SDPA autograd bitwise.
@@ -762,10 +809,8 @@ class UNetModel(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
+        self._pending_legacy_tf_prefix = None
         key = prefix + self._TIME_FACTOR_STATE_KEY
-        has_full_legacy_time_embed = all(
-            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
-        )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -775,21 +820,26 @@ class UNetModel(nn.Module):
             unexpected_keys,
             error_msgs,
         )
-        # Validate effective _time_factor AFTER super()._load_from_state_dict runs
-        # any user-registered migration pre-hooks on self and BEFORE PyTorch
-        # recurses into child submodules (UNetModel owns no direct parameters).
+        # Inspect legacy time_embed keys and validate effective _time_factor
+        # AFTER super()._load_from_state_dict runs any user-registered migration
+        # pre-hooks on self and BEFORE PyTorch recurses into child submodules
+        # (UNetModel owns no direct parameters).
+        has_full_legacy_time_embed = all(
+            (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
+        )
         self._check_time_factor_state_dict(state_dict, prefix, strict=False)
         if key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
             return
 
-        if (
-            not self.ignore_time
-            and has_full_legacy_time_embed
-            and self.time_factor != 1.0
-        ):
-            missing_keys.append(key)
+        if not self.ignore_time and self.time_factor != 1.0:
+            if has_full_legacy_time_embed:
+                missing_keys.append(key)
+            else:
+                # Defer check to post-hook in case a descendant pre-hook
+                # (e.g. on time_embed[0]) migrates legacy time_embed keys.
+                self._pending_legacy_tf_prefix = prefix
 
     def _check_time_factor_state_dict(
         self, state_dict, prefix: str, strict: bool
@@ -858,16 +908,32 @@ class UNetModel(nn.Module):
     ):
         module._check_time_factor_state_dict(state_dict, prefix, strict=False)
 
+    @staticmethod
+    def _finalize_time_factor_post_hook(module, incompatible_keys):
+        prefix = getattr(module, "_pending_legacy_tf_prefix", None)
+        module._pending_legacy_tf_prefix = None
+        if prefix is None or module.ignore_time or module.time_factor == 1.0:
+            return
+        key = prefix + module._TIME_FACTOR_STATE_KEY
+        missing = incompatible_keys.missing_keys
+        if key not in missing and not any(
+            (prefix + k) in missing for k in module._LEGACY_TIME_EMBED_KEYS
+        ):
+            missing.append(key)
+
     def __post_init__(self):
         super().__init__()
 
         _, self.time_factor = validate_timestep_embedding_params(
             dim=self.model_channels, max_period=10000, time_factor=self.time_factor
         )
-        # Register unbound function with with_module=True so the hook dict never
-        # captures a bound reference cycle to self (allowing immediate `del model` free).
+        # Register unbound functions so hook dicts never capture a bound
+        # reference cycle to self (allowing immediate `del model` free).
         self._register_load_state_dict_pre_hook(
             type(self)._validate_time_factor_pre_hook, with_module=True
+        )
+        self.register_load_state_dict_post_hook(
+            type(self)._finalize_time_factor_post_hook
         )
 
         if self.with_fourier_features:
