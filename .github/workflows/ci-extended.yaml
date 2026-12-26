@@ -608,7 +608,10 @@ jobs:
           numpy<2
           torchdiffeq==0.2.4
           EOF
-          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS"
+          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS" || {
+            echo "Missing mypy== pin in .github/ci-constraints.txt" >&2
+            exit 1
+          }
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
           python -m pip install --no-build-isolation -c "$FLOOR_CONSTRAINTS" .
@@ -616,9 +619,11 @@ jobs:
 
       - name: Run core library tests against PyTorch 2.1.2 floor without optional tqdm (dynamic discovery)
         run: |
+          SMOKE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/min_deps_smoke.XXXXXX")
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
           (
-          cd /tmp
-          python - <<'EOF'
+          cd "$SMOKE_DIR"
+          python -I - <<'EOF'
           import importlib.util
           import pathlib
           import numpy as np
@@ -684,7 +689,10 @@ jobs:
           numpy<2
           torchdiffeq==0.2.4
           EOF
-          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS"
+          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS" || {
+            echo "Missing mypy== pin in .github/ci-constraints.txt" >&2
+            exit 1
+          }
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1" "torchvision==0.20.1"
           python -m pip install -c "$FLOOR_CONSTRAINTS" \
