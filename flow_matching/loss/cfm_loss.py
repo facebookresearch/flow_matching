@@ -508,28 +508,33 @@ class ConditionalFlowMatchingLoss(_Loss):
             )
             return mask_w, denom, denom > 0.0, row_bad
 
-        # Validate finiteness and non-negativity in mask's source dtype before any cast!
+        # Validate finiteness and non-negativity in mask's source dtype before any cast,
+        # then normalize in promote(source, acc_dtype) so narrow masks (e.g. fp16 or
+        # fp32 with fp64 pred) never underflow ratios before widening and autograd
+        # connections through differentiable masks stay intact!
         bad_mask = (~torch.isfinite(m_exp)) | (m_exp < 0)
         safe_src = torch.where(bad_mask, torch.zeros_like(m_exp), m_exp)
+        work_dtype = (
+            _promoted_float_dtype(safe_src.dtype, acc_dtype)
+            if safe_src.dtype.is_floating_point
+            else (torch.float64 if device.type != "mps" else acc_dtype)
+        )
+        src_work = safe_src.to(dtype=work_dtype)
         if m_exp.ndim == 1:
             row_bad = bad_mask
             pos = safe_src > 0
-            mask_w = pos.to(dtype=acc_dtype)
+            safe_max = torch.where(pos, src_work.detach(), torch.ones_like(src_work))
+            mask_w = (src_work / safe_max).to(dtype=acc_dtype)
             return mask_w, mask_w, pos & (~row_bad), row_bad
 
         reduce_dims = tuple(range(1, m_exp.ndim))
         row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
         if m_exp.numel() == 0:
-            empty_w = safe_src.to(dtype=acc_dtype)
+            empty_w = src_work.to(dtype=acc_dtype)
             zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
             false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
             return empty_w, zero_d, false_b, row_bad
 
-        src_work = (
-            safe_src
-            if safe_src.dtype.is_floating_point
-            else safe_src.to(dtype=torch.float64 if device.type != "mps" else acc_dtype)
-        )
         row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
         row_has_pos = row_max > 0.0
         safe_max = unsqueeze_to_match(

@@ -1410,6 +1410,80 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                         (p_gm, m_gm),
                     )
                 )
+                # Narrow mask normalized in promote(source, acc_dtype): FP32 [2^-80, 2^80]
+                # with FP64 pred [2^80, 0] preserves loss=1.0 & exact grads; FP16 [2^-24, 65504]
+                # with FP32 pred [2^20, 0] preserves ~1.00048852!
+                x_n64 = torch.zeros(1, 2, dtype=torch.float64, device=dev)
+                s_n64 = cond_ot.sample(
+                    x_n64, x_n64, torch.tensor([0.5], dtype=torch.float64, device=dev)
+                )
+                a_n64 = torch.tensor(
+                    [[2.0**80, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_n32 = torch.tensor(
+                    [[2.0**-80, 2.0**80]],
+                    dtype=torch.float32,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_n64 = ConditionalFlowMatchingLoss()(a_n64, s_n64, mask=m_n32)
+                ga_n, gm_n = torch.autograd.grad(l_n64, (a_n64, m_n32))
+                torch.testing.assert_close(
+                    l_n64,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    ga_n[0, 0],
+                    torch.tensor(2.0**-79, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    gm_n[0, 0],
+                    torch.tensor(2.0**80, dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                x_n32 = torch.zeros(1, 2, dtype=torch.float32, device=dev)
+                s_n32 = cond_ot.sample(
+                    x_n32, x_n32, torch.tensor([0.5], dtype=torch.float32, device=dev)
+                )
+                l_n16 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[2.0**20, 0.0]], dtype=torch.float32, device=dev),
+                    s_n32,
+                    mask=torch.tensor(
+                        [[2.0**-24, 65504.0]], dtype=torch.float16, device=dev
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_n16,
+                    torch.tensor(1.00048852, dtype=torch.float32, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                # 1-D (B,) scalar event differentiable mask retains autograd connection (grad=[0, 0])!
+                x_1d_g = torch.zeros(2, device=dev)
+                s_1d_g = cond_ot.sample(
+                    x_1d_g, x_1d_g, torch.tensor([0.5, 0.25], device=dev)
+                )
+                a_1d_g = torch.tensor([2.0, 3.0], device=dev, requires_grad=True)
+                m_1d_g = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                l_1d_g = ConditionalFlowMatchingLoss()(a_1d_g, s_1d_g, mask=m_1d_g)
+                ga_1d, gm_1d = torch.autograd.grad(l_1d_g, (a_1d_g, m_1d_g))
+                torch.testing.assert_close(
+                    l_1d_g, torch.tensor(6.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    ga_1d, torch.tensor([2.0, 3.0], device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    gm_1d, torch.tensor([0.0, 0.0], device=dev), rtol=0.0, atol=0.0
+                )
                 self.assertEqual(
                     float(
                         ConditionalFlowMatchingLoss()(
