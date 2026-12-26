@@ -1644,6 +1644,7 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                                                 ]
                                             ),
                                             enable_grad=True,
+                                            preserve_time_dtype=True,
                                         )[0, 0]
                                     )(u_b)
 
@@ -1658,6 +1659,46 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                                 torch.tensor(-1.0, device=dev, dtype=torch.float16),
                                 rtol=1e-3,
                                 atol=1e-3,
+                            )
+
+                            # Differentiating ONLY x inside compiled jvp(vmap) over a
+                            # detached wider time_grid must match ordinary vmap ([0, 0]).
+                            s_jx = SDESolver(
+                                lambda x, t: x.float()
+                                + torch.relu(8192.0 * (t.float() - 0.5))
+                            )
+                            xs_jx = torch.zeros(
+                                (2, 1, 32), device=dev, dtype=torch.float16
+                            )
+                            gs_jx = torch.tensor(
+                                [
+                                    [0.0, 0.5 + 2.0**-13, 1.0],
+                                    [0.0, 0.5 + 2.0**-14, 1.0],
+                                ],
+                                device=dev,
+                                dtype=torch.float32,
+                            )
+
+                            def _just_x(x_b: Tensor, g_b: Tensor) -> Tensor:
+                                return torch.func.jvp(
+                                    lambda z: torch.func.vmap(
+                                        lambda xi, gi: s_jx.sample(
+                                            xi, None, time_grid=gi, enable_grad=True
+                                        )
+                                    )(z, g_b),
+                                    (x_b,),
+                                    (torch.ones_like(x_b),),
+                                )[0]
+
+                            c_just_x = torch.compile(
+                                _just_x, fullgraph=True, backend="aot_eager"
+                            )
+                            jx_got = c_just_x(xs_jx, gs_jx)[:, 0, 0]
+                            self.assertTrue(
+                                torch.equal(
+                                    jx_got,
+                                    torch.zeros(2, device=dev, dtype=torch.float16),
+                                )
                             )
 
                         # 8. Compiled pure vmap over a detached wider time_grid (no forward
