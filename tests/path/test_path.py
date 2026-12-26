@@ -1904,6 +1904,52 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     torch.isfinite(ge_lm).all() and torch.isfinite(gx_lm).all()
                 )
 
+                # Residual-branch intermediate overflow with exact binary powers (FP32 & FP64, grad & no_grad)
+                for dt_ov, b_val in (
+                    (torch.float32, 3.0 * 2.0**126),
+                    (torch.float64, 3.0 * 2.0**1022),
+                ):
+                    for rg_ov in (False, True):
+                        b_ov = torch.tensor(
+                            [b_val], device=dev, dtype=dt_ov, requires_grad=rg_ov
+                        )
+                        x_ov_b = (0.9375 * b_ov).detach().requires_grad_(rg_ov)
+                        d_ov = torch.tensor(
+                            [0.03125], device=dev, dtype=dt_ov, requires_grad=rg_ov
+                        )
+                        o_e2t = CondOTProbPath().epsilon_to_target(b_ov, x_ov_b, d_ov)
+                        o_t2e = CondOTProbPath().target_to_epsilon(
+                            b_ov, x_ov_b, 1.0 - d_ov
+                        )
+                        torch.testing.assert_close(
+                            o_e2t.item(), -b_val, rtol=1e-6, atol=0.0
+                        )
+                        torch.testing.assert_close(
+                            o_t2e.item(), -b_val, rtol=1e-6, atol=0.0
+                        )
+
+                # Adjacent same-sign operands when |scale| < 1 avoid non-power-of-2 cancellation
+                p_p2 = AffineProbPath(PolynomialConvexScheduler(2.0))
+                o_adj2 = p_p2.target_to_velocity(
+                    torch.tensor([1.8750439882278442], device=dev, dtype=torch.float32),
+                    torch.tensor([1.8750438690185547], device=dev, dtype=torch.float32),
+                    torch.tensor([0.25], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(
+                    o_adj2.item(), 6.3578291e-8, rtol=1e-5, atol=0.0
+                )
+                y_adj3 = 1.5 + 2.0 * 2.0**-23
+                o_adj3 = AffineProbPath(
+                    PolynomialConvexScheduler(0.375)
+                ).epsilon_to_velocity(
+                    torch.tensor([y_adj3], device=dev, dtype=torch.float32),
+                    torch.tensor([y_adj3 + 2.0**-23], device=dev, dtype=torch.float32),
+                    torch.tensor([0.5], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(
+                    o_adj3.item(), 0.75 * 2.0**-23, rtol=1e-6, atol=0.0
+                )
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))
