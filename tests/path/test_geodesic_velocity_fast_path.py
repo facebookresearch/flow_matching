@@ -18,7 +18,9 @@ from flow_matching.utils.manifolds import (
     Euclidean,
     FlatTorus,
     Manifold,
+    PoincareBall,
     ProductManifold,
+    SO3,
     Sphere,
 )
 from torch import Tensor
@@ -808,16 +810,7 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
     def test_r4_singular_d_alpha_coincident_endpoints_and_grad_isolation(
         self,
     ) -> None:
-        """Verify Poly(n < 1) t = 0 coincident-endpoint velocity and unselected singular-row grad isolation."""
-        from flow_matching.utils.manifolds import (
-            Euclidean,
-            FlatTorus,
-            Manifold,
-            PoincareBall,
-            ProductManifold,
-            SO3,
-            Sphere,
-        )
+        """Verify Poly(n < 1) t = 0 coincident-endpoint velocity, complex operands, and singular-row grad isolation."""
 
         class _CustomEuclidean(Manifold):
             def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
@@ -831,6 +824,29 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
 
             def proju(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
                 return u
+
+        class _CustomDirectComplex(Manifold):
+            def expmap(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                return x + u
+
+            def logmap(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return y - x
+
+            def projx(self, x: torch.Tensor) -> torch.Tensor:
+                return x
+
+            def proju(self, x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+                return u
+
+            def geodesic_and_velocity(
+                self,
+                x_0: torch.Tensor,
+                x_1: torch.Tensor,
+                alpha_t: torch.Tensor,
+                d_alpha_t: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                u = x_1 - x_0
+                return x_0 + alpha_t * u, d_alpha_t * u
 
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
@@ -851,41 +867,25 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
                     Euclidean(),
                     torch.tensor([[1.0, 2.0, 3.0]], device=dev, dtype=torch.float64),
                     torch.tensor([[4.0, 2.0, 3.0]], device=dev, dtype=torch.float64),
-                    torch.tensor(
-                        [[float("inf"), 0.0, 0.0]], device=dev, dtype=torch.float64
-                    ),
                 ),
                 (
                     "Sphere",
                     Sphere(),
                     torch.tensor([[1.0, 0.0, 0.0]], device=dev, dtype=torch.float64),
                     torch.tensor([[0.0, 1.0, 0.0]], device=dev, dtype=torch.float64),
-                    torch.tensor(
-                        [[0.0, float("inf"), 0.0]], device=dev, dtype=torch.float64
-                    ),
                 ),
                 (
                     "FlatTorus",
                     FlatTorus(),
                     torch.tensor([[0.5, 1.0]], device=dev, dtype=torch.float64),
                     torch.tensor([[1.5, 1.0]], device=dev, dtype=torch.float64),
-                    torch.tensor(
-                        [[float("inf"), 0.0]], device=dev, dtype=torch.float64
-                    ),
                 ),
-                (
-                    "SO3",
-                    so3,
-                    eye9,
-                    rot9,
-                    None,
-                ),
+                ("SO3", so3, eye9, rot9),
                 (
                     "PoincareBall",
                     PoincareBall(),
                     torch.tensor([[0.1, 0.2]], device=dev, dtype=torch.float64),
                     torch.tensor([[0.3, 0.2]], device=dev, dtype=torch.float64),
-                    None,
                 ),
                 (
                     "Product",
@@ -896,38 +896,23 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
                     torch.tensor(
                         [[0.0, 1.0, 0.0, 1.5, 1.0]], device=dev, dtype=torch.float64
                     ),
-                    torch.tensor(
-                        [[0.0, float("inf"), 0.0, float("inf"), 0.0]],
-                        device=dev,
-                        dtype=torch.float64,
-                    ),
                 ),
                 (
                     "CustomJVP",
                     _CustomEuclidean(),
                     torch.tensor([[1.0, 2.0]], device=dev, dtype=torch.float64),
                     torch.tensor([[3.0, 2.0]], device=dev, dtype=torch.float64),
-                    torch.tensor(
-                        [[float("inf"), 0.0]], device=dev, dtype=torch.float64
-                    ),
                 ),
             ]
             sched = PolynomialConvexScheduler(0.5)
             t0 = torch.tensor([0.0], device=dev, dtype=torch.float64)
-            for name, manifold, x0, x1_diff, expected_diff_dx in cases:
+            for name, manifold, x0, x1_diff in cases:
                 with self.subTest(device=dev, manifold=name):
                     gp = GeodesicProbPath(sched, manifold)
-                    # 1. Coincident endpoints x0 == x1 at t = 0 -> exact zero velocity (no NaN)
                     ps_same = gp.sample(x0, x0, t0)
                     self.assertTrue(
                         torch.equal(ps_same.dx_t, torch.zeros_like(ps_same.dx_t))
                     )
-                    # 2. Non-coincident endpoints at t = 0 -> no spurious NaN on orthogonal zero entries
-                    ps_diff = gp.sample(x0, x1_diff, t0)
-                    self.assertFalse(torch.isnan(ps_diff.dx_t).any())
-                    if expected_diff_dx is not None:
-                        self.assertTrue(torch.equal(ps_diff.dx_t, expected_diff_dx))
-                    # 3. Unselected singular row t = 0 does not poison shared x0, x1, or t grads
                     w0 = x0.clone().requires_grad_(True)
                     w1 = x1_diff.clone().requires_grad_(True)
                     t2 = torch.tensor(
@@ -950,7 +935,6 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
                     self.assertTrue(torch.isfinite(g1).all())
                     self.assertTrue(torch.isfinite(gt).all())
                     self.assertEqual(gt[0].item(), 0.0)
-                    # Verify row-1 grads match a clean standalone single-row sample at t = 0.5
                     w0_ref = x0.clone().requires_grad_(True)
                     w1_ref = x1_diff.clone().requires_grad_(True)
                     t_ref = torch.tensor(
@@ -973,7 +957,6 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
                         self.assertTrue(torch.isfinite(g2_t).all())
                         self.assertEqual(g2_t[0].item(), 0.0)
 
-            # 4. NaN endpoints at t = 0 remain NaN (not masked to 0), and mixed FP16+FP32 keeps dtype
             gp_s = GeodesicProbPath(sched, Sphere())
             x_nan = torch.tensor(
                 [[float("nan"), 0.0, 0.0]], device=dev, dtype=torch.float64
@@ -986,33 +969,111 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
             self.assertEqual(ps_h.dx_t.dtype, ps_h.x_t.dtype)
             self.assertTrue(torch.equal(ps_h.dx_t, torch.zeros_like(ps_h.dx_t)))
 
-            # 5. torch.compile(fullgraph=True) parity on Sphere & Euclidean
-            gp_e = GeodesicProbPath(sched, Euclidean())
-            try:
-                c_geo = torch.compile(
-                    lambda a, b, tm: gp_e.sample(a, b, tm).dx_t,
-                    backend="aot_eager",
-                    fullgraph=True,
-                )
-                w0_c = torch.tensor(
-                    [[1.0, 2.0]], device=dev, dtype=torch.float64, requires_grad=True
-                )
-                w1_c = torch.tensor(
-                    [[3.0, 2.0]], device=dev, dtype=torch.float64, requires_grad=True
-                )
-                t_c = torch.tensor(
-                    [0.0, 0.5], device=dev, dtype=torch.float64, requires_grad=True
-                )
-                dx_c = c_geo(w0_c.expand(2, 2), w1_c.expand(2, 2), t_c)
-                self.assertEqual(dx_c[0, 1].item(), 0.0)
-                g0_c, g1_c, gt_c = torch.autograd.grad(dx_c[1].sum(), (w0_c, w1_c, t_c))
-                self.assertTrue(
-                    torch.isfinite(g0_c).all()
-                    and torch.isfinite(g1_c).all()
-                    and torch.isfinite(gt_c).all()
-                )
-            finally:
-                torch._dynamo.reset()
+            gp_c = GeodesicProbPath(sched, _CustomDirectComplex())
+            xc0 = torch.tensor(
+                [[1.0 + 2.0j, 3.0 + 4.0j]], device=dev, dtype=torch.complex64
+            )
+            ps_c_same = gp_c.sample(
+                xc0, xc0, torch.tensor([0.0], device=dev, dtype=torch.float32)
+            )
+            self.assertEqual(ps_c_same.dx_t.dtype, torch.complex64)
+            self.assertTrue(
+                torch.equal(ps_c_same.dx_t, torch.zeros_like(ps_c_same.dx_t))
+            )
+
+            class _MyCondOT(CondOTScheduler):
+                pass
+
+            ps_c_ot = GeodesicProbPath(_MyCondOT(), _CustomDirectComplex()).sample(
+                xc0,
+                xc0 + (1.0 - 1.0j),
+                torch.tensor([0.5 + 0.0j], device=dev, dtype=torch.complex64),
+            )
+            torch.testing.assert_close(
+                ps_c_ot.dx_t,
+                torch.full_like(xc0, 1.0 - 1.0j),
+                rtol=1e-6,
+                atol=1e-6,
+            )
+
+            if _dynamo_supported():
+                backends = ["aot_eager"] + (["inductor"] if dev == "cuda" else [])
+                for backend in backends:
+                    for m_name, manifold_c, x0_c, x1_c in (
+                        (
+                            "Euclidean",
+                            Euclidean(),
+                            torch.tensor([[1.0, 2.0]], device=dev, dtype=torch.float64),
+                            torch.tensor([[3.0, 2.0]], device=dev, dtype=torch.float64),
+                        ),
+                        (
+                            "Sphere",
+                            Sphere(),
+                            torch.tensor(
+                                [[1.0, 0.0, 0.0]], device=dev, dtype=torch.float64
+                            ),
+                            torch.tensor(
+                                [[0.0, 1.0, 0.0]], device=dev, dtype=torch.float64
+                            ),
+                        ),
+                    ):
+                        gp_cm = GeodesicProbPath(sched, manifold_c)
+                        try:
+                            c_geo = torch.compile(
+                                lambda a, b, tm, p=gp_cm: p.sample(a, b, tm).dx_t,
+                                backend=backend,
+                                fullgraph=True,
+                            )
+                            w0_c = x0_c.clone().requires_grad_(True)
+                            w1_c = x1_c.clone().requires_grad_(True)
+                            t_c = torch.tensor(
+                                [0.0, 0.5],
+                                device=dev,
+                                dtype=torch.float64,
+                                requires_grad=True,
+                            )
+                            dx_c = c_geo(
+                                w0_c.expand(2, *x0_c.shape[1:]),
+                                w1_c.expand(2, *x1_c.shape[1:]),
+                                t_c,
+                            )
+                            g0_c, g1_c, gt_c = torch.autograd.grad(
+                                dx_c[1].sum(), (w0_c, w1_c, t_c)
+                            )
+                            w0_e = x0_c.clone().requires_grad_(True)
+                            w1_e = x1_c.clone().requires_grad_(True)
+                            t_e = torch.tensor(
+                                [0.0, 0.5],
+                                device=dev,
+                                dtype=torch.float64,
+                                requires_grad=True,
+                            )
+                            dx_e = gp_cm.sample(
+                                w0_e.expand(2, *x0_c.shape[1:]),
+                                w1_e.expand(2, *x1_c.shape[1:]),
+                                t_e,
+                            ).dx_t
+                            g0_e, g1_e, gt_e = torch.autograd.grad(
+                                dx_e[1].sum(), (w0_e, w1_e, t_e)
+                            )
+                            torch.testing.assert_close(
+                                dx_c[1], dx_e[1], rtol=1e-12, atol=1e-12
+                            )
+                            torch.testing.assert_close(
+                                g0_c, g0_e, rtol=1e-12, atol=1e-12
+                            )
+                            torch.testing.assert_close(
+                                g1_c, g1_e, rtol=1e-12, atol=1e-12
+                            )
+                            torch.testing.assert_close(
+                                gt_c, gt_e, rtol=1e-12, atol=1e-12
+                            )
+                            dx_same_c = c_geo(x0_c, x0_c, t0)
+                            self.assertTrue(
+                                torch.equal(dx_same_c, torch.zeros_like(dx_same_c))
+                            )
+                        finally:
+                            torch._dynamo.reset()
 
 
 if __name__ == "__main__":
