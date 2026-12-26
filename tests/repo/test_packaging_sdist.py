@@ -16,23 +16,156 @@ _CONSTRAINED_WORKFLOWS = (
     "gpu-tests.yaml",
     "notebooks.yaml",
 )
+_CONSTRAINED_JOB_SCOPES: dict[
+    str, dict[str, tuple[tuple[int, ...], tuple[str, ...]]]
+] = {
+    "ci.yaml": {
+        "test-cpu": ((10, 11, 12, 13), ("torch", "mypy")),
+        "docs": ((10,), ("torch",)),
+    },
+    "ci-extended.yaml": {
+        "static-hygiene": ((10,), ("ruff",)),
+        "examples-full": ((12,), ("torch", "torchvision")),
+        "test-isolation-and-warnings": ((12,), ("torch", "torchvision", "mypy")),
+    },
+}
 _CONSTRAINT_RE = re.compile(
     r"(?P<name>[A-Za-z0-9._-]+)==(?P<version>\d+(?:\.\d+)+)"
     r'(?:\s*;\s*python_version\s*(?P<op><|>=)\s*"3\.(?P<minor>[0-9]+)")?'
 )
-_PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*\s+install\b")
+_PIP_INSTALL_RE = re.compile(
+    r"\bpip[0-9.]*(?:\s+-[A-Za-z0-9_=./-]+(?:\s+[^-\s]\S*)?)*\s+install\b"
+)
 _BOOTSTRAP_INSTALL_RE = re.compile(
     r"python -m pip install "
     r"(?:--upgrade pip(?: setuptools)?|--no-deps --no-build-isolation -e \.)"
+)
+_DRY_RUN_DEV_RE = re.compile(
+    r'python -m pip install --dry-run --no-build-isolation "\.\[dev\]"'
 )
 _CONSTRAINT_FLAG_RE = re.compile(
     r"(?:-c|--constraint)[ =]\.github/ci-constraints\.txt(?=\s|$)"
 )
 
 
-def _validate_ci_constraints(
-    constraints_text: str, workflow_texts: dict[str, str]
-) -> None:
+def _strip_unquoted_comment(line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line
+
+
+def _split_shell_commands(line: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    idx = 0
+    while idx < len(line):
+        ch = line[idx]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            idx += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            buf.append(ch)
+            quote = ch
+            idx += 1
+            continue
+        if ch == ";":
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            idx += 1
+            continue
+        if line[idx : idx + 2] in ("&&", "||"):
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            idx += 2
+            continue
+        buf.append(ch)
+        idx += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_job_block(workflow_text: str, job_name: str) -> str:
+    lines = workflow_text.splitlines()
+    jobs_start = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^jobs:\s*(?:#.*)?$", line):
+            jobs_start = idx + 1
+            break
+    if jobs_start is None:
+        raise AssertionError("Could not locate top-level 'jobs:' section")
+    start = None
+    for idx in range(jobs_start, len(lines)):
+        if re.match(rf"^  {re.escape(job_name)}:\s*(?:#.*)?$", lines[idx]):
+            start = idx + 1
+            break
+    if start is None:
+        raise AssertionError(f"Could not locate job {job_name!r}")
+    end = len(lines)
+    for idx in range(start, len(lines)):
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*(?:#.*)?$", lines[idx]):
+            end = idx
+            break
+    return "\n".join(lines[start:end])
+
+
+def _extract_pip_installs(text: str) -> list[str]:
+    # Strip full-line and unquoted inline comments BEFORE joining continuations.
+    cleaned_lines = [
+        _strip_unquoted_comment(line)
+        for line in text.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    joined = re.sub(r"\\\n\s*", " ", "\n".join(cleaned_lines))
+    installs: list[str] = []
+    for raw_line in joined.splitlines():
+        stripped = re.sub(r"^run:\s+", "", raw_line.strip())
+        for cmd in _split_shell_commands(stripped):
+            if (
+                _PIP_INSTALL_RE.search(cmd)
+                and not _BOOTSTRAP_INSTALL_RE.fullmatch(cmd)
+                and not _DRY_RUN_DEV_RE.fullmatch(cmd)
+            ):
+                installs.append(cmd)
+    return installs
+
+
+def _parse_constraints(constraints_text: str) -> list[re.Match[str]]:
     entries: list[re.Match[str]] = []
     for raw_line in constraints_text.splitlines():
         line = raw_line.strip()
@@ -44,19 +177,58 @@ def _validate_ci_constraints(
                 f"Invalid or non-exact constraint entry (no wildcards/unquoted markers): {line!r}"
             )
         entries.append(match)
+    return entries
+
+
+def _assert_pins_for_minors(
+    entries: list[re.Match[str]],
+    scope_label: str,
+    minors: tuple[int, ...] | list[int],
+    required_pkgs: tuple[str, ...],
+) -> None:
+    for minor in minors:
+        pinned = {
+            entry["name"].lower()
+            for entry in entries
+            if entry["op"] is None
+            or (minor < int(entry["minor"])) == (entry["op"] == "<")
+        }
+        for pkg in required_pkgs:
+            if pkg not in pinned:
+                raise AssertionError(
+                    f"{scope_label} (Python 3.{minor}) missing exact pin for {pkg}"
+                )
+
+
+def _validate_ci_constraints(
+    constraints_text: str,
+    workflow_texts: dict[str, str],
+    job_scopes: (
+        dict[str, dict[str, tuple[tuple[int, ...], tuple[str, ...]]]] | None
+    ) = None,
+) -> None:
+    entries = _parse_constraints(constraints_text)
 
     for workflow, text in workflow_texts.items():
-        # Join backslash continuations so each shell command is validated as one line.
-        commands = [
-            line.strip()
-            for line in re.sub(r"\\\n\s*", " ", text).splitlines()
-            if not line.lstrip().startswith("#")
-        ]
-        installs = [
-            cmd
-            for cmd in commands
-            if _PIP_INSTALL_RE.search(cmd) and not _BOOTSTRAP_INSTALL_RE.fullmatch(cmd)
-        ]
+        if job_scopes and workflow in job_scopes:
+            for job_name, (minors, required_pkgs) in job_scopes[workflow].items():
+                block = _extract_job_block(text, job_name)
+                installs = _extract_pip_installs(block)
+                if not installs:
+                    raise AssertionError(
+                        f"{workflow}:{job_name}: no pip install lines found"
+                    )
+                for cmd in installs:
+                    if not _CONSTRAINT_FLAG_RE.search(cmd):
+                        raise AssertionError(
+                            f"{workflow}:{job_name}: pip install missing '-c .github/ci-constraints.txt': {cmd}"
+                        )
+                _assert_pins_for_minors(
+                    entries, f"{workflow}:{job_name}", minors, required_pkgs
+                )
+            continue
+
+        installs = _extract_pip_installs(text)
         if not installs:
             raise AssertionError(f"{workflow}: no pip install lines found")
         for cmd in installs:
@@ -64,21 +236,14 @@ def _validate_ci_constraints(
                 raise AssertionError(
                     f"{workflow}: pip install missing '-c .github/ci-constraints.txt': {cmd}"
                 )
-        minors = re.findall(r"python-version:\s*[\"']?3\.([0-9]+)", text)
-        if not minors:
+        minors_found = [
+            int(m) for m in re.findall(r"python-version:\s*[\"']?3\.([0-9]+)", text)
+        ]
+        if not minors_found:
             raise AssertionError(f"{workflow}: no python-version found")
-        for minor in map(int, minors):
-            pinned = {
-                entry["name"].lower()
-                for entry in entries
-                if entry["op"] is None
-                or (minor < int(entry["minor"])) == (entry["op"] == "<")
-            }
-            for pkg in ("torch", "torchvision", "mypy"):
-                if pkg not in pinned:
-                    raise AssertionError(
-                        f"{workflow} (Python 3.{minor}) missing exact pin for {pkg}"
-                    )
+        _assert_pins_for_minors(
+            entries, workflow, minors_found, ("torch", "torchvision", "mypy")
+        )
 
 
 class TestPackagingAndManifest(unittest.TestCase):
@@ -188,9 +353,11 @@ class TestPackagingAndManifest(unittest.TestCase):
         constraints_text = constraints_path.read_text(encoding="utf-8")
         workflow_texts = {
             wf: (github_dir / "workflows" / wf).read_text(encoding="utf-8")
-            for wf in _CONSTRAINED_WORKFLOWS
+            for wf in (*_CONSTRAINED_WORKFLOWS, *_CONSTRAINED_JOB_SCOPES)
         }
-        _validate_ci_constraints(constraints_text, workflow_texts)
+        _validate_ci_constraints(
+            constraints_text, workflow_texts, job_scopes=_CONSTRAINED_JOB_SCOPES
+        )
 
         sample_wf = {
             "sample.yaml": (
@@ -198,30 +365,29 @@ class TestPackagingAndManifest(unittest.TestCase):
                 "python -m pip install -c .github/ci-constraints.txt torch torchvision mypy\n"
             )
         }
-        # Negative fixtures: missing >=3.11 marker branch, wildcard version,
-        # unquoted marker, and missing -c flag must each fail validation.
-        with self.assertRaises(AssertionError):
+        # Negative fixtures check exact error messages so no fixture passes vacuously.
+        with self.assertRaisesRegex(AssertionError, "missing exact pin for torch"):
             _validate_ci_constraints(
                 'torch==2.14.1; python_version < "3.11"\n'
                 'torchvision==0.29.2; python_version >= "3.11"\n'
                 "mypy==2.5.0\n",
                 sample_wf,
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "Invalid or non-exact constraint"):
             _validate_ci_constraints(
                 'torch==2.*; python_version >= "3.11"\n'
                 'torchvision==0.29.2; python_version >= "3.11"\n'
                 "mypy==2.5.0\n",
                 sample_wf,
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "Invalid or non-exact constraint"):
             _validate_ci_constraints(
                 'torch==2.16.0; python_version >= "3.11"\n'
                 "torchvision==0.29.2; python_version >= 3.11\n"
                 "mypy==2.5.0\n",
                 sample_wf,
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
             _validate_ci_constraints(
                 constraints_text,
                 {
@@ -231,7 +397,7 @@ class TestPackagingAndManifest(unittest.TestCase):
                     )
                 },
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
             _validate_ci_constraints(
                 constraints_text,
                 {
@@ -241,10 +407,61 @@ class TestPackagingAndManifest(unittest.TestCase):
                     )
                 },
             )
-        with self.assertRaises(AssertionError):
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
             _validate_ci_constraints(
                 constraints_text,
                 {"sample.yaml": ('python-version: "3.11"\n' "pip3 install torch\n")},
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip install torch && "
+                        "python -m pip install -c .github/ci-constraints.txt mypy\n"
+                    )
+                },
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip install torch # -c .github/ci-constraints.txt\n"
+                    )
+                },
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "# comment ending with \\\n"
+                        "python -m pip install torch\n"
+                    )
+                },
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n'
+                        "python -m pip --disable-pip-version-check install torch\n"
+                    )
+                },
+            )
+        with self.assertRaisesRegex(AssertionError, "pip install missing"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "sample.yaml": (
+                        'python-version: "3.11"\n' "pip --timeout 90 install torch\n"
+                    )
+                },
             )
         # Positive fixtures: continuation lines, --constraint flag, and comments pass.
         _validate_ci_constraints(
