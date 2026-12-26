@@ -55,7 +55,14 @@ def _quote_omegaconf_resolver_arg(value: str) -> str:
     # use `\Z` (not `$`) so trailing `\\\n` is not corrupted, and escape literal
     # `???` so OmegaConf does not parse it as MISSING.
     if value == "???":
-        return r'"\???"'
+        # OmegaConf 2.4+ parses unescaped "???" inside resolver args as MISSING
+        # (and unescapes "\???"), whereas OmegaConf 2.3.x keeps "???" literal.
+        import omegaconf as _oc
+
+        ver = tuple(
+            int(p) for p in re.findall(r"\d+", getattr(_oc, "__version__", ""))[:2]
+        )
+        return r'"\???"' if ver >= (2, 4) else '"???"'
     parts: list[str] = []
     lit_start = 0
     i = 0
