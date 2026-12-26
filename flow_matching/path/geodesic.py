@@ -129,7 +129,7 @@ class GeodesicProbPath(ProbPath[PathSample]):
             dx_det = dx_t.detach()
             if dx_det.ndim >= 2:
                 is_coincident = unsqueeze_to_match(
-                    (dx_det == 0).reshape(dx_det.shape[0], -1).all(dim=1), dx_det
+                    (dx_det == 0).flatten(start_dim=1).all(dim=1), dx_det
                 )
             else:
                 is_coincident = dx_det == 0
