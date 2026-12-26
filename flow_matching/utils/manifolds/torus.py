@@ -15,7 +15,6 @@ from flow_matching.utils.manifolds.manifold import (
     _exact_diff_to_float64,
     _is_compiling,
     _promoted_float_dtype,
-    _promoted_geodesic_dtype,
 )
 from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant
 
@@ -215,8 +214,9 @@ class FlatTorus(Manifold):
 
         Evaluates :math:`x_t = (x_0 + \alpha_t u) \bmod 2\pi` and
         :math:`\dot{x}_t = \dot{\alpha}_t u` where :math:`u = \log_{x_0}(x_1)`
-        (falling back to ``super().geodesic_and_velocity`` for subclasses or
-        instances that override ``expmap`` or ``logmap``).
+        (falling back to ``super().geodesic_and_velocity`` for subclasses that
+        override ``expmap`` or ``logmap`` and for instances that override
+        ``expmap``).
 
         Args:
             x_0 (Tensor): Source point on the flat torus.
@@ -233,20 +233,37 @@ class FlatTorus(Manifold):
             manifold point or does not broadcast cleanly to the point batch
             shape.
         """
+        # Only expmap enters the time derivative: x_t is affine in u for the
+        # default expmap, so the closed form is exact for any logmap override.
         if (
             not FlatTorus._class_uses_default_exp_log(type(self))
             or self._has_instance_expmap
-            or self._has_instance_logmap
         ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         if (
-            x_0.is_floating_point()
+            not self._has_instance_logmap
+            and x_0.is_floating_point()
             and x_1.is_floating_point()
             and _promoted_float_dtype(x_0, x_1) in (torch.float16, torch.bfloat16)
         ):
-            out_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
-            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+            # Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and
+            # ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).
+            xt_dtype = (
+                _promoted_float_dtype(alpha_t, x_0)
+                if alpha_t.ndim > 0 and alpha_t.is_floating_point()
+                else x_0.dtype
+            )
+            out_dtype = (
+                _promoted_float_dtype(d_alpha_t, x_0)
+                if d_alpha_t.ndim > 0 and d_alpha_t.is_floating_point()
+                else x_0.dtype
+            )
+            acc_dtype = (
+                torch.float64
+                if torch.float64 in (xt_dtype, out_dtype)
+                else torch.float32
+            )
             x0_w = x_0.to(dtype=acc_dtype)
             x1_w = x_1.to(dtype=acc_dtype)
             diff_w = x1_w - x0_w
@@ -260,8 +277,8 @@ class FlatTorus(Manifold):
             x_t_w = self._wrap_to_half_open(x0_w + a_w * u_w)
             x_t = (
                 x_t_w
-                if out_dtype == acc_dtype
-                else self._wrap_to_half_open(x_t_w.to(dtype=out_dtype))
+                if xt_dtype == acc_dtype
+                else self._wrap_to_half_open(x_t_w.to(dtype=xt_dtype))
             )
             dx_t = (da_w * u_w).to(dtype=out_dtype)
             if alpha_t.requires_grad and not d_alpha_t.requires_grad:
