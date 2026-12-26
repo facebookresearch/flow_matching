@@ -385,9 +385,15 @@ class CFGModelWrapper(ModelWrapper):
                         self.register_buffer(bname, node.detach().clone())
                         return _BufferRef(bname)
                     if isinstance(node, dict):
-                        # Preserve caller's dict insertion order while keeping
-                        # deterministic buffer naming for state_dict compatibility.
-                        return {dk: _reg_leaf(dv) for dk, dv in node.items()}
+                        # Register leaf buffers in canonical sorted-key order so
+                        # state_dict() / load_state_dict() stay insertion-order
+                        # independent, then rebuild the template in caller order!
+                        refs: Dict[Any, Any] = {}
+                        for dk in sorted(
+                            node.keys(), key=lambda x: (type(x).__name__, str(x))
+                        ):
+                            refs[dk] = _reg_leaf(node[dk])
+                        return {dk: refs[dk] for dk in node}
                     if isinstance(node, list):
                         return [_reg_leaf(v) for v in node]
                     if isinstance(node, tuple):

@@ -1357,6 +1357,27 @@ class TestCFGModelWrapper(unittest.TestCase):
                 torch.testing.assert_close(
                     out_ord, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
                 )
+                # state_dict / load_state_dict across reversed dict key order maps
+                # each nested buffer by canonical key name (no silent key swap)!
+                d_fwd = {
+                    "z": torch.ones(1, 1, device=dev),
+                    "a": torch.full((1, 1), 7.0, device=dev),
+                }
+                d_rev = dict(reversed(list(d_fwd.items())))
+
+                class _PickZ(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, config: dict) -> Tensor:
+                        return config["z"]
+
+                cfg_a = CFGModelWrapper(
+                    _PickZ(), uncond_kwargs={"config": d_fwd}, guidance_scale=0.5
+                ).to(dev)
+                cfg_b = CFGModelWrapper(
+                    _PickZ(), uncond_kwargs={"config": d_rev}, guidance_scale=0.5
+                ).to(dev)
+                cfg_b.load_state_dict(cfg_a.state_dict(), strict=True)
+                self.assertEqual(float(cfg_b.uncond_kwargs["config"]["z"].item()), 1.0)
+                self.assertEqual(float(cfg_b.uncond_kwargs["config"]["a"].item()), 7.0)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@
 import torch
 from torch import Tensor
 
-_TORCH_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
+from flow_matching.utils.manifolds.manifold import _is_compiling
+
 _TORCH_CHECK = getattr(torch, "_check", None)
 
 
@@ -54,7 +55,7 @@ def categorical(probs: Tensor) -> Tensor:
         raise ValueError(
             f"probs must have at least 1 dimension, got shape {tuple(probs.shape)}."
         )
-    is_compiling = _TORCH_IS_COMPILING() if _TORCH_IS_COMPILING is not None else False
+    is_compiling = _is_compiling()
     if is_compiling and _TORCH_CHECK is not None:
         _TORCH_CHECK(probs.shape[-1] > 0)
     elif probs.shape[-1] == 0:
