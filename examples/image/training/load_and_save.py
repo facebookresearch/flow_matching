@@ -88,7 +88,7 @@ def _is_disallowed_ip(
 
 
 def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
-    redacted = _redact_checkpoint_url(url)
+    redacted = _redact_checkpoint_url(url, assume_url=True)
     if any(unicodedata.category(ch) == "Cc" or ch.isspace() for ch in url):
         raise ValueError(
             f"Checkpoint URL must not contain whitespace or control characters: {redacted!r}"

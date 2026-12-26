@@ -37,7 +37,11 @@ _HASH_REGEX = re.compile(
 )
 
 
-def redact_checkpoint_url(value: object) -> object:
+def _strip_url_path_params(path: str) -> str:
+    return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
+
+
+def redact_checkpoint_url(value: object, *, assume_url: bool = False) -> object:
     if not isinstance(value, str):
         return value
     # Match urllib.parse.urlsplit's WHATWG C0-prefix and TAB/CR/LF stripping so
@@ -50,7 +54,7 @@ def redact_checkpoint_url(value: object) -> object:
         except ValueError:
             # Malformed authority (e.g. broken IPv6 bracket or NFKC-invalid netloc):
             # strip any userinfo before `@` in the authority segment and drop query/fragment.
-            head = re.split(r"[?#;]", normalized, maxsplit=1)[0]
+            head = re.split(r"[?#]", normalized, maxsplit=1)[0]
             if head.startswith("//"):
                 auth_start = 2
             else:
@@ -60,7 +64,7 @@ def redact_checkpoint_url(value: object) -> object:
             auth = (
                 head[auth_start:] if path_start == -1 else head[auth_start:path_start]
             )
-            rest = "" if path_start == -1 else head[path_start:]
+            rest = "" if path_start == -1 else _strip_url_path_params(head[path_start:])
             clean_auth = auth.rsplit("@", 1)[-1]
             return head[:auth_start] + clean_auth + rest
         netloc = f"[{host}]" if ":" in host else host
@@ -70,11 +74,24 @@ def redact_checkpoint_url(value: object) -> object:
             port = None
         if port is not None:
             netloc = f"{netloc}:{port}"
+        clean_path = _strip_url_path_params(parsed.path)
         return urlunparse(
-            parsed._replace(netloc=netloc, params="", query="", fragment="")
+            parsed._replace(
+                netloc=netloc, path=clean_path, params="", query="", fragment=""
+            )
         )
-    if "?" in value or "#" in value or ";" in value:
-        return re.split(r"[?#;]", value, maxsplit=1)[0]
+    if "?" in normalized or "#" in normalized or ";" in normalized:
+        try:
+            parsed = urlparse(normalized)
+            has_scheme = bool(parsed.scheme)
+        except ValueError:
+            has_scheme = False
+        if assume_url or has_scheme:
+            head = re.split(r"[?#]", normalized, maxsplit=1)[0]
+            if has_scheme:
+                scheme_prefix, sep, tail = head.partition(":")
+                return f"{scheme_prefix}{sep}{_strip_url_path_params(tail)}"
+            return _strip_url_path_params(head)
     return value
 
 
@@ -178,7 +195,7 @@ class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
                 except ValueError:
                     raise ValueError(
                         "Invalid checkpoint redirect Location: "
-                        f"{redact_checkpoint_url(newurl)!r}"
+                        f"{redact_checkpoint_url(newurl, assume_url=True)!r}"
                     ) from None
                 if not urlparts.path and urlparts.netloc:
                     urlparts = urlparts._replace(path="/")
@@ -250,7 +267,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _extract_safe_filename(url: str) -> str:
-    redacted = redact_checkpoint_url(url)
+    redacted = redact_checkpoint_url(url, assume_url=True)
     raw_path = urlparse(url).path
     decoded_path = unquote(raw_path)
     if "\x00" in decoded_path or "\\" in decoded_path:
@@ -356,7 +373,7 @@ def download_https_checkpoint(
             actual = digest.hexdigest()
             if not actual.startswith(hash_prefix):
                 raise RuntimeError(
-                    f"Downloaded checkpoint from {redact_checkpoint_url(validated)!r} failed SHA256 check "
+                    f"Downloaded checkpoint from {redact_checkpoint_url(validated, assume_url=True)!r} failed SHA256 check "
                     f"(expected prefix {hash_prefix!r}, got {actual[:len(hash_prefix)]!r}). "
                     "File names of the form '<name>-<8+ hex digits>.<ext>' or "
                     "'<name>-sha256-<8+ hex digits>.<ext>' are verified as SHA-256 prefixes; "

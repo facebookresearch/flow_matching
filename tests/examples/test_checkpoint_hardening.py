@@ -453,21 +453,56 @@ class TestCheckpointHardening(unittest.TestCase):
                 "https:\r//user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
                 "/\r/user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
                 "\x00//user:SECRETPW@cdn.example.org/ckpt.pth?sig=TOK999",
-                "https://user:SECRETPW@cdn.example.org/ckpt.pth;token=TOK999",
+                "https://user:SECRETPW@cdn.example.org/run;v=TOK999/ckpt.pth;token=TOK999",
             ):
                 redacted_ctl = str(cd_mod.redact_checkpoint_url(ctl_url))
                 self.assertNotIn("SECRETPW", redacted_ctl)
                 self.assertNotIn("TOK999", redacted_ctl)
             self.assertEqual(
                 cd_mod.redact_checkpoint_url(
-                    "/signed/ckpt.pth?X-Amz-Signature=TOK999#frag"
+                    "https://example.org/run;v=1/weights.pt;v=2?sig=TOK999"
+                ),
+                "https://example.org/run/weights.pt",
+            )
+            self.assertEqual(
+                cd_mod.redact_checkpoint_url(
+                    "/signed/ckpt.pth?X-Amz-Signature=TOK999#frag", assume_url=True
                 ),
                 "/signed/ckpt.pth",
             )
-            self.assertEqual(
-                cd_mod.redact_checkpoint_url("/data/run1/checkpoint.pth"),
-                "/data/run1/checkpoint.pth",
-            )
+            with self.assertRaises(ValueError) as rel_vc:
+                ls_mod._validate_checkpoint_url(
+                    "/signed/ckpt.pth?X-Amz-Signature=TOK999"
+                )
+            self.assertNotIn("TOK999", str(rel_vc.exception))
+
+            # Local filesystem paths containing `#`, `;`, or `?` must be preserved intact
+            # by _serialized_args and save_model() -> torch.load() round-trips!
+            with tempfile.TemporaryDirectory() as local_tmp:
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(303)
+                    tiny_model = torch.nn.Linear(2, 2)
+                for dirname in ("train#2", "train;2", "train?2"):
+                    local_dir = pathlib.Path(local_tmp) / dirname
+                    local_dir.mkdir()
+                    local_resume = str(local_dir / "weights.pt")
+                    pathlib.Path(local_resume).write_bytes(b"stub")
+                    out_dir = (
+                        pathlib.Path(local_tmp) / f"out_{dirname.replace('?', 'q')}"
+                    )
+                    out_dir.mkdir()
+                    save_args = argparse.Namespace(
+                        output_dir=str(out_dir), resume=local_resume
+                    )
+                    self.assertEqual(
+                        ls_mod._serialized_args(save_args)["resume"], local_resume
+                    )
+                    ls_mod.save_model(save_args, 7, tiny_model, tiny_model, None, None)
+                    for ckpt_name in ("checkpoint.pth", "checkpoint-7.pth"):
+                        reloaded = torch.load(
+                            out_dir / ckpt_name, map_location="cpu", weights_only=True
+                        )
+                        self.assertEqual(reloaded["args"]["resume"], local_resume)
 
     def test_image_save_model_writes_atomically_preserving_prior_checkpoint_on_failure(
         self,
