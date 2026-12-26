@@ -217,12 +217,14 @@ jobs:
 
       - name: Smoke-test installed wheel outside repository checkout
         run: |
-          python -m venv /tmp/pkg-smoke-venv
-          /tmp/pkg-smoke-venv/bin/python -m pip install --upgrade pip
-          /tmp/pkg-smoke-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          /tmp/pkg-smoke-venv/bin/python -m pip install dist/*.whl
-          cd /tmp
-          /tmp/pkg-smoke-venv/bin/python - <<'EOF'
+          VENV_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pkg-smoke-venv.XXXXXX")
+          trap 'rm -rf "$VENV_DIR"' EXIT
+          python -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -m pip install --upgrade pip
+          "$VENV_DIR/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          "$VENV_DIR/bin/python" -m pip install dist/*.whl
+          cd "$VENV_DIR"
+          "$VENV_DIR/bin/python" - <<'EOF'
           import torch
           from flow_matching.loss import MixturePathGeneralizedKL
           from flow_matching.path import AffineProbPath, CondOTProbPath, MixtureDiscreteProbPath

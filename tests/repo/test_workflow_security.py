@@ -28,52 +28,394 @@ _UNTRUSTED_CTX_RE = re.compile(
     r"""|github\b(?!\s*\.)|env\b)""",
     re.IGNORECASE,
 )
-# Reject predictable shell redirects to fixed paths inside /tmp/ (CWE-377);
-# use mktemp inside $RUNNER_TEMP (or stdin heredocs) instead.
+# Reject predictable shell redirects and virtualenv paths directly inside /tmp/
+# (CWE-377); use mktemp / mktemp -d inside $RUNNER_TEMP instead.
 _FIXED_TMP_WRITE_RE = re.compile(r"(?<![-=>])(?:>>|>\||>)\s*['\"]?/tmp/")
+_PYTHON_BIN_RE = re.compile(r"^python[0-9.]*$")
+_PYTHON_OPT_VALUE_FLAGS = frozenset({"-W", "-X"})
+# `-m venv`, `-Im venv`, `-mvenv`: boolean flags may be combined before `m`.
+_PYTHON_MODULE_FLAG_RE = re.compile(r"-[bBdEiIOPqsSuvx]*m(\S*)")
+# Shell words that can precede the program of a simple command.
+_SHELL_CMD_PREFIXES = frozenset(
+    {"!", "{", "if", "then", "elif", "else", "while", "until", "do"}
+)
+_VENV_VALUE_FLAGS = frozenset(
+    {"--prompt", "-p", "--python", "--python-preference", "--link-mode"}
+)
+_SHELL_TOKEN_RE = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""")
 _HEREDOC_OPENER_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-_ARITHMETIC_RE = re.compile(r"\$?\(\(.*?\)\)")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9+-]*$")
 
 
+def _blank_arithmetic(text: str) -> str:
+    """Blank each `((...))` span (also inside `$((...))`) in linear time."""
+    out: List[str] = []
+    i = 0
+    while True:
+        j = text.find("((", i)
+        if j < 0:
+            break
+        k = text.find("))", j + 2)
+        if k < 0:
+            break
+        out.append(text[i:j])
+        out.append(" ")
+        i = k + 2
+    out.append(text[i:])
+    return "".join(out)
+
+
+def _is_escaped(text: str, idx: int) -> bool:
+    """Return True if text[idx] is preceded by an odd number of backslashes."""
+    bs = 0
+    j = idx - 1
+    while j >= 0 and text[j] == "\\":
+        bs += 1
+        j -= 1
+    return (bs % 2) == 1
+
+
+def _at_yaml_scalar_start(text: str, idx: int, *, boundaries: str) -> bool:
+    """Return True if text[idx] is at the start of a YAML scalar (not inside a plain scalar)."""
+    j = idx - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    return j < 0 or text[j] in boundaries
+
+
+def _strip_flow_comments(text: str) -> str:
+    """Drop YAML comments from a (multi-line) flow collection, keeping quoted '#'."""
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"' and not _is_escaped(text, i):
+                in_double = False
+        elif ch in "'\"" and _at_yaml_scalar_start(text, i, boundaries="{[:,\n"):
+            in_single = ch == "'"
+            in_double = ch == '"'
+        elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_flow_mapping(text: str) -> dict[str, str]:
+    """Parse top-level key: value pairs from a YAML flow mapping `{ ... }`."""
+    s = text.strip()
+    if not s.startswith("{"):
+        return {}
+    in_single = False
+    in_double = False
+    depth = 0
+    end_idx = len(s)
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "'" and not in_double:
+            if in_single:
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            elif _at_yaml_scalar_start(s, i, boundaries="{[:,"):
+                in_single = True
+        elif ch == '"' and not in_single and not _is_escaped(s, i):
+            if in_double:
+                in_double = False
+            elif _at_yaml_scalar_start(s, i, boundaries="{[:,"):
+                in_double = True
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i
+                    break
+        i += 1
+
+    body = s[1:end_idx]
+    entries: List[str] = []
+    start = 0
+    in_single = False
+    in_double = False
+    depth = 0
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "'" and not in_double:
+            if in_single:
+                if i + 1 < len(body) and body[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            elif _at_yaml_scalar_start(body, i, boundaries="{[:,"):
+                in_single = True
+        elif ch == '"' and not in_single and not _is_escaped(body, i):
+            if in_double:
+                in_double = False
+            elif _at_yaml_scalar_start(body, i, boundaries="{[:,"):
+                in_double = True
+        elif not in_single and not in_double:
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                entries.append(body[start:i])
+                start = i + 1
+        i += 1
+    if start <= len(body):
+        entries.append(body[start:])
+
+    result: dict[str, str] = {}
+    for entry in entries:
+        in_single = False
+        in_double = False
+        depth = 0
+        colon_idx = -1
+        i = 0
+        while i < len(entry):
+            ch = entry[i]
+            if ch == "'" and not in_double:
+                if in_single:
+                    if i + 1 < len(entry) and entry[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_single = False
+                elif _at_yaml_scalar_start(entry, i, boundaries="{[:,"):
+                    in_single = True
+            elif ch == '"' and not in_single and not _is_escaped(entry, i):
+                if in_double:
+                    in_double = False
+                elif _at_yaml_scalar_start(entry, i, boundaries="{[:,"):
+                    in_double = True
+            elif not in_single and not in_double:
+                if ch in "{[":
+                    depth += 1
+                elif ch in "}]":
+                    depth = max(0, depth - 1)
+                elif ch == ":" and depth == 0:
+                    colon_idx = i
+                    break
+            i += 1
+        if colon_idx != -1:
+            key = _unquote_yaml_scalar(entry[:colon_idx])
+            val = entry[colon_idx + 1 :].strip()
+            if key:
+                result[key] = val
+    return result
+
+
+_SHELL_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "command": frozenset(),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+    "exec": frozenset({"-a"}),
+    "nohup": frozenset(),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "sudo": frozenset(
+        {
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-C",
+            "-D",
+            "--chdir",
+            "-h",
+            "-p",
+            "-r",
+            "-t",
+            "-T",
+            "-U",
+        }
+    ),
+}
+
+
+def _has_fixed_tmp_venv_target(venv_line: str) -> bool:
+    """Return True if a venv/virtualenv/uv venv command targets a positional /tmp/ path."""
+    for cmd in re.split(r"[;|&()]", venv_line):
+        tokens = _SHELL_TOKEN_RE.findall(cmd)
+        if not tokens:
+            continue
+        # Skip leading environment assignments and ordinary shell command prefixes
+        # (e.g. `env FOO=1`, `command`, `time`, `exec`) in linear time.
+        cmd_idx = 0
+        while cmd_idx < len(tokens):
+            tok = tokens[cmd_idx]
+            if "=" in tok and not tok.startswith(("-", "'", '"')):
+                cmd_idx += 1
+                continue
+            tok_base = tok.strip("'\"").rsplit("/", 1)[-1]
+            if tok in _SHELL_CMD_PREFIXES:
+                cmd_idx += 1
+                continue
+            if tok_base == "timeout":
+                # timeout [OPTION]... DURATION COMMAND
+                cmd_idx += 1
+                while cmd_idx < len(tokens) and tokens[cmd_idx].startswith("-"):
+                    opt = tokens[cmd_idx]
+                    cmd_idx += 1
+                    if opt in ("-k", "--kill-after", "-s", "--signal"):
+                        cmd_idx += 1
+                cmd_idx += 1
+                continue
+            if tok_base in _SHELL_WRAPPER_VALUE_FLAGS:
+                wrapper_val_flags = _SHELL_WRAPPER_VALUE_FLAGS[tok_base]
+                cmd_idx += 1
+                while cmd_idx < len(tokens) and tokens[cmd_idx].startswith("-"):
+                    opt = tokens[cmd_idx]
+                    cmd_idx += 1
+                    if opt == "--":
+                        break
+                    if "=" not in opt and opt in wrapper_val_flags:
+                        cmd_idx += 1
+                continue
+            break
+        if cmd_idx >= len(tokens):
+            continue
+        prog = tokens[cmd_idx].strip("'\"")
+        base = prog.rsplit("/", 1)[-1]
+        arg_start: Optional[int] = None
+        if base == "virtualenv":
+            arg_start = cmd_idx + 1
+        elif (
+            base == "uv" and cmd_idx + 1 < len(tokens) and tokens[cmd_idx + 1] == "venv"
+        ):
+            arg_start = cmd_idx + 2
+        elif _PYTHON_BIN_RE.fullmatch(base):
+            j = cmd_idx + 1
+            while j < len(tokens):
+                t = tokens[j]
+                m_flag = _PYTHON_MODULE_FLAG_RE.fullmatch(t)
+                if m_flag is not None:
+                    if m_flag.group(1) == "venv":
+                        arg_start = j + 1
+                    elif not m_flag.group(1) and tokens[j + 1 : j + 2] == ["venv"]:
+                        arg_start = j + 2
+                    break
+                if t in _PYTHON_OPT_VALUE_FLAGS:
+                    j += 2
+                elif t.startswith("-"):
+                    j += 1
+                else:
+                    break
+        if arg_start is None:
+            continue
+        idx = arg_start
+        skip_flags = False
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if not skip_flags and tok == "--":
+                skip_flags = True
+                idx += 1
+                continue
+            if not skip_flags and tok.startswith("-"):
+                if tok.startswith("--dest="):
+                    if tok.split("=", 1)[1].strip("'\"").startswith("/tmp/"):
+                        return True
+                    idx += 1
+                elif "=" not in tok and tok in _VENV_VALUE_FLAGS:
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            unquoted = tok.strip("'\"")
+            if unquoted.startswith("/tmp/"):
+                return True
+            idx += 1
+    return False
+
+
 def _has_fixed_tmp_write(run_text: str) -> bool:
-    """Detect shell redirections to fixed /tmp/ paths while ignoring comments, heredoc bodies, and quoted '>'."""
+    """Detect shell redirections or venv creation targeting fixed /tmp/ paths."""
     heredoc_delim: Optional[str] = None
     in_single = False
     in_double = False
+    # Parts of a logical line continued with `\`-newline, joined once (linear).
+    pending_out: List[str] = []
+    pending_venv: List[str] = []
     for raw_line in run_text.splitlines():
         if heredoc_delim is not None:
             if raw_line.strip() == heredoc_delim:
                 heredoc_delim = None
             continue
         out: List[str] = []
+        venv_out: List[str] = []
+        comment = False
         i = 0
         while i < len(raw_line):
             ch = raw_line[i]
             if ch == "'" and not in_double:
                 in_single = not in_single
                 out.append(ch)
+                venv_out.append(ch)
             elif ch == '"' and not in_single:
-                if i == 0 or raw_line[i - 1] != "\\":
+                if not _is_escaped(raw_line, i):
                     in_double = not in_double
                 out.append(ch)
+                venv_out.append(ch)
             elif ch == "#" and not in_single and not in_double:
                 if i == 0 or raw_line[i - 1].isspace():
+                    comment = True
                     break
                 out.append(ch)
+                venv_out.append(ch)
             elif ch in "<>" and (in_single or in_double):
                 out.append(" ")
+                venv_out.append(" ")
+            elif in_single or in_double:
+                out.append(ch)
+                venv_out.append(" " if ch in ";|&()" else ch)
             else:
                 out.append(ch)
+                venv_out.append(ch)
             i += 1
-        sanitized = "".join(out)
-        if _FIXED_TMP_WRITE_RE.search(sanitized):
+        line_out = "".join(out)
+        line_venv = "".join(venv_out)
+        # Join `\`-newline continuations (outside comments and single quotes).
+        if (
+            not comment
+            and not in_single
+            and raw_line.endswith("\\")
+            and _is_escaped(raw_line + " ", len(raw_line))
+        ):
+            pending_out.append(line_out[:-1])
+            pending_venv.append(line_venv[:-1])
+            continue
+        sanitized = "".join(pending_out) + line_out
+        venv_line = "".join(pending_venv) + line_venv
+        pending_out.clear()
+        pending_venv.clear()
+        if _FIXED_TMP_WRITE_RE.search(sanitized) or _has_fixed_tmp_venv_target(
+            venv_line
+        ):
             return True
         if not in_single and not in_double:
-            hd_match = _HEREDOC_OPENER_RE.search(_ARITHMETIC_RE.sub(" ", sanitized))
+            hd_match = _HEREDOC_OPENER_RE.search(_blank_arithmetic(sanitized))
             if hd_match:
                 heredoc_delim = hd_match.group(2)
-    return False
+    # A `\` on the last line continues into the end of the script.
+    return bool(pending_out) and (
+        _FIXED_TMP_WRITE_RE.search("".join(pending_out)) is not None
+        or _has_fixed_tmp_venv_target("".join(pending_venv))
+    )
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -269,20 +611,20 @@ def _parse_step_fields(
 
     # Handle single-line or multiline flow-mapping step: `- { uses: ..., with: ... }`.
     if first_after_dash.startswith("{"):
-        joined = " ".join(_strip_yaml_comment(ln).strip() for ln in item_lines)
-        uses_m = re.search(r"""(?:^|[{,\s])['"]?uses['"]?\s*:\s*([^,}]+)""", joined)
-        uses_val = _unquote_yaml_scalar(uses_m.group(1)) if uses_m else None
-        run_m = re.search(r"""(?:^|[{,\s])['"]?run['"]?\s*:\s*([^,}]+)""", joined)
-        run_texts = [_unquote_yaml_scalar(run_m.group(1))] if run_m else []
-        with_m = re.search(r"""(?:^|[{,\s])['"]?with['"]?\s*:\s*\{([^}]*)\}""", joined)
+        flow_text = _strip_flow_comments(
+            "\n".join([item_lines[0][item_indent + 1 :]] + item_lines[1:])
+        )
+        joined = " ".join(ln.strip() for ln in flow_text.splitlines())
+        fields = _parse_flow_mapping(joined)
+        uses_val = _unquote_yaml_scalar(fields["uses"]) if "uses" in fields else None
+        run_texts = [_unquote_yaml_scalar(fields["run"])] if "run" in fields else []
         persist_val: Optional[str] = None
-        if with_m:
-            pc_m = re.search(
-                r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
-                with_m.group(1),
-            )
-            if pc_m:
-                persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
+        if "with" in fields and fields["with"].startswith("{"):
+            with_fields = _parse_flow_mapping(fields["with"])
+            if "persist-credentials" in with_fields:
+                persist_val = _unquote_yaml_scalar(
+                    with_fields["persist-credentials"]
+                ).lower()
         return uses_val, persist_val, run_texts
 
     # Normalize first line `- key: val` to the step key indentation (`item_indent + 2`).
@@ -338,12 +680,11 @@ def _parse_step_fields(
         if with_m:
             inline_with = with_m.group(1).strip()
             if inline_with.startswith("{"):
-                pc_m = re.search(
-                    r"""(?:^|[{,\s])['"]?persist-credentials['"]?\s*:\s*([^,}]+)""",
-                    inline_with,
-                )
-                if pc_m:
-                    persist_val = _unquote_yaml_scalar(pc_m.group(1)).lower()
+                with_fields = _parse_flow_mapping(inline_with)
+                if "persist-credentials" in with_fields:
+                    persist_val = _unquote_yaml_scalar(
+                        with_fields["persist-credentials"]
+                    ).lower()
                 idx += 1
             else:
                 idx += 1
@@ -773,16 +1114,43 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"          persist-credentials: false\n"
                 f"      - run: |\n"
                 f"          # old: cat <<'EOF' > /tmp/run.py\n"
+                f"          # old: python -m venv /tmp/pkg-smoke-venv\n"
                 f'          echo "copying artifact -> /tmp/out"\n'
+                f'          echo "python -m venv /tmp/not_executed"\n'
                 f'          echo "diagnostic line 1\n'
                 f'          > /tmp/not_a_redirect"\n'
                 f"          python - <<'PY'\n"
                 f'          assert "z" > "/tmp/a"\n'
                 f"          PY\n"
+                f'          VENV_DIR=$(mktemp -d "${{RUNNER_TEMP:-/tmp}}/smoke.XXXXXX")\n'
+                f'          python -m venv "$VENV_DIR"\n'
                 f'          SCRIPT=$(mktemp --suffix=.py "${{RUNNER_TEMP:-/tmp}}/audit.XXXXXX")\n'
                 f"          cat <<'EOF' > \"$SCRIPT\"\n"
                 f"          print(1)\n"
                 f"          EOF\n"
+            ),
+            "flow_mapping_with_expression_before_persist_credentials": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f'      - {{ uses: actions/checkout@{sha}, with: {{ ref: "${{{{ github.sha }}}}", persist-credentials: false }} }}\n'
+            ),
+            "flow_mapping_plain_scalar_apostrophe_and_venv_prompt": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - {{ name: Runner's checkout, uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}\n"
+                f"      - run: |\n"
+                f"          # comment ending in backslash \\\n"
+                f'          echo "then python -m venv /tmp/not_executed"\n'
+                f'          VENV_DIR=$(mktemp -d "${{RUNNER_TEMP:-/tmp}}/smoke.XXXXXX")\n'
+                f'          python -m venv --prompt /tmp/demo "$VENV_DIR"\n'
+                f'          python -m venv --prompt=/tmp/demo "$VENV_DIR"\n'
+                f'          python -m venv --prompt "a;b" "$VENV_DIR"\n'
+            ),
+            "block_step_inline_with_persist_credentials_false": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with: {{ fetch-depth: 0, persist-credentials: false }}\n"
             ),
         }
 
@@ -1037,6 +1405,320 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"      - run: |\n"
                 f"          echo $(( a << b ))\n"
                 f"          echo hi > /tmp/out.py\n"
+            ),
+            "fixed_tmp_flow_mapping_comma_in_double_quotes": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ run: "echo a, b > /tmp/out.py" }}\n'
+            ),
+            "fixed_tmp_flow_mapping_comma_in_single_quotes": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ run: 'echo a, b > /tmp/out.py' }}\n"
+            ),
+            "fixed_tmp_venv_creation": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -m venv /tmp/pkg-smoke-venv\n"
+            ),
+            "fixed_tmp_quoted_venv_with_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: python3 -m venv --clear "/tmp/sdist-smoke-venv"\n'
+            ),
+            "fixed_tmp_uv_venv": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/local/bin/uv venv --seed /tmp/v\n"
+            ),
+            "fixed_tmp_virtualenv_dest_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/virtualenv --dest=/tmp/v\n"
+            ),
+            "fixed_tmp_venv_prompt_and_flags": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/python3 -W ignore -X dev -m venv --prompt myenv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_env_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: env FOO=1 python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_command_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: command python3 -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_uv_venv_with_time_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: time uv venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_sudo_noninteractive_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: sudo -n python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_with_nice_adjustment_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: nice -n 10 python -m venv /tmp/v\n"
+            ),
+            "multiline_flow_apostrophe_comment_fixed_tmp": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: Don't skip,  # see issue 12\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_apostrophe_comment_unpinned_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: Don't pin,  # keep\n"
+                f"          uses: actions/setup-python@v6 }}\n"
+            ),
+            "multiline_flow_escaped_backslash_comment_fixed_tmp": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "C:\\\\",  # windows root\n'
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "fixed_tmp_venv_after_then_keyword": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: if [ ! -d /tmp/v ]; then python3 -m venv /tmp/v; fi\n"
+            ),
+            "fixed_tmp_venv_combined_im_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -Im venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_compact_mvenv_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -mvenv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_line_continuation": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          python -m venv \\\n"
+                f"            /tmp/v\n"
+            ),
+            "fixed_tmp_venv_quoted_interpreter": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: '\"$pythonLocation/bin/python\" -m venv /tmp/v'\n"
+            ),
+            "fixed_tmp_venv_stacked_timeout_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: sudo env -i PATH=/usr/bin timeout 300 python3 -m venv /tmp/v\n"
+            ),
+            "block_step_inline_with_shadowed_persist_credentials": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f'        with: {{ token: "a, persist-credentials: false, b" }}\n'
+            ),
+            "fixed_tmp_venv_boolean_isolated_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python3 -I -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_path_env_unset_prefix": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: /usr/bin/env -u HOME python3 -m venv /tmp/v\n"
+            ),
+            "flow_mapping_quoted_uses_key_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ "uses": actions/setup-python@v6 }}\n'
+            ),
+            "fixed_tmp_redirect_on_trailing_backslash_line": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo a\n"
+                f"          echo hi > /tmp/out.py \\\n"
+            ),
+            "fixed_tmp_venv_on_trailing_backslash_line": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: python -m venv /tmp/v \\\n"
+            ),
+            "multiline_flow_escaped_single_quote_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: 'it''s, # not a comment',  # real comment\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_escaped_double_quote_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "say \\"hi\\" # not a comment",  # real comment\n'
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "multiline_flow_unspaced_hash_and_comment": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - {{ name: a#b,  # c\n"
+                f"          run: echo hi > /tmp/out.py }}\n"
+            ),
+            "fixed_tmp_venv_timeout_kill_after_flag": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: timeout -k 5 300 python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_quoted_semicolon_in_prompt": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - run: python -m venv --prompt "a;b" /tmp/v\n'
+            ),
+            "fixed_tmp_venv_after_comment_trailing_backslash": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo ok # note \\\n"
+                f"          python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_after_escaped_trailing_backslash": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f"          echo a \\\\\n"
+                f"          python -m venv /tmp/v\n"
+            ),
+            "fixed_tmp_venv_after_escaped_backslash_quote": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - run: |\n"
+                f'          echo "\\\\" && (python -m venv /tmp/v)\n'
+            ),
+            "flow_mapping_key_shadowed_run": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "run: safe", run: "echo hi > /tmp/out.py" }}\n'
+            ),
+            "flow_mapping_key_shadowed_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f'      - {{ name: "uses: actions/setup-python@{sha}, ok", uses: actions/setup-python@v6 }}\n'
+            ),
+            "flow_mapping_key_shadowed_with_persist": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f'      - {{ name: "with: {{ persist-credentials: false }}", uses: actions/checkout@{sha} }}\n'
             ),
             "untrusted_whole_github_tojson": (
                 f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
