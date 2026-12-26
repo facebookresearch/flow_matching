@@ -297,20 +297,18 @@ def _poly_scaled_subnormal_dx(
     pos_still_inf = (t_r.detach() > 0.0) & is_sing
     if allow_cpu_skip and not bool(pos_still_inf.any()):
         return finite_dx, is_sing
-    abs_diff = diff_x.abs()
-    cand = pos_still_inf & (abs_diff.detach() > 0.0) & torch.isfinite(abs_diff.detach())
-    if allow_cpu_skip and not bool(cand.any()):
-        return finite_dx, is_sing
-    safe_t_sc = torch.where(cand, t_r, torch.ones_like(t_r))
-    safe_ad = torch.where(cand, abs_diff, torch.ones_like(abs_diff))
-    log_mag = (
-        math.log(n_poly) + (n_poly - 1.0) * torch.log(safe_t_sc) + torch.log(safe_ad)
-    )
-    exp_ok = torch.isfinite(torch.exp(log_mag.detach()))
-    use_scaled = cand & exp_ok
-    safe_log_mag = torch.where(use_scaled, log_mag, torch.zeros_like(log_mag))
-    scaled_dx = torch.copysign(torch.exp(safe_log_mag), diff_x)
-    return torch.where(use_scaled, scaled_dx, finite_dx), is_sing & (~use_scaled)
+    safe_t = torch.where(pos_still_inf, t_r, torch.ones_like(t_r))
+    # Evaluate the (B, 1, ...) half-factor in float64 (off MPS) so each half is
+    # correctly rounded; sqrt(n * t^(n - 1)) <= 2^75 fits float32 for any t > 0,
+    # avoiding full-size log/exp temporaries on every CUDA and grad call.
+    wide = safe_t.dtype != torch.float64 and safe_t.device.type != "mps"
+    safe_t_w = safe_t.to(dtype=torch.float64) if wide else safe_t
+    half_w = torch.exp(0.5 * (math.log(n_poly) + (n_poly - 1.0) * torch.log(safe_t_w)))
+    half = half_w.to(dtype=safe_t.dtype) if wide else half_w
+    use_row = pos_still_inf & torch.isfinite(half.detach())
+    half = torch.where(use_row, half, torch.zeros_like(half))
+    scaled_dx = (diff_x * half) * half
+    return torch.where(use_row, scaled_dx, finite_dx), is_sing & (~use_row)
 
 
 class _ZeroSafeScaleMulSampleFn(torch.autograd.Function):
