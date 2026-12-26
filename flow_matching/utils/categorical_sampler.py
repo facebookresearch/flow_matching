@@ -68,14 +68,15 @@ def categorical(probs: Tensor) -> Tensor:
 
     probs_2d = probs.reshape(-1, probs.shape[-1])
     # For large eager probability tables (e.g. vocab-sized discrete solver steps),
-    # process row chunks bounded to <= 4 MiB temporary memory so rescaling never
-    # doubles peak HBM while keeping zero CUDA host synchronizations.
+    # process row chunks bounded to <= 4 MiB temporary memory via out-of-place
+    # concatenation so rescaling never doubles peak HBM, stays vmap-safe (no
+    # in-place slice writes), and keeps zero CUDA host synchronizations.
     if not is_compiling and probs_2d.numel() > _CHUNK_MAX_ELEMS:
         n_rows, n_cats = probs_2d.shape
         chunk_rows = max(1, (_CHUNK_MAX_ELEMS // 2) // n_cats)
-        out = torch.empty((n_rows,), dtype=torch.long, device=probs_2d.device)
-        for start in range(0, n_rows, chunk_rows):
-            end = min(start + chunk_rows, n_rows)
-            out[start:end] = _scale_and_sample_2d(probs_2d[start:end])
-        return out.view(probs.shape[:-1])
+        chunks = [
+            _scale_and_sample_2d(probs_2d[start : min(start + chunk_rows, n_rows)])
+            for start in range(0, n_rows, chunk_rows)
+        ]
+        return torch.cat(chunks, dim=0).view(probs.shape[:-1])
     return _scale_and_sample_2d(probs_2d).view(probs.shape[:-1])

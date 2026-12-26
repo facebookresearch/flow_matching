@@ -206,6 +206,14 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                         got_h = categorical(p_h)
                     self.assertTrue(torch.equal(got_h, ref_h))
 
+                # 5. Large chunked table (> 2M elements) stays vmap-safe (no in-place slice write)!
+                p_vmap = torch.full(
+                    (2, 4097, 512), 1.0 / 512.0, dtype=torch.float32, device=dev
+                )
+                out_vmap = torch.func.vmap(categorical, randomness="different")(p_vmap)
+                self.assertEqual(tuple(out_vmap.shape), (2, 4097))
+                self.assertEqual(out_vmap.dtype, torch.long)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1317,6 +1317,46 @@ class TestCFGModelWrapper(unittest.TestCase):
                 self.assertEqual(
                     cfg_nested.uncond_kwargs["extra"]["label"].device.type, dev
                 )
+                # Missing nested key raises ValueError; dict insertion order & namedtuple stay intact!
+                with self.assertRaises(ValueError):
+                    cfg_nested(
+                        torch.ones(1, 2, device=dev), torch.tensor(0.5, device=dev)
+                    )
+                from collections import namedtuple
+
+                _Pair = namedtuple("_Pair", ["first", "second"])
+
+                class _OrderedModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                        first_val = next(iter(extra.values()))
+                        return x + first_val.first
+
+                cfg_ord = CFGModelWrapper(
+                    _OrderedModel(),
+                    uncond_kwargs={
+                        "extra": {
+                            "z_first": _Pair(torch.zeros(1, 2), "a"),
+                            "a_second": _Pair(torch.ones(1, 2), "b"),
+                        }
+                    },
+                    guidance_scale=2.0,
+                ).to(dev)
+                self.assertEqual(
+                    list(cfg_ord.uncond_kwargs["extra"].keys()),
+                    ["z_first", "a_second"],
+                )
+                self.assertIsInstance(cfg_ord.uncond_kwargs["extra"]["z_first"], _Pair)
+                out_ord = cfg_ord(
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor(0.5, device=dev),
+                    extra={
+                        "z_first": _Pair(torch.full((1, 2), 0.5, device=dev), "a"),
+                        "a_second": _Pair(torch.ones(1, 2, device=dev), "b"),
+                    },
+                )
+                torch.testing.assert_close(
+                    out_ord, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
 
 
 if __name__ == "__main__":

@@ -222,7 +222,10 @@ def _materialize_nested(obj: Any, buffers: Mapping[str, Optional[Tensor]]) -> An
     if isinstance(obj, list):
         return [_materialize_nested(v, buffers) for v in obj]
     if isinstance(obj, tuple):
-        return tuple(_materialize_nested(v, buffers) for v in obj)
+        items = [_materialize_nested(v, buffers) for v in obj]
+        if hasattr(obj, "_fields"):
+            return type(obj)(*items)
+        return tuple(items)
     return obj
 
 
@@ -382,16 +385,16 @@ class CFGModelWrapper(ModelWrapper):
                         self.register_buffer(bname, node.detach().clone())
                         return _BufferRef(bname)
                     if isinstance(node, dict):
-                        out_d: Dict[Any, Any] = {}
-                        for dk in sorted(
-                            node.keys(), key=lambda x: (type(x).__name__, str(x))
-                        ):
-                            out_d[dk] = _reg_leaf(node[dk])
-                        return out_d
+                        # Preserve caller's dict insertion order while keeping
+                        # deterministic buffer naming for state_dict compatibility.
+                        return {dk: _reg_leaf(dv) for dk, dv in node.items()}
                     if isinstance(node, list):
                         return [_reg_leaf(v) for v in node]
                     if isinstance(node, tuple):
-                        return tuple(_reg_leaf(v) for v in node)
+                        items = [_reg_leaf(v) for v in node]
+                        if hasattr(node, "_fields"):
+                            return type(node)(*items)
+                        return tuple(items)
                     return node
 
                 self._uncond_nested_templates[key] = _reg_leaf(val)
@@ -471,7 +474,9 @@ class CFGModelWrapper(ModelWrapper):
         for key, cond_val in extras.items():
             uncond_val = uncond_extras[key]
             is_replaced = (
-                key in self._uncond_buffer_map or key in self._uncond_non_tensor_kwargs
+                key in self._uncond_buffer_map
+                or key in self._uncond_nested_templates
+                or key in self._uncond_non_tensor_kwargs
             )
             if not is_replaced:
                 if isinstance(cond_val, Tensor):
@@ -545,6 +550,7 @@ class CFGModelWrapper(ModelWrapper):
             k
             for k in (
                 *self._uncond_buffer_map.keys(),
+                *self._uncond_nested_templates.keys(),
                 *self._uncond_non_tensor_kwargs.keys(),
             )
             if k not in call_extras
