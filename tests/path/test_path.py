@@ -2498,6 +2498,93 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                         )
                     ).all()
                 )
+                # (7) Native forward_ad dual tensors under no_grad (both x and t tangents)
+                fw = torch.autograd.forward_ad
+                with torch.no_grad():
+                    for n_fad in (2.0, 0.5):
+                        p_fad = AffineProbPath(PolynomialConvexScheduler(n_fad))
+                        xf = torch.ones((1, 1), device=dev, dtype=torch.float32)
+                        zf = torch.zeros_like(xf)
+                        tf = torch.tensor([0.25], device=dev, dtype=torch.float32)
+                        with fw.dual_level():
+                            y_dx = p_fad.target_to_velocity(
+                                fw.make_dual(xf, torch.ones_like(xf)), zf, tf
+                            )
+                            pr_x, tan_x = fw.unpack_dual(y_dx)
+                            self.assertIsNotNone(tan_x)
+                            self.assertTrue(
+                                torch.isfinite(pr_x).all()
+                                and torch.isfinite(tan_x).all()
+                            )
+                            y_dt = p_fad.target_to_velocity(
+                                xf, zf, fw.make_dual(tf, torch.ones_like(tf))
+                            )
+                            pr_t, tan_t = fw.unpack_dual(y_dt)
+                            self.assertIsNotNone(tan_t)
+                            self.assertTrue(
+                                torch.isfinite(pr_t).all()
+                                and torch.isfinite(tan_t).all()
+                            )
+                            if n_fad == 2.0:
+                                torch.testing.assert_close(
+                                    pr_x.item(), 8.0 / 15.0, rtol=1e-5, atol=1e-5
+                                )
+                                torch.testing.assert_close(
+                                    tan_x.item(), 8.0 / 15.0, rtol=1e-5, atol=1e-5
+                                )
+                                torch.testing.assert_close(
+                                    tan_t.item(), 544.0 / 225.0, rtol=1e-5, atol=1e-5
+                                )
+                # (8) Poly(0.5) unselected row diff_x overflow at safe_da >= 1.0 leaks no NaN into t.grad
+                x0_u = torch.tensor(
+                    [[-(2.0**127)], [1.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                x1_u = torch.tensor(
+                    [[2.0**127], [2.0]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                t_u = torch.tensor(
+                    [0.25, 0.5], device=dev, dtype=torch.float32, requires_grad=True
+                )
+                s_u = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                    x0_u, x1_u, t_u
+                )
+                (gt_u,) = torch.autograd.grad(s_u.dx_t[1].sum(), (t_u,))
+                self.assertTrue(torch.isfinite(gt_u).all())
+                self.assertEqual(gt_u[0].item(), 0.0)
+                # (9) Extreme VP(0, 1e12) and VP(2e5, 2e5) fp16 at t=1 keep inf*0 -> 0 and no grad leak
+                t_vp1 = torch.tensor(
+                    [1.0, 0.5], device=dev, dtype=torch.float16, requires_grad=True
+                )
+                x0_vp1 = torch.tensor(
+                    [[0.0], [1.0]],
+                    device=dev,
+                    dtype=torch.float16,
+                    requires_grad=True,
+                )
+                x1_vp1 = torch.tensor(
+                    [[1.0], [2.0]],
+                    device=dev,
+                    dtype=torch.float16,
+                    requires_grad=True,
+                )
+                s_vp1 = AffineProbPath(VPScheduler(0.0, 1e12)).sample(
+                    x0_vp1, x1_vp1, t_vp1
+                )
+                (gx0_vp1,) = torch.autograd.grad(s_vp1.dx_t[1].sum(), (x0_vp1,))
+                self.assertEqual(s_vp1.dx_t[0].item(), 0.0)
+                self.assertEqual(gx0_vp1[0].item(), 0.0)
+                s_vp2 = AffineProbPath(VPScheduler(2e5, 2e5)).sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.float16),
+                    torch.zeros((1, 2), device=dev, dtype=torch.float16),
+                    torch.tensor([1.0], device=dev, dtype=torch.float16),
+                )
+                self.assertTrue(torch.equal(s_vp2.dx_t, torch.zeros_like(s_vp2.dx_t)))
 
 
 if __name__ == "__main__":

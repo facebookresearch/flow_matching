@@ -123,6 +123,14 @@ except ImportError:
     _GET_PROXY_MODE = None  # type: ignore[assignment]
 
 
+def _has_forward_ad_tangent(*tensors: Tensor) -> bool:
+    """Return True if any tensor carries a native forward-mode AD dual tangent."""
+    for item in tensors:
+        if torch.autograd.forward_ad.unpack_dual(item).tangent is not None:
+            return True
+    return False
+
+
 def _is_proxy_or_fake(*tensors: Tensor) -> bool:
     """Return True under FakeTensor, meta tensors, or make_fx proxy tracing."""
     for item in tensors:
@@ -484,6 +492,7 @@ def _combine_diff_div(
             and not torch._C._are_functorch_transforms_active()
             and not torch.jit.is_tracing()
             and not _is_proxy_or_fake(raw_diff, scale_raw)
+            and not _has_forward_ad_tangent(raw_diff, scale_raw, mult, d2, x_w, y_w)
         )
         if can_inplace and raw_diff.device.type == "cpu":
             # On eager CPU, checking small (B, 1) split and raw_diff.isinf() skips
@@ -749,6 +758,9 @@ class AffineProbPath(ProbPath[PathSample]):
             and not torch._C._are_functorch_transforms_active()
             and not torch.jit.is_tracing()
             and not _is_proxy_or_fake(x0, x1, d_sigma_t, d_alpha_t)
+            and not _has_forward_ad_tangent(
+                sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1
+            )
         )
         x_t = sigma_t * x0 + alpha_t * x1
         if (
@@ -763,6 +775,8 @@ class AffineProbPath(ProbPath[PathSample]):
                 kind == "vp"
                 and isinstance(sched, VPScheduler)
                 and sched.beta_min == 0.0
+                and t.dtype.is_floating_point
+                and math.sqrt(0.5 * sched.beta_max) < torch.finfo(t.dtype).max
             )
         ):
             dx_t = d_sigma_t * x0 + d_alpha_t * x1
@@ -813,14 +827,21 @@ class AffineProbPath(ProbPath[PathSample]):
                 diff_x = x1_f - x0_f
                 ov_diff = diff_x.detach().isinf() & (safe_da.detach() < 1.0)
                 if _needs_grad(d_alpha_t, d_sigma_t, x0, x1):
+                    ov_diff_grad = (
+                        diff_x.detach().isinf()
+                        & torch.isfinite(x0_f.detach())
+                        & torch.isfinite(x1_f.detach())
+                    )
                     safe_ds = torch.where(
                         is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
                     )
-                    safe_diff = torch.where(ov_diff, torch.zeros_like(diff_x), diff_x)
-                    x0_ov = torch.where(ov_diff, x0_f, torch.zeros_like(x0_f))
-                    x1_ov = torch.where(ov_diff, x1_f, torch.zeros_like(x1_f))
+                    safe_diff = torch.where(
+                        ov_diff_grad, torch.zeros_like(diff_x), diff_x
+                    )
+                    x0_ov = torch.where(ov_diff_grad, x0_f, torch.zeros_like(x0_f))
+                    x1_ov = torch.where(ov_diff_grad, x1_f, torch.zeros_like(x1_f))
                     finite_dx = torch.where(
-                        ov_diff,
+                        ov_diff_grad,
                         safe_ds * x0_ov + safe_da * x1_ov,
                         safe_da * safe_diff,
                     )
@@ -878,7 +899,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     bad_da, da_sing, da_live
                 )
             else:
-                is_vp_or_lvp = kind in ("vp", "linear_vp")
+                is_lvp = kind == "linear_vp"
                 same_flat_dt = (
                     can_inplace_sample
                     and not x0.dtype.is_complex
@@ -889,9 +910,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     # On eager CPU, checking small (B, 1) derivatives skips all
                     # full-size mask allocations on normal finite timesteps.
                     has_inf_ds = bool(torch.isinf(d_sigma_t).any())
-                    has_inf_da = (
-                        False if is_vp_or_lvp else bool(torch.isinf(d_alpha_t).any())
-                    )
+                    has_inf_da = False if is_lvp else bool(torch.isinf(d_alpha_t).any())
                     if not has_inf_ds and not has_inf_da:
                         dx_t = d_sigma_t * x0 + d_alpha_t * x1
                     else:
@@ -917,7 +936,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     ds_term = d_sigma_t * x0
                     ds_term.masked_fill_(torch.isinf(d_sigma_t) & (x0 == 0), 0.0)
                     da_term = d_alpha_t * x1
-                    if not is_vp_or_lvp:
+                    if not is_lvp:
                         da_term.masked_fill_(torch.isinf(d_alpha_t) & (x1 == 0), 0.0)
                     if same_flat_dt:
                         ds_term.add_(da_term)
@@ -931,7 +950,7 @@ class AffineProbPath(ProbPath[PathSample]):
                         ds_raw.new_zeros(()),
                         ds_raw,
                     )
-                    if is_vp_or_lvp:
+                    if is_lvp:
                         dx_t = ds_term + d_alpha_t * x1
                     else:
                         da_raw = d_alpha_t * x1
