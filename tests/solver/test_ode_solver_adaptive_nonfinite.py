@@ -426,6 +426,111 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                 finally:
                     torch._dynamo.reset()
 
+                # 11. x-only torch.func.jvp / torch.func.grad with detached or inline constant
+                #     FP32 grid keeps half-precision t (matching plain eager f(x)).
+                v_xo = _FnModel(
+                    lambda x_, t_: x_.float() * torch.relu(8192.0 * (t_.float() - 0.5))
+                )
+                x_xo = torch.ones((1, 1), device=dev, dtype=torch.float16)
+                g_xo = torch.tensor(
+                    [0.0, 0.5 + 2.0**-13, 1.0], device=dev, dtype=torch.float32
+                )
+                for s_xo in (ODESolver(v_xo), RiemannianODESolver(Euclidean(), v_xo)):
+                    for mk_grid in (
+                        lambda: g_xo.detach(),
+                        lambda: torch.tensor(
+                            [0.0, 0.5 + 2.0**-13, 1.0],
+                            device=dev,
+                            dtype=torch.float32,
+                        ),
+                    ):
+
+                        def _f_xo(
+                            z: torch.Tensor,
+                            mg: Callable[[], torch.Tensor] = mk_grid,
+                            sl: object = s_xo,
+                        ) -> torch.Tensor:
+                            return sl.sample(  # type: ignore[attr-defined]
+                                z,
+                                None,
+                                method="euler",
+                                time_grid=mg(),
+                                enable_grad=True,
+                                widen_model_input=False,
+                            )
+
+                        base_xo = _f_xo(x_xo)
+                        jvp_xo = torch.func.jvp(_f_xo, (x_xo,), (x_xo,))
+                        grad_xo = torch.func.grad(lambda z: _f_xo(z).sum())(x_xo)
+                        torch.testing.assert_close(
+                            jvp_xo[0].float(), base_xo.float(), rtol=0.0, atol=1e-4
+                        )
+                        torch.testing.assert_close(
+                            jvp_xo[1].float(), base_xo.float(), rtol=0.0, atol=1e-4
+                        )
+                        torch.testing.assert_close(
+                            grad_xo.float(), base_xo.float(), rtol=0.0, atol=1e-4
+                        )
+
+    def test_is_differentiable_wider_time_branches(self) -> None:
+        """Cover eager, functorch, forward_ad, and compiled branches of _is_differentiable_wider_time."""
+        from flow_matching.solver.utils import _is_differentiable_wider_time
+
+        t32 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
+        self.assertFalse(_is_differentiable_wider_time(t32.half().requires_grad_(True)))
+        self.assertFalse(_is_differentiable_wider_time(torch.tensor([0, 1])))
+        self.assertFalse(_is_differentiable_wider_time(t32))
+        self.assertTrue(_is_differentiable_wider_time(t32.clone().requires_grad_(True)))
+        # Native forward_ad dual_level (eager)
+        with torch.autograd.forward_ad.dual_level():
+            td = torch.autograd.forward_ad.make_dual(t32, torch.ones_like(t32))
+            self.assertTrue(_is_differentiable_wider_time(td))
+            self.assertFalse(_is_differentiable_wider_time(t32))
+
+        def _rec(g: torch.Tensor, sink: List[bool]) -> torch.Tensor:
+            sink.append(_is_differentiable_wider_time(g))
+            return g
+
+        # Eager vmap over plain vs requires_grad vs forward_ad dual
+        seen_vm: List[bool] = []
+        torch.func.vmap(lambda g: _rec(g, seen_vm))(t32.unsqueeze(0))
+        self.assertEqual(seen_vm, [False])
+        seen_vg: List[bool] = []
+        torch.func.vmap(lambda g: _rec(g, seen_vg))(
+            t32.unsqueeze(0).clone().requires_grad_(True)
+        )
+        self.assertEqual(seen_vg, [True])
+        seen_vj: List[bool] = []
+        torch.func.jvp(
+            lambda g: torch.func.vmap(lambda gi: _rec(gi, seen_vj))(g),
+            (t32.unsqueeze(0),),
+            (torch.ones_like(t32.unsqueeze(0)),),
+        )
+        self.assertEqual(seen_vj, [True])
+        # Compiled branches (plain + unbatched dual_level on PyTorch >= 2.8)
+        ver_u = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+        try:
+            c_plain = torch.compile(
+                lambda g: g + (1.0 if _is_differentiable_wider_time(g) else 0.0),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            torch.testing.assert_close(c_plain(t32), t32)
+            if ver_u >= (2, 8):
+
+                def _c_dl(g: torch.Tensor) -> torch.Tensor:
+                    with torch.autograd.forward_ad.dual_level():
+                        gd = torch.autograd.forward_ad.make_dual(g, torch.ones_like(g))
+                        p_out = gd + (1.0 if _is_differentiable_wider_time(gd) else 0.0)
+                        return torch.autograd.forward_ad.unpack_dual(p_out).primal
+
+                torch.testing.assert_close(
+                    torch.compile(_c_dl, backend="aot_eager", fullgraph=True)(t32),
+                    t32 + 1.0,
+                )
+        finally:
+            torch._dynamo.reset()
+
     def test_riemannian_float64_velocity_keeps_fp32_t_and_fp64_state_gets_fp64_t(
         self,
     ) -> None:

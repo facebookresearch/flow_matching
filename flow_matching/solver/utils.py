@@ -241,7 +241,7 @@ def _is_differentiable_wider_time(t: Tensor) -> bool:
             probe = t
             while torch._C._functorch.is_batchedtensor(probe):
                 probe = torch._C._functorch.get_unwrapped(probe)
-            if probe.requires_grad or torch._C._functorch.is_gradtrackingtensor(probe):
+            if probe.requires_grad:
                 return True
             if torch.autograd.forward_ad._current_level < 0:
                 return False
