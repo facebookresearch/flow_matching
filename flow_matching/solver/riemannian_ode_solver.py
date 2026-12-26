@@ -210,14 +210,11 @@ class RiemannianODESolver(Solver):
                 elif preserve_time_dtype is False:
                     t_m = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
                 else:
-                    # Keep t in state_dtype while x_m is in state_dtype, and keep
-                    # t's discretization dtype once x_m widens (never promoting a
-                    # float32 grid up to float64 when velocity returns float64).
-                    t_m = (
-                        t
-                        if (x_m.dtype != state_dtype or t.dtype == state_dtype)
-                        else t.to(dtype=state_dtype)
-                    )
+                    # Match x_m's accumulation dtype (state_dtype before widening,
+                    # float32 once widen_model_input=True widens x_m) without promoting
+                    # a float32 grid up to float64 or passing float64 t to float32 x_m.
+                    t_dt = torch.float32 if x_m.dtype != state_dtype else state_dtype
+                    t_m = t if t.dtype == t_dt else t.to(dtype=t_dt)
                 vt = self.velocity_model(x=x_m, t=t_m, **model_extras)
                 if isinstance(vt, Tensor):
                     if vt.dtype != state_dtype:
@@ -226,17 +223,12 @@ class RiemannianODESolver(Solver):
                         return vt.to(dtype=torch.float32)
                 return vt
 
-        elif state_dtype == torch.float64:
+        elif state_dtype.is_floating_point and preserve_time_dtype is not True:
 
             def velocity_func(x, t):
-                # Match ODESolver and SDESolver: float64 states receive float64 t
-                # even on the default float32 time_grid.
-                t_m = t if t.dtype == torch.float64 else t.to(dtype=torch.float64)
-                return self.velocity_model(x=x, t=t_m, **model_extras)
-
-        elif preserve_time_dtype is False and state_dtype.is_floating_point:
-
-            def velocity_func(x, t):
+                # Match state_dtype (float64 states receive float64 t even on the
+                # default float32 grid; float32 states receive float32 t even on a
+                # float64 grid unless preserve_time_dtype=True).
                 t_m = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
                 return self.velocity_model(x=x, t=t_m, **model_extras)
 

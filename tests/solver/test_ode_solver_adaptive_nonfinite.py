@@ -327,6 +327,44 @@ class TestAdaptiveProgressGuardAndSolverTimeDtypes(unittest.TestCase):
                 )
                 self.assertEqual(seen_t, [torch.float16, torch.float32])
                 torch.testing.assert_close(out.float().item(), 2.5, rtol=0.0, atol=1e-3)
+                # fp16 x_init + fp64 time_grid + fp32 velocity keeps widened t_m in float32 (both solvers)
+                seen_t64: List[torch.dtype] = []
+
+                def vel_fp32_on_g64(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    seen_t64.append(t.dtype)
+                    return lin(torch.cat([x.float(), t.expand_as(x)], dim=-1))
+
+                g64 = torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float64)
+                out64 = RiemannianODESolver(
+                    Euclidean(), _FnModel(vel_fp32_on_g64)
+                ).sample(x16, None, method="euler", time_grid=g64)
+                self.assertEqual(seen_t64, [torch.float16, torch.float32])
+                torch.testing.assert_close(
+                    out64.float().item(), 2.5, rtol=0.0, atol=1e-3
+                )
+                seen_t64.clear()
+                out64_ode = ODESolver(_FnModel(vel_fp32_on_g64)).sample(
+                    x16, None, method="euler", time_grid=g64
+                )
+                self.assertEqual(seen_t64, [torch.float16, torch.float32])
+                torch.testing.assert_close(
+                    out64_ode.float().item(), 2.5, rtol=0.0, atol=1e-3
+                )
+                # fp32 x_init + fp64 time_grid + fp32 layer passes under preserve_time_dtype=None (matches state_dtype)
+                out32_g64 = RiemannianODESolver(
+                    Euclidean(),
+                    _FnModel(
+                        lambda x_, t_: lin(torch.cat([x_, t_.expand_as(x_)], dim=-1))
+                    ),
+                ).sample(
+                    torch.ones((1, 1), device=dev, dtype=torch.float32),
+                    None,
+                    method="euler",
+                    time_grid=g64,
+                )
+                torch.testing.assert_close(
+                    out32_g64.float().item(), 2.5, rtol=0.0, atol=1e-3
+                )
 
                 rec_f64 = _RecordingZeroModel()
                 RiemannianODESolver(Euclidean(), rec_f64).sample(

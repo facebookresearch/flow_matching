@@ -922,11 +922,10 @@ class ODESolver(Solver):
                 elif preserve_time_dtype is False:
                     t_model = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
                 else:
-                    t_model = (
-                        t
-                        if (x_model.dtype != state_dtype or t.dtype == state_dtype)
-                        else t.to(dtype=state_dtype)
+                    t_dt = (
+                        compute_dtype if x_model.dtype != state_dtype else state_dtype
                     )
+                    t_model = t if t.dtype == t_dt else t.to(dtype=t_dt)
                 ut = self.velocity_model(
                     x=x_model,
                     t=t_model,
