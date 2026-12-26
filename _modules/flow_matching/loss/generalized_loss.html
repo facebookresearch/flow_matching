@@ -1081,7 +1081,12 @@
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: Generalized KL loss (scalar for ``'mean'`` / ``'sum'``, or</span>
-<span class="sd">            per-coordinate tensor matching ``x_1.shape`` for ``'none'``).</span>
+<span class="sd">            per-coordinate tensor matching ``x_1.shape`` for ``'none'``),</span>
+<span class="sd">            returned in at least ``float32`` (``float32`` for ``float16`` /</span>
+<span class="sd">            ``bfloat16`` inputs, ``float64`` when ``logits`` or ``t`` is</span>
+<span class="sd">            ``float64``, matching :class:`ConditionalFlowMatchingLoss`) to</span>
+<span class="sd">            prevent overflow from a final cast back to ``float16`` /</span>
+<span class="sd">            ``bfloat16``; gradients retain the input dtypes.</span>
 
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``logits`` is not a floating-point tensor, or if ``x_1`` or</span>
@@ -1211,13 +1216,14 @@
                 <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span>
             <span class="p">)</span>
 
-        <span class="c1"># Reduce in acc_dtype before narrowing to out_dtype so fp16/bf16 mean</span>
-        <span class="c1"># reductions do not overflow individual per-token terms to +inf first.</span>
+        <span class="c1"># Return in acc_dtype (&gt;= float32, preserving float64, matching</span>
+        <span class="c1"># ConditionalFlowMatchingLoss) to prevent overflow from a final cast back</span>
+        <span class="c1"># to float16/bfloat16; autograd gradients still retain the input dtypes.</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">reduction</span> <span class="o">==</span> <span class="s2">"mean"</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">loss_acc</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">loss_acc</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">reduction</span> <span class="o">==</span> <span class="s2">"sum"</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">loss_acc</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">loss_acc</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span></div>
+            <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">loss_acc</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">loss_acc</span></div>
 </div>
 
 </pre></div>

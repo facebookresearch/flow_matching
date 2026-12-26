@@ -390,20 +390,35 @@
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">ModelWrapper</span><span class="p">,</span> <span class="n">unsqueeze_to_match</span>
 
+<span class="n">_BUILTIN_SCHEDULERS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">type</span><span class="p">[</span><span class="n">Scheduler</span><span class="p">],</span> <span class="nb">str</span><span class="p">],</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="p">(</span><span class="n">VPScheduler</span><span class="p">,</span> <span class="s2">"vp"</span><span class="p">),</span>
+    <span class="p">(</span><span class="n">LinearVPScheduler</span><span class="p">,</span> <span class="s2">"linear_vp"</span><span class="p">),</span>
+    <span class="p">(</span><span class="n">PolynomialConvexScheduler</span><span class="p">,</span> <span class="s2">"poly"</span><span class="p">),</span>
+    <span class="p">(</span><span class="n">CondOTScheduler</span><span class="p">,</span> <span class="s2">"condot"</span><span class="p">),</span>
+    <span class="p">(</span><span class="n">CosineScheduler</span><span class="p">,</span> <span class="s2">"cosine"</span><span class="p">),</span>
+<span class="p">)</span>
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_exact_builtin_kind</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Return a string tag for exact built-in scheduler classes (empty for subclasses)."""</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_builtin_kind</span><span class="p">(</span><span class="n">scheduler</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">check_inverse</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return a tag for built-in schedulers or unmodified subclasses (empty if overridden)."""</span>
     <span class="n">sched_type</span> <span class="o">=</span> <span class="nb">type</span><span class="p">(</span><span class="n">scheduler</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="s2">"vp"</span>
-    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="s2">"linear_vp"</span>
-    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">PolynomialConvexScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="s2">"poly"</span>
-    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="s2">"condot"</span>
-    <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="n">CosineScheduler</span><span class="p">:</span>
-        <span class="k">return</span> <span class="s2">"cosine"</span>
+    <span class="n">inst_dict</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="s2">"__dict__"</span><span class="p">,</span> <span class="p">{})</span>
+    <span class="k">if</span> <span class="n">check_inverse</span> <span class="ow">and</span> <span class="s2">"snr_inverse"</span> <span class="ow">in</span> <span class="n">inst_dict</span><span class="p">:</span>
+        <span class="k">return</span> <span class="s2">""</span>
+    <span class="k">for</span> <span class="bp">cls</span><span class="p">,</span> <span class="n">tag</span> <span class="ow">in</span> <span class="n">_BUILTIN_SCHEDULERS</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">sched_type</span> <span class="ow">is</span> <span class="bp">cls</span> <span class="ow">or</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">scheduler</span><span class="p">,</span> <span class="bp">cls</span><span class="p">)</span> <span class="ow">and</span> <span class="n">sched_type</span><span class="o">.</span><span class="fm">__call__</span> <span class="ow">is</span> <span class="bp">cls</span><span class="o">.</span><span class="fm">__call__</span>
+        <span class="p">):</span>
+            <span class="k">if</span> <span class="n">check_inverse</span><span class="p">:</span>
+                <span class="k">if</span> <span class="n">sched_type</span><span class="o">.</span><span class="n">snr_inverse</span> <span class="ow">is</span> <span class="ow">not</span> <span class="bp">cls</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="s2">""</span>
+                <span class="k">if</span> <span class="nb">issubclass</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">ConvexScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="p">(</span>
+                    <span class="s2">"kappa_inverse"</span> <span class="ow">in</span> <span class="n">inst_dict</span>
+                    <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">sched_type</span><span class="p">,</span> <span class="s2">"kappa_inverse"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+                    <span class="ow">is</span> <span class="ow">not</span> <span class="bp">cls</span><span class="o">.</span><span class="n">kappa_inverse</span>
+                <span class="p">):</span>
+                    <span class="k">return</span> <span class="s2">""</span>
+            <span class="k">return</span> <span class="n">tag</span>
     <span class="k">return</span> <span class="s2">""</span>
 
 
@@ -718,7 +733,7 @@
             <span class="k">elif</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
                 <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
             <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">check_inverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span> <span class="o">=</span> <span class="n">_uses_default_convex_snr_inverse</span><span class="p">(</span>
                 <span class="n">value</span>
             <span class="p">)</span>
@@ -730,7 +745,7 @@
             <span class="k">elif</span> <span class="n">name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
                 <span class="k">del</span> <span class="bp">self</span><span class="o">.</span><span class="vm">__dict__</span><span class="p">[</span><span class="n">name</span><span class="p">]</span>
             <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_builtin_kind</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">check_inverse</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="o">=</span> <span class="n">_new_power_kind</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_refresh_vp_pair_cache</span><span class="p">()</span>
             <span class="k">return</span>
@@ -741,12 +756,12 @@
         <span class="n">orig_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"original_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="n">new_sched</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"new_scheduler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">orig_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">orig_sched</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_orig_kind</span> <span class="o">=</span> <span class="n">_builtin_kind</span><span class="p">(</span><span class="n">orig_sched</span><span class="p">,</span> <span class="n">check_inverse</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_uses_default_convex_snr_inverse</span> <span class="o">=</span> <span class="n">_uses_default_convex_snr_inverse</span><span class="p">(</span>
                 <span class="n">orig_sched</span>
             <span class="p">)</span>
         <span class="k">if</span> <span class="n">new_sched</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_exact_builtin_kind</span><span class="p">(</span><span class="n">new_sched</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_new_kind</span> <span class="o">=</span> <span class="n">_builtin_kind</span><span class="p">(</span><span class="n">new_sched</span><span class="p">,</span> <span class="n">check_inverse</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_new_power_kind</span> <span class="o">=</span> <span class="n">_new_power_kind</span><span class="p">(</span><span class="n">new_sched</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_refresh_vp_pair_cache</span><span class="p">()</span>
 
@@ -791,11 +806,15 @@
 <span class="sd">        ``float32`` to avoid reduced-precision cancellation and overflow during</span>
 <span class="sd">        backward reductions. Floating-point ``t`` is passed to the wrapped model in</span>
 <span class="sd">        ``t.dtype`` (integer ``t`` is promoted to ``float32`` or ``float64`` per</span>
-<span class="sd">        ``torch.get_default_dtype()``) and ``x`` is passed in the promoted dtype of</span>
-<span class="sd">        ``(x.dtype, t.dtype)``. A half-precision model therefore expects ``t`` in</span>
-<span class="sd">        the same half dtype; passing ``t`` in ``float32`` promotes ``x`` to</span>
-<span class="sd">        ``float32`` and should only be used with models that accept ``float32``</span>
-<span class="sd">        inputs. The direct identity pass-through applies when</span>
+<span class="sd">        ``torch.get_default_dtype()``), while floating-point or complex ``x`` is</span>
+<span class="sd">        passed to the wrapped model in ``x.dtype`` (integer ``x`` is promoted to</span>
+<span class="sd">        ``t``'s floating dtype), so the model sees ``x / s_r`` rounded to ``x.dtype``</span>
+<span class="sd">        (pass ``x`` in the wider dtype to evaluate a model that accepts it at the</span>
+<span class="sd">        precision of ``t``). For a 0-D ``t`` (one solver step) the output stays in</span>
+<span class="sd">        the promoted dtype of ``(x.dtype, u_t.dtype)``, so solvers do not widen</span>
+<span class="sd">        half-precision model inputs; for a batched ``t`` it is promoted to</span>
+<span class="sd">        ``(x.dtype, t.dtype, u_t.dtype)`` (note that a 0-D ``float16`` transformed</span>
+<span class="sd">        velocity above 65504 overflows ``float16``). The direct identity pass-through applies when</span>
 <span class="sd">        ``original_scheduler is new_scheduler`` or both are equal built-in</span>
 <span class="sd">        schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch &gt;= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).</span>
 
@@ -832,7 +851,11 @@
         <span class="p">)</span>
         <span class="k">if</span> <span class="n">is_identity</span><span class="p">:</span>
             <span class="n">r_out_dtype</span> <span class="o">=</span> <span class="n">r_dtype</span> <span class="k">if</span> <span class="n">r_dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="k">else</span> <span class="n">acc_dtype</span>
-            <span class="n">x_in_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">r_out_dtype</span><span class="p">)</span>
+            <span class="n">x_in_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">x</span><span class="o">.</span><span class="n">dtype</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
+                <span class="k">else</span> <span class="n">r_out_dtype</span>
+            <span class="p">)</span>
             <span class="n">t_model_raw</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">r_orig</span> <span class="k">if</span> <span class="n">r_dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="k">else</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
             <span class="p">)</span>
@@ -840,7 +863,12 @@
             <span class="n">invalid_t</span> <span class="o">=</span> <span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">t_model_raw</span><span class="p">)</span>
             <span class="n">t_model</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">invalid_t</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">t_model_raw</span><span class="p">),</span> <span class="n">t_model_raw</span><span class="p">)</span>
             <span class="n">u_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_in</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">)</span>
-            <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x_in_dtype</span><span class="p">,</span> <span class="n">u_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="n">base_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x_in_dtype</span><span class="p">,</span> <span class="n">r_out_dtype</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span>
+                <span class="k">else</span> <span class="n">x_in_dtype</span>
+            <span class="p">)</span>
+            <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">base_dtype</span><span class="p">,</span> <span class="n">u_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
             <span class="n">u_out</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">broadcast_tensors</span><span class="p">(</span><span class="n">u_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">),</span> <span class="n">x_in</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
             <span class="c1"># Keep x and r connected to the autograd graph for constant or</span>
             <span class="c1"># time-independent models via boolean-true torch.where, which</span>
@@ -1520,7 +1548,11 @@
         <span class="n">r_out_dtype</span> <span class="o">=</span> <span class="n">r_dtype</span> <span class="k">if</span> <span class="n">r_dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="k">else</span> <span class="n">acc_dtype</span>
         <span class="n">t_model_raw</span> <span class="o">=</span> <span class="n">t_acc</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">r_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">r_dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="k">else</span> <span class="n">t_acc</span>
         <span class="n">comb_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="n">x_in_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">r_out_dtype</span><span class="p">)</span>
+        <span class="n">x_in_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">x</span><span class="o">.</span><span class="n">dtype</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">r_out_dtype</span>
+        <span class="p">)</span>
 
         <span class="c1"># Identify rows with nonfinite schedule coefficients before computing x_in</span>
         <span class="c1"># or calling self.model so singular derivatives (e.g. LinearVP at r = 1.0</span>
@@ -1538,7 +1570,15 @@
         <span class="n">x_in</span> <span class="o">=</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">comb_dtype</span><span class="p">)</span> <span class="o">/</span> <span class="n">safe_s</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_in_dtype</span><span class="p">)</span>
         <span class="n">t_model</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">invalid_t</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">t_model_raw</span><span class="p">),</span> <span class="n">t_model_raw</span><span class="p">)</span>
         <span class="n">u_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x_in</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span> <span class="o">**</span><span class="n">extras</span><span class="p">)</span>
-        <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x_in_dtype</span><span class="p">,</span> <span class="n">u_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+        <span class="c1"># A 0-d t (solver steps) keeps the velocity in the model's dtype (matching</span>
+        <span class="c1"># PyTorch scalar-tensor type promotion) so solvers do not widen half-precision</span>
+        <span class="c1"># model inputs; a batched t promotes with t.dtype as before.</span>
+        <span class="n">base_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">x_in_dtype</span><span class="p">,</span> <span class="n">r_out_dtype</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">r_orig</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span>
+            <span class="k">else</span> <span class="n">x_in_dtype</span>
+        <span class="p">)</span>
+        <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">base_dtype</span><span class="p">,</span> <span class="n">u_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
         <span class="n">u_comb_dtype</span> <span class="o">=</span> <span class="n">_promote_float_dtypes</span><span class="p">(</span><span class="n">comb_dtype</span><span class="p">,</span> <span class="n">u_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
         <span class="n">dt_u</span> <span class="o">=</span> <span class="n">dt_r</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">u_comb_dtype</span><span class="p">)</span>
         <span class="n">dlog_u</span> <span class="o">=</span> <span class="n">d_log_s_r</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">u_comb_dtype</span><span class="p">)</span>

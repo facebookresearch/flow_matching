@@ -513,7 +513,12 @@ PyTorch <code class="docutils literal notranslate"><span class="pre">&gt;=</span
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>Generalized KL loss (scalar for <code class="docutils literal notranslate"><span class="pre">'mean'</span></code> / <code class="docutils literal notranslate"><span class="pre">'sum'</span></code>, or
-per-coordinate tensor matching <code class="docutils literal notranslate"><span class="pre">x_1.shape</span></code> for <code class="docutils literal notranslate"><span class="pre">'none'</span></code>).</p>
+per-coordinate tensor matching <code class="docutils literal notranslate"><span class="pre">x_1.shape</span></code> for <code class="docutils literal notranslate"><span class="pre">'none'</span></code>),
+returned in at least <code class="docutils literal notranslate"><span class="pre">float32</span></code> (<code class="docutils literal notranslate"><span class="pre">float32</span></code> for <code class="docutils literal notranslate"><span class="pre">float16</span></code> /
+<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> inputs, <code class="docutils literal notranslate"><span class="pre">float64</span></code> when <code class="docutils literal notranslate"><span class="pre">logits</span></code> or <code class="docutils literal notranslate"><span class="pre">t</span></code> is
+<code class="docutils literal notranslate"><span class="pre">float64</span></code>, matching <a class="reference internal" href="flow_matching.loss.ConditionalFlowMatchingLoss.html#flow_matching.loss.ConditionalFlowMatchingLoss" title="flow_matching.loss.ConditionalFlowMatchingLoss"><code class="xref py py-class docutils literal notranslate"><span class="pre">ConditionalFlowMatchingLoss</span></code></a>) to
+prevent overflow from a final cast back to <code class="docutils literal notranslate"><span class="pre">float16</span></code> /
+<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>; gradients retain the input dtypes.</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tensor</p>

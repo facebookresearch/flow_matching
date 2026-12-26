@@ -480,7 +480,12 @@ right-aligned shared readings are valid (for example <code class="docutils liter
 <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> is raised asking for explicit axes (<code class="docutils literal notranslate"><span class="pre">v[:,</span> <span class="pre">None]</span></code> for a
 batch, <code class="docutils literal notranslate"><span class="pre">v[None]</span></code> for a shared tensor). With a 0-D scalar <code class="docutils literal notranslate"><span class="pre">t</span></code> (such as
 unbatched calls or inside <code class="docutils literal notranslate"><span class="pre">torch.vmap</span></code>), conversions keep standard
-right-aligned broadcasting.</p>
+right-aligned broadcasting. For higher-rank time tensors, a column time
+tensor <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">1)</span></code> (or <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">1,</span> <span class="pre">...,</span> <span class="pre">1)</span></code>) is read as <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> when its
+leading size equals the operands’ leading size (or is <code class="docutils literal notranslate"><span class="pre">1</span></code>); otherwise it
+broadcasts against a shared state (e.g. <code class="docutils literal notranslate"><span class="pre">t</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(3,</span> <span class="pre">1)</span></code> with
+<code class="docutils literal notranslate"><span class="pre">x</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(4,)</span></code> gives <code class="docutils literal notranslate"><span class="pre">(3,</span> <span class="pre">4)</span></code>), and non-singleton trailing axes
+beyond the operand rank raise <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>.</p>
 <p>Using <code class="docutils literal notranslate"><span class="pre">AffineProbPath</span></code> in the flow matching framework:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># Instantiates a probability path</span>
 <span class="n">my_path</span> <span class="o">=</span> <span class="n">AffineProbPath</span><span class="p">(</span><span class="n">scheduler</span><span class="o">=</span><span class="n">CondOTScheduler</span><span class="p">())</span>

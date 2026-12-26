@@ -376,6 +376,7 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Callable</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
@@ -410,7 +411,7 @@
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_non_neg_float</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">):</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">bool</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">bool_</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be a real number, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">try</span><span class="p">:</span>
         <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
@@ -420,6 +421,43 @@
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">out</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be &gt;= 0, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">out</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Validate and convert ``step_size`` (real scalar or single-element Tensor/ndarray) to float."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">step_size</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">!=</span> <span class="mi">1</span>
+            <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span>
+            <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+        <span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"step_size tensor must be a single-element real tensor, got shape "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and dtype </span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+    <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">):</span>
+        <span class="k">if</span> <span class="n">step_size</span><span class="o">.</span><span class="n">size</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">kind</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"i"</span><span class="p">,</span> <span class="s2">"u"</span><span class="p">,</span> <span class="s2">"f"</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"step_size array must be a single-element real array, got shape "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2"> and dtype </span><span class="si">{</span><span class="n">step_size</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+    <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="p">(</span><span class="nb">bool</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">bool_</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span>
+        <span class="n">step_size</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span>
+    <span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"step_size must be a real number, single-element tensor/array, or None, "</span>
+            <span class="sa">f</span><span class="s2">"got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="k">try</span><span class="p">:</span>
+            <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+        <span class="k">except</span> <span class="ne">OverflowError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be finite, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">out</span><span class="p">)</span> <span class="ow">or</span> <span class="n">out</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">out</span>
 
 
@@ -1546,14 +1584,14 @@
     <span class="k">def</span><span class="w"> </span><span class="nf">sample</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x_init</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">],</span>
+        <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">floating</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">integer</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]],</span>
         <span class="n">method</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"euler_maruyama"</span><span class="p">,</span>
         <span class="n">diffusion_coeff</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Callable</span><span class="p">[[</span><span class="n">Tensor</span><span class="p">],</span> <span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]]</span> <span class="o">=</span> <span class="mf">0.0</span><span class="p">,</span>
         <span class="n">time_grid</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">return_intermediates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">enable_grad</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">generator</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Generator</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-        <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="n">preserve_time_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="o">**</span><span class="n">model_extras</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sa">r</span><span class="sd">"""Sample from the stochastic flow SDE along ``time_grid``.</span>
@@ -1568,8 +1606,13 @@
 <span class="sd">        Args:</span>
 <span class="sd">            x_init (Tensor): Initial state :math:`X_{t_0}` with shape</span>
 <span class="sd">                ``(batch_size, ...)``.</span>
-<span class="sd">            step_size (Optional[float]): Maximum fixed step size. When ``None``,</span>
-<span class="sd">                steps directly along ``time_grid``.</span>
+<span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]):</span>
+<span class="sd">                Maximum fixed step size (positive real scalar or single-element</span>
+<span class="sd">                ``Tensor`` / ``np.ndarray``). When ``None``, steps directly</span>
+<span class="sd">                along ``time_grid``. A ``Tensor`` ``step_size`` is read once at</span>
+<span class="sd">                setup to select the discrete substep count via ``ceil`` (it is</span>
+<span class="sd">                not differentiated; ``time_grid`` and model parameter gradients</span>
+<span class="sd">                remain available when ``enable_grad=True``).</span>
 <span class="sd">            method (str): Numerical scheme: ``"euler_maruyama"`` or ``"heun"``.</span>
 <span class="sd">                Defaults to ``"euler_maruyama"``.</span>
 <span class="sd">            diffusion_coeff (Union[float, Callable[[Tensor], Union[float, Tensor]]]):</span>
@@ -1584,15 +1627,17 @@
 <span class="sd">                integration. Defaults to ``False``.</span>
 <span class="sd">            generator (Optional[torch.Generator]): Optional RNG for reproducible</span>
 <span class="sd">                Brownian increments. Defaults to ``None``.</span>
-<span class="sd">            preserve_time_dtype (bool): If ``False`` (default), cast scalar step</span>
-<span class="sd">                times ``t`` passed to ``velocity_model`` / ``score_model`` to</span>
+<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar</span>
+<span class="sd">                step times ``t`` passed to ``velocity_model`` / ``score_model``.</span>
+<span class="sd">                When ``None`` (default) or ``False``, casts ``t`` to</span>
 <span class="sd">                ``x_init.dtype`` (matching models that concatenate ``x`` and</span>
-<span class="sd">                ``t`` into a low-precision layer). Note that casting near-endpoint</span>
-<span class="sd">                times to ``bfloat16`` / ``float16`` can round values such as</span>
-<span class="sd">                ``0.999`` up to ``1.0`` (causing singularities or marginal bias</span>
-<span class="sd">                for endpoint-sensitive half-precision models); pass</span>
-<span class="sd">                ``preserve_time_dtype=True`` to keep ``t`` in the solver's</span>
-<span class="sd">                accumulation dtype (at least ``float32``). Defaults to ``False``.</span>
+<span class="sd">                ``t`` into a low-precision layer). Note that casting</span>
+<span class="sd">                near-endpoint times to ``bfloat16`` / ``float16`` can round</span>
+<span class="sd">                values such as ``0.999`` up to ``1.0`` (causing singularities</span>
+<span class="sd">                or marginal bias for endpoint-sensitive half-precision models);</span>
+<span class="sd">                pass ``preserve_time_dtype=True`` to keep ``t`` in the solver's</span>
+<span class="sd">                accumulation dtype (at least ``float32``, preserving ``float64``</span>
+<span class="sd">                ``time_grid``). Defaults to ``None``.</span>
 <span class="sd">            **model_extras (Any): Additional keyword arguments forwarded to</span>
 <span class="sd">                ``velocity_model`` (and ``score_model`` if provided).</span>
 
@@ -1626,10 +1671,11 @@
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"enable_grad must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"preserve_time_dtype must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
+                <span class="sa">f</span><span class="s2">"preserve_time_dtype must be a bool or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
+        <span class="n">preserve_time_flag</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">preserve_time_dtype</span><span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">x_init</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"x_init must be a floating-point tensor, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">x_init</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="ow">not</span><span class="w"> </span><span class="nb">isinstance</span><span class="p">(</span><span class="n">x_init</span><span class="p">,</span><span class="w"> </span><span class="n">Tensor</span><span class="p">)</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
@@ -1683,11 +1729,9 @@
                     <span class="sa">f</span><span class="s2">"Expected a '</span><span class="si">{</span><span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="si">}</span><span class="s2">' generator device but found '</span><span class="si">{</span><span class="n">gen_dev</span><span class="si">}</span><span class="s2">'."</span>
                 <span class="p">)</span>
 
-        <span class="n">step_size_f</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">step_size_f</span> <span class="o">=</span> <span class="n">_validate_non_neg_float</span><span class="p">(</span><span class="n">step_size</span><span class="p">,</span> <span class="s2">"step_size"</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">step_size_f</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
-                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be &gt; 0, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="n">step_size_f</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">_validate_step_size</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span> <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="p">)</span>
 
         <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span>
         <span class="k">if</span> <span class="n">time_grid</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -1894,7 +1938,7 @@
                     <span class="n">is_zero_diffusion</span><span class="p">,</span>
                     <span class="n">state_dtype</span><span class="p">,</span>
                     <span class="n">acc_dtype</span><span class="p">,</span>
-                    <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                    <span class="n">preserve_time_flag</span><span class="p">,</span>
                     <span class="n">skip0</span><span class="p">,</span>
                     <span class="n">model_extras</span><span class="p">,</span>
                     <span class="n">step_idx</span><span class="o">=</span><span class="n">i</span><span class="p">,</span>
@@ -1917,7 +1961,7 @@
                             <span class="kc">True</span><span class="p">,</span>
                             <span class="n">state_dtype</span><span class="p">,</span>
                             <span class="n">acc_dtype</span><span class="p">,</span>
-                            <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                            <span class="n">preserve_time_flag</span><span class="p">,</span>
                             <span class="kc">True</span><span class="p">,</span>
                             <span class="n">model_extras</span><span class="p">,</span>
                         <span class="p">)</span>
@@ -1957,7 +2001,7 @@
                             <span class="kc">False</span><span class="p">,</span>
                             <span class="n">state_dtype</span><span class="p">,</span>
                             <span class="n">acc_dtype</span><span class="p">,</span>
-                            <span class="n">preserve_time_dtype</span><span class="p">,</span>
+                            <span class="n">preserve_time_flag</span><span class="p">,</span>
                             <span class="n">skip1</span><span class="p">,</span>
                             <span class="n">model_extras</span><span class="p">,</span>
                             <span class="n">step_idx</span><span class="o">=</span><span class="n">i</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span>
