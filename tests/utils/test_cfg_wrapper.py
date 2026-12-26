@@ -1202,6 +1202,42 @@ class TestCFGModelWrapper(unittest.TestCase):
                     torch.zeros_like(y_eq), torch.tensor(0.5, device=dev), y=y_eq
                 )
                 self.assertTrue(torch.equal(out_eq, y_eq))
+                # Equal endpoints keep independent gradients (1 - w, w), while unequal
+                # near-1 endpoints stay strictly inside the convex hull!
+                u_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
+                c_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
+                b_eq_g = _blend_cfg(c_eq_g, u_eq_g, 0.3, "linear")
+                self.assertTrue(torch.equal(b_eq_g, c_eq_g))
+                gc_eq, gu_eq = torch.autograd.grad(b_eq_g.sum(), (c_eq_g, u_eq_g))
+                torch.testing.assert_close(
+                    gc_eq, torch.full_like(c_eq_g, 0.3), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    gu_eq, torch.full_like(u_eq_g, 0.7), rtol=1e-6, atol=1e-6
+                )
+                for uu_v, uc_v, w_v, exp_v in (
+                    ([[1e8, 1e8]], [[1.0, 0.0]], 1.0 - 1e-8, [[2.0, 1.0]]),
+                    ([[2.0**27]], [[1.0]], 1.0 - 2.0**-27, [[2.0]]),
+                    ([[2.0**27]], [[1.0]], 1.0 - 2.0**-24, [[9.0]]),
+                ):
+                    cfg_hull = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={"y": torch.tensor(uu_v, device=dev)},
+                        guidance_scale=w_v,
+                        mode="linear",
+                        batched=False,
+                    )
+                    out_hull = cfg_hull(
+                        torch.zeros_like(torch.tensor(uc_v, device=dev)),
+                        torch.tensor(0.5, device=dev),
+                        y=torch.tensor(uc_v, device=dev),
+                    )
+                    torch.testing.assert_close(
+                        out_hull,
+                        torch.tensor(exp_v, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
 
 
 if __name__ == "__main__":

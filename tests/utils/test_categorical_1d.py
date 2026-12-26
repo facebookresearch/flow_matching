@@ -153,6 +153,53 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                     int((d_big2 == 0).sum().item()) / 8192.0, 0.5, delta=0.04
                 )
 
+                # 3. Rows with large positive + tiny negative weights must STILL be
+                #    rejected (never underflowed to -0.0 and silently accepted). Run on
+                #    CPU because CUDA torch.multinomial aborts the device context via a
+                #    device-side assert on negative probabilities.
+                if dev == "cpu":
+                    neg_cases = [
+                        (
+                            torch.float32,
+                            [torch.finfo(torch.float32).max, -(2.0**-149)],
+                        ),
+                        (torch.float32, [1e38, -1e-10]),
+                        (
+                            torch.float64,
+                            [torch.finfo(torch.float64).max, -(2.0**-1074)],
+                        ),
+                        (torch.float64, [1e308, -1e-20]),
+                        (torch.float16, [65504.0, -(2.0**-24)]),
+                    ]
+                    for neg_dt, neg_vals in neg_cases:
+                        w_neg = torch.tensor([neg_vals], dtype=neg_dt, device=dev)
+                        # CPU PyTorch 2.1.x raises NotImplementedError for half multinomial;
+                        # newer builds raise RuntimeError for negative probabilities.
+                        with self.assertRaises((RuntimeError, NotImplementedError)):
+                            categorical(w_neg)
+
+                # 4. Ordinary FP16 probability simplexes stay bitwise unscaled and
+                #    match torch.multinomial fixed-seed draws identically (where supported)!
+                p_h = torch.tensor(
+                    [0.1, 0.2, 0.3, 0.4], dtype=torch.float16, device=dev
+                ).expand(4096, 4)
+                try:
+                    with torch.random.fork_rng(devices=fork_devs):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(213)
+                        else:
+                            torch.default_generator.manual_seed(213)
+                        ref_h = torch.multinomial(p_h, 1, replacement=True).squeeze(-1)
+                    with torch.random.fork_rng(devices=fork_devs):
+                        if dev == "cuda":
+                            torch.cuda.manual_seed(213)
+                        else:
+                            torch.default_generator.manual_seed(213)
+                        got_h = categorical(p_h)
+                    self.assertTrue(torch.equal(got_h, ref_h))
+                except NotImplementedError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -125,20 +125,21 @@ def _blend_cfg(
     special_inf = both_neginf | both_posinf | uncond_only_inf | cond_only_inf
     safe_uc = torch.where(special_inf, torch.zeros_like(uc), uc)
     safe_uu = torch.where(special_inf, torch.zeros_like(uu), uu)
-    # Use uu + scale * (uc - uu) wherever uc - uu is finite (bitwise exact when
-    # uc == uu, avoiding 1-ULP drift in (1 - w)*uu + w*uc), falling back to the
-    # convex form only where uc - uu overflows on 0 <= w <= 1 (e.g. +/-3e38).
-    diff = safe_uc - safe_uu
+    # For convex weights 0 <= w <= 1, use (1 - w)*uu + w*uc on distinct endpoints
+    # (preserving exact convex-hull bounds near w = 1, e.g. uu = 1e8, uc = 1,
+    # w = 1 - 1e-8 -> 2.0, and preventing +/-3e38 subtraction overflow), while
+    # computing uu + w * (uc - uu) where uu == uc so equal endpoints stay bitwise
+    # exact with exact independent gradients (1 - w, w).
     if 0.0 <= scale <= 1.0:
-        diff_fin = torch.isfinite(diff)
-        safe_diff = torch.where(diff_fin, diff, torch.zeros_like(diff))
+        eq = safe_uu == safe_uc
+        eq_diff = torch.where(eq, safe_uc - safe_uu, torch.zeros_like(safe_uu))
         blended = torch.where(
-            diff_fin,
-            safe_uu + scale * safe_diff,
+            eq,
+            safe_uu + scale * eq_diff,
             (1.0 - scale) * safe_uu + scale * safe_uc,
         )
     else:
-        blended = safe_uu + scale * diff
+        blended = safe_uu + scale * (safe_uc - safe_uu)
     uncond_inf_val = uc if scale == 1.0 else (uu if scale < 1.0 else -uu)
     cond_inf_val = uu if scale == 0.0 else (uc if scale > 0.0 else -uc)
     blended = torch.where(uncond_only_inf, uncond_inf_val, blended)
@@ -220,7 +221,12 @@ class CFGModelWrapper(ModelWrapper):
             Defaults to ``True``.
         mode (str): Guidance combination mode: ``"linear"`` (for continuous
             velocities or logits) or ``"log_prob"`` (for discrete probability
-            posteriors on the simplex). Defaults to ``"linear"``.
+            posteriors on the simplex). For ``"log_prob"`` on subnormal
+            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate
+            probability derivatives ``1 / p`` exceed ``float32`` range; callers
+            needing gradients in that regime should return ``float64``
+            probabilities from the model or apply ``"linear"`` guidance directly
+            to logits. Defaults to ``"linear"``.
         batched_extras (Optional[Sequence[str]]): Optional names of unreplaced
             non-scalar tensor extras whose leading dimension ``0`` is batch-aligned
             and safe to concatenate along dimension ``0`` when ``batched=True``.
