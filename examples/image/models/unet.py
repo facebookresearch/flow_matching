@@ -7,6 +7,7 @@
 Modified from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion/unet.py
 """
 
+import contextlib
 import math
 import sys
 from abc import abstractmethod
@@ -89,7 +90,25 @@ def _math_sdp_context():
     )
 
 
+_AUTOCAST_DEVICE_TYPES = frozenset({"cpu", "cuda", "xpu", "mps", "hpu", "mtia"})
+
+
+def _autocast_context(
+    device_type: str,
+    *,
+    enabled: bool,
+    dtype: Optional[torch.dtype] = None,
+) -> Any:
+    if device_type not in _AUTOCAST_DEVICE_TYPES:
+        return contextlib.nullcontext()
+    if dtype is None:
+        return torch.amp.autocast(device_type=device_type, enabled=enabled)
+    return torch.amp.autocast(device_type=device_type, dtype=dtype, enabled=enabled)
+
+
 def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
+    if device_type not in _AUTOCAST_DEVICE_TYPES:
+        return (device_type, False, torch.float32)
     # Prefer PyTorch 2.4+ device-qualified helpers (zero deprecation warnings)
     # and fall back to PyTorch 2.1-2.3 helpers when unavailable.
     get_dt = getattr(torch, "get_autocast_dtype", None)
@@ -100,7 +119,7 @@ def _capture_autocast_state(device_type: str) -> Tuple[str, bool, torch.dtype]:
                 bool(torch.is_autocast_enabled(device_type)),
                 get_dt(device_type),
             )
-        except TypeError:
+        except (TypeError, RuntimeError):
             pass
     if device_type == "cpu":
         return (
@@ -207,9 +226,7 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
                     for t, need in zip((q, k, v), req)
                 )
                 with (
-                    torch.amp.autocast(
-                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
-                    ),
+                    _autocast_context(dev_type, dtype=ac_dtype, enabled=ac_enabled),
                     _math_sdp_context(),
                 ):
                     out = F.scaled_dot_product_attention(*inputs)
@@ -234,9 +251,7 @@ class _DoubleBackwardSafeSDPA(torch.autograd.Function):
             # run autograd.grad outside autocast.
             with torch.enable_grad():
                 with (
-                    torch.amp.autocast(
-                        device_type=dev_type, dtype=ac_dtype, enabled=ac_enabled
-                    ),
+                    _autocast_context(dev_type, dtype=ac_dtype, enabled=ac_enabled),
                     _sdpa_backends_context(ctx.sdpa_backends),
                 ):
                     inputs = tuple(
@@ -272,7 +287,7 @@ def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tenso
     )
     acc_dtype = torch.float64 if eff_dtype == torch.float64 else torch.float32
     s_half = 1.0 / math.sqrt(math.sqrt(q.shape[-1]))
-    with torch.amp.autocast(device_type=dev_type, enabled=False):
+    with _autocast_context(dev_type, enabled=False):
         q_eff = q.to(dtype=eff_dtype)
         k_eff = k.to(dtype=eff_dtype)
         v_eff = v.to(dtype=eff_dtype)
@@ -280,8 +295,11 @@ def _math_sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tenso
             q_eff.to(dtype=acc_dtype) * s_half,
             k_eff.to(dtype=acc_dtype).transpose(-2, -1) * s_half,
         )
-        weights = torch.softmax(scores, dim=-1).to(dtype=eff_dtype)
-        return torch.matmul(weights, v_eff)
+        # Keep both softmax probabilities and the weighted value reduction in
+        # acc_dtype before casting the output to eff_dtype so small fp16
+        # attention weights do not flush to zero prior to scaling by v.
+        weights = torch.softmax(scores, dim=-1)
+        return torch.matmul(weights, v_eff.to(dtype=acc_dtype)).to(dtype=eff_dtype)
 
 
 def _sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
@@ -330,6 +348,16 @@ class AttentionPool2d(nn.Module):
         output_dim: int = None,
     ):
         super().__init__()
+        if (
+            isinstance(num_heads_channels, bool)
+            or not isinstance(num_heads_channels, int)
+            or num_heads_channels <= 0
+            or embed_dim % num_heads_channels != 0
+        ):
+            raise ValueError(
+                f"embed_dim {embed_dim} is not divisible by positive int "
+                f"num_heads_channels {num_heads_channels}."
+            )
         self.positional_embedding = nn.Parameter(
             torch.randn(embed_dim, spacial_dim**2 + 1) / embed_dim**0.5
         )
@@ -339,8 +367,7 @@ class AttentionPool2d(nn.Module):
         self.attention = QKVAttention(self.num_heads)
 
     def forward(self, x):
-        b, c, *_spatial = x.shape
-        x = x.reshape(b, c, -1)  # NC(HW)
+        x = x.flatten(2)  # NC(HW)
         x = torch.cat([x.mean(dim=-1, keepdim=True), x], dim=-1)  # NC(HW+1)
         x = x + self.positional_embedding[None, :, :].to(x.dtype)  # NC(HW+1)
         x = self.qkv_proj(x)
@@ -627,7 +654,7 @@ class AttentionBlock(nn.Module):
 
     def _forward(self, x):
         b, c, *spatial = x.shape
-        x = x.reshape(b, c, -1)
+        x = x.flatten(2)
         qkv = self.qkv(self.norm(x))
         h = self.attention(qkv)
         h = self.proj_out(h)
@@ -726,6 +753,18 @@ class QKVAttention(nn.Module):
     @staticmethod
     def count_flops(model, _x, y):
         return count_flops_attn(model, _x, y)
+
+
+class _ZeroTimeEmbed:
+    """Picklable, non-``nn.Module`` zero time embedding for ``ignore_time=True``."""
+
+    def __init__(self, time_embed_dim: int) -> None:
+        self.time_embed_dim = time_embed_dim
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.zeros(
+            x.shape[0], self.time_embed_dim, device=x.device, dtype=x.dtype
+        )
 
 
 @dataclass(eq=False)
@@ -828,7 +867,7 @@ class UNetModel(nn.Module):
             (prefix + k) in state_dict for k in self._LEGACY_TIME_EMBED_KEYS
         )
         self._check_time_factor_state_dict(state_dict, prefix, strict=False)
-        if key in state_dict:
+        if not self.ignore_time and key in state_dict:
             if key in unexpected_keys:
                 unexpected_keys.remove(key)
             return
@@ -936,24 +975,23 @@ class UNetModel(nn.Module):
             type(self)._finalize_time_factor_post_hook
         )
 
-        if self.with_fourier_features:
-            if not self.input_projection:
-                raise ValueError(
-                    "with_fourier_features=True requires input_projection=True."
-                )
-            self.in_channels += 4 * self.in_channels
+        if self.with_fourier_features and not self.input_projection:
+            raise ValueError(
+                "with_fourier_features=True requires input_projection=True."
+            )
+        proj_in_channels = (
+            self.in_channels * 5 if self.with_fourier_features else self.in_channels
+        )
 
         if self.num_heads_upsample == -1:
             self.num_heads_upsample = self.num_heads
 
         self.time_embed_dim = self.model_channels * 4
         if self.ignore_time:
-            # Capture local dim (never `self`) so ignore_time=True / DiscreteUNetModel
-            # does not form a closure reference cycle preventing immediate free on `del`.
-            time_embed_dim = self.time_embed_dim
-            self.time_embed = lambda x: torch.zeros(
-                x.shape[0], time_embed_dim, device=x.device, dtype=x.dtype
-            )
+            # Plain module-level callable avoids both a closure reference cycle to
+            # self and PicklingError under pickle.dumps / torch.save while keeping
+            # state_dict() / named_modules() unchanged.
+            self.time_embed = _ZeroTimeEmbed(self.time_embed_dim)
         else:
             self.time_embed = nn.Sequential(
                 linear(self.model_channels, self.time_embed_dim),
@@ -971,7 +1009,7 @@ class UNetModel(nn.Module):
             self.input_blocks = nn.ModuleList(
                 [
                     TimestepEmbedSequential(
-                        conv_nd(self.dims, self.in_channels, ch, 3, padding=1)
+                        conv_nd(self.dims, proj_in_channels, ch, 3, padding=1)
                     )
                 ]
             )
