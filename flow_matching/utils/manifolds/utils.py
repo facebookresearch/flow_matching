@@ -4,13 +4,14 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Callable, cast
+from typing import Callable, cast, Optional
 
 import torch
 from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
+    _euclidean_interp,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
     Euclidean,
@@ -50,6 +51,137 @@ def _reproj_half_output(manifold: Manifold, out: Tensor) -> Tensor:
     return out
 
 
+class _GeodesicPath:
+    """Picklable callable evaluating a parameterized manifold geodesic at time ``t``."""
+
+    def __init__(
+        self,
+        manifold: Manifold,
+        start_point: Tensor,
+        end_point: Tensor,
+        shooting_tangent_vec: Tensor,
+        deferred_disp: Optional[Tensor],
+        is_plain_euclidean: bool,
+        both_int: bool,
+        promote_half: bool,
+    ) -> None:
+        self.manifold = manifold
+        self.start_point = start_point
+        self.end_point = end_point
+        self.shooting_tangent_vec = shooting_tangent_vec
+        self.deferred_disp = deferred_disp
+        self.is_plain_euclidean = is_plain_euclidean
+        self.both_int = both_int
+        self.promote_half = promote_half
+
+    def __call__(self, t: Tensor) -> Tensor:
+        """Evaluate the geodesic curve at scalar or 1-D times ``t``.
+
+        Args:
+            t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
+
+        Raises:
+            TypeError: If ``t`` has a complex dtype.
+            ValueError: If ``t`` has more than 1 dimension.
+
+        Returns:
+            Tensor: geodesic path evaluated at time t.
+        """
+        if t.dtype.is_complex:
+            raise TypeError(
+                f"Manifold operations do not support complex tensors, got t with dtype {t.dtype}."
+            )
+        if t.ndim > 1:
+            raise ValueError(
+                f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
+            )
+        manifold = self.manifold
+        start_point = self.start_point
+        end_point = self.end_point
+        deferred_disp = self.deferred_disp
+        if (
+            self.is_plain_euclidean
+            and isinstance(manifold, Euclidean)
+            and manifold._has_default_expmap_logmap()
+        ):
+            out_euc_dtype = (
+                _promoted_float_dtype(t, t)
+                if self.both_int
+                else _promoted_geodesic_dtype(start_point, end_point, t, t)
+            )
+            acc_euc_dtype = (
+                torch.float64 if out_euc_dtype == torch.float64 else torch.float32
+            )
+            x0_e = start_point.to(dtype=acc_euc_dtype)
+            x1_e = end_point.to(dtype=acc_euc_dtype)
+            u_e = (
+                deferred_disp.to(dtype=acc_euc_dtype)
+                if deferred_disp is not None
+                else (x1_e - x0_e)
+            )
+            t_e = t.to(dtype=acc_euc_dtype)
+            if t.ndim == 0:
+                out_e = _euclidean_interp(x0_e, x1_e, t_e, u_e)
+            else:
+                out_e = _euclidean_interp(
+                    x0_e.unsqueeze(-2),
+                    x1_e.unsqueeze(-2),
+                    t_e.unsqueeze(-1),
+                    u_e.unsqueeze(-2),
+                )
+            return (
+                out_e.to(dtype=out_euc_dtype) if out_e.dtype != out_euc_dtype else out_e
+            )
+
+        out_dtype = None
+        if self.is_plain_euclidean:
+            # An instance override (e.g. manifold.expmap = ...) was attached AFTER
+            # geodesic() created this callable; fall back to manifold.logmap / expmap.
+            tangent_dyn = (
+                deferred_disp
+                if deferred_disp is not None
+                else manifold.logmap(start_point, end_point)
+            )
+            base_pt = start_point
+            tangent = tangent_dyn
+            t_eval = t
+        elif deferred_disp is not None:
+            acc_dtype = (
+                _promoted_float_dtype(t, t)
+                if self.both_int
+                else _promoted_geodesic_dtype(start_point, end_point, t, t)
+            )
+            base_pt = start_point.to(dtype=acc_dtype)
+            tangent = self.shooting_tangent_vec.to(dtype=acc_dtype)
+            t_eval = t.to(dtype=acc_dtype)
+        elif self.promote_half:
+            out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
+            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+            base_pt = start_point.to(dtype=acc_dtype)
+            tangent = self.shooting_tangent_vec.to(dtype=acc_dtype)
+            t_eval = t.to(dtype=acc_dtype)
+        else:
+            base_pt = start_point
+            tangent = self.shooting_tangent_vec
+            t_eval = t
+        if t.ndim == 0:
+            tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
+            out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
+            if out_dtype is not None:
+                out = out.to(dtype=out_dtype)
+                if out_dtype in (torch.float16, torch.bfloat16):
+                    out = _reproj_half_output(manifold, out)
+            return out
+        tangent_vecs = torch.einsum("i,...k->...ik", t_eval, tangent)
+        points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
+        if out_dtype is not None:
+            points_at_time_t = points_at_time_t.to(dtype=out_dtype)
+            if out_dtype in (torch.float16, torch.bfloat16):
+                points_at_time_t = _reproj_half_output(manifold, points_at_time_t)
+            return points_at_time_t
+        return points_at_time_t
+
+
 def geodesic(
     manifold: Manifold, start_point: Tensor, end_point: Tensor
 ) -> Callable[[Tensor], Tensor]:
@@ -61,9 +193,8 @@ def geodesic(
         end_point (Tensor): point on the manifold at :math:`t=1`.
 
     Returns:
-        Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.
+        Callable[[Tensor], Tensor]: a picklable callable that takes in :math:`t` and outputs the geodesic at time :math:`t`.
     """
-
     is_plain_euclidean = (
         type(manifold) is Euclidean and manifold._has_default_expmap_logmap()
     )
@@ -103,95 +234,13 @@ def geodesic(
     else:
         shooting_tangent_vec = manifold.logmap(start_point, end_point)
 
-    def path(t: Tensor) -> Tensor:
-        """Generate parameterized function for geodesic curve.
-
-        Args:
-            t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
-
-        Raises:
-            TypeError: If ``t`` has a complex dtype.
-            ValueError: If ``t`` has more than 1 dimension.
-
-        Returns:
-            Tensor: geodesic path evaluated at time t.
-        """
-        if t.dtype.is_complex:
-            raise TypeError(
-                f"Manifold operations do not support complex tensors, got t with dtype {t.dtype}."
-            )
-        if t.ndim > 1:
-            raise ValueError(
-                f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
-            )
-        if is_plain_euclidean:
-            out_euc_dtype = (
-                _promoted_float_dtype(t, t)
-                if both_int
-                else _promoted_geodesic_dtype(start_point, end_point, t, t)
-            )
-            acc_euc_dtype = (
-                torch.float64 if out_euc_dtype == torch.float64 else torch.float32
-            )
-            x0_e = start_point.to(dtype=acc_euc_dtype)
-            x1_e = end_point.to(dtype=acc_euc_dtype)
-            u_e = (
-                deferred_disp.to(dtype=acc_euc_dtype)
-                if deferred_disp is not None
-                else (x1_e - x0_e)
-            )
-            t_e = t.to(dtype=acc_euc_dtype)
-            if t.ndim == 0:
-                out_e = torch.where(
-                    t_e > 0.5, x1_e - (1.0 - t_e) * u_e, x0_e + t_e * u_e
-                )
-            else:
-                x0_u = x0_e.unsqueeze(-2)
-                x1_u = x1_e.unsqueeze(-2)
-                u_u = u_e.unsqueeze(-2)
-                t_col = t_e.unsqueeze(-1)
-                out_e = torch.where(
-                    t_col > 0.5, x1_u - (1.0 - t_col) * u_u, x0_u + t_col * u_u
-                )
-            return (
-                out_e.to(dtype=out_euc_dtype) if out_e.dtype != out_euc_dtype else out_e
-            )
-
-        out_dtype = None
-        if deferred_disp is not None:
-            acc_dtype = (
-                _promoted_float_dtype(t, t)
-                if both_int
-                else _promoted_geodesic_dtype(start_point, end_point, t, t)
-            )
-            base_pt = start_point.to(dtype=acc_dtype)
-            tangent = shooting_tangent_vec.to(dtype=acc_dtype)
-            t_eval = t.to(dtype=acc_dtype)
-        elif promote_half:
-            out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
-            acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
-            base_pt = start_point.to(dtype=acc_dtype)
-            tangent = shooting_tangent_vec.to(dtype=acc_dtype)
-            t_eval = t.to(dtype=acc_dtype)
-        else:
-            base_pt = start_point
-            tangent = shooting_tangent_vec
-            t_eval = t
-        if t.ndim == 0:
-            tangent_vecs = torch.einsum("i,...k->...ik", t_eval.unsqueeze(0), tangent)
-            out = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs).squeeze(-2)
-            if out_dtype is not None:
-                out = out.to(dtype=out_dtype)
-                if out_dtype in (torch.float16, torch.bfloat16):
-                    out = _reproj_half_output(manifold, out)
-            return out
-        tangent_vecs = torch.einsum("i,...k->...ik", t_eval, tangent)
-        points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
-        if out_dtype is not None:
-            points_at_time_t = points_at_time_t.to(dtype=out_dtype)
-            if out_dtype in (torch.float16, torch.bfloat16):
-                points_at_time_t = _reproj_half_output(manifold, points_at_time_t)
-            return points_at_time_t
-        return points_at_time_t
-
-    return path
+    return _GeodesicPath(
+        manifold=manifold,
+        start_point=start_point,
+        end_point=end_point,
+        shooting_tangent_vec=shooting_tangent_vec,
+        deferred_disp=deferred_disp,
+        is_plain_euclidean=is_plain_euclidean,
+        both_int=both_int,
+        promote_half=promote_half,
+    )

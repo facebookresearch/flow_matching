@@ -1329,6 +1329,59 @@ class TestManifoldNumerics(unittest.TestCase):
                 )
                 delattr(m_ex, "expmap")
                 self.assertNotIn("_has_instance_expmap", m_ex.__dict__)
+                # Post-creation instance expmap override on a cached geodesic closure
+                # is observed cleanly, same-dtype +-0.75*finfo.max spans stay finite
+                # across [0, 0.125, 0.5, 0.75, 1], and bool alpha_t still works!
+                m_late = Euclidean()
+                g_late = geodesic(
+                    m_late, torch.zeros(2, device=dev), torch.ones(2, device=dev)
+                )
+                setattr(m_late, "expmap", lambda x, u: x + 2.0 * u)
+                torch.testing.assert_close(
+                    g_late(torch.tensor([0.25], device=dev)),
+                    torch.full((1, 2), 0.5, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                for dt_ov in (torch.bfloat16, torch.float32, torch.float64):
+                    mag = 0.75 * float(torch.finfo(dt_ov).max)
+                    a_ov = torch.full((5, 1), mag, dtype=dt_ov, device=dev)
+                    t_ov = torch.tensor(
+                        [0.0, 0.125, 0.5, 0.75, 1.0], dtype=dt_ov, device=dev
+                    )
+                    s_ov = g_euc.sample(a_ov, -a_ov, t_ov)
+                    exp_ov = torch.tensor(
+                        [mag, 0.75 * mag, 0.0, -0.5 * mag, -mag],
+                        dtype=dt_ov,
+                        device=dev,
+                    )
+                    torch.testing.assert_close(
+                        s_ov.x_t.flatten(), exp_ov, rtol=1e-2, atol=0.0
+                    )
+                    geo_ov = geodesic(euc, a_ov[0], -a_ov[0])(t_ov)
+                    torch.testing.assert_close(
+                        geo_ov.flatten(), exp_ov, rtol=1e-2, atol=0.0
+                    )
+                xt_b, dx_b = euc.geodesic_and_velocity(
+                    torch.zeros(1, 2, device=dev),
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor([True], device=dev),
+                    torch.tensor([True], device=dev),
+                )
+                torch.testing.assert_close(xt_b, torch.ones(1, 2, device=dev))
+                torch.testing.assert_close(dx_b, torch.ones(1, 2, device=dev))
+                import pickle
+
+                g_pkl = geodesic(
+                    euc,
+                    torch.tensor([0.0, 1.0], device=dev),
+                    torch.tensor([2.0, 3.0], device=dev),
+                )
+                g_unpkl = pickle.loads(pickle.dumps(g_pkl))
+                torch.testing.assert_close(
+                    g_unpkl(torch.tensor([0.0, 0.5, 1.0], device=dev)),
+                    g_pkl(torch.tensor([0.0, 0.5, 1.0], device=dev)),
+                )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
