@@ -294,18 +294,24 @@ def _combine_diff_div(
         safe_d = torch.where(bad, torch.ones_like(d_w), d_w)
         if x_w.dtype.is_floating_point:
             scale_safe = _safe_div_grad(safe_n, safe_d)
-            ovf_thr = 0.25 * torch.finfo(x_w.dtype).max
-            near_ovf = (x_w.detach().abs() > ovf_thr) | (y_w.detach().abs() > ovf_thr)
-            use_split = (~bad) & (scale_safe.detach().abs() < 1.0) & near_ovf
-            one_x = torch.ones_like(x_w)
-            half_x = torch.full_like(x_w, 0.5)
-            pre = torch.where(use_split, half_x, one_x)
-            post = torch.where(use_split, 2.0 * scale_safe, scale_safe)
-            diff_g = x_w * pre - y_w * pre
-            bad_diff = ~torch.isfinite(diff_g.detach())
-            safe_dg = torch.where(bad_diff, torch.zeros_like(diff_g), diff_g)
-            finite_res = safe_dg * post
-            sing_res = (n_w.detach() * (x_w.detach() - y_w.detach())) / d_w.detach()
+            raw_diff = x_w - y_w
+            diff_ovf = (
+                (~torch.isfinite(raw_diff.detach()))
+                & torch.isfinite(x_w.detach())
+                & torch.isfinite(y_w.detach())
+                & (~bad)
+                & (scale_safe.detach().abs() < 1.0)
+            )
+            bad_diff = (~torch.isfinite(raw_diff.detach())) & (~diff_ovf)
+            safe_diff = torch.where(
+                diff_ovf | bad_diff, torch.zeros_like(raw_diff), raw_diff
+            )
+            finite_res = torch.where(
+                diff_ovf,
+                x_w * scale_safe - y_w * scale_safe,
+                safe_diff * scale_safe,
+            )
+            sing_res = (n_w.detach() * raw_diff.detach()) / d_w.detach()
             res = torch.where(bad | bad_diff, sing_res, finite_res)
         else:
             diff = x_w - y_w
@@ -317,18 +323,19 @@ def _combine_diff_div(
     ):
         scale_raw = n_w / d_w
         use_ratio = torch.isfinite(scale_raw)
-        ovf_thr = 0.25 * torch.finfo(x_w.dtype).max
-        near_ovf = (x_w.abs() > ovf_thr) | (y_w.abs() > ovf_thr)
-        use_split = use_ratio & (scale_raw.abs() < 1.0) & near_ovf
         one = torch.ones_like(scale_raw)
-        one_x = torch.ones_like(x_w)
-        half_x = torch.full_like(x_w, 0.5)
-        pre = torch.where(use_split, half_x, one_x)
-        post = torch.where(
-            use_split, 2.0 * scale_raw, torch.where(use_ratio, scale_raw, n_w)
-        )
+        mult = torch.where(use_ratio, scale_raw, n_w)
         d2 = torch.where(use_ratio, one, d_w)
-        res = ((x_w * pre - y_w * pre) * post) / d2
+        raw_diff = x_w - y_w
+        diff_ovf = (
+            (~torch.isfinite(raw_diff))
+            & torch.isfinite(x_w)
+            & torch.isfinite(y_w)
+            & use_ratio
+            & (scale_raw.abs() < 1.0)
+        )
+        res = (raw_diff * mult) / d2
+        res = torch.where(diff_ovf, x_w * scale_raw - y_w * scale_raw, res)
     else:
         res = (n_w * (x_w - y_w)) / d_w
     return res.to(dtype=out_dt) if out_dt is not None else res
@@ -345,7 +352,7 @@ def _combine_convex_div(
 ) -> Tensor:
     """Compute ``(x - comp * base) / denom`` for convex ``comp + denom == 1``.
 
-    Uses classical ``(x - comp * base) / denom`` when ``denom >= 0.5`` (exact ``x``
+    Uses classical ``(x - comp * base) / denom`` when ``denom >= 0.05`` (exact ``x``
     at ``denom == 1``, avoiding cancellation/overflow on large ``base``) and
     residual ``base + (x - base) / denom`` when ``denom < 0.05`` (preserving exact
     ``base`` and ``dt == 0`` when ``x == base`` and ``comp`` rounds to ``1``).
@@ -375,51 +382,41 @@ def _combine_convex_div(
         res = (x_w - c_w * b_w) / d_w
         return res.to(dtype=out_dt) if out_dt is not None else res
     if not _needs_grad(c_w, d_w, x_w, b_w):
-        # Classical (x - c * b) / d for d >= 0.05 (exact at d = 1 and large
-        # operands like 3e38/2e38 at d = 0.25). For d < 0.05, use residual
-        # b + (x - b) / d (scaled by exact 0.5/2.0 only when |b| > 1 so large
-        # residual differences like b=3*2^126, x=15/16*b, d=1/32 do not overflow
-        # before +b, while subnormal operands with |b| <= 1 stay unscaled).
+        # Classical (x - c * b) / d for d >= 0.05. For d < 0.05, use split
+        # residual q = (x - b) / (2 * d), res = (q + b) + q: since 2 * d < 0.1
+        # never overflows, this preserves subnormals (no pre-division halving),
+        # avoids intermediate (x - b) / d overflow (e.g. b=2^125 or 3*2^126 at
+        # d=1/32), and avoids multiplying grad_outputs by 2 in backward.
         use_res_c = d_w < 0.05
         m_c = torch.where(use_res_c, torch.ones_like(c_w), c_w)
-        ovf_thr = 0.25 * torch.finfo(b_w.dtype).max
-        use_half = use_res_c & (b_w.abs() > ovf_thr)
-        one_b = torch.ones_like(b_w)
-        s = torch.where(use_half, torch.full_like(b_w, 0.5), one_b)
-        inv_s = torch.where(use_half, torch.full_like(b_w, 2.0), one_b)
-        q = (x_w * s - (m_c * s) * b_w) / d_w
-        res = torch.where(use_res_c, q + b_w * s, q) * inv_s
+        d_eff = torch.where(use_res_c, 2.0 * d_w, d_w)
+        q = (x_w - m_c * b_w) / d_eff
+        res = torch.where(use_res_c, (q + b_w) + q, q)
     else:
         bad0 = (~torch.isfinite(d_w)) | (~torch.isfinite(c_w)) | (d_w == 0)
         one = torch.ones_like(d_w)
         safe_d0 = torch.where(bad0, one, d_w)
-        bad = bad0 | (~torch.isfinite(one / safe_d0.detach()))
+        use_res0 = safe_d0 < 0.05
+        d_eff0 = torch.where(use_res0, 2.0 * safe_d0, safe_d0)
+        bad = bad0 | (~torch.isfinite(one / d_eff0.detach()))
         safe_d = torch.where(bad, one, d_w)
         safe_c = torch.where(bad, torch.zeros_like(c_w), c_w)
         use_res_c = safe_d < 0.05
         m_c = torch.where(use_res_c, one, safe_c)
-        ovf_thr = 0.25 * torch.finfo(b_w.dtype).max
-        use_half = use_res_c & (b_w.detach().abs() > ovf_thr)
-        one_b = torch.ones_like(b_w)
-        s = torch.where(use_half, torch.full_like(b_w, 0.5), one_b)
-        inv_s = torch.where(use_half, torch.full_like(b_w, 2.0), one_b)
-        inv_d = _safe_div_grad(one, safe_d)
-        num_g = x_w * s - (m_c * s) * b_w
+        d_eff = torch.where(use_res_c, 2.0 * safe_d, safe_d)
+        inv_d = _safe_div_grad(one, d_eff)
+        num_g = x_w - m_c * b_w
         bad_num = ~torch.isfinite(num_g.detach())
         safe_num = torch.where(bad_num, torch.zeros_like(num_g), num_g)
         q = safe_num * inv_d
-        finite_res = torch.where(use_res_c, q + b_w * s, q) * inv_s
-        # Preserve residual form on tiny nonzero d where 1/d overflows (e.g.
-        # Poly(65) t = 0.25 -> d = 2^-130) so forward matches no_grad identically.
+        finite_res = torch.where(use_res_c, (q + b_w) + q, q)
+        # Preserve split residual form on tiny nonzero d where 1/(2*d) overflows
+        # (e.g. Poly(65) t = 0.25 -> d = 2^-130) so forward matches no_grad.
         use_res_raw = d_w.detach() < 0.05
         m_raw = torch.where(use_res_raw, one, c_w.detach())
-        use_half_raw = use_res_raw & (b_w.detach().abs() > ovf_thr)
-        s_raw = torch.where(use_half_raw, torch.full_like(b_w, 0.5), one_b)
-        inv_s_raw = torch.where(use_half_raw, torch.full_like(b_w, 2.0), one_b)
-        q_sing = (x_w.detach() * s_raw - (m_raw * s_raw) * b_w.detach()) / d_w.detach()
-        sing_res = (
-            torch.where(use_res_raw, q_sing + b_w.detach() * s_raw, q_sing) * inv_s_raw
-        )
+        d_eff_raw = torch.where(use_res_raw, 2.0 * d_w.detach(), d_w.detach())
+        q_sing = (x_w.detach() - m_raw * b_w.detach()) / d_eff_raw
+        sing_res = torch.where(use_res_raw, (q_sing + b_w.detach()) + q_sing, q_sing)
         res = torch.where(bad | bad_num, sing_res, finite_res)
     return res.to(dtype=out_dt) if out_dt is not None else res
 

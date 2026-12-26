@@ -2021,6 +2021,60 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     torch.isfinite(ge_v3).all() and torch.isfinite(gx_v3).all()
                 )
 
+                # Mid-scale binary-power residual overflow (b=2^125 FP32, 2^1021 FP64) & opposite-sign large-seed VJP
+                for dt_ov2, b_val2 in (
+                    (torch.float32, 2.0**125),
+                    (torch.float64, 2.0**1021),
+                ):
+                    for rg_ov2 in (False, True):
+                        b_ov2 = torch.tensor(
+                            [b_val2], device=dev, dtype=dt_ov2, requires_grad=rg_ov2
+                        )
+                        x_ov2 = ((47.0 / 64.0) * b_ov2).detach().requires_grad_(rg_ov2)
+                        d_ov2 = torch.tensor(
+                            [1.0 / 32.0],
+                            device=dev,
+                            dtype=dt_ov2,
+                            requires_grad=rg_ov2,
+                        )
+                        torch.testing.assert_close(
+                            (
+                                CondOTProbPath().epsilon_to_target(b_ov2, x_ov2, d_ov2)
+                                / b_ov2
+                            ).item(),
+                            -7.5,
+                            rtol=1e-6,
+                            atol=0.0,
+                        )
+                        torch.testing.assert_close(
+                            (
+                                CondOTProbPath().target_to_epsilon(
+                                    b_ov2, x_ov2, 1.0 - d_ov2
+                                )
+                                / b_ov2
+                            ).item(),
+                            -7.5,
+                            rtol=1e-6,
+                            atol=0.0,
+                        )
+                for e_v4_val, x_v4_val in (
+                    (2.0**125, 2.0**126),
+                    (-5.0 * 2.0**125, 5.0 * 2.0**125),
+                ):
+                    e_v4 = torch.tensor([e_v4_val], device=dev, requires_grad=True)
+                    x_v4 = torch.tensor([x_v4_val], device=dev, requires_grad=True)
+                    y_v4 = AffineProbPath(
+                        PolynomialConvexScheduler(0.375)
+                    ).epsilon_to_velocity(e_v4, x_v4, torch.tensor([0.5], device=dev))
+                    ge_v4, gx_v4 = torch.autograd.grad(
+                        y_v4,
+                        (e_v4, x_v4),
+                        grad_outputs=torch.tensor([0.875 * fmax], device=dev),
+                    )
+                    self.assertTrue(
+                        torch.isfinite(ge_v4).all() and torch.isfinite(gx_v4).all()
+                    )
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))
