@@ -8,6 +8,7 @@ import math
 import numbers
 from typing import Any, Callable, List, Optional, Tuple, Union
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -42,7 +43,7 @@ def _promote_float_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
 
 
 def _validate_non_neg_float(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}.")
     try:
         out = float(value)
@@ -52,6 +53,43 @@ def _validate_non_neg_float(value: Any, name: str) -> float:
         raise ValueError(f"{name} must be finite, got {value}.")
     if out < 0.0:
         raise ValueError(f"{name} must be >= 0, got {value}.")
+    return out
+
+
+def _validate_step_size(step_size: Any) -> float:
+    """Validate and convert ``step_size`` (real scalar or single-element Tensor/ndarray) to float."""
+    if isinstance(step_size, Tensor):
+        if (
+            step_size.numel() != 1
+            or step_size.dtype == torch.bool
+            or step_size.dtype.is_complex
+        ):
+            raise TypeError(
+                f"step_size tensor must be a single-element real tensor, got shape "
+                f"{tuple(step_size.shape)} and dtype {step_size.dtype}."
+            )
+        out = float(step_size.detach().item())
+    elif isinstance(step_size, np.ndarray):
+        if step_size.size != 1 or step_size.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"step_size array must be a single-element real array, got shape "
+                f"{step_size.shape} and dtype {step_size.dtype}."
+            )
+        out = float(step_size.item())
+    elif isinstance(step_size, (bool, np.bool_)) or not isinstance(
+        step_size, numbers.Real
+    ):
+        raise TypeError(
+            f"step_size must be a real number, single-element tensor/array, or None, "
+            f"got {type(step_size).__name__}."
+        )
+    else:
+        try:
+            out = float(step_size)
+        except OverflowError as exc:
+            raise ValueError(f"step_size must be finite, got {step_size}.") from exc
+    if not math.isfinite(out) or out <= 0.0:
+        raise ValueError(f"step_size must be positive and finite, got {step_size}.")
     return out
 
 
@@ -1168,14 +1206,14 @@ class SDESolver(Solver):
     def sample(
         self,
         x_init: Tensor,
-        step_size: Optional[float],
+        step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
         method: str = "euler_maruyama",
         diffusion_coeff: Union[float, Callable[[Tensor], Union[float, Tensor]]] = 0.0,
         time_grid: Optional[Tensor] = None,
         return_intermediates: bool = False,
         enable_grad: bool = False,
         generator: Optional[torch.Generator] = None,
-        preserve_time_dtype: bool = False,
+        preserve_time_dtype: Optional[bool] = None,
         **model_extras: Any,
     ) -> Tensor:
         r"""Sample from the stochastic flow SDE along ``time_grid``.
@@ -1190,8 +1228,13 @@ class SDESolver(Solver):
         Args:
             x_init (Tensor): Initial state :math:`X_{t_0}` with shape
                 ``(batch_size, ...)``.
-            step_size (Optional[float]): Maximum fixed step size. When ``None``,
-                steps directly along ``time_grid``.
+            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]):
+                Maximum fixed step size (positive real scalar or single-element
+                ``Tensor`` / ``np.ndarray``). When ``None``, steps directly
+                along ``time_grid``. A ``Tensor`` ``step_size`` is read once at
+                setup to select the discrete substep count via ``ceil`` (it is
+                not differentiated; ``time_grid`` and model parameter gradients
+                remain available when ``enable_grad=True``).
             method (str): Numerical scheme: ``"euler_maruyama"`` or ``"heun"``.
                 Defaults to ``"euler_maruyama"``.
             diffusion_coeff (Union[float, Callable[[Tensor], Union[float, Tensor]]]):
@@ -1206,15 +1249,17 @@ class SDESolver(Solver):
                 integration. Defaults to ``False``.
             generator (Optional[torch.Generator]): Optional RNG for reproducible
                 Brownian increments. Defaults to ``None``.
-            preserve_time_dtype (bool): If ``False`` (default), cast scalar step
-                times ``t`` passed to ``velocity_model`` / ``score_model`` to
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar
+                step times ``t`` passed to ``velocity_model`` / ``score_model``.
+                When ``None`` (default) or ``False``, casts ``t`` to
                 ``x_init.dtype`` (matching models that concatenate ``x`` and
-                ``t`` into a low-precision layer). Note that casting near-endpoint
-                times to ``bfloat16`` / ``float16`` can round values such as
-                ``0.999`` up to ``1.0`` (causing singularities or marginal bias
-                for endpoint-sensitive half-precision models); pass
-                ``preserve_time_dtype=True`` to keep ``t`` in the solver's
-                accumulation dtype (at least ``float32``). Defaults to ``False``.
+                ``t`` into a low-precision layer). Note that casting
+                near-endpoint times to ``bfloat16`` / ``float16`` can round
+                values such as ``0.999`` up to ``1.0`` (causing singularities
+                or marginal bias for endpoint-sensitive half-precision models);
+                pass ``preserve_time_dtype=True`` to keep ``t`` in the solver's
+                accumulation dtype (at least ``float32``, preserving ``float64``
+                ``time_grid``). Defaults to ``None``.
             **model_extras (Any): Additional keyword arguments forwarded to
                 ``velocity_model`` (and ``score_model`` if provided).
 
@@ -1248,10 +1293,11 @@ class SDESolver(Solver):
             raise TypeError(
                 f"enable_grad must be a bool, got {type(enable_grad).__name__}."
             )
-        if type(preserve_time_dtype) is not bool:
+        if preserve_time_dtype is not None and type(preserve_time_dtype) is not bool:
             raise TypeError(
-                f"preserve_time_dtype must be a bool, got {type(preserve_time_dtype).__name__}."
+                f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
+        preserve_time_flag = bool(preserve_time_dtype)
         if not isinstance(x_init, Tensor) or not x_init.is_floating_point():
             raise TypeError(
                 f"x_init must be a floating-point tensor, got {type(x_init).__name__ if not isinstance(x_init, Tensor) else x_init.dtype}."
@@ -1305,11 +1351,9 @@ class SDESolver(Solver):
                     f"Expected a '{x_init.device}' generator device but found '{gen_dev}'."
                 )
 
-        step_size_f: Optional[float] = None
-        if step_size is not None:
-            step_size_f = _validate_non_neg_float(step_size, "step_size")
-            if step_size_f <= 0.0:
-                raise ValueError(f"step_size must be > 0, got {step_size}.")
+        step_size_f: Optional[float] = (
+            _validate_step_size(step_size) if step_size is not None else None
+        )
 
         state_dtype = x_init.dtype
         if time_grid is None:
@@ -1516,7 +1560,7 @@ class SDESolver(Solver):
                     is_zero_diffusion,
                     state_dtype,
                     acc_dtype,
-                    preserve_time_dtype,
+                    preserve_time_flag,
                     skip0,
                     model_extras,
                     step_idx=i,
@@ -1539,7 +1583,7 @@ class SDESolver(Solver):
                             True,
                             state_dtype,
                             acc_dtype,
-                            preserve_time_dtype,
+                            preserve_time_flag,
                             True,
                             model_extras,
                         )
@@ -1579,7 +1623,7 @@ class SDESolver(Solver):
                             False,
                             state_dtype,
                             acc_dtype,
-                            preserve_time_dtype,
+                            preserve_time_flag,
                             skip1,
                             model_extras,
                             step_idx=i + 1,
