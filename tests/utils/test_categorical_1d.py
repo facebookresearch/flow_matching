@@ -111,6 +111,48 @@ class TestCategoricalSamplerEdgeCases(unittest.TestCase):
                 finally:
                     torch._dynamo.reset()
 
+    def test_subnormal_and_large_unnormalized_weights_never_bias_or_sample_zero(
+        self,
+    ) -> None:
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            fork_devs = [torch.cuda.current_device()] if dev == "cuda" else []
+            with self.subTest(device=dev), torch.random.fork_rng(devices=fork_devs):
+                if dev == "cuda":
+                    torch.cuda.manual_seed(301)
+                else:
+                    torch.default_generator.manual_seed(301)
+                # 1. Subnormal FP32 [0, 2^-149, 2^-149] and FP64 [0, 2^-1074, 2^-1074]
+                #    must NEVER sample zero-weight token 0 and must stay ~50/50!
+                for dt, sub in (
+                    (torch.float32, 2.0**-149),
+                    (torch.float64, 2.0**-1074),
+                ):
+                    w_sub = torch.tensor(
+                        [[0.0, sub, sub]], dtype=dt, device=dev
+                    ).expand(8192, 3)
+                    draws = categorical(w_sub)
+                    self.assertEqual(int((draws == 0).sum().item()), 0)
+                    c1 = int((draws == 1).sum().item())
+                    self.assertAlmostEqual(c1 / 8192.0, 0.5, delta=0.04)
+
+                # 2. Large unnormalized weights [1e38]*4 & [2e38, 2e38, 0] must NOT
+                #    overflow internal cumsum into skewed distributions!
+                w_big4 = torch.full((8192, 4), 1e38, dtype=torch.float32, device=dev)
+                d_big4 = categorical(w_big4)
+                for tok in range(4):
+                    self.assertAlmostEqual(
+                        int((d_big4 == tok).sum().item()) / 8192.0, 0.25, delta=0.03
+                    )
+                w_big2 = torch.tensor(
+                    [[2e38, 2e38, 0.0]], dtype=torch.float32, device=dev
+                ).expand(8192, 3)
+                d_big2 = categorical(w_big2)
+                self.assertEqual(int((d_big2 == 2).sum().item()), 0)
+                self.assertAlmostEqual(
+                    int((d_big2 == 0).sum().item()) / 8192.0, 0.5, delta=0.04
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

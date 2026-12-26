@@ -90,12 +90,29 @@ def _blend_cfg(
         pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
         mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
-        log_c = torch.log(uc.clamp_min(tiny))
-        log_u = torch.log(uu.clamp_min(tiny))
+        # Substitute a positive placeholder ONLY on non-positive entries (<= 0.0) so
+        # valid positive subnormal probabilities (e.g. 3.78e-44) keep exact log values
+        # instead of being clamped up to finfo.tiny, while NaNs propagate unchanged.
+        safe_uc = torch.where((uc > 0.0) | torch.isnan(uc), uc, uc.new_full((), tiny))
+        safe_uu = torch.where((uu > 0.0) | torch.isnan(uu), uu, uu.new_full((), tiny))
+        log_c = torch.log(safe_uc)
+        log_u = torch.log(safe_uu)
         guided_logits = log_u + scale * (log_c - log_u)
-        guided_logits = torch.where(
-            mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
-        )
+        neg_inf = torch.full_like(guided_logits, float("-inf"))
+        guided_logits = torch.where(mask_zero, neg_inf, guided_logits)
+        # Exact dtype-independent power-product limit when an extrapolated zero
+        # denominator creates infinite relative ratio (p_u == 0 < p_c for w > 1, or
+        # p_c == 0 < p_u for w < 0), while still propagating genuine NaN rows.
+        if scale > 1.0 or scale < 0.0:
+            row_has_nan = any_nan.any(dim=-1, keepdim=True)
+            if scale > 1.0:
+                dom = (uu == 0.0) & (uc > 0.0) & (~any_nan)
+                dom_logits = torch.where(dom, scale * log_c, neg_inf)
+            else:
+                dom = (uc == 0.0) & (uu > 0.0) & (~any_nan)
+                dom_logits = torch.where(dom, (1.0 - scale) * log_u, neg_inf)
+            row_has_dom = dom.any(dim=-1, keepdim=True) & (~row_has_nan)
+            guided_logits = torch.where(row_has_dom, dom_logits, guided_logits)
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
     # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
     # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
@@ -108,12 +125,20 @@ def _blend_cfg(
     special_inf = both_neginf | both_posinf | uncond_only_inf | cond_only_inf
     safe_uc = torch.where(special_inf, torch.zeros_like(uc), uc)
     safe_uu = torch.where(special_inf, torch.zeros_like(uu), uu)
-    # For convex weights 0 <= w <= 1, (1 - w)*uu + w*uc avoids (uc - uu) overflow on large
-    # opposite-sign finite inputs (e.g. -3e38 and +3e38 at w=0.5 -> 0.0, not +inf).
+    # Use uu + scale * (uc - uu) wherever uc - uu is finite (bitwise exact when
+    # uc == uu, avoiding 1-ULP drift in (1 - w)*uu + w*uc), falling back to the
+    # convex form only where uc - uu overflows on 0 <= w <= 1 (e.g. +/-3e38).
+    diff = safe_uc - safe_uu
     if 0.0 <= scale <= 1.0:
-        blended = (1.0 - scale) * safe_uu + scale * safe_uc
+        diff_fin = torch.isfinite(diff)
+        safe_diff = torch.where(diff_fin, diff, torch.zeros_like(diff))
+        blended = torch.where(
+            diff_fin,
+            safe_uu + scale * safe_diff,
+            (1.0 - scale) * safe_uu + scale * safe_uc,
+        )
     else:
-        blended = safe_uu + scale * (safe_uc - safe_uu)
+        blended = safe_uu + scale * diff
     uncond_inf_val = uc if scale == 1.0 else (uu if scale < 1.0 else -uu)
     cond_inf_val = uu if scale == 0.0 else (uc if scale > 0.0 else -uc)
     blended = torch.where(uncond_only_inf, uncond_inf_val, blended)

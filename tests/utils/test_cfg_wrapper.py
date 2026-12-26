@@ -1101,6 +1101,108 @@ class TestCFGModelWrapper(unittest.TestCase):
         out_gi = cfg_gi(torch.ones(2, 2), torch.tensor([0.9, 0.9]), y=torch.ones(2, 2))
         self.assertEqual(out_gi.dtype, torch.float64)
 
+        # 5. Subnormal positive probabilities in mode="log_prob" (must NOT clamp 3.78e-44
+        #    up to finfo.tiny!), dtype-independent w>1 / w<0 zero-denominator limit, and
+        #    exact u_cond == u_uncond bitwise parity for 0 < w < 1 in mode="linear"!
+        class _SoftmaxModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return y.softmax(dim=-1)
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                c_sub = torch.tensor([[-46.0, 0.0]], device=dev).repeat(2, 1)
+                u_sub = torch.tensor([[-100.0, 0.0]], device=dev).repeat(2, 1)
+                for batched_flag in (True, False):
+                    cfg_sub = CFGModelWrapper(
+                        _SoftmaxModel(),
+                        uncond_kwargs={"y": u_sub},
+                        guidance_scale=2.0,
+                        mode="log_prob",
+                        guidance_interval=(0.25, 0.75),
+                        batched=batched_flag,
+                    )
+                    out_sub = cfg_sub(
+                        torch.zeros(2, 1, device=dev),
+                        torch.tensor([0.5, 0.125], device=dev),
+                        y=c_sub,
+                    )
+                    self.assertAlmostEqual(
+                        float(out_sub[0, 0].item()), 0.999658934, delta=1e-4
+                    )
+                    torch.testing.assert_close(
+                        out_sub[1], c_sub[1].softmax(dim=-1), rtol=1e-6, atol=1e-6
+                    )
+                for dt_dom in (
+                    torch.float16,
+                    torch.bfloat16,
+                    torch.float32,
+                    torch.float64,
+                ):
+                    cfg_dom = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={
+                            "y": torch.tensor([[0.0, 1.0]], dtype=dt_dom, device=dev)
+                        },
+                        guidance_scale=1.01,
+                        mode="log_prob",
+                    )
+                    out_dom = cfg_dom(
+                        torch.zeros(1, 2, dtype=dt_dom, device=dev),
+                        torch.tensor(0.5, dtype=dt_dom, device=dev),
+                        y=torch.tensor([[0.001, 0.999]], dtype=dt_dom, device=dev),
+                    )
+                    torch.testing.assert_close(
+                        out_dom,
+                        torch.tensor([[1.0, 0.0]], dtype=dt_dom, device=dev),
+                        rtol=1e-3,
+                        atol=1e-3,
+                    )
+                cfg_dom3 = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.0, 0.0, 1.0]], device=dev)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )
+                torch.testing.assert_close(
+                    cfg_dom3(
+                        torch.zeros(1, 3, device=dev),
+                        torch.tensor(0.5, device=dev),
+                        y=torch.tensor([[0.2, 0.6, 0.2]], device=dev),
+                    ),
+                    torch.tensor([[0.1, 0.9, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                cfg_dom_neg = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": torch.tensor([[0.001, 0.999]], device=dev)},
+                    guidance_scale=-0.01,
+                    mode="log_prob",
+                )
+                torch.testing.assert_close(
+                    cfg_dom_neg(
+                        torch.zeros(1, 2, device=dev),
+                        torch.tensor(0.5, device=dev),
+                        y=torch.tensor([[0.0, 1.0]], device=dev),
+                    ),
+                    torch.tensor([[1.0, 0.0]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                g_eq = torch.Generator(device=dev).manual_seed(77)
+                y_eq = torch.randn(1024, 4, device=dev, generator=g_eq)
+                cfg_eq = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": y_eq},
+                    guidance_scale=0.3,
+                    mode="linear",
+                    batched=False,
+                )
+                out_eq = cfg_eq(
+                    torch.zeros_like(y_eq), torch.tensor(0.5, device=dev), y=y_eq
+                )
+                self.assertTrue(torch.equal(out_eq, y_eq))
+
 
 if __name__ == "__main__":
     unittest.main()

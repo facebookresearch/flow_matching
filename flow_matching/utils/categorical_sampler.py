@@ -41,6 +41,23 @@ def categorical(probs: Tensor) -> Tensor:
             f"probs must have a floating-point dtype, got {probs.dtype}."
         )
 
-    return torch.multinomial(
-        probs.reshape(-1, probs.shape[-1]), 1, replacement=True
-    ).view(probs.shape[:-1])
+    probs_2d = probs.reshape(-1, probs.shape[-1])
+    # Rescale only rows risking cumsum overflow (> fmax / (2 * K)) or subnormal
+    # underflow (< tiny * 65536) without branching on batch size (preserving dynamic
+    # unbacked-SymInt compilation, bitwise parity on ordinary probability simplexes,
+    # and torch.multinomial's rejection of negative / zero-sum / non-finite rows).
+    row_max = probs_2d.detach().amax(dim=-1, keepdim=True)
+    finfo = torch.finfo(probs_2d.dtype)
+    scale_dtype = torch.float64 if probs_2d.dtype == torch.float64 else torch.float32
+    dim_t = torch.full(
+        (), probs_2d.shape[-1], device=probs_2d.device, dtype=scale_dtype
+    ).clamp_min(1.0)
+    hi = (float(finfo.max) * 0.5) / dim_t
+    lo = float(finfo.tiny) * 65536.0
+    row_max_s = row_max.to(dtype=scale_dtype)
+    need_scale = (
+        (row_max_s > hi) | ((row_max_s > 0.0) & (row_max_s < lo))
+    ) & torch.isfinite(row_max_s)
+    safe_scale = torch.where(need_scale, row_max, probs_2d.new_ones(()))
+    probs_2d = probs_2d / safe_scale
+    return torch.multinomial(probs_2d, 1, replacement=True).view(probs.shape[:-1])
