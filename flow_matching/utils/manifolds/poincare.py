@@ -131,10 +131,10 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
 
     def __delattr__(self, name: str) -> None:
         super().__delattr__(name)
-        if name == "expmap":
-            object.__setattr__(self, "_has_instance_expmap", False)
-        elif name == "logmap":
-            object.__setattr__(self, "_has_instance_logmap", False)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
+        elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
 
     @staticmethod
     @_mark_dynamo_constant
@@ -189,25 +189,20 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             return x_tilde
         return x_tilde / self._sqrt_c
 
-    def _conformal_denom(self, x: Tensor, xt: Tensor, eps: float) -> Tensor:
-        """Compute cancellation-free ``1 - c ||x||^2`` without promoting ``(..., D)`` to ``float64``.
-
-        For moderate non-unit curvature ``c != 1`` on ``float32`` inputs, uses
-        ``1 - c * sum(x^2)`` near the origin (smooth C^inf 2nd/3rd derivatives,
-        ``c ||x||^2 < 0.25`` so ``x * x`` never overflows) and
-        ``torch.linalg.vector_norm(..., dtype=float64) * sqrt(c)`` away from the
-        origin so ``1 - c ||x||^2`` retains full 53-bit boundary precision
-        without overflowing ``float32`` squaring on large unprojected inputs or
-        promoting full ``(..., D)`` tensors to ``float64``.
-        """
-        if self._c != 1.0 and x.dtype == torch.float32 and x.device.type != "mps":
+    def _conformal_denom_64(self, x: Tensor, xt: Tensor, eps: float) -> Tensor:
+        """Compute cancellation-free ``1 - c ||x||^2`` returning ``float64`` on non-MPS."""
+        if x.device.type != "mps" and x.dtype != torch.float64:
             dim = x.shape[-1]
             if dim == 0:
-                return x.new_ones((*x.shape[:-1], 1))
+                return x.new_ones((*x.shape[:-1], 1), dtype=torch.float64)
             max_abs = x.detach().abs().amax(dim=-1, keepdim=True)
-            near_origin = (max_abs.to(dtype=torch.float64) * self._sqrt_c) < (
-                0.5 / math.sqrt(dim)
-            )
+            if type(dim) is int:
+                thresh: Any = 0.5 / math.sqrt(dim)
+            else:
+                thresh = 0.5 * torch.rsqrt(
+                    torch.full((), dim, device=x.device, dtype=torch.float64)
+                )
+            near_origin = (max_abs.to(dtype=torch.float64) * self._sqrt_c) < thresh
             x_near = torch.where(near_origin, x, x.new_zeros(()))
             x_far = torch.where(near_origin, x.new_ones(()), x)
             s_near = 1.0 - self._c * (x_near * x_near).sum(
@@ -220,12 +215,16 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
                 * self._sqrt_c
             )
             s_far = (1.0 - r_far) * (1.0 + r_far)
-            return (
-                torch.where(near_origin, s_near, s_far).clamp_min(eps).to(dtype=x.dtype)
-            )
+            return torch.where(near_origin, s_near, s_far).clamp_min(eps)
         return _conformal_denom_unit(xt, eps)
 
-    def _max_norm_for_dtype(self, out_dtype: torch.dtype, dim: int) -> float:
+    def _conformal_denom(self, x: Tensor, xt: Tensor, eps: float) -> Tensor:
+        """Compute cancellation-free ``1 - c ||x||^2`` without promoting ``(..., D)`` to ``float64``."""
+        if self._c != 1.0 and x.dtype == torch.float32 and x.device.type != "mps":
+            return self._conformal_denom_64(x, xt, eps).to(dtype=x.dtype)
+        return _conformal_denom_unit(xt, eps)
+
+    def _max_norm_for_dtype(self, out_dtype: torch.dtype, dim: Any) -> float:
         """Return max Euclidean norm strictly inside ``1 / sqrt(c)`` after rounding to ``out_dtype``."""
         eps = _eps_for_dtype(out_dtype)
         max_unit = 1.0 - (
@@ -234,21 +233,28 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         raw = max_unit / self._sqrt_c
         bound = 1.0 / self._sqrt_c
         # Account for worst-case IEEE-754 coordinate rounding in D dimensions
-        # (including subnormal coordinates where |round(p_i) - p_i| <= 0.5 * step).
+        # (including subnormal coordinates where |round(p_i) - p_i| <= 0.5 * step
+        # and |round(p_i)| < 2 * |p_i| for every non-zero rounded coordinate).
         if out_dtype == torch.float16:
-            step, eps_rel = 2.0**-24, 2.0**-10
+            step, eps_rel, sub_thresh = 2.0**-24, 2.0**-10, 2.0**-4
         elif out_dtype == torch.bfloat16:
-            step, eps_rel = 2.0**-133, 2.0**-7
+            step, eps_rel, sub_thresh = 2.0**-133, 2.0**-7, 2.0**-116
         elif out_dtype == torch.float32:
-            step, eps_rel = 2.0**-149, 2.0**-23
+            step, eps_rel, sub_thresh = 2.0**-149, 2.0**-23, 2.0**-116
         else:
             return raw
         if bound <= step:
             return 0.0
+        # 0.49 * bound satisfies ||round(p)||_2 <= 2 * ||p||_2 <= 0.98 * bound < bound
+        # for EVERY dimension D >= 1 (including D = 284, 288, 291 where 0.5 * bound
+        # can round up to 1.0 * bound). Under torch.compile(dynamic=True), dim is a
+        # SymInt so avoid math.sqrt(SymInt) -> math.nextafter(SymFloat).
+        safe_half = math.nextafter(0.49 * bound, 0.0)
+        if type(dim) is not int:
+            return min(raw, safe_half) if bound < sub_thresh else raw
         safe_mink = (bound - 0.5 * math.sqrt(max(1, dim)) * step) / (
             1.0 + 0.5 * eps_rel
         )
-        safe_half = math.nextafter(0.5 * bound, 0.0)
         cap = math.nextafter(max(safe_mink, safe_half), 0.0)
         return min(raw, cap)
 
@@ -370,7 +376,17 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             Tensor: Point :math:`\\exp_x^c(u) \\in \\mathbb{B}_c^d`.
         """
         out_dtype = _promoted_float_dtype(x, u)
-        acc_dtype = self._acc_dtype(out_dtype, x.device.type)
+        # Keep float64 accumulation in expmap whenever c != 1.0 (non-MPS) so
+        # near-boundary inward radial tangents (where a = x_tilde + u_hat_l
+        # cancels by O(1 - r)^2 ~ 1e-10) retain full 53-bit direction & gradient accuracy.
+        acc_dtype = (
+            torch.float64
+            if (
+                out_dtype == torch.float64
+                or (self._c != 1.0 and x.device.type != "mps")
+            )
+            else torch.float32
+        )
         x_acc, u_acc = _broadcast_pair(x.to(dtype=acc_dtype), u.to(dtype=acc_dtype))
         if x_acc.ndim < 1:
             raise ValueError(
@@ -667,52 +683,96 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         safe_a = torch.where(nf_pos, torch.zeros_like(a_t), a_t)
         safe_da = torch.where(nf_vel, torch.zeros_like(da_t), da_t)
 
-        eps_work = 1e-14 if acc_dtype == torch.float64 else 1e-7
+        scalar_dtype = torch.float64 if safe_x0.device.type != "mps" else acc_dtype
+        eps_scalar = 1e-14 if scalar_dtype == torch.float64 else 1e-7
         xt0 = self._to_unit_ball(safe_x0)
         xt1 = self._to_unit_ball(safe_x1)
-        s0 = self._conformal_denom(safe_x0, xt0, eps_work)
-        s1 = self._conformal_denom(safe_x1, xt1, eps_work)
-
-        # Lift unit-ball points to hyperboloid H_1^d: (p0, p_vec) and (q0, q_vec).
-        xt0_sq = (xt0 * xt0).sum(dim=-1, keepdim=True)
-        xt1_sq = (xt1 * xt1).sum(dim=-1, keepdim=True)
-        p0 = (1.0 + xt0_sq) / s0
-        p_vec = (2.0 / s0) * xt0
-        q0 = (1.0 + xt1_sq) / s1
-        q_vec = (2.0 / s1) * xt1
+        # Evaluate scalar hyperboloid SLERP weights in float64 (shape (..., 1) —
+        # zero extra (..., D) float64 memory) with p0 = (2 - s0) / s0 so near-
+        # boundary endpoint identity (a = 0 -> x_t == x_0) keeps exact 0 Hessian.
+        s0 = self._conformal_denom_64(safe_x0, xt0, eps_scalar)
+        s1 = self._conformal_denom_64(safe_x1, xt1, eps_scalar)
+        p0 = (2.0 - s0) / s0
+        q0 = (2.0 - s1) / s1
+        sa_w = safe_a.to(dtype=scalar_dtype)
+        sda_w = safe_da.to(dtype=scalar_dtype)
 
         # Exact angle theta = d_1(xt0, xt1) = 2 * asinh(||xt1 - xt0|| / sqrt(s0 * s1)).
         # Subtract before scaling by sqrt(c) so adjacent float32 endpoints never collapse!
-        diff01 = self._to_unit_ball(safe_x1 - safe_x0)
-        u_sq = (diff01 * diff01).sum(dim=-1, keepdim=True) / (s0 * s1)
+        diff_raw = safe_x1 - safe_x0
+        diff01 = self._to_unit_ball(diff_raw)
+        if scalar_dtype == torch.float64 and diff_raw.dtype != torch.float64:
+            if diff_raw.shape[-1] == 0:
+                diff_sq_w = diff_raw.new_zeros(
+                    (*diff_raw.shape[:-1], 1), dtype=torch.float64
+                )
+                diff_norm = diff_sq_w
+            else:
+                d_max = diff_raw.detach().abs().amax(dim=-1, keepdim=True)
+                d_dim = diff_raw.shape[-1]
+                if type(d_dim) is int:
+                    d_thresh: Any = 0.5 / math.sqrt(d_dim)
+                else:
+                    d_thresh = 0.5 * torch.rsqrt(
+                        torch.full(
+                            (), d_dim, device=diff_raw.device, dtype=torch.float64
+                        )
+                    )
+                d_near = (d_max.to(dtype=torch.float64) * self._sqrt_c) < d_thresh
+                dn_x = torch.where(d_near, diff_raw, diff_raw.new_zeros(()))
+                df_x = torch.where(d_near, diff_raw.new_ones(()), diff_raw)
+                d_sq_near = self._c * (dn_x * dn_x).sum(
+                    dim=-1, keepdim=True, dtype=torch.float64
+                )
+                d_norm_far = (
+                    torch.linalg.vector_norm(
+                        df_x, dim=-1, keepdim=True, dtype=torch.float64
+                    )
+                    * self._sqrt_c
+                )
+                diff_sq_w = torch.where(d_near, d_sq_near, d_norm_far * d_norm_far)
+                diff_norm = torch.where(
+                    d_near,
+                    torch.sqrt(
+                        d_sq_near
+                        + torch.where(
+                            d_near,
+                            d_sq_near.new_full((), 1e-300),
+                            d_sq_near.new_zeros(()),
+                        )
+                    ),
+                    d_norm_far,
+                )
+        else:
+            diff_sq_w = (diff01 * diff01).sum(dim=-1, keepdim=True)
+            diff_norm = _safe_l2_norm(diff01, keepdim=True)
+
+        u_sq = diff_sq_w / (s0 * s1)
         theta_sq = 4.0 * u_sq * _asinh_over_x(u_sq).square()
-        diff_norm = _safe_l2_norm(diff01, keepdim=True)
         u = diff_norm / torch.sqrt(s0 * s1)
         theta = 2.0 * torch.asinh(u)
-        u0 = (1.0 - safe_a) * theta
-        u1 = safe_a * theta
+        u0 = (1.0 - sa_w) * theta
+        u1 = sa_w * theta
         m_max = torch.maximum(theta, torch.maximum(u0.abs(), u1.abs()))
         small = m_max < 1e-2
 
         # Small-angle branch: smooth even series in theta_sq (exact 2nd-order Hessians at x0 == x1).
-        safe_th_s = torch.where(small, theta_sq, torch.zeros_like(theta_sq))
-        safe_u0_sq = torch.where(
-            small, (1.0 - safe_a).square() * theta_sq, torch.zeros_like(theta_sq)
-        )
-        safe_u1_sq = torch.where(
-            small, safe_a.square() * theta_sq, torch.zeros_like(theta_sq)
-        )
-        a0_s = (1.0 - safe_a) * _sinh_over_x(safe_u0_sq)
-        a1_s = safe_a * _sinh_over_x(safe_u1_sq)
+        zero_sc = theta_sq.new_zeros(())
+        one_sc = theta_sq.new_ones(())
+        safe_th_s = torch.where(small, theta_sq, zero_sc)
+        safe_u0_sq = torch.where(small, (1.0 - sa_w).square() * theta_sq, zero_sc)
+        safe_u1_sq = torch.where(small, sa_w.square() * theta_sq, zero_sc)
+        a0_s = (1.0 - sa_w) * _sinh_over_x(safe_u0_sq)
+        a1_s = sa_w * _sinh_over_x(safe_u1_sq)
         d_s = _sinh_over_x(safe_th_s)
         cm1_u0 = _coshm1_series(safe_u0_sq)
         cm1_u1 = _coshm1_series(safe_u1_sq)
 
         # General branch: signed scaled sinh/cosh via exp(u - M).
-        safe_m = torch.where(small, torch.ones_like(m_max), m_max)
-        safe_th = torch.where(small, torch.ones_like(theta), theta)
-        safe_u0 = torch.where(small, torch.zeros_like(u0), u0)
-        safe_u1 = torch.where(small, torch.zeros_like(u1), u1)
+        safe_m = torch.where(small, one_sc, m_max)
+        safe_th = torch.where(small, one_sc, theta)
+        safe_u0 = torch.where(small, zero_sc, u0)
+        safe_u1 = torch.where(small, zero_sc, u1)
 
         a0_l = 0.5 * (torch.exp(safe_u0 - safe_m) - torch.exp(-safe_u0 - safe_m))
         a1_l = 0.5 * (torch.exp(safe_u1 - safe_m) - torch.exp(-safe_u1 - safe_m))
@@ -724,26 +784,40 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         a1 = torch.where(small, a1_s, a1_l)
         d_w = torch.where(small, d_s, d_l)
 
-        num = a0 * p_vec + a1 * q_vec
-        den = (d_w + a0 * p0 + a1 * q0).clamp_min(float(torch.finfo(acc_dtype).tiny))
+        den = (d_w + a0 * p0 + a1 * q0).clamp_min(float(torch.finfo(scalar_dtype).tiny))
+        # Combine scalar weights in float64 before multiplying (..., D) vectors
+        # so p_vec / q_vec need not be allocated and a = 0 reduces to 1.0 * xt0.
+        c0_pos = ((a0 * (2.0 / s0)) / den).to(dtype=acc_dtype)
+        c1_pos = ((a1 * (2.0 / s1)) / den).to(dtype=acc_dtype)
+        xt_unit = self._clamp_unit_ball(c0_pos * xt0 + c1_pos * xt1, out_dtype)
 
         # Algebraically cancelled velocity numerator (d_num * den - num * d_den):
         #   d_num * den - num * d_den = vel * [d_w * (b0*p + b1*q) + (a0*b1 - a1*b0) * (p0*q - q0*p)]
-        # Eliminates both O(1 / s^2) near-boundary cancellation AND O(1) neighboring-endpoint
-        # cancellation (since a0*b0 and a1*b1 cancel identically and a0*b1 - a1*b0 == d_s or exp(-M)*d_l)!
-        ds = (diff01 * (xt1 + xt0)).sum(dim=-1, keepdim=True)  # exact s0 - s1
-        diff_p = (2.0 / (s0 * s1)) * (s0 * diff01 + ds * xt0)  # exact q_vec - p_vec
-        # Exact p0 * q_vec - q0 * p_vec without subtracting O(1/(s0*s1)) terms:
-        cross_pq = (2.0 / (s0 * s1)) * ((1.0 + xt0_sq) * diff01 - ds * xt0)
-
-        lin_s = diff_p + cm1_u1 * q_vec - cm1_u0 * p_vec
-        lin_l = b0_l * p_vec + b1_l * q_vec
-        lin_term = torch.where(small, lin_s, lin_l)
+        # Express directly in (diff01, xt0) with float64 scalar weights (no p_vec/q_vec!).
+        ds = s0 - s1
         wronskian = torch.where(small, d_s, torch.exp(-safe_m) * d_l)
-        vel_scale = torch.where(small, safe_da, safe_da * safe_th)
+        vel_scale = torch.where(small, sda_w, sda_w * safe_th)
+        inv_den2 = 1.0 / (den * den)
+        inv_s01 = 2.0 / (s0 * s1)
 
-        dxt_unit = (vel_scale * (d_w * lin_term + wronskian * cross_pq)) / (den * den)
-        xt_unit = self._clamp_unit_ball(num / den, out_dtype)
+        # lin_term = w_diff * diff01 + w_x0 * xt0 where q_vec = (2/s1)*(xt0 + diff01):
+        #   small: diff_p + cm1_u1*q - cm1_u0*p
+        #   large: b0_l*p + b1_l*q = b1_l*(2/s1)*diff01 + (b0_l*(2/s0) + b1_l*(2/s1))*xt0
+        lin_diff_s = inv_s01 * s0 + cm1_u1 * (2.0 / s1)
+        lin_x0_s = inv_s01 * ds + cm1_u1 * (2.0 / s1) - cm1_u0 * (2.0 / s0)
+        lin_diff_l = b1_l * (2.0 / s1)
+        lin_x0_l = b0_l * (2.0 / s0) + b1_l * (2.0 / s1)
+        lin_diff = torch.where(small, lin_diff_s, lin_diff_l)
+        lin_x0 = torch.where(small, lin_x0_s, lin_x0_l)
+
+        # cross_pq = (2/(s0*s1)) * ((2 - s0)*diff01 - ds*xt0) (since 1 + ||xt0||^2 == 2 - s0):
+        c_diff_v = (
+            vel_scale * (d_w * lin_diff + wronskian * inv_s01 * (2.0 - s0)) * inv_den2
+        ).to(dtype=acc_dtype)
+        c_x0_v = (vel_scale * (d_w * lin_x0 - wronskian * inv_s01 * ds) * inv_den2).to(
+            dtype=acc_dtype
+        )
+        dxt_unit = c_diff_v * diff01 + c_x0_v * xt0
 
         x_t = self._from_unit_ball(xt_unit)
         dx_t = self._from_unit_ball(dxt_unit)
