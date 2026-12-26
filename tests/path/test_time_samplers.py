@@ -1155,6 +1155,32 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     rtol=1e-6,
                     atol=1e-6,
                 )
+                # Instance kappa_inverse override is ALSO respected eagerly AND
+                # rejected cleanly under torch.compile (never silently bypassed)!
+                sched_kov = CondOTScheduler()
+                sched_kov.kappa_inverse = lambda kappa: kappa.square()  # type: ignore[method-assign]
+                g_kov_eager = edm_time_grid(
+                    4, scheduler=sched_kov, device=dev, dtype=torch.float64
+                )
+                g_kov_def = edm_time_grid(4, device=dev, dtype=torch.float64)
+                self.assertGreater(
+                    float((g_kov_eager - g_kov_def).abs().max().item()), 0.1
+                )
+                try:
+                    torch._dynamo.reset()
+                    c_kov = torch.compile(
+                        lambda: edm_time_grid(
+                            4, scheduler=sched_kov, device=dev, dtype=torch.float64
+                        ),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    with self.assertRaises(
+                        (NotImplementedError, torch._dynamo.exc.Unsupported)
+                    ):
+                        c_kov()
+                finally:
+                    torch._dynamo.reset()
 
                 # 2. sample_logit_normal preserves representable FP32 subnormals
                 #    at mean=-95, std=0.125 (eps=0 and eps=2^-145) with zero 0.0 draws!

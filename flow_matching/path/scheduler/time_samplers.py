@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import types
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -289,15 +290,27 @@ def _py_sigmoid(x: float) -> float:
     return ex / (1.0 + ex)
 
 
+def _is_bound_class_method(obj: object, attr: str, cls_fn: object) -> bool:
+    """Check whether ``getattr(obj, attr)`` is the unmodified bound class method.
+
+    Uses ``type(fn) is types.MethodType`` instead of ``__dict__`` or ``hasattr``
+    so TorchDynamo traces cleanly across PyTorch 2.1.2 through 2.16+.
+    """
+    fn = getattr(obj, attr)
+    return type(fn) is types.MethodType and fn.__func__ is cls_fn and fn.__self__ is obj
+
+
 def _has_instance_inverse_override(sched: Scheduler) -> bool:
     """Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""
-    # Avoid __dict__ inspection under TorchDynamo (unsupported on PyTorch 2.1-2.11).
-    if _is_compiling():
-        return False
-    inst_dict = getattr(sched, "__dict__", None)
-    return isinstance(inst_dict, dict) and (
-        "snr_inverse" in inst_dict or "kappa_inverse" in inst_dict
-    )
+    cls = sched.__class__
+    if not _is_bound_class_method(sched, "snr_inverse", cls.snr_inverse):
+        return True
+    cls_kappa = getattr(cls, "kappa_inverse", None)
+    if cls_kappa is not None and not _is_bound_class_method(
+        sched, "kappa_inverse", cls_kappa
+    ):
+        return True
+    return False
 
 
 def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
