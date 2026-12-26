@@ -35,7 +35,7 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     t = torch.tensor([0.5], device=dev, dtype=dt)
 
                     actual = loss_fn(logits, x, x, t)
-                    self.assertEqual(actual.dtype, dt)
+                    self.assertEqual(actual.dtype, torch.float32)
 
                     lg64 = logits.detach().double().requires_grad_(True)
                     p64 = torch.softmax(lg64, dim=-1)[0, 0, 0]
@@ -280,7 +280,13 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     out_o = cond_loss(lg_off, x1_o, xt_o, t_zero)
                     (g_o,) = torch.autograd.grad(out_o.sum(), (lg_off,))
                     exp_o = torch.tensor(
-                        [0.75, math.log(4.0) - 0.25], device=dev, dtype=dt
+                        [0.75, math.log(4.0) - 0.25],
+                        device=dev,
+                        dtype=(
+                            torch.float32
+                            if dt in (torch.float16, torch.bfloat16)
+                            else dt
+                        ),
                     )
                     torch.testing.assert_close(out_o, exp_o, rtol=1e-2, atol=1e-2)
                     torch.testing.assert_close(
@@ -1784,11 +1790,11 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     torch._dynamo.reset()
 
             # 10. Wave-4 regressions:
-            # (a) FP16 mean reduction must narrow AFTER averaging (39968, not inf);
+            # (a) FP16 mean reduction returns float32 without overflowing (39955.5, not inf);
             # (b) torch.func.grad/jvp/jacfwd on reduction="none" isolate unselected singular t=1 rows;
             # (c) Custom float32-buffer schedulers keep float32 inputs while FP64 sigma=(1-t)^12 keeps dt=6291456 finite.
             with self.subTest(device=dev, case="r4_fp16_mean_func_grad_and_pow12_dt"):
-                # (a) FP16 mean reduction after acc_dtype average.
+                # (a) FP16 mean reduction returns exact float32 average (39955.5, not inf).
                 kl_mean = MixturePathGeneralizedKL(
                     MixtureDiscreteProbPath(CondOTScheduler()), reduction="mean"
                 )
@@ -1801,11 +1807,9 @@ class TestGeneralizedKLExpm1AndValidation(unittest.TestCase):
                     [1.0 - 2.0**-11, 0.0], device=dev, dtype=torch.float16
                 )
                 loss_m = kl_mean(z_m, x1_m, xt_m, t_m)
-                self.assertEqual(loss_m.dtype, torch.float16)
+                self.assertEqual(loss_m.dtype, torch.float32)
                 self.assertTrue(torch.isfinite(loss_m))
-                torch.testing.assert_close(
-                    loss_m.float().item(), 39968.0, rtol=1e-2, atol=64.0
-                )
+                torch.testing.assert_close(loss_m.item(), 39955.5, rtol=1e-4, atol=1.0)
 
                 # (b) torch.func.grad on reduction="none" with shared w & singular t=1 row.
                 kl_none = MixturePathGeneralizedKL(
