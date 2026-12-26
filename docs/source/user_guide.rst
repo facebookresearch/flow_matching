@@ -26,7 +26,7 @@ Train on many batches of real data before you use the model to generate samples.
 1. **Scheduler** (:doc:`flow_matching.path.scheduler`) defines :math:`(\alpha_t, \sigma_t)` and their time derivatives.
 2. **Probability Path** (:doc:`flow_matching.path`) samples conditional bridges :math:`X_t \sim p_t(\cdot \mid X_0, X_1)` and computes training targets.
 3. **ModelWrapper** (:class:`~flow_matching.utils.model_wrapper.ModelWrapper`) adapts your PyTorch model to the ``forward(x, t, **extras)`` interface.
-4. **Solver** (:doc:`flow_matching.solver`) integrates the learned field or CTMC rates at inference time (paired with a loss such as MSE or :class:`~flow_matching.loss.MixturePathGeneralizedKL`).
+4. **Solver** (:doc:`flow_matching.solver`) integrates the learned field or CTMC rates at inference time (paired with a loss such as :class:`~flow_matching.loss.ConditionalFlowMatchingLoss` or :class:`~flow_matching.loss.MixturePathGeneralizedKL`).
 
 .. list-table:: Choosing a Path, Loss, and Solver
    :header-rows: 1
@@ -39,7 +39,7 @@ Train on many batches of real data before you use the model to generate samples.
    * - Continuous (Euclidean)
      - ``CondOTScheduler``, ``CosineScheduler``, ``VPScheduler``, ``LinearVPScheduler``, ``PolynomialConvexScheduler``
      - ``AffineProbPath`` / ``CondOTProbPath``
-     - MSE on velocity (or target / noise via path conversions)
+     - ``ConditionalFlowMatchingLoss`` (velocity, ``x_1``, or ``x_0``; uniform, ``velocity_equivalent``, or ``min_snr`` weights) or MSE
      - ``ODESolver`` / ``SDESolver``
    * - Discrete (Tokens)
      - Any ``ConvexScheduler`` (e.g., ``CondOTScheduler``, ``PolynomialConvexScheduler``)
@@ -49,7 +49,7 @@ Train on many batches of real data before you use the model to generate samples.
    * - Riemannian (Manifolds)
      - Any ``ConvexScheduler``
      - ``GeodesicProbPath`` + ``Sphere`` / ``FlatTorus`` / ``SO3`` / ``PoincareBall`` / ``Euclidean`` / ``ProductManifold``
-     - Tangent-space MSE on ``dx_t``
+     - ``ConditionalFlowMatchingLoss(manifold=...)`` (exact Riemannian metric norm) or tangent-space MSE on ``dx_t``
      - ``RiemannianODESolver``
 
 Continuous Flow Matching
@@ -234,6 +234,37 @@ For manifold-valued data (:class:`~flow_matching.utils.manifolds.Sphere`, :class
             x_init=manifold.projx(torch.randn(8, 3)), step_size=0.1, method="midpoint"
         )
 
+Weighted & Riemannian CFM Loss
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:class:`~flow_matching.loss.ConditionalFlowMatchingLoss` wraps continuous (``velocity``, ``x_1``, or ``x_0`` predictions with ``uniform``, ``velocity_equivalent``, ``min_snr``, or callable time weights and optional ``mask``) and Riemannian (exact metric norm on ``Sphere``, ``FlatTorus``, ``SO3``, ``PoincareBall``, ``Euclidean``, or ``ProductManifold``) training objectives:
+
+.. code-block:: python
+
+    import torch
+    from flow_matching.loss import ConditionalFlowMatchingLoss
+    from flow_matching.path import CondOTProbPath, GeodesicProbPath
+    from flow_matching.path.scheduler import CondOTScheduler
+    from flow_matching.utils.manifolds import PoincareBall
+
+    # Continuous Min-SNR weighted target-prediction loss
+    affine_path = CondOTProbPath()
+    affine_sample = affine_path.sample(x_0=torch.randn(8, 4), x_1=torch.randn(8, 4), t=torch.rand(8))
+    cfm_loss = ConditionalFlowMatchingLoss(
+        prediction_type="x_1", path=affine_path, loss_weight="min_snr", min_snr_gamma=5.0
+    )
+    loss_euclid = cfm_loss(torch.zeros_like(affine_sample.x_1), affine_sample)
+
+    # Riemannian conformal-metric velocity loss on PoincareBall
+    ball = PoincareBall(c=1.0)
+    geo_sample = GeodesicProbPath(CondOTScheduler(), ball).sample(
+        x_0=ball.projx(0.3 * torch.randn(8, 4)),
+        x_1=ball.projx(0.3 * torch.randn(8, 4)),
+        t=torch.rand(8),
+    )
+    riem_loss = ConditionalFlowMatchingLoss(manifold=ball)
+    loss_ball = riem_loss(torch.zeros_like(geo_sample.dx_t), geo_sample)
+
 Key Solver and Loss Contracts
 -----------------------------
 
@@ -249,19 +280,23 @@ Keep these contracts in mind when writing custom models:
    * - ``ODESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape``
-     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Accumulates ``float16``/``bfloat16`` states in ``float32`` (with optional ``preserve_time_dtype``). Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
+     - ``sample(..., log_p0=...)`` computes forward likelihoods; ``compute_likelihood`` integrates from ``1.0`` to ``0.0`` on batched states ``(B, D, ...)``. Accumulates ``float16``/``bfloat16`` states in ``float32`` (with ``widen_model_input`` on plain ``sample(..., log_p0=None)`` and ``preserve_time_dtype``). Pass ``exact_divergence=True`` and ``batched_divergence=True`` together to batch exact VJPs on compatible multi-dimensional dense models, or ``allow_unused_x=True`` when the velocity does not depend on ``x``.
    * - ``SDESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape`` (plus optional score tensor)
-     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with optional ``preserve_time_dtype``), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion needs no score).
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with ``preserve_time_dtype: bool = False``), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion skips score calls in eager mode under both ``enable_grad=False`` and ``enable_grad=True``).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``
-     - Accumulates ``float16``/``bfloat16`` states in ``float32``; ``projx=True`` projects floating-point ``x_init`` before step 0 and states after each step; ``proju=True`` projects tangent velocities onto the tangent space.
+     - Accumulates ``float16``/``bfloat16`` states in ``float32`` (with ``widen_model_input`` and ``preserve_time_dtype: Optional[bool] = None``); ``projx=True`` projects floating-point or promoted integer ``x_init`` before step 0 and states after each step; ``proju=True`` projects tangent velocities onto the tangent space.
    * - ``MixtureDiscreteEulerSolver``
      - 1-D vector ``(B,)``
      - **Probabilities** (post-softmax), shape ``(*x.shape, V)``
-     - Supply ``source_distribution_p`` whenever ``div_free > 0`` (negative ``div_free`` raises ``ValueError``).
+     - Requires ``time_grid`` within ``[0, 1]`` and standard floating-point ``dtype_categorical`` (``float16``, ``bfloat16``, ``float32``, or ``float64``); supply ``source_distribution_p`` whenever ``div_free > 0`` (negative ``div_free`` raises ``ValueError``).
+   * - ``ConditionalFlowMatchingLoss``
+     - 1-D ``(B,)`` or 2-D ``(B, 1)`` via ``PathSample.t``
+     - Model prediction matching ``PathSample`` target shape (does **not** call ``manifold.proju``)
+     - Accumulates half-precision inputs in ``float32`` and returns ``float32``; with ``manifold=None`` averages over non-batch axes, while with ``manifold`` set (``prediction_type="velocity"`` only) sums the exact Riemannian squared norm along ``dim=-1`` (averaging remaining spatial axes). ``loss_weight="min_snr"`` always requires an ``AffineProbPath`` ``path``, as does ``"velocity_equivalent"`` with ``prediction_type`` ``"x_0"`` or ``"x_1"``. Supports optional ``mask``.
    * - ``MixturePathGeneralizedKL``
      - 1-D vector ``(B,)``
      - **Raw logits**, shape ``(*x.shape, V)``

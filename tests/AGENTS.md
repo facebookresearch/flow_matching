@@ -13,12 +13,12 @@ tests/
 ├── test_no_runtime_asserts.py  # python -O runtime validation checks
 ├── test_typing_and_package.py  # PEP 561 py.typed & ABC typing checks
 ├── test_*.py                   # Regression suites (affine batch, discrete checkpoints, generalized KL, manifolds & schedulers hardening, Riemannian time origin, sphere expmap, tensor likelihood trace, VP conditioning)
-├── examples/                   # Example smoke, security, checkpoint hardening, DDP/real-deps, notebook math, text/image, Rotary & time-factor tests
-├── loss/                       # test_generalized_loss.py, test_generalized_kl_expm1_validation.py
+├── examples/                   # Example smoke, security, checkpoint hardening, DDP/real-deps, notebook math, image/text reliability & models, Rotary & time-factor tests
+├── loss/                       # test_cfm_loss.py, test_generalized_loss.py, test_generalized_kl_expm1_validation.py
 ├── path/                       # Path, scheduler, schedule_transform, time_samplers, ot_coupling, geodesic fast path, mixture broadcast/dtypes/posterior_to_velocity
 ├── repo/                       # Repo hygiene, packaging/sdist, setup/docs security, workflow security
-├── solver/                     # ODE (incl. batched_divergence & validation), SDE, discrete (incl. fast paths & strict), Riemannian (incl. validation), get_nearest_times
-└── utils/                      # Manifolds (incl. SO3, PoincareBall, ProductManifold, dist & numerics), CFGModelWrapper, utils, categorical
+├── solver/                     # ODE (incl. batched_divergence & validation), SDE (incl. precompute), discrete (incl. fast paths & strict), Riemannian (incl. validation), get_nearest_times
+└── utils/                      # Manifolds (incl. SO3, PoincareBall R4 numerics, FlatTorus R4 dispatch/numerics, ProductManifold, dist & numerics), CFGModelWrapper, utils, categorical
 ```
 
 Place new tests in the matching subdirectory. Keep example smoke tests independent of optional training dependencies.
