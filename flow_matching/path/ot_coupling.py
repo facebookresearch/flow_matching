@@ -264,8 +264,9 @@ def _pairwise_cost_matrix(
         #   multi-block orthogonal batches);
         # - identically 1.0 when scale mismatch |delta| >= 6 or global orthogonal
         #   self-norms dominate; C^2 smooth everywhere with zero 1st/2nd boundary derivs.
-        self_e = (a_sq.detach().amax() + b_sq.detach().amax()).clamp_min(1e-300)
-        cross_e = c_cross.detach().abs().amax().clamp_min(1e-300)
+        eps_e = 1e-300 if work_dtype == torch.float64 else 1e-30
+        self_e = (a_sq.detach().amax() + b_sq.detach().amax()).clamp_min(eps_e)
+        cross_e = c_cross.detach().abs().amax().clamp_min(eps_e)
         log_orth = torch.log(self_e) - torch.log(cross_e)
         metric = torch.maximum(abs_delta, log_orth)
         u_b = ((metric - 4.0) * 0.5).clamp(min=0.0, max=1.0)

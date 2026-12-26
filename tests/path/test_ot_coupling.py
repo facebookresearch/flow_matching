@@ -1196,6 +1196,29 @@ class TestMinibatchOTCoupling(unittest.TestCase):
         )
         self.assertTrue(torch.isfinite(p_fb_g).all())
 
+        # Constant inputs on the >8-chunk float32 whole-matrix path (B=128, D=977) must
+        # return exact uniform 1 / B^2 with zero grad (eps_e floor must not underflow float32!).
+        for dt_c in (torch.float32, torch.float16, torch.bfloat16):
+            for val0, val1 in ((0.0, 0.0), (1.0, 1.0), (1.0, 2.0)):
+                xc = torch.full((128, 977), val0, dtype=dt_c, requires_grad=True)
+                yc = torch.full((128, 977), val1, dtype=dt_c)
+                pc = sinkhorn_plan(xc, yc, reg=1.0, num_iters=2, normalize_cost=False)
+                torch.testing.assert_close(
+                    pc,
+                    torch.full((128, 128), 1.0 / (128 * 128), dtype=dt_c),
+                    rtol=1e-2,
+                    atol=1e-5,
+                )
+                (gxc,) = torch.autograd.grad(pc[0, 0], (xc,))
+                torch.testing.assert_close(
+                    gxc, torch.zeros_like(xc), rtol=0.0, atol=0.0
+                )
+                with torch.no_grad():
+                    pc_ng = sinkhorn_plan(
+                        xc.detach(), yc, reg=1.0, num_iters=2, normalize_cost=False
+                    )
+                torch.testing.assert_close(pc_ng, pc.detach(), rtol=0.0, atol=0.0)
+
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(77)
             xl = torch.randn(65, 960, dtype=torch.float32)  # 65*65*960 = 4,056,000 > 4M
