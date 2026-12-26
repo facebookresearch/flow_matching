@@ -51,6 +51,7 @@ class _StubAxis:
         self.hist_calls: List[Any] = []
         self.scatter_calls: List[Any] = []
         self.titles: List[str] = []
+        self.ylabels: List[str] = []
 
     def hist2d(
         self, x: Any, y: Any, bins: int = 10, range: Any = None, norm: Any = None
@@ -77,6 +78,9 @@ class _StubAxis:
     def set_title(self, title: str, *args: Any, **kwargs: Any) -> None:
         self.titles.append(title)
 
+    def set_ylabel(self, label: str, *args: Any, **kwargs: Any) -> None:
+        self.ylabels.append(label)
+
     def set_xlim(self, *args: Any, **kwargs: Any) -> None:
         pass
 
@@ -90,11 +94,21 @@ class _StubAxis:
 class _StubPlt:
     def __init__(self) -> None:
         self.axes_created: List[_StubAxis] = []
+        self.axes_grids: List[Any] = []
 
     def subplots(self, nrows: int, ncols: int, **kwargs: Any) -> Any:
-        axes = [_StubAxis() for _ in range(ncols)]
-        self.axes_created.extend(axes)
-        return (object(), axes)
+        if nrows == 1:
+            axes = [_StubAxis() for _ in range(ncols)]
+            self.axes_created.extend(axes)
+            return (object(), axes)
+        grid = np.empty((nrows, ncols), dtype=object)
+        for r in range(nrows):
+            for c in range(ncols):
+                ax = _StubAxis()
+                grid[r, c] = ax
+                self.axes_created.append(ax)
+        self.axes_grids.append(grid)
+        return (object(), grid)
 
     def scatter(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -389,10 +403,12 @@ class TestExampleNotebooksMath(unittest.TestCase):
         cells = _code_cells("2d_rectified_flows.ipynb")
         data_cell = next(c for c in cells if "def sample_checkerboard(" in c)
         model_cell = next(c for c in cells if "class WrappedModel(" in c)
+        fm_cell = next(c for c in cells if "def independent_pairs(" in c)
         solve_cell = next(c for c in cells if "def solve(" in c)
+        reflow_cell = next(c for c in cells if "def coupled_pairs(" in c)
         eval_cell = next(c for c in cells if "def support_accuracy(" in c)
+        chord_cell = next(c for c in cells if "chord =" in c)
 
-        # Extract helper definitions without launching training/plotting loops.
         def _exec_defs(
             src: str, ns: Dict[str, Any], names: Sequence[str], tag: str
         ) -> None:
@@ -423,17 +439,28 @@ class TestExampleNotebooksMath(unittest.TestCase):
             "ODESolver": ODESolver,
             "AffineProbPath": AffineProbPath,
             "CondOTScheduler": CondOTScheduler,
+            "device": "cpu",
         }
         _exec_defs(data_cell, ns, ("sample_checkerboard",), "2d_rf#data")
-        _exec_defs(model_cell, ns, ("MLP", "WrappedModel"), "2d_rf#model")
-        _exec_defs(solve_cell, ns, ("solve",), "2d_rf#solve")
-        _exec_defs(eval_cell, ns, ("support_accuracy", "cell_tv"), "2d_rf#eval")
+        model_cell_small = (
+            model_cell.replace("batch_size = 2048", "batch_size = 64")
+            .replace("iterations = 6000", "iterations = 40")
+            .replace("hidden_dim = 512", "hidden_dim = 32")
+        )
+        self.assertIn("batch_size = 64", model_cell_small)
+        self.assertIn("iterations = 40", model_cell_small)
+        self.assertIn("hidden_dim = 32", model_cell_small)
+        exec(compile(model_cell_small, "2d_rf#model", "exec"), ns)
+        _exec_defs(solve_cell, ns, ("solve",), "2d_rf#solve_def")
+        _exec_defs(eval_cell, ns, ("support_accuracy", "cell_tv"), "2d_rf#eval_defs")
 
         sample_checkerboard = ns["sample_checkerboard"]
+        MLP = ns["MLP"]
+        WrappedModel = ns["WrappedModel"]
+        train = ns["train"]
+        solve = ns["solve"]
         support_accuracy = ns["support_accuracy"]
         cell_tv = ns["cell_tv"]
-        solve = ns["solve"]
-        WrappedModel = ns["WrappedModel"]
 
         # 1. sample_checkerboard: shapes, finiteness, strict half-open [-2, 2)^2 parity, support == 1.0.
         with torch.random.fork_rng(devices=[]):
@@ -456,7 +483,7 @@ class TestExampleNotebooksMath(unittest.TestCase):
         )
         self.assertEqual(support_accuracy(pts_scaled), 1.0)
 
-        # 2. support_accuracy must match cell_tv's strict half-open upper boundary (< 2 on both axes).
+        # 2. support_accuracy strict half-open upper boundary (< 2 on both axes).
         upper_edge = torch.tensor([[2.0, 0.0], [0.0, 2.0], [2.0, 2.0]]) / 0.45
         lower_edge = torch.tensor([[-2.0, -2.0], [-2.0, 0.0], [0.0, -2.0]]) / 0.45
         off_parity = torch.tensor([[-1.5, -0.5], [0.5, 1.5]]) / 0.45
@@ -466,7 +493,7 @@ class TestExampleNotebooksMath(unittest.TestCase):
         self.assertEqual(support_accuracy(off_parity), 0.0)
         self.assertEqual(support_accuracy(far_out), 0.0)
 
-        # 3. cell_tv matches an independent 17-bin histogram oracle (incl. upper edge & far-out -> same outside bin 16).
+        # 3. cell_tv independent 17-bin histogram oracle.
         cell_00 = torch.tensor([[-1.5, -1.5], [-1.2, -1.8]]) / 0.45
         cell_02 = torch.tensor([[-1.5, 0.5], [-1.2, 0.8]]) / 0.45
         self.assertAlmostEqual(cell_tv(cell_00, cell_00), 0.0, places=7)
@@ -476,35 +503,295 @@ class TestExampleNotebooksMath(unittest.TestCase):
         half_mix = torch.cat([cell_00[:1], upper_edge[:1]], dim=0)
         self.assertAlmostEqual(cell_tv(half_mix, cell_00), 0.5, places=7)
 
-        # 4. solve (under no_grad) and REAL Cell 15 chord-deviation computation against closed-form oracles.
-        grad_flags: List[bool] = []
+        # 4. solve: no_grad, midpoint vs euler distinction, exact NFE call counts.
+        class _CountingVel(nn.Module):
+            def __init__(self, quad: bool) -> None:
+                super().__init__()
+                self.quad = quad
+                self.calls = 0
+                self.grad_flags: List[bool] = []
 
-        class _ConstVel(nn.Module):
+            def reset(self) -> None:
+                self.calls = 0
+                self.grad_flags.clear()
+
             def forward(self, x: Tensor, t: Tensor) -> Tensor:
-                grad_flags.append(torch.is_grad_enabled())
+                self.calls += 1
+                self.grad_flags.append(torch.is_grad_enabled())
+                if self.quad:
+                    v_x = torch.ones_like(x[:, :1])
+                    v_y = (2.0 * t).reshape(-1, 1).expand_as(x[:, 1:])
+                    return torch.cat([v_x, v_y], dim=-1)
                 return torch.tensor(
                     [1.0, -2.0], dtype=x.dtype, device=x.device
                 ).expand_as(x)
 
-        class _QuadVel(nn.Module):
-            def forward(self, x: Tensor, t: Tensor) -> Tensor:
-                # Exact ODE solution from x0=(0,0) is x(t)=(t, t^2), midpoint is exact for degree <= 2.
-                v_x = torch.ones_like(x[:, :1])
-                v_y = (2.0 * t).reshape(-1, 1).expand_as(x[:, 1:])
-                return torch.cat([v_x, v_y], dim=-1)
-
-        solver_lin = ODESolver(velocity_model=WrappedModel(_ConstVel()))
-        solver_quad = ODESolver(velocity_model=WrappedModel(_QuadVel()))
+        const_vel = _CountingVel(quad=False)
+        quad_vel = _CountingVel(quad=True)
+        solver_lin = ODESolver(velocity_model=WrappedModel(const_vel))
+        solver_quad = ODESolver(velocity_model=WrappedModel(quad_vel))
         x0 = torch.tensor([[0.5, -1.0], [-0.25, 0.75]], dtype=torch.float32)
-        traj = solve(solver_lin, x0, 8, "midpoint", return_intermediates=True)
-        self.assertEqual(tuple(traj.shape), (9, 2, 2))
-        self.assertTrue(len(grad_flags) > 0 and all(not f for f in grad_flags))
+
+        traj_mid = solve(solver_quad, x0, 8, "midpoint", return_intermediates=True)
+        self.assertEqual(tuple(traj_mid.shape), (9, 2, 2))
+        self.assertEqual(quad_vel.calls, 16)
+        self.assertTrue(all(not f for f in quad_vel.grad_flags))
         torch.testing.assert_close(
-            traj[-1], x0 + torch.tensor([[1.0, -2.0]]), rtol=0.0, atol=1e-6
+            traj_mid[-1], x0 + torch.tensor([[1.0, 1.0]]), rtol=0.0, atol=1e-6
         )
 
-        # Execute the REAL Cell 15 code so mutating Cell 15's `deviation` expression fails the test.
-        chord_cell = next(c for c in cells if "chord =" in c)
+        quad_vel.reset()
+        end_euler = solve(solver_quad, x0, 8, "euler", return_intermediates=False)
+        self.assertEqual(quad_vel.calls, 8)
+        self.assertTrue(all(not f for f in quad_vel.grad_flags))
+        torch.testing.assert_close(
+            end_euler, x0 + torch.tensor([[1.0, 1.0 - 1.0 / 8.0]]), rtol=0.0, atol=1e-6
+        )
+
+        # 5. REAL Cell 5 train() + MLP: distinct per-example displacements kill rolled/averaged dx_t.
+        seen_pairs: List[Tuple[Tensor, Tensor]] = []
+        seen_inputs: List[Tuple[Tensor, Tensor]] = []
+
+        def _nonconst_disp_pairs(n: int) -> Tuple[Tensor, Tensor]:
+            # Two opposite clusters: z0 near +4 -> disp = (+3, -2); z0 near -4 -> disp = (-3, +2).
+            # Mean displacement across batch is 0, so averaging or rolling dx_t fails cleanly!
+            signs = torch.where(
+                (torch.arange(n) % 2 == 0).unsqueeze(1),
+                torch.ones(n, 1),
+                -torch.ones(n, 1),
+            )
+            z0 = signs * torch.tensor([[4.0, -4.0]]) + 0.1 * torch.randn(n, 2)
+            disp = signs * torch.tensor([[3.0, -2.0]])
+            z1 = z0 + disp
+            seen_pairs.append((z0.clone(), z1.clone()))
+            return z0, z1
+
+        class _SpyMLP(nn.Module):
+            def __init__(self, hidden_dim: int) -> None:
+                super().__init__()
+                self._inner: nn.Module = MLP(hidden_dim=hidden_dim)
+
+            def forward(self, x: Tensor, t: Tensor) -> Tensor:
+                seen_inputs.append((x.detach().clone(), t.detach().clone()))
+                return self._inner(x, t)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(17)
+            probe_model = _SpyMLP(hidden_dim=32)
+            trained_model = train(probe_model, _nonconst_disp_pairs, "Probe")
+        self.assertFalse(trained_model.training)
+        self.assertEqual(len(seen_pairs), 40)
+        self.assertEqual(len(seen_inputs), 40)
+        z0_0, z1_0 = seen_pairs[0]
+        xt_0, t_0 = seen_inputs[0]
+        torch.testing.assert_close(
+            xt_0,
+            (1.0 - t_0[:, None]) * z0_0 + t_0[:, None] * z1_0,
+            rtol=0.0,
+            atol=1e-5,
+        )
+        with torch.no_grad():
+            pred_pos = trained_model(
+                torch.tensor([[5.5, -5.0]]).expand(8, 2), torch.full((8,), 0.5)
+            ).mean(dim=0)
+            pred_neg = trained_model(
+                torch.tensor([[-5.5, 5.0]]).expand(8, 2), torch.full((8,), 0.5)
+            ).mean(dim=0)
+        torch.testing.assert_close(
+            pred_pos, torch.tensor([3.0, -2.0]), rtol=0.0, atol=0.6
+        )
+        torch.testing.assert_close(
+            pred_neg, torch.tensor([-3.0, 2.0]), rtol=0.0, atol=0.6
+        )
+
+        # 6. REAL Cell 7 independent_pairs & FM wiring (actually runs 2 steps via train's __globals__).
+        ns["iterations"] = 2
+        fm_train_calls: List[Tuple[nn.Module, Any, str]] = []
+        fm_pair_steps: List[int] = []
+
+        def _spy_fm_train(model: nn.Module, pair_fn: Any, label: str) -> nn.Module:
+            def _wrapped_pairs(n: int) -> Tuple[Tensor, Tensor]:
+                fm_pair_steps.append(n)
+                return pair_fn(n)
+
+            out = train(model, _wrapped_pairs, label)
+            fm_train_calls.append((out, pair_fn, label))
+            return out
+
+        fm_ns: Dict[str, Any] = dict(ns)
+        fm_ns["train"] = _spy_fm_train
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(19)
+            exec(compile(fm_cell, "2d_rf#fm", "exec"), fm_ns)
+            ind_x0, ind_x1 = fm_ns["independent_pairs"](256)
+        self.assertEqual(len(fm_train_calls), 1)
+        self.assertEqual(len(fm_pair_steps), 2)
+        self.assertIs(fm_ns["solver_fm"].velocity_model.model, fm_ns["model_fm"])
+        self.assertIs(fm_train_calls[0][0], fm_ns["model_fm"])
+        self.assertEqual(tuple(ind_x0.shape), (256, 2))
+        self.assertEqual(tuple(ind_x1.shape), (256, 2))
+        self.assertEqual(support_accuracy(ind_x1), 1.0)
+        self.assertLess(support_accuracy(ind_x0), 0.75)
+        self.assertFalse(fm_ns["model_fm"].training)
+
+        # 7. REAL Cell 9 teacher pair generation (kills fresh-x_0 & Euler teacher mutants).
+        quad_vel.reset()
+        pair_cell_small = (
+            solve_cell.replace("n_pairs = 16384", "n_pairs = 32")
+            .replace("teacher_steps = 128", "teacher_steps = 4")
+            .replace("noise_pairs.split(2048)", "noise_pairs.split(16)")
+        )
+        self.assertIn("n_pairs = 32", pair_cell_small)
+        self.assertIn("teacher_steps = 4", pair_cell_small)
+        self.assertIn("noise_pairs.split(16)", pair_cell_small)
+        pair_ns: Dict[str, Any] = {
+            "torch": torch,
+            "device": "cpu",
+            "solver_fm": solver_quad,
+        }
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(23)
+            exec(compile(pair_cell_small, "2d_rf#pairs", "exec"), pair_ns)
+        noise_pairs = pair_ns["noise_pairs"]
+        data_pairs = pair_ns["data_pairs"]
+        self.assertEqual(tuple(noise_pairs.shape), (32, 2))
+        self.assertEqual(tuple(data_pairs.shape), (32, 2))
+        self.assertEqual(quad_vel.calls, 16)
+        self.assertTrue(all(not f for f in quad_vel.grad_flags))
+        torch.testing.assert_close(
+            data_pairs,
+            noise_pairs + torch.tensor([[1.0, 1.0]]),
+            rtol=0.0,
+            atol=1e-6,
+        )
+
+        # 8. REAL Cell 11 coupled_pairs & Reflow wiring:
+        #    Spy on train() and actual training pairs with per-example non-constant coupling
+        #    data_pairs = 2 * noise_pairs + [1, -0.5] -> kills skipping Reflow training,
+        #    drawing independent endpoints, rolling indices, or wiring a fresh untrained MLP!
+        nonconst_data_pairs = 2.0 * noise_pairs + torch.tensor([[1.0, -0.5]])
+        rf_train_calls: List[Tuple[nn.Module, Any, str]] = []
+        rf_seen_batches: List[Tuple[Tensor, Tensor]] = []
+
+        def _spy_rf_train(model: nn.Module, pair_fn: Any, label: str) -> nn.Module:
+            def _wrapped_rf_pairs(n: int) -> Tuple[Tensor, Tensor]:
+                bx0, bx1 = pair_fn(n)
+                rf_seen_batches.append((bx0.clone(), bx1.clone()))
+                return bx0, bx1
+
+            out = train(model, _wrapped_rf_pairs, label)
+            rf_train_calls.append((out, pair_fn, label))
+            return out
+
+        reflow_ns: Dict[str, Any] = dict(ns)
+        reflow_ns.update(
+            {
+                "train": _spy_rf_train,
+                "n_pairs": 32,
+                "noise_pairs": noise_pairs,
+                "data_pairs": nonconst_data_pairs,
+            }
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(29)
+            exec(compile(reflow_cell, "2d_rf#reflow", "exec"), reflow_ns)
+            cp_x0, cp_x1 = reflow_ns["coupled_pairs"](64)
+        self.assertEqual(len(rf_train_calls), 1)
+        self.assertEqual(len(rf_seen_batches), 2)
+        self.assertIs(rf_train_calls[0][0], reflow_ns["model_reflow"])
+        self.assertIs(
+            reflow_ns["solver_reflow"].velocity_model.model, reflow_ns["model_reflow"]
+        )
+        for bx0, bx1 in rf_seen_batches:
+            torch.testing.assert_close(
+                bx1, 2.0 * bx0 + torch.tensor([[1.0, -0.5]]), rtol=0.0, atol=1e-6
+            )
+        self.assertEqual(tuple(cp_x0.shape), (64, 2))
+        self.assertEqual(tuple(cp_x1.shape), (64, 2))
+        torch.testing.assert_close(
+            cp_x1, 2.0 * cp_x0 + torch.tensor([[1.0, -0.5]]), rtol=0.0, atol=1e-6
+        )
+        self.assertGreater(cp_x0.unique(dim=0).shape[0], 1)
+        self.assertFalse(reflow_ns["model_reflow"].training)
+
+        # 9. REAL Cell 13 evaluation loop (kills wrong NFE labels & midpoint-at-low-NFE).
+        quad_vel.reset()
+        const_vel.reset()
+        eval_printed: List[str] = []
+        eval_plt = _StubPlt()
+        eval_teacher_steps = 8
+        eval_cell_small = eval_cell.replace("50000", "128").replace(
+            "eval_noise.split(2048)", "eval_noise.split(64)"
+        )
+        self.assertEqual(eval_cell_small.count("128"), 2)
+        self.assertIn("eval_noise.split(64)", eval_cell_small)
+        eval_ns: Dict[str, Any] = {
+            "torch": torch,
+            "Tensor": Tensor,
+            "plt": eval_plt,
+            "device": "cpu",
+            "sample_checkerboard": sample_checkerboard,
+            "solve": solve,
+            "solver_fm": solver_quad,
+            "solver_reflow": solver_lin,
+            "teacher_steps": eval_teacher_steps,
+            "print": lambda *a, **kw: eval_printed.append(" ".join(str(x) for x in a)),
+        }
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(31)
+            exec(compile(eval_cell_small, "2d_rf#eval_loop", "exec"), eval_ns)
+
+        self.assertEqual(quad_vel.calls, 2 * (1 + 2 + 4 + 8 + 2 * eval_teacher_steps))
+        self.assertEqual(const_vel.calls, 2 * (1 + 2 + 4 + 8 + 2 * eval_teacher_steps))
+        self.assertTrue(all(not f for f in quad_vel.grad_flags))
+        self.assertTrue(all(not f for f in const_vel.grad_flags))
+        self.assertEqual(eval_printed[0], "Target | support accuracy: 1.000")
+        grid_axes = eval_plt.axes_grids[0]
+        expected_titles = [
+            "NFE 1",
+            "NFE 2",
+            "NFE 4",
+            "NFE 8",
+            f"NFE {2 * eval_teacher_steps} (midpoint)",
+            "Target",
+        ]
+        eval_noise_used = eval_ns["eval_noise"]
+        for row_idx, label in enumerate(("Flow Matching", "Reflow")):
+            self.assertEqual(
+                [grid_axes[row_idx, c].titles[0] for c in range(6)],
+                expected_titles,
+            )
+            self.assertEqual(grid_axes[row_idx, 0].ylabels, [label])
+            row_lines = [ln for ln in eval_printed if ln.startswith(f"{label} |")]
+            self.assertEqual(len(row_lines), 5)
+            for col_idx, nfe in enumerate((1, 2, 4, 8)):
+                self.assertIn(f"{label} | NFE {nfe} |", row_lines[col_idx])
+            self.assertIn(
+                f"{label} | NFE {2 * eval_teacher_steps} (midpoint) |",
+                row_lines[4],
+            )
+        for col_idx, nfe in enumerate((1, 2, 4, 8)):
+            plotted = torch.stack(grid_axes[0, col_idx].scatter_calls[0][0], dim=1)
+            expected_euler = eval_noise_used + torch.tensor([[1.0, 1.0 - 1.0 / nfe]])
+            torch.testing.assert_close(plotted, expected_euler, rtol=0.0, atol=1e-5)
+        # Verify printed TV matches cell_tv(expected_euler_1, target) (kills TV(target, target)!).
+        expected_tv_nfe1 = cell_tv(
+            eval_noise_used + torch.tensor([[1.0, 0.0]]), eval_ns["target"]
+        )
+        self.assertGreater(expected_tv_nfe1, 0.05)
+        fm_nfe1_line = next(
+            ln for ln in eval_printed if ln.startswith("Flow Matching | NFE 1 |")
+        )
+        self.assertIn(f"cell TV: {expected_tv_nfe1:.3f}", fm_nfe1_line)
+        plotted_mid = torch.stack(grid_axes[0, 4].scatter_calls[0][0], dim=1)
+        torch.testing.assert_close(
+            plotted_mid,
+            eval_noise_used + torch.tensor([[1.0, 1.0]]),
+            rtol=0.0,
+            atol=1e-5,
+        )
+
+        # 10. REAL Cell 15 chord-deviation computation against closed-form oracles.
         printed_lines: List[str] = []
         plt_stub = _StubPlt()
         steps_q = 16
@@ -945,6 +1232,196 @@ class TestExampleNotebooksMath(unittest.TestCase):
         exec(compile(metric_prefix, "2d_mm#metrics_two", "exec"), m_ns3)
         self.assertAlmostEqual(float(m_ns3["in_support_match"].mean()), 1.0, places=7)
         self.assertAlmostEqual(float(m_ns3["shuffled_baseline"]), 0.5, places=7)
+
+    def test_notebooks_boundary_no_grad_seeding_tqdm_and_checkpoint_loading(
+        self,
+    ) -> None:
+        # 1. 2d_mean_flows: no broad UserWarning filter on torch, and strict < 2.0 upper edge.
+        mf_cells = _code_cells("2d_mean_flows.ipynb")
+        self.assertNotIn(
+            'warnings.filterwarnings("ignore", category=UserWarning, module="torch")',
+            mf_cells[0],
+        )
+        mf_data_cell = next(
+            c for c in mf_cells if "def checkerboard_support_accuracy(" in c
+        )
+        mf_ns: Dict[str, Any] = {"torch": torch, "Tensor": Tensor}
+        exec(compile(mf_data_cell, "2d_mean_flows#data", "exec"), mf_ns)
+        acc = mf_ns["checkerboard_support_accuracy"]
+        upper_edge = torch.tensor([[2.0, 0.0], [0.0, 2.0], [2.0, 2.0]]) / 0.45
+        lower_edge = torch.tensor([[-2.0, -2.0], [-2.0, 0.0], [0.0, -2.0]]) / 0.45
+        self.assertEqual(acc(upper_edge), 0.0)
+        self.assertEqual(acc(lower_edge), 1.0)
+
+        # 2. 2d_riemannian_flow_matching_flat_torus Cell 13 executes under no_grad and no empty tail cell.
+        ft_nb = json.loads(
+            (_EXAMPLES_DIR / "2d_riemannian_flow_matching_flat_torus.ipynb").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertTrue("".join(ft_nb["cells"][-1]["source"]).strip())
+        ft_sample_cell = next(
+            c
+            for c in _code_cells("2d_riemannian_flow_matching_flat_torus.ipynb")
+            if "RiemannianODESolver(" in c
+        )
+        ft_grad_flags: List[bool] = []
+
+        class _SpyRiemSolver:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def sample(self, x_init: Tensor, time_grid: Tensor, **_kw: Any) -> Tensor:
+                ft_grad_flags.append(torch.is_grad_enabled())
+                return x_init.unsqueeze(0).expand(len(time_grid), *x_init.shape)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            exec(
+                compile(
+                    ft_sample_cell.replace("batch_size = 50000", "batch_size = 8"),
+                    "2d_ft#sample",
+                    "exec",
+                ),
+                {
+                    "torch": torch,
+                    "device": "cpu",
+                    "wrap": lambda _m, x: x,
+                    "manifold": object(),
+                    "wrapped_vf": object(),
+                    "RiemannianODESolver": _SpyRiemSolver,
+                },
+            )
+        self.assertEqual(ft_grad_flags, [False])
+
+        # 3. 2d_flow_matching Cell 20 executes compute_likelihood under no_grad.
+        fm_ll_cell = next(
+            c
+            for c in _code_cells("2d_flow_matching.ipynb")
+            if "exact_log_p" in c and "compute_likelihood" in c
+        )
+        fm_ll_flags: List[bool] = []
+
+        class _SpyLLSolver:
+            def compute_likelihood(
+                self, x_1: Tensor, **_kw: Any
+            ) -> Tuple[Tensor, Tensor]:
+                fm_ll_flags.append(torch.is_grad_enabled())
+                return x_1, torch.zeros(x_1.shape[0])
+
+        exec(
+            compile(fm_ll_cell, "2d_fm#ll", "exec"),
+            {
+                "torch": torch,
+                "device": "cpu",
+                "Independent": torch.distributions.Independent,
+                "Normal": torch.distributions.Normal,
+                "solver": _SpyLLSolver(),
+                "x_1": torch.zeros((4, 2)),
+                "T": torch.tensor([1.0, 0.0]),
+                "step_size": 0.5,
+            },
+        )
+        self.assertEqual(len(fm_ll_flags), 11)
+        self.assertTrue(all(not f for f in fm_ll_flags))
+
+        # 4. make_moons notebooks seed random_state explicitly on every make_moons call.
+        for moons_nb in (
+            "2d_cnf_maximum_likelihood.ipynb",
+            "standalone_flow_matching.ipynb",
+            "standalone_discrete_flow_matching.ipynb",
+        ):
+            found_calls = 0
+            for idx, src in enumerate(_code_cells(moons_nb)):
+                tree = ast.parse(src, filename=f"{moons_nb}#cell{idx}")
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == "make_moons"
+                    ):
+                        found_calls += 1
+                        rs_kw = next(
+                            (kw for kw in node.keywords if kw.arg == "random_state"),
+                            None,
+                        )
+                        self.assertIsNotNone(
+                            rs_kw,
+                            f"{moons_nb}#cell{idx} make_moons missing random_state",
+                        )
+                        assert rs_kw is not None
+                        self.assertFalse(
+                            isinstance(rs_kw.value, ast.Constant)
+                            and rs_kw.value.value is None,
+                            f"{moons_nb}#cell{idx} make_moons random_state must not be None",
+                        )
+            self.assertGreater(found_calls, 0, moons_nb)
+
+        # 5. 2d_discrete_flow_matching Cell 14 saved outputs are coalesced (no 131-chunk tqdm bloat).
+        dfm_nb = json.loads(
+            (_EXAMPLES_DIR / "2d_discrete_flow_matching.ipynb").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertLessEqual(len(dfm_nb["cells"][14].get("outputs", [])), 2)
+
+        # 6. image/load_model_checkpoint.ipynb: sample_resolution precedence, no_grad, and adaptive step_size=None.
+        ckpt_nb = json.loads(
+            (_EXAMPLES_DIR / "image" / "load_model_checkpoint.ipynb").read_text(
+                encoding="utf-8"
+            )
+        )
+        ckpt_c3 = "".join(ckpt_nb["cells"][3]["source"])
+        ckpt_c5 = "".join(ckpt_nb["cells"][5]["source"])
+        res_snippet = ckpt_c3[
+            ckpt_c3.index("data_parts =") : ckpt_c3.index("batch_size =")
+        ]
+        for data_path, expected_res in (
+            ("/data/imagenet32_64", 32),
+            ("/data/imagenet_64", 64),
+            ("/data/imagenet64", 64),
+            ("/data/imagenet32", 32),
+        ):
+            r_ns: Dict[str, Any] = {
+                "Path": Path,
+                "args_dict": {"dataset": "imagenet", "data_path": data_path},
+            }
+            exec(compile(res_snippet, "load_ckpt#res", "exec"), r_ns)
+            self.assertEqual(r_ns["sample_resolution"], expected_res, data_path)
+
+        seen_ckpt_calls: List[Tuple[bool, Any]] = []
+
+        class _SpyCkptODE:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def sample(self, *, x_init: Tensor, step_size: Any, **_kw: Any) -> Tensor:
+                seen_ckpt_calls.append((torch.is_grad_enabled(), step_size))
+                return x_init
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            exec(
+                compile(ckpt_c5, "load_ckpt#sample", "exec"),
+                {
+                    "torch": torch,
+                    "device": torch.device("cpu"),
+                    "batch_size": 2,
+                    "sample_resolution": 4,
+                    "is_discrete": False,
+                    "model": nn.Identity(),
+                    "CFGScaledModel": lambda model: model,
+                    "ODESolver": _SpyCkptODE,
+                    "args_dict": {
+                        "dataset": "cifar10",
+                        "edm_schedule": False,
+                        "ode_method": "dopri5",
+                        "ode_options": {"step_size": 0.01},
+                        "cfg_scale": 0.0,
+                    },
+                },
+            )
+        self.assertEqual(seen_ckpt_calls, [(False, None)])
 
 
 if __name__ == "__main__":
