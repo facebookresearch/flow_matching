@@ -11,7 +11,7 @@ import secrets
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 from data import DataState
@@ -19,6 +19,88 @@ from torch import nn
 from torch.optim import Optimizer
 
 CHECKPOINT_FORMAT_VERSION = 2
+
+
+def _validate_cpu_rng_tensor(val: Any) -> Optional[torch.Tensor]:
+    if (
+        not isinstance(val, torch.Tensor)
+        or val.dtype != torch.uint8
+        or val.ndim != 1
+        or val.layout != torch.strided
+        or val.is_meta
+    ):
+        return None
+    try:
+        cand = val.cpu().contiguous()
+        torch.Generator().set_state(cand)
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    return cand
+
+
+def _validate_cuda_rng_tensor(
+    val: Any, device: Optional[torch.device] = None
+) -> Optional[torch.Tensor]:
+    if (
+        not isinstance(val, torch.Tensor)
+        or val.dtype != torch.uint8
+        or val.ndim != 1
+        or val.layout != torch.strided
+        or val.is_meta
+        or val.numel() == 0
+    ):
+        return None
+    try:
+        cand = val.cpu().contiguous()
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    if torch.cuda.is_available():
+        gen_dev = (
+            device
+            if (device is not None and device.type == "cuda")
+            else torch.device("cuda")
+        )
+        try:
+            torch.Generator(device=gen_dev).set_state(cand)
+        except (RuntimeError, TypeError, ValueError):
+            return None
+    return cand
+
+
+def _validate_rank_rng_states(
+    rank_rng_states: Any, expected_world_size: int
+) -> List[Dict[str, Optional[torch.Tensor]]]:
+    if not isinstance(rank_rng_states, list):
+        raise ValueError(
+            f"rank_rng_states must be a list or None, got {type(rank_rng_states).__name__}."
+        )
+    if len(rank_rng_states) != expected_world_size:
+        raise ValueError(
+            f"rank_rng_states length ({len(rank_rng_states)}) must match "
+            f"world_size ({expected_world_size})."
+        )
+    normalized: List[Dict[str, Optional[torch.Tensor]]] = []
+    for idx, entry in enumerate(rank_rng_states):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"rank_rng_states[{idx}] must be a dict, got {type(entry).__name__}."
+            )
+        cpu_t = _validate_cpu_rng_tensor(entry.get("cpu"))
+        if cpu_t is None:
+            raise ValueError(
+                f"rank_rng_states[{idx}]['cpu'] must be a valid PyTorch CPU RNG state tensor."
+            )
+        cuda_val = entry.get("cuda")
+        cuda_t: Optional[torch.Tensor] = None
+        if cuda_val is not None:
+            cuda_t = _validate_cuda_rng_tensor(cuda_val)
+            if cuda_t is None:
+                raise ValueError(
+                    f"rank_rng_states[{idx}]['cuda'] must be None or a valid "
+                    "PyTorch CUDA RNG state tensor."
+                )
+        normalized.append({"cpu": cpu_t, "cuda": cuda_t})
+    return normalized
 
 
 class TrainState:
@@ -151,23 +233,66 @@ class TrainState:
             if isinstance(saved_schedule, dict):
                 self._optim_schedule = dict(saved_schedule)
             rng_state = loaded_state.get("rng_state")
-            if isinstance(rng_state, dict):
+            cuda_available = torch.cuda.is_available()
+            per_rank_rng = loaded_state.get("rng_state_per_rank")
+            own_cpu_t: Optional[torch.Tensor] = None
+            own_cuda_t: Optional[torch.Tensor] = None
+            own_rng_valid = False
+            if (
+                isinstance(per_rank_rng, list)
+                and len(per_rank_rng) == current_world_size
+                and type(rank) is int
+                and 0 <= rank < len(per_rank_rng)
+                and isinstance(per_rank_rng[rank], dict)
+            ):
+                candidate = per_rank_rng[rank]
+                cand_cpu = _validate_cpu_rng_tensor(candidate.get("cpu"))
+                raw_cuda = candidate.get("cuda")
+                cand_cuda = (
+                    None
+                    if raw_cuda is None
+                    else _validate_cuda_rng_tensor(raw_cuda, device=device)
+                )
+                if cand_cpu is not None and (raw_cuda is None or cand_cuda is not None):
+                    own_cpu_t = cand_cpu
+                    own_cuda_t = cand_cuda
+                    own_rng_valid = True
+
+            if own_rng_valid and own_cpu_t is not None:
+                torch.set_rng_state(own_cpu_t)
+                if cuda_available and own_cuda_t is not None:
+                    if device.type == "cuda":
+                        torch.cuda.set_rng_state(own_cuda_t, device=device)
+                    else:
+                        torch.cuda.set_rng_state(own_cuda_t)
+            elif isinstance(rng_state, dict):
                 cpu_rng = rng_state.get("cpu")
                 if rank == 0:
-                    if isinstance(cpu_rng, torch.Tensor):
-                        torch.set_rng_state(cpu_rng.cpu())
+                    valid_cpu = _validate_cpu_rng_tensor(cpu_rng)
+                    if valid_cpu is not None:
+                        torch.set_rng_state(valid_cpu)
                     cuda_rng = rng_state.get("cuda")
-                    if torch.cuda.is_available():
-                        if isinstance(cuda_rng, torch.Tensor):
+                    if cuda_available:
+                        valid_cuda = _validate_cuda_rng_tensor(cuda_rng, device=device)
+                        if valid_cuda is not None:
                             if device.type == "cuda":
-                                torch.cuda.set_rng_state(cuda_rng.cpu(), device=device)
+                                torch.cuda.set_rng_state(valid_cuda, device=device)
                             else:
-                                torch.cuda.set_rng_state(cuda_rng.cpu())
+                                torch.cuda.set_rng_state(valid_cuda)
                         elif (
                             isinstance(cuda_rng, list)
                             and len(cuda_rng) == torch.cuda.device_count()
                         ):
-                            torch.cuda.set_rng_state_all([s.cpu() for s in cuda_rng])
+                            validated_all = [
+                                _validate_cuda_rng_tensor(
+                                    s, device=torch.device(f"cuda:{i}")
+                                )
+                                for i, s in enumerate(cuda_rng)
+                            ]
+                            if all(s is not None for s in validated_all):
+                                torch.cuda.set_rng_state_all(
+                                    [s for s in validated_all if s is not None]
+                                )
                 else:
                     # Derive a distinct deterministic per-(step, rank) seed so non-zero
                     # ranks stay independent and advance across repeated resumes.
@@ -192,7 +317,17 @@ class TrainState:
                     f"No checkpoint found at {ckpt_path}. Returned the same state as input"
                 )
 
-    def save_checkpoint(self, ckpt_dir: Path, rank: int) -> None:
+    def save_checkpoint(
+        self,
+        ckpt_dir: Path,
+        rank: int,
+        rank_rng_states: Optional[List[Any]] = None,
+    ) -> None:
+        normalized_per_rank: Optional[List[Dict[str, Optional[torch.Tensor]]]] = None
+        if rank_rng_states is not None:
+            normalized_per_rank = _validate_rank_rng_states(
+                rank_rng_states, self._current_world_size()
+            )
         if rank != 0:
             return
         ckpt_path = Path(ckpt_dir)
@@ -211,6 +346,8 @@ class TrainState:
                 ),
             },
         }
+        if normalized_per_rank is not None:
+            saved_state["rng_state_per_rank"] = normalized_per_rank
         if self._scaler is not None:
             scaler_state = self._scaler.state_dict()
             if scaler_state:

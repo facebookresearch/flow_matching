@@ -361,7 +361,7 @@ def _run(args: argparse.Namespace) -> None:
     optimizer, lr_schedule = _build_optimizer_and_scheduler(model_without_ddp, args)
     loss_scaler = NativeScaler(device=device.type)
 
-    load_model(
+    checkpoint_epoch = load_model(
         args=args,
         model_without_ddp=model_without_ddp,
         optimizer=optimizer,
@@ -378,18 +378,22 @@ def _run(args: argparse.Namespace) -> None:
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:
+        # Log and name snapshots with the evaluated checkpoint's epoch.
+        eval_epoch = (
+            checkpoint_epoch if checkpoint_epoch is not None else args.start_epoch
+        )
         eval_stats = eval_model(
             model=model,
             data_loader=data_loader_eval,
             device=device,
-            epoch=args.start_epoch,
+            epoch=eval_epoch,
             fid_samples=local_fid_samples,
             args=args,
         )
         _append_log(
             args.output_dir,
             {
-                "epoch": args.start_epoch,
+                "epoch": eval_epoch,
                 **{f"eval_{k}": v for k, v in eval_stats.items()},
             },
         )

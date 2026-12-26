@@ -10,7 +10,7 @@ import os
 import pickle
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List
 
 import omegaconf as _omegaconf
 import torch
@@ -487,18 +487,53 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
             if completed_step % cfg.training.snapshot == 0:
                 logger.info("Saving checkpoint...", step=completed_step)
 
-                state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+                _save_checkpoint_with_rng(
+                    state=state,
+                    ckpt_dir=work_dirs.checkpoint,
+                    rank=rank,
+                    device=device,
+                )
                 last_saved_step = completed_step
 
-        if (last_saved_step < num_train_steps) and (rank == 0):
+        if last_saved_step < num_train_steps:
+            # Every rank exits the training loop with the same last_saved_step, so
+            # gather per-rank RNG states for the final non-periodic checkpoint too.
             state.step = num_train_steps + 1
-            logger.info("Saving final checkpoint...", step=num_train_steps)
+            if rank == 0:
+                logger.info("Saving final checkpoint...", step=num_train_steps)
 
-            state.save_checkpoint(ckpt_dir=work_dirs.checkpoint, rank=rank)
+            _save_checkpoint_with_rng(
+                state=state,
+                ckpt_dir=work_dirs.checkpoint,
+                rank=rank,
+                device=device,
+            )
     except BaseException:
         logger.finish(exit_code=1)
         raise
     logger.finish()
+
+
+def _save_checkpoint_with_rng(
+    state: TrainState, ckpt_dir: Path, rank: int, device: torch.device
+) -> None:
+    save_kwargs: Dict[str, Any] = {}
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        local_cuda_rng = None
+        if torch.cuda.is_available():
+            local_cuda_rng = (
+                torch.cuda.get_rng_state(device=device)
+                if device.type == "cuda"
+                else torch.cuda.get_rng_state()
+            )
+        local_rng = {
+            "cpu": torch.get_rng_state(),
+            "cuda": local_cuda_rng,
+        }
+        rank_rng_states: List[Any] = [None] * dist.get_world_size()
+        dist.all_gather_object(rank_rng_states, local_rng)
+        save_kwargs["rank_rng_states"] = rank_rng_states
+    state.save_checkpoint(ckpt_dir=ckpt_dir, rank=rank, **save_kwargs)
 
 
 def _all_reduce_mean(tensor: torch.Tensor) -> torch.Tensor:

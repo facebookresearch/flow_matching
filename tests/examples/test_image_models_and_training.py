@@ -1297,7 +1297,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                         "instantiate_model",
                         side_effect=lambda **_kw: ema_mod.EMA(nn.Linear(4, 2)),
                     ),
-                    patch.object(train_mod, "load_model"),
+                    patch.object(train_mod, "load_model", return_value=None),
                     patch.object(train_mod, "save_model", side_effect=_fake_save),
                     patch.object(
                         train_mod, "train_one_epoch", return_value={"loss": 0.1}
@@ -1319,8 +1319,10 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                     for _ in range(10)
                 ]
                 seen_first_20_classes: List[int] = []
+                seen_eval_epochs: List[int] = []
 
                 def _capture_first_20(**kw: Any) -> Dict[str, float]:
+                    seen_eval_epochs.append(kw["epoch"])
                     for _, lbls in kw["data_loader"]:
                         seen_first_20_classes.extend(lbls.tolist())
                         if len(seen_first_20_classes) >= 20:
@@ -1335,7 +1337,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                         "instantiate_model",
                         side_effect=lambda **_kw: ema_mod.EMA(nn.Linear(4, 2)),
                     ),
-                    patch.object(train_mod, "load_model"),
+                    patch.object(train_mod, "load_model", return_value=5),
                     patch.object(
                         train_mod, "eval_model", side_effect=_capture_first_20
                     ),
@@ -1344,6 +1346,80 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                         _make_args(eval_only=True, batch_size=4, fid_samples=20)
                     )
                 self.assertGreaterEqual(len(set(seen_first_20_classes[:20])), 5)
+                # Eval-only runs report the evaluated checkpoint's epoch, not start_epoch.
+                self.assertEqual(seen_eval_epochs, [5])
+
+                # Real (unmocked) load_model + _run(eval_only=True): evaluating two
+                # checkpoints into the same output_dir logs their distinct checkpoint
+                # epochs (2 and 5) and passes distinct snapshot epochs instead of 0;
+                # invalid/missing checkpoint epochs fall back to args.start_epoch.
+                eval_out = pathlib.Path(tmpdir) / "eval_epochs_real"
+                eval_out.mkdir(parents=True, exist_ok=True)
+                with torch.random.fork_rng(devices=cuda_devs):
+                    ref_model = ema_mod.EMA(nn.Linear(4, 2))
+                    ckpt_2 = eval_out / "ckpt_2.pth"
+                    ckpt_5 = eval_out / "ckpt_5.pth"
+                    ckpt_bad = eval_out / "ckpt_bad.pth"
+                    torch.save({"model": ref_model.state_dict(), "epoch": 2}, ckpt_2)
+                    torch.save({"model": ref_model.state_dict(), "epoch": 5}, ckpt_5)
+                    torch.save(
+                        {"model": ref_model.state_dict(), "epoch": True}, ckpt_bad
+                    )
+                    ls_mod = importlib.import_module("training.load_and_save")
+                    self.assertIsNone(
+                        ls_mod.load_model(
+                            _make_args(eval_only=True, resume=""),
+                            ema_mod.EMA(nn.Linear(4, 2)),
+                        )
+                    )
+                    self.assertEqual(
+                        ls_mod.load_model(
+                            _make_args(eval_only=True, resume=str(ckpt_2)),
+                            ema_mod.EMA(nn.Linear(4, 2)),
+                        ),
+                        2,
+                    )
+                    self.assertIsNone(
+                        ls_mod.load_model(
+                            _make_args(eval_only=True, resume=str(ckpt_bad)),
+                            ema_mod.EMA(nn.Linear(4, 2)),
+                        )
+                    )
+                real_eval_epochs: List[int] = []
+
+                def _record_real_eval(**kw: Any) -> Dict[str, float]:
+                    real_eval_epochs.append(kw["epoch"])
+                    return {"fid": 1.0}
+
+                for ckpt_p, st_ep in ((ckpt_2, 0), (ckpt_5, 0), (ckpt_bad, 7)):
+                    with (
+                        torch.random.fork_rng(devices=cuda_devs),
+                        patch.object(train_mod, "_build_dataset", return_value=tiny_ds),
+                        patch.object(
+                            train_mod,
+                            "instantiate_model",
+                            side_effect=lambda **_kw: ema_mod.EMA(nn.Linear(4, 2)),
+                        ),
+                        patch.object(
+                            train_mod, "eval_model", side_effect=_record_real_eval
+                        ),
+                    ):
+                        train_mod._run(
+                            _make_args(
+                                output_dir=str(eval_out),
+                                eval_only=True,
+                                resume=str(ckpt_p),
+                                start_epoch=st_ep,
+                            )
+                        )
+                self.assertEqual(real_eval_epochs, [2, 5, 7])
+                log_rows = [
+                    json.loads(line)
+                    for line in (eval_out / "log.txt")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                ]
+                self.assertEqual([r["epoch"] for r in log_rows], [2, 5, 7])
 
                 args_json_path = pathlib.Path(tmpdir) / "args.json"
                 args_json_path.write_text('{"sentinel": "keep_me"}', encoding="utf-8")
@@ -1356,7 +1432,7 @@ class TestImageModelsAndTrainingFixes(unittest.TestCase):
                         "instantiate_model",
                         side_effect=lambda **_kw: ema_mod.EMA(nn.Linear(4, 2)),
                     ),
-                    patch.object(train_mod, "load_model"),
+                    patch.object(train_mod, "load_model", return_value=None),
                     patch.object(train_mod, "eval_model", side_effect=_fake_eval),
                     patch.object(
                         train_mod,

@@ -472,9 +472,10 @@ def load_model(
     optimizer: Optional[torch.optim.Optimizer] = None,
     loss_scaler: Optional[Any] = None,
     lr_schedule: Optional[Any] = None,
-) -> None:
+) -> Optional[int]:
+    """Load ``args.resume`` and return the checkpoint's epoch (``None`` when absent or invalid)."""
     if not args.resume:
-        return
+        return None
 
     checkpoint = _load_checkpoint(args.resume)
     if not isinstance(checkpoint, dict) or "model" not in checkpoint:
@@ -498,9 +499,11 @@ def load_model(
 
     model_without_ddp.load_state_dict(checkpoint["model"])
     logger.info("Resumed checkpoint %s", _redact_checkpoint_url(args.resume))
+    raw_epoch = checkpoint.get("epoch")
+    checkpoint_epoch = raw_epoch if type(raw_epoch) is int and raw_epoch >= 0 else None
 
     if not restore_training_state or optimizer is None:
-        return
+        return checkpoint_epoch
 
     optimizer.load_state_dict(checkpoint["optimizer"])
     if lr_schedule is not None and "lr_schedule" in checkpoint:
@@ -509,3 +512,4 @@ def load_model(
         loss_scaler.load_state_dict(checkpoint["scaler"])
     args.start_epoch = checkpoint["epoch"] + 1
     logger.info("Restored optimizer, scheduler, and start_epoch=%d", args.start_epoch)
+    return checkpoint_epoch
