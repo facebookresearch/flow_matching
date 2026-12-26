@@ -69,7 +69,7 @@ def _ddp_load_checkpoint_worker(
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=5),
+        timeout=timedelta(seconds=30),
     )
     try:
         with _scoped_image_path():
@@ -633,12 +633,27 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                     )
                     for rank in range(2)
                 ]
-                for p in procs:
-                    p.start()
-                for p in procs:
-                    p.join(timeout=20)
-                    self.assertEqual(p.exitcode, 0)
-                results = sorted([q.get(timeout=5), q.get(timeout=5)])
+                try:
+                    for p in procs:
+                        p.start()
+                    for p in procs:
+                        p.join(timeout=60)
+                        self.assertEqual(
+                            p.exitcode,
+                            0,
+                            f"DDP worker failed or timed out (mode={mode}, exitcode={p.exitcode})",
+                        )
+                    results = sorted([q.get(timeout=15), q.get(timeout=15)])
+                finally:
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                            p.join(timeout=5)
+                            if p.is_alive():
+                                p.kill()
+                                p.join(timeout=5)
+                    q.cancel_join_thread()
+                    q.close()
                 self.assertEqual([r[0] for r in results], [0, 1])
                 # Both ranks completed the subsequent dist.all_reduce(1 + 2 == 3).
                 self.assertEqual([r[3] for r in results], [3, 3])

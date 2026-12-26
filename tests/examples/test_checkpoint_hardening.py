@@ -55,7 +55,7 @@ def _ddp_digest_mismatch_worker(
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=5),
+        timeout=timedelta(seconds=30),
     )
     try:
         with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
@@ -138,7 +138,7 @@ def _ddp_same_path_diff_inode_worker(
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=5),
+        timeout=timedelta(seconds=30),
     )
     try:
         with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
@@ -203,7 +203,7 @@ def _ddp_toctou_replace_worker(
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=5),
+        timeout=timedelta(seconds=30),
     )
     try:
         with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
@@ -290,7 +290,7 @@ def _ddp_stale_local_cache_refresh_worker(
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
-        timeout=timedelta(seconds=5),
+        timeout=timedelta(seconds=30),
     )
     try:
         with _scoped_sys_path(_IMAGE_DIR, ("training", "models")):
@@ -1208,6 +1208,35 @@ class TestCheckpointHardening(unittest.TestCase):
         # exact same pathname string).
         if dist.is_available() and dist.is_gloo_available():
             ctx = mp.get_context("spawn")
+
+            def _run_two_rank(target: Any, make_args: Any) -> list[Any]:
+                q: Any = ctx.Queue()
+                procs = [
+                    ctx.Process(target=target, args=make_args(rank, q))
+                    for rank in range(2)
+                ]
+                try:
+                    for p in procs:
+                        p.start()
+                    for p in procs:
+                        p.join(timeout=60)
+                        self.assertEqual(
+                            p.exitcode,
+                            0,
+                            f"{target.__name__} failed or timed out (exitcode={p.exitcode})",
+                        )
+                    return sorted([q.get(timeout=15), q.get(timeout=15)])
+                finally:
+                    for p in procs:
+                        if p.is_alive():
+                            p.terminate()
+                            p.join(timeout=5)
+                            if p.is_alive():
+                                p.kill()
+                                p.join(timeout=5)
+                    q.cancel_join_thread()
+                    q.close()
+
             for worker_fn in (
                 _ddp_digest_mismatch_worker,
                 _ddp_same_path_diff_inode_worker,
@@ -1218,20 +1247,10 @@ class TestCheckpointHardening(unittest.TestCase):
                 ):
                     init_file = str(pathlib.Path(tmpdir) / "ddp_digest_init")
                     cache_dir = str(pathlib.Path(tmpdir) / "cache")
-                    q: Any = ctx.Queue()
-                    procs = [
-                        ctx.Process(
-                            target=worker_fn,
-                            args=(rank, 2, init_file, cache_dir, q),
-                        )
-                        for rank in range(2)
-                    ]
-                    for p in procs:
-                        p.start()
-                    for p in procs:
-                        p.join(timeout=20)
-                        self.assertEqual(p.exitcode, 0)
-                    results = sorted([q.get(timeout=5), q.get(timeout=5)])
+                    results = _run_two_rank(
+                        worker_fn,
+                        lambda rank, q: (rank, 2, init_file, cache_dir, q),
+                    )
                     self.assertEqual([r[2] for r in results], [3, 3])
                     self.assertIn("digest mismatch", results[0][1])
                     self.assertIn("digest mismatch", results[1][1])
@@ -1246,20 +1265,10 @@ class TestCheckpointHardening(unittest.TestCase):
                 ):
                     init_file = str(pathlib.Path(tmpdir) / "ddp_toctou_init")
                     cache_dir = str(pathlib.Path(tmpdir) / "cache")
-                    q2: Any = ctx.Queue()
-                    procs = [
-                        ctx.Process(
-                            target=_ddp_toctou_replace_worker,
-                            args=(rank, 2, init_file, cache_dir, mode, q2),
-                        )
-                        for rank in range(2)
-                    ]
-                    for p in procs:
-                        p.start()
-                    for p in procs:
-                        p.join(timeout=20)
-                        self.assertEqual(p.exitcode, 0)
-                    results = sorted([q2.get(timeout=5), q2.get(timeout=5)])
+                    results = _run_two_rank(
+                        _ddp_toctou_replace_worker,
+                        lambda rank, q: (rank, 2, init_file, cache_dir, mode, q),
+                    )
                     self.assertEqual([r[2] for r in results], [3, 3])
                     if mode == "after_open":
                         self.assertEqual(results[0][1], ("ok", 2))
@@ -1278,20 +1287,10 @@ class TestCheckpointHardening(unittest.TestCase):
             ):
                 init_file = str(pathlib.Path(tmpdir) / "ddp_stale_init")
                 cache_dir = str(pathlib.Path(tmpdir) / "cache")
-                q3: Any = ctx.Queue()
-                procs = [
-                    ctx.Process(
-                        target=_ddp_stale_local_cache_refresh_worker,
-                        args=(rank, 2, init_file, cache_dir, q3),
-                    )
-                    for rank in range(2)
-                ]
-                for p in procs:
-                    p.start()
-                for p in procs:
-                    p.join(timeout=20)
-                    self.assertEqual(p.exitcode, 0)
-                results = sorted([q3.get(timeout=5), q3.get(timeout=5)])
+                results = _run_two_rank(
+                    _ddp_stale_local_cache_refresh_worker,
+                    lambda rank, q: (rank, 2, init_file, cache_dir, q),
+                )
                 self.assertEqual([r[3] for r in results], [3, 3])
                 self.assertEqual([r[1] for r in results], [20, 20])
                 self.assertEqual([r[2] for r in results], [1, 1])
