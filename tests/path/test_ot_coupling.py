@@ -1133,6 +1133,57 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 manifold=_BadShapeManifold(),
             )
 
+        # 5. c_cross extreme scale separation (1e-200 vs 1e200: c_diff loses x_0 completely)
+        #    and log_f_cap overflow guard (sa * sb / reg > exp(700) in float64).
+        p_cc = sinkhorn_plan(
+            torch.tensor([[1e-200], [0.0]], dtype=torch.float64),
+            torch.tensor([[1e200], [0.0]], dtype=torch.float64),
+            reg=0.1,
+            num_iters=30,
+            normalize_cost=False,
+        )
+        torch.testing.assert_close(
+            p_cc,
+            torch.tensor([[0.5, 0.0], [0.0, 0.5]], dtype=torch.float64),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        p_cap = sinkhorn_plan(
+            torch.tensor([[0.0], [1e100]], dtype=torch.float64),
+            torch.tensor([[0.0], [1e100]], dtype=torch.float64),
+            reg=1e-200,
+            num_iters=10,
+            normalize_cost=False,
+        )
+        torch.testing.assert_close(
+            p_cap,
+            torch.tensor([[0.5, 0.0], [0.0, 0.5]], dtype=torch.float64),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_replace_false_above_2_pow_24_is_random_distinct_and_seeded(self) -> None:
+        """Verify Gumbel-top-k without-replacement sampling for B > 4096 (B^2 > 2^24)."""
+        batch = 4097
+        x_0 = torch.linspace(0.0, 1.0, batch, dtype=torch.float32)[:, None]
+        x_1 = x_0.flip(0) + 0.5
+
+        def pairs(seed: int) -> torch.Tensor:
+            gen = torch.Generator().manual_seed(seed)
+            p_0, p_1 = sample_ot_coupling(
+                x_0, x_1, reg=5.0, num_iters=1, replace=False, generator=gen
+            )
+            i = torch.round(p_0[:, 0] * (batch - 1)).long()
+            j = (batch - 1) - torch.round((p_1[:, 0] - 0.5) * (batch - 1)).long()
+            return i * batch + j
+
+        a, a_again, b = pairs(0), pairs(0), pairs(1)
+        self.assertEqual(torch.unique(a).numel(), batch)
+        torch.testing.assert_close(
+            torch.sort(a).values, torch.sort(a_again).values, rtol=0, atol=0
+        )
+        self.assertFalse(torch.equal(torch.sort(a).values, torch.sort(b).values))
+
 
 if __name__ == "__main__":
     unittest.main()

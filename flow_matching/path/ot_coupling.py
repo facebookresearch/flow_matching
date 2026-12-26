@@ -216,13 +216,30 @@ def _pairwise_cost_matrix(
         # requires_grad values and bounded chunk memory.
         feat_w = x0_w.shape[1]
         d_chunk = max(1, 2_000_000 // max(1, batch_size * batch_size))
-        c_diff = x0_w.new_zeros((batch_size, batch_size))
-        for d0 in range(0, feat_w, d_chunk):
-            d1 = min(feat_w, d0 + d_chunk)
-            r_ch = (a_w[:, d0:d1].unsqueeze(1) - b_w[:, d0:d1].unsqueeze(0)).square()
-            r_ch = r_ch - r_ch.amin(dim=1, keepdim=True)
-            r_ch = r_ch - r_ch.amin(dim=0, keepdim=True)
-            c_diff = c_diff + r_ch.sum(dim=-1)
+        if -(-feat_w // d_chunk) <= 8:
+            c_diff = x0_w.new_zeros((batch_size, batch_size))
+            for d0 in range(0, feat_w, d_chunk):
+                d1 = min(feat_w, d0 + d_chunk)
+                r_ch = (
+                    a_w[:, d0:d1].unsqueeze(1) - b_w[:, d0:d1].unsqueeze(0)
+                ).square()
+                r_ch = r_ch - r_ch.amin(dim=1, keepdim=True)
+                r_ch = r_ch - r_ch.amin(dim=0, keepdim=True)
+                c_diff = c_diff + r_ch.sum(dim=-1)
+        else:
+            # Many feature chunks (e.g. B=1024, D=3072): use 4M-element row-chunked
+            # direct squared differences in work_dtype with whole-matrix minima to
+            # avoid D per-feature passes and O(D) saved autograd tensors.
+            r_rows = max(1, 4_000_000 // max(1, batch_size * feat_w))
+            c_diff = torch.cat(
+                [
+                    (a_w[i0 : i0 + r_rows].unsqueeze(1) - b_w.unsqueeze(0))
+                    .square()
+                    .sum(dim=-1)
+                    for i0 in range(0, batch_size, r_rows)
+                ],
+                dim=0,
+            )
         c_diff = c_diff - c_diff.amin(dim=1, keepdim=True)
         c_diff = c_diff - c_diff.amin(dim=0, keepdim=True)
         # 5th-order C^2 smootherstep on max(|delta|, log_orth) in [4, 6]:
@@ -279,17 +296,47 @@ def _pairwise_cost_matrix(
     b_n = b / safe_pre
     total_scale = torch.where(raw_ok, safe_pre, safe_si * safe_pre)
 
-    # Use ONE unified row-chunked squared-difference reduction (<= 500k elements
-    # = ~2 MiB peak HBM, 3.85x less CUDA HBM than unchunked at B=256, D=32) for
-    # both no_grad and requires_grad and both sq_euclidean and euclidean so both
-    # modes match bitwise (avoiding cdist reduction/rounding drift on ULP-scale
-    # near-ties and preserving 2nd-order vmap+grad across PyTorch 2.1-2.16).
+    # Up to 4M elements, use one unified 500k-element row-chunked squared-difference
+    # reduction (~4.3 MiB vs 16.6 MiB HBM at B=256, D=32, bitwise no_grad == grad
+    # parity on ULP near-ties, and 2nd-order vmap+grad on PyTorch 2.1-2.16). Above
+    # 4M elements (e.g. B=1024, D=3072 or B=4096, D=32), restore main's exact
+    # non-MM cdist dispatch on eager non-grad non-functorch calls and 4M-element
+    # chunks elsewhere so large batches match main's CUDA speed and HBM.
     feat_dim = x0_flat.shape[1]
     elem_count = batch_size * batch_size * feat_dim
-    chunk_budget = 500_000
+    chunk_budget = 500_000 if elem_count <= 4_000_000 else 4_000_000
+    in_functorch = not _is_compiling() and torch._C._are_functorch_transforms_active()
+    has_fwd_ad = (
+        not _is_compiling()
+        and not in_functorch
+        and (
+            torch.autograd.forward_ad.unpack_dual(a_n).tangent is not None
+            or torch.autograd.forward_ad.unpack_dual(b_n).tangent is not None
+        )
+    )
+    needs_grad = a_n.requires_grad or b_n.requires_grad or has_fwd_ad
     if elem_count <= chunk_budget:
         diff_n = a_n.unsqueeze(1) - b_n.unsqueeze(0)
         sq_dist_n = (diff_n * diff_n).sum(dim=-1)
+        if cost == "sq_euclidean":
+            unit_cost = sq_dist_n
+        else:
+            pos = sq_dist_n > 0.0
+            unit_cost = torch.where(
+                pos,
+                torch.sqrt(torch.where(pos, sq_dist_n, one_a)),
+                sq_dist_n,
+            )
+    elif (
+        elem_count > 4_000_000
+        and not needs_grad
+        and not _is_compiling()
+        and not in_functorch
+    ):
+        dist_n = torch.cdist(
+            a_n, b_n, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+        )
+        unit_cost = dist_n.square() if cost == "sq_euclidean" else dist_n
     else:
         row_chunk = max(1, chunk_budget // max(1, batch_size * feat_dim))
         sq_dist_n = torch.cat(
@@ -301,15 +348,15 @@ def _pairwise_cost_matrix(
             ],
             dim=0,
         )
-    if cost == "sq_euclidean":
-        unit_cost = sq_dist_n
-    else:
-        pos = sq_dist_n > 0.0
-        unit_cost = torch.where(
-            pos,
-            torch.sqrt(torch.where(pos, sq_dist_n, one_a)),
-            sq_dist_n,
-        )
+        if cost == "sq_euclidean":
+            unit_cost = sq_dist_n
+        else:
+            pos = sq_dist_n > 0.0
+            unit_cost = torch.where(
+                pos,
+                torch.sqrt(torch.where(pos, sq_dist_n, one_a)),
+                sq_dist_n,
+            )
 
     if normalize_cost:
         mean_u = unit_cost.mean()
@@ -399,14 +446,18 @@ def sinkhorn_plan(
             ``"manifold_sq"`` or ``"manifold"``. Defaults to ``None``.
         normalize_cost (bool): If ``True``, divide the pairwise cost matrix by
             its mean (when positive, keeping normalization differentiable) so
-            ``reg`` is scale-invariant across data scales. Defaults to ``True``.
+            ``reg`` is scale-invariant across data scales. With ``False`` and
+            ``cost="sq_euclidean"``, the cost is built in float64 (float32 on
+            MPS); plans after a finite ``num_iters`` can differ from earlier
+            versions, while converged plans are the same. Defaults to ``True``.
 
     Raises:
         TypeError: If arguments have invalid types.
         ValueError: If shapes/devices do not match, ``reg <= 0``,
             ``num_iters < 1``, ``cost`` is unknown, ``manifold`` is passed
-            with a Euclidean cost, or non-2-D tensors are passed with a
-            manifold cost.
+            with a Euclidean cost, non-2-D tensors are passed with a
+            manifold cost, or ``manifold.dist`` does not return shape
+            ``(B, B)``.
 
     Returns:
         Tensor: Doubly-stochastic coupling matrix ``P`` of shape ``(B, B)``
@@ -474,7 +525,6 @@ def sinkhorn_plan(
             # matches finite differences even before full Sinkhorn convergence).
             safe_cost = safe_cost - safe_cost.amin(dim=1, keepdim=True)
             safe_cost = safe_cost - safe_cost.amin(dim=0, keepdim=True)
-        neg_cost = -safe_cost
         min_log_k = -1e30 if acc_dtype == torch.float32 else -1e200
         # Keep batch_size arithmetic on-device via torch.full so dynamic-shape compile
         # (SymInt batch_size on PyTorch 2.5+) works without math.log(SymInt) or CUDA syncs.
@@ -489,11 +539,10 @@ def sinkhorn_plan(
         reg_init = max(reg_f, 0.5)
         n_anneal = min(iters_i // 2, 40) if (reg_f < 0.5 and iters_i >= 10) else 0
         if deferred_log_scales is not None:
-            # Multiply neg_cost in work_dtype (float64 off MPS) by exp(lf) BEFORE
-            # clamping/narrowing to acc_dtype so tiny ratios (e.g. 10^2 / 2^160 on
-            # float32 [0, 2^80, 2^80+10]) never underflow float32 before rescaling,
+            # Multiply safe_cost in work_dtype (float64 off MPS) by -exp(lf) BEFORE
+            # clamping/narrowing to acc_dtype (avoiding a separate neg_cost (B, B) buffer),
             # while upper-capping only against finfo(work_dtype).max (no lower clamp).
-            max_log_work = 700.0 if neg_cost.dtype == torch.float64 else 84.0
+            max_log_work = 700.0 if safe_cost.dtype == torch.float64 else 84.0
             c_max = safe_cost.detach().amax()
             log_f_cap = max_log_work - torch.log(c_max.clamp_min(1.0))
             log_sa_sb = deferred_log_scales[0] + deferred_log_scales[1]
@@ -504,7 +553,7 @@ def sinkhorn_plan(
                     rk = rk * ratio
                     lf_cur = (log_sa_sb - math.log(rk)).clamp(max=log_f_cap)
                     log_k_step = (
-                        (neg_cost * torch.exp(lf_cur))
+                        (safe_cost * (-torch.exp(lf_cur)))
                         .clamp_min(min_log_k)
                         .to(dtype=acc_dtype)
                     )
@@ -523,7 +572,7 @@ def sinkhorn_plan(
                         v = v * scale_uv
             lf_final = (log_sa_sb - math.log(reg_f)).clamp(max=log_f_cap)
             log_k = (
-                (neg_cost * torch.exp(lf_final))
+                (safe_cost * (-torch.exp(lf_final)))
                 .clamp_min(min_log_k)
                 .to(dtype=acc_dtype)
             )
@@ -534,7 +583,7 @@ def sinkhorn_plan(
                 rk = reg_init
                 for k in range(n_anneal):
                     rk = rk * ratio
-                    log_k_step = (neg_cost * (1.0 / rk)).clamp_min(min_log_k)
+                    log_k_step = (safe_cost * (-1.0 / rk)).clamp_min(min_log_k)
                     u = log_marginal - torch.logsumexp(
                         log_k_step + v.unsqueeze(0), dim=1
                     )
@@ -544,7 +593,7 @@ def sinkhorn_plan(
                     if k + 1 < n_anneal:
                         u = u * inv_ratio
                         v = v * inv_ratio
-            log_k = (neg_cost * (1.0 / reg_f)).clamp_min(min_log_k)
+            log_k = (safe_cost * (-1.0 / reg_f)).clamp_min(min_log_k)
         if x_0.device.type == "cpu":
             # Pre-transpose once on CPU so v-updates reduce along contiguous dim=1
             # (1.23x-1.56x faster on CPU) without extra GPU HBM allocation.
