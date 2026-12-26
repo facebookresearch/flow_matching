@@ -501,7 +501,7 @@ class SO3(_TrackedOverrideMixin, Manifold):
     def projx(self, x: Tensor) -> Tensor:
         """Project ambient matrices onto :math:`SO(3)` via zero-sync Davenport polar decomposition.
 
-        Uses 5 sweeps of batched disjoint-pair 4x4 block-Jacobi diagonalization on
+        Uses 4 sweeps of batched disjoint-pair 4x4 block-Jacobi diagonalization on
         Davenport's symmetric quaternion matrix in the forward pass (eliminating
         cuSOLVER CUDA host synchronizations while guaranteeing :math:`R^T R = I`,
         :math:`\\det(R) = +1`, and global maximization of :math:`\\operatorname{tr}(R^T X)`)
@@ -509,7 +509,12 @@ class SO3(_TrackedOverrideMixin, Manifold):
         (:math:`(\\operatorname{tr}(S) I - S)\\omega = \\operatorname{vee}(R^T dX - dX^T R)`)
         so both reverse-mode autograd and forward-mode ``torch.func.jvp`` stay
         exact and finite even at equal singular values (including all of
-        :math:`SO(3)` and the identity).
+        :math:`SO(3)` and the identity). Eager non-differentiated calls skip the
+        two attached Sylvester-Newton refinement steps (4 sweeps already reach
+        rounding precision). On eager CUDA, launch overhead keeps small batches
+        (``B <= 4096``) roughly 1.2-1.8x slower than cuSOLVER SVD while large
+        batches (``B >= 16384``) and ``torch.compile`` outperform SVD with zero
+        host syncs.
 
         Args:
             x (Tensor): Flattened 3x3 matrix tensor with trailing shape ``(9,)``.
