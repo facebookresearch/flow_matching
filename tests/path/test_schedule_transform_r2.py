@@ -844,7 +844,10 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         return self.model(x)
 
                 xb = torch.ones((2, 4), device=dev, dtype=torch.bfloat16)
-                for sched_new in (CondOTScheduler(), PolynomialConvexScheduler(2.0)):
+                for sched_new, exp_out_dt in (
+                    (CondOTScheduler(), torch.bfloat16),
+                    (PolynomialConvexScheduler(2.0), torch.float32),
+                ):
                     stm_u = ScheduleTransformedModel(
                         _LinModel(lin_bf), CondOTScheduler(), sched_new
                     )
@@ -852,7 +855,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                         x=xb,
                         t=torch.tensor([0.25, 0.5], device=dev, dtype=torch.float32),
                     )
-                    self.assertEqual(ou.dtype, torch.bfloat16)
+                    self.assertEqual(ou.dtype, exp_out_dt)
                     self.assertTrue(torch.isfinite(ou).all())
 
                 class _ConstNegZero(ModelWrapper):
@@ -1731,6 +1734,7 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                             step_size=0.5,
                             method="euler",
                             preserve_time_dtype=True,
+                            widen_model_input=False,
                         )
                         self.assertEqual(y_ode.dtype, h_dt)
                         self.assertTrue(torch.isfinite(y_ode).all())
@@ -1750,8 +1754,14 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                             step_size=0.5,
                             method="euler",
                             preserve_time_dtype=True,
+                            widen_model_input=False,
                         )
-                        self.assertEqual(y_riem.dtype, h_dt)
+                        exp_r_dt = (
+                            h_dt
+                            if isinstance(s_new, CondOTScheduler)
+                            else torch.float32
+                        )
+                        self.assertEqual(y_riem.dtype, exp_r_dt)
                         self.assertTrue(torch.isfinite(y_riem).all())
 
             with self.subTest(device=dev, case="trivial_builtin_subclasses_endpoints"):
@@ -1818,3 +1828,89 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     _XPlusT(), _MyPoly(0.5), CondOTScheduler()
                 )(x=x64, t=torch.tensor([0.0], device=dev, dtype=torch.float64))
                 self.assertTrue(torch.isfinite(out_poly_r0).all())
+            with self.subTest(
+                device=dev, case="fp16_steep_transform_velocity_precision"
+            ):
+
+                class _Const128(ModelWrapper):
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return torch.full_like(x, 128.0)
+
+                r0 = 2.0**-20
+                m128 = ScheduleTransformedModel(
+                    _Const128(torch.nn.Identity()),
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(0.5),
+                )
+                y_128 = ODESolver(m128).sample(
+                    torch.ones((1, 2), device=dev, dtype=torch.float16),
+                    step_size=None,
+                    method="euler",
+                    time_grid=torch.tensor(
+                        [r0, r0 + 2.0**-16], device=dev, dtype=torch.float32
+                    ),
+                    preserve_time_dtype=True,
+                )
+                torch.testing.assert_close(
+                    y_128.float(),
+                    torch.full((1, 2), 2.0, device=dev),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+
+                lin_dt = (
+                    torch.float16
+                    if (
+                        dev == "cuda"
+                        or tuple(int(v) for v in torch.__version__.split(".")[:2])
+                        >= (2, 2)
+                    )
+                    else torch.bfloat16
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    lin1 = torch.nn.Linear(1, 1, bias=False, device=dev, dtype=lin_dt)
+                with torch.no_grad():
+                    lin1.weight.fill_(128.0)
+
+                class _Lin1Wrap(ModelWrapper):
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        return self.model(x)
+
+                stm_l1 = ScheduleTransformedModel(
+                    _Lin1Wrap(lin1),
+                    CondOTScheduler(),
+                    PolynomialConvexScheduler(0.5),
+                )
+                x1_in = torch.ones((1, 1), device=dev, dtype=lin_dt, requires_grad=True)
+                grid2 = torch.tensor(
+                    [r0, 4.0 * r0, 9.0 * r0], device=dev, dtype=torch.float32
+                )
+                y_2s = ODESolver(stm_l1).sample(
+                    x1_in,
+                    step_size=None,
+                    method="euler",
+                    time_grid=grid2,
+                    preserve_time_dtype=True,
+                    widen_model_input=False,
+                    enable_grad=True,
+                )
+                gx1, gw1 = torch.autograd.grad(y_2s.sum(), (x1_in, lin1.weight))
+                exp_y = (1.0 + 3.0 / 16.0) * (1.0 + 5.0 / 32.0)
+                tol_l1 = 2e-3 if lin_dt == torch.float16 else 2e-2
+                torch.testing.assert_close(
+                    y_2s.float().item(), exp_y, rtol=tol_l1, atol=tol_l1
+                )
+                torch.testing.assert_close(
+                    gx1.float().item(), exp_y, rtol=tol_l1, atol=tol_l1
+                )
+                self.assertTrue(torch.isfinite(gw1).all())

@@ -440,7 +440,11 @@ class ScheduleTransformedModel(ModelWrapper):
         passed to the wrapped model in ``x.dtype`` (integer ``x`` is promoted to
         ``t``'s floating dtype). Half-precision models therefore keep receiving
         half-precision ``x`` even when ``t`` is ``float32`` (e.g. under
-        ``preserve_time_dtype=True`` or ``ODESolver.compute_likelihood``). The direct identity pass-through applies when
+        ``preserve_time_dtype=True`` or ``ODESolver.compute_likelihood``),
+        while non-identity transformed velocities promote to ``(x.dtype, t.dtype, u_t.dtype)``
+        so steep scale-time derivatives do not overflow ``float16`` before integration
+        (pass ``widen_model_input=False`` when pairing multi-step half-weight models with
+        ``preserve_time_dtype=True`` in ``ODESolver``/``RiemannianODESolver``). The direct identity pass-through applies when
         ``original_scheduler is new_scheduler`` or both are equal built-in
         schedulers; distinct custom scheduler instances use the general transform. Reassigning ``original_scheduler`` or ``new_scheduler`` updates cached dispatch metadata immediately (automatically tracked under ``torch.compile`` on PyTorch >= 2.4; on PyTorch 2.1–2.3 reset Dynamo after mutating ``nn.Module`` attributes).
 
@@ -1191,7 +1195,9 @@ class ScheduleTransformedModel(ModelWrapper):
         x_in = (x.to(dtype=comb_dtype) / safe_s).to(dtype=x_in_dtype)
         t_model = torch.where(invalid_t, torch.zeros_like(t_model_raw), t_model_raw)
         u_t = self.model(x=x_in, t=t_model, **extras)
-        out_dtype = _promote_float_dtypes(x_in_dtype, u_t.dtype)
+        out_dtype = _promote_float_dtypes(
+            _promote_float_dtypes(x_in_dtype, r_out_dtype), u_t.dtype
+        )
         u_comb_dtype = _promote_float_dtypes(comb_dtype, u_t.dtype)
         dt_u = dt_r.to(dtype=u_comb_dtype)
         dlog_u = d_log_s_r.to(dtype=u_comb_dtype)
