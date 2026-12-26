@@ -1066,7 +1066,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                     mod_hf = _HalfWeightFloatOut(h_dt, dev)
                     x_hf = torch.ones((2, 4), device=dev, dtype=h_dt)
                     y_hf = ODESolver(mod_hf).sample(
-                        x_hf, step_size=0.25, method="euler"
+                        x_hf, step_size=0.25, method="euler", widen_model_input=False
                     )
                     self.assertEqual(y_hf.dtype, h_dt)
                     # Exact 4-step Euler for dx/dt = 0.5*x: (1 + 0.125)^4 = 1.601806640625
@@ -1199,6 +1199,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                 torch.zeros((2, 2), device=dev, dtype=torch.bfloat16),
                 step_size=0.5,
                 method="euler",
+                widen_model_input=False,
             )
             self.assertEqual(mod_cc.calls, 2)
             torch.testing.assert_close(
@@ -1257,6 +1258,54 @@ class TestODESolverInputValidation(unittest.TestCase):
                     rtol=(r_fl, t1e5),
                     exact_divergence=True,
                 )
+
+            # Default widen_model_input=True preserves main's fp32 state/time precision even when
+            # the module holds a BF16 Linear used only on conditioning (no heuristic suppression)
+            class _CondLinearField(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.proj = torch.nn.Linear(
+                        1, 1, bias=False, device=dev, dtype=torch.bfloat16
+                    )
+                    with torch.no_grad():
+                        self.proj.weight.fill_(1.0)
+
+                def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    c = self.proj(torch.ones_like(x, dtype=torch.bfloat16)).float()
+                    return c / (1.0 - x.float())
+
+            y_cl = ODESolver(_CondLinearField()).sample(
+                torch.zeros((2, 1), device=dev, dtype=torch.bfloat16),
+                step_size=None,
+                method="euler",
+                time_grid=torch.tensor(
+                    [0.0, 1.0 - 2.0**-10, 1.0], device=dev, dtype=torch.float32
+                ),
+                preserve_time_dtype=True,
+            )
+            torch.testing.assert_close(
+                y_cl.float(), torch.full((2, 1), 2.0, device=dev), rtol=2e-2, atol=2e-2
+            )
+            with self.assertRaises(TypeError):
+                zero_solver.sample(  # type: ignore[call-overload]
+                    torch.ones((1, 2), device=dev),
+                    step_size=0.5,
+                    widen_model_input=1,
+                )
+            # Empty likelihood still rejects wrong-length iterable tolerances (r5058307619)
+            for bad_el_tol in (
+                torch.tensor([1e-5], device=dev),
+                np.array([1e-5, 1e-5, 1e-5], dtype=np.float32),
+            ):
+                with self.assertRaises(ValueError):
+                    zero_solver.compute_likelihood(
+                        torch.empty((0, 4), device=dev),
+                        lambda z: torch.zeros(z.shape[0], device=z.device),
+                        step_size=None,
+                        method="dopri5",
+                        atol=bad_el_tol,
+                        exact_divergence=True,
+                    )
 
 
 if __name__ == "__main__":
