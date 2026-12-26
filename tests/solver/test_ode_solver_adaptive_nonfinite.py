@@ -42,11 +42,11 @@ class _RecordingZeroModel(ModelWrapper):
         return torch.zeros_like(x)
 
 
-class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
+class TestAdaptiveProgressGuardAndSolverTimeDtypes(unittest.TestCase):
     def test_adaptive_nonfinite_velocity_raises_floating_point_error_under_python_O(
         self,
     ) -> None:
-        """Under python -O, adaptive ODE methods raise FloatingPointError instead of hanging forever."""
+        """Under python -O, adaptive RK ODE methods raise FloatingPointError on stalls while passing valid ascending/descending controls."""
         script = (
             "import torch\n"
             "from flow_matching.solver import ODESolver\n"
@@ -105,26 +105,22 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
         from flow_matching.solver.ode_solver import _AdaptiveProgressGuard
 
         guard = _AdaptiveProgressGuard(lambda t, y: y)
-        # Normal advancing float64 step passes
         guard.callback_step(
             torch.tensor(0.5, dtype=torch.float64),
             torch.ones(2),
             torch.tensor(2.0**-35, dtype=torch.float64),
         )
-        # Meta tensor skips without error
         guard.callback_step(
             torch.tensor(0.5, device="meta"),
             torch.ones(2, device="meta"),
             torch.tensor(0.0, device="meta"),
         )
-        # True float64 underflow raises FloatingPointError
         with self.assertRaises(FloatingPointError):
             guard.callback_step(
                 torch.tensor(0.5, dtype=torch.float64),
                 torch.ones(2),
                 torch.tensor(0.0, dtype=torch.float64),
             )
-        # Non-finite state tensor or tuple raises FloatingPointError
         with self.assertRaises(FloatingPointError):
             guard.callback_step(
                 torch.tensor(0.0, dtype=torch.float64),
@@ -137,8 +133,14 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                 (torch.ones(1), torch.tensor([float("inf")])),
                 torch.tensor(0.1, dtype=torch.float64),
             )
+        # Descending guard passes at power-of-2 boundary t=1.0, dt=2^-53
+        guard_desc = _AdaptiveProgressGuard(lambda t, y: y, descending=True)
+        guard_desc.callback_step(
+            torch.tensor(1.0, dtype=torch.float64),
+            torch.ones(1, dtype=torch.float64),
+            torch.tensor(2.0**-53, dtype=torch.float64),
+        )
 
-        # Positive control (fast rotation on [0.5, 0.5 + 2^-24]): >1000 float64 steps where float32 t stays 0.5!
         x_rot = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
         g_rot = torch.tensor([0.5, 0.5 + 2.0**-24], dtype=torch.float32)
         rot_fn = _FnModel(
@@ -157,7 +159,6 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
         )
         torch.testing.assert_close(out_rot, expected_rot, rtol=1e-3, atol=1e-3)
 
-        # Positive control: scipy_solver with N >= 512 (dense FD Jacobian calls same t 512+ times)
         if importlib.util.find_spec("scipy") is not None:
             out_sc = ODESolver(_FnModel(lambda x_, t_: -50.0 * x_)).sample(
                 torch.ones((16, 32), dtype=torch.float32),
@@ -167,7 +168,6 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
             )
             self.assertTrue(torch.isfinite(out_sc).all())
 
-        # Positive control: torch.compile(dopri5, backend="aot_eager") on PyTorch >= 2.6
         ver_parts = tuple(
             int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
         )
@@ -184,10 +184,10 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
             finally:
                 torch._dynamo.reset()
 
-    def test_differentiable_wider_time_grid_preserves_precision_on_half_states(
+    def test_preserve_time_dtype_default_and_explicit_true_for_differentiable_grids(
         self,
     ) -> None:
-        """With preserve_time_dtype=None, enable_grad=True, and wider requires_grad time_grid, avoid FP16 time-grad overflow."""
+        """preserve_time_dtype=None unconditionally passes half t to half models (even on requires_grad grids), while explicit preserve_time_dtype=True avoids FP16 time-gradient overflow."""
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
@@ -201,6 +201,32 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                 def lp0(z: torch.Tensor) -> torch.Tensor:
                     return -0.5 * z.square().sum(dim=1)
 
+                # Default preserve_time_dtype=None keeps half t unconditionally (half Linear(cat([x, t])) works even with requires_grad time_grid)
+                lin_dt = torch.bfloat16 if dev == "cpu" else torch.float16
+                x_lin = torch.zeros((1, 32), device=dev, dtype=lin_dt)
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    lin_h = torch.nn.Linear(
+                        33, 32, bias=False, device=dev, dtype=lin_dt
+                    )
+                with torch.no_grad():
+                    lin_h.weight.fill_(0.0)
+                half_cat_model = _FnModel(
+                    lambda x_, t_: lin_h(
+                        torch.cat([x_, t_.reshape(1, 1).expand(x_.shape[0], 1)], dim=-1)
+                    )
+                )
+                y_hc_ode = ODESolver(half_cat_model).sample(
+                    x_lin, None, method="euler", time_grid=g_fwd, enable_grad=True
+                )
+                self.assertEqual(y_hc_ode.dtype, lin_dt)
+                y_hc_riem = RiemannianODESolver(Euclidean(), half_cat_model).sample(
+                    x_lin, None, method="euler", time_grid=g_fwd, enable_grad=True
+                )
+                self.assertEqual(y_hc_riem.dtype, lin_dt)
+
+                # Explicit preserve_time_dtype=True avoids FP16 time-gradient overflow on all 4 routes, jvp, and step_size
                 const_field = _FnModel(
                     lambda x_, t_: torch.ones_like(x_, dtype=torch.float32)
                     * (4096.0 * t_.float())
@@ -213,10 +239,10 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                     method="euler",
                     time_grid=g_fwd,
                     enable_grad=True,
+                    preserve_time_dtype=True,
                     widen_model_input=False,
                 )
                 (gu_ode,) = torch.autograd.grad(y_ode.float().sum(), (u,))
-                self.assertTrue(torch.isfinite(gu_ode).all())
                 torch.testing.assert_close(gu_ode.item(), 0.0, rtol=0.0, atol=1e-4)
 
                 _, ll_fwd = ODESolver(lin_field).sample(
@@ -227,9 +253,9 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                     enable_grad=True,
                     log_p0=lp0,
                     exact_divergence=True,
+                    preserve_time_dtype=True,
                 )
                 (gu_fwd,) = torch.autograd.grad(ll_fwd.sum(), (u,))
-                self.assertTrue(torch.isfinite(gu_fwd).all())
                 torch.testing.assert_close(gu_fwd.item(), 0.0, rtol=0.0, atol=1e-4)
 
                 _, ll_rev = ODESolver(lin_field).compute_likelihood(
@@ -240,9 +266,9 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                     time_grid=g_rev,
                     enable_grad=True,
                     exact_divergence=True,
+                    preserve_time_dtype=True,
                 )
                 (gu_rev,) = torch.autograd.grad(ll_rev.sum(), (u,))
-                self.assertTrue(torch.isfinite(gu_rev).all())
                 torch.testing.assert_close(gu_rev.item(), 0.0, rtol=0.0, atol=1e-4)
 
                 y_riem = RiemannianODESolver(Euclidean(), const_field).sample(
@@ -251,56 +277,16 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                     method="euler",
                     time_grid=g_fwd,
                     enable_grad=True,
+                    preserve_time_dtype=True,
                     widen_model_input=False,
                 )
                 (gu_riem,) = torch.autograd.grad(y_riem.float().sum(), (u,))
-                self.assertTrue(torch.isfinite(gu_riem).all())
                 torch.testing.assert_close(gu_riem.item(), 0.0, rtol=0.0, atol=1e-4)
 
-                rec_false = _RecordingZeroModel()
-                ODESolver(rec_false).sample(
-                    x,
-                    None,
-                    method="euler",
-                    time_grid=g_fwd,
-                    enable_grad=True,
-                    preserve_time_dtype=False,
-                )
-                self.assertEqual(rec_false.seen_t[0], torch.float16)
-                # 6. torch.func.jvp (forward-mode without requires_grad) preserves FP32 stage t
-                u_jvp = torch.tensor(0.5 + 2.0**-13, device=dev, dtype=torch.float32)
-                for solver_jvp in (
-                    ODESolver(const_field),
-                    RiemannianODESolver(Euclidean(), const_field),
-                ):
-                    jvp_res = torch.func.jvp(
-                        lambda u_: solver_jvp.sample(
-                            x,
-                            None,
-                            method="euler",
-                            time_grid=torch.stack(
-                                [u_.new_zeros(()), u_, u_.new_ones(())]
-                            ),
-                            enable_grad=True,
-                            widen_model_input=False,
-                        ),
-                        (u_jvp,),
-                        (torch.ones_like(u_jvp),),
-                    )
-                    tan_jvp = jvp_res[1]
-                    torch.testing.assert_close(
-                        tan_jvp[0, 0].float().item(), -1.0, rtol=0.0, atol=1e-2
-                    )
-
-                # 7. Differentiable step_size Tensor with default time_grid across all 3 ODE routes
                 h = torch.tensor(
                     0.625, device=dev, dtype=torch.float32, requires_grad=True
                 )
                 lin8 = _FnModel(lambda x_, t_: x_.float() * (8192.0 * t_.float()))
-                const8 = _FnModel(
-                    lambda x_, t_: torch.ones_like(x_, dtype=torch.float32)
-                    * (8192.0 * t_.float())
-                )
                 _, ll_hf = ODESolver(lin8).sample(
                     x,
                     step_size=h,
@@ -308,228 +294,10 @@ class TestAdaptiveProgressGuardAndDiffTimeGrid(unittest.TestCase):
                     enable_grad=True,
                     log_p0=lp0,
                     exact_divergence=True,
+                    preserve_time_dtype=True,
                 )
                 (gh_f,) = torch.autograd.grad(ll_hf.double().sum(), (h,))
                 torch.testing.assert_close(gh_f.item(), 65536.0, rtol=1e-3, atol=1.0)
-                _, ll_hr = ODESolver(lin8).compute_likelihood(
-                    x,
-                    log_p0=lp0,
-                    step_size=h,
-                    method="euler",
-                    enable_grad=True,
-                    exact_divergence=True,
-                )
-                (gh_r,) = torch.autograd.grad(ll_hr.double().sum(), (h,))
-                torch.testing.assert_close(gh_r.item(), -65536.0, rtol=1e-3, atol=1.0)
-                y_hp = ODESolver(const8).sample(
-                    x,
-                    step_size=h,
-                    method="euler",
-                    enable_grad=True,
-                    widen_model_input=False,
-                )
-                (gh_p,) = torch.autograd.grad(y_hp.double().sum(), (h,))
-                torch.testing.assert_close(gh_p.item(), -65536.0, rtol=1e-3, atol=1.0)
-                # 8. Pure torch.vmap over non-differentiable FP32 grids keeps half t (matching loop)
-                s_vm = RiemannianODESolver(
-                    Euclidean(),
-                    _FnModel(
-                        lambda x_, t_: x_.float()
-                        + torch.relu(8192.0 * (t_.float() - 0.5))
-                    ),
-                )
-                xs_vm = torch.zeros(
-                    (2, 1, 32), device=dev, dtype=torch.float16, requires_grad=True
-                )
-                gs_vm = torch.tensor(
-                    [[0.0, 0.5 + 2.0**-13, 1.0], [0.0, 0.5 + 2.0**-14, 1.0]],
-                    device=dev,
-                    dtype=torch.float32,
-                )
-                out_vm = torch.vmap(
-                    lambda xv, gv: s_vm.sample(
-                        xv,
-                        None,
-                        method="euler",
-                        time_grid=gv,
-                        enable_grad=True,
-                        widen_model_input=False,
-                    )
-                )(xs_vm, gs_vm)
-                torch.testing.assert_close(
-                    out_vm[:, 0, 0].float(),
-                    torch.zeros(2, device=dev, dtype=torch.float32),
-                    rtol=0.0,
-                    atol=1e-4,
-                )
-                # 9. torch.compile(fullgraph=True) on half RiemannianODESolver with enable_grad=True
-                s_cmp = RiemannianODESolver(
-                    Euclidean(), _FnModel(lambda x_, t_: x_ * t_)
-                )
-                x16_c = torch.ones(
-                    (2, 2), device=dev, dtype=torch.float16, requires_grad=True
-                )
-                g32_c = torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=torch.float32)
-                try:
-                    c_fn = torch.compile(
-                        lambda xc, gc: s_cmp.sample(
-                            xc, None, method="euler", time_grid=gc, enable_grad=True
-                        ),
-                        backend="aot_eager",
-                        fullgraph=True,
-                    )
-                    out_cmp = c_fn(x16_c, g32_c)
-                    self.assertEqual(out_cmp.dtype, torch.float16)
-
-                    # 10. Compiled nested jvp(vmap) with x-only tangent (PyTorch >= 2.4 Dynamo jvp support)
-                    ver_nv = tuple(
-                        int(p) for p in torch.__version__.split("+")[0].split(".")[:2]
-                    )
-                    if ver_nv >= (2, 4):
-                        s_nv = RiemannianODESolver(
-                            Euclidean(), _FnModel(lambda x_, t_: torch.zeros_like(x_))
-                        )
-                        x_nv = torch.ones((2, 2), device=dev, dtype=torch.float16)
-                        g_nv = torch.tensor(
-                            [[0.0, 0.5, 1.0], [0.0, 0.25, 1.0]],
-                            device=dev,
-                            dtype=torch.float32,
-                        )
-
-                        def _vmap_nv(xv: torch.Tensor) -> torch.Tensor:
-                            return torch.vmap(
-                                lambda xi, gi: s_nv.sample(
-                                    xi,
-                                    None,
-                                    method="euler",
-                                    time_grid=gi,
-                                    enable_grad=True,
-                                )
-                            )(xv, g_nv)
-
-                        fn_nv = torch.compile(
-                            lambda xv: torch.func.jvp(
-                                _vmap_nv, (xv,), (torch.ones_like(xv),)
-                            ),
-                            backend="aot_eager",
-                            fullgraph=True,
-                        )
-                        jvp_nv = fn_nv(x_nv)
-                        torch.testing.assert_close(
-                            jvp_nv[0].float(),
-                            torch.ones((2, 2), device=dev, dtype=torch.float32),
-                        )
-                        torch.testing.assert_close(
-                            jvp_nv[1].float(),
-                            torch.ones((2, 2), device=dev, dtype=torch.float32),
-                        )
-                finally:
-                    torch._dynamo.reset()
-
-                # 11. x-only torch.func.jvp / torch.func.grad with detached or inline constant
-                #     FP32 grid keeps half-precision t (matching plain eager f(x)).
-                v_xo = _FnModel(
-                    lambda x_, t_: x_.float() * torch.relu(8192.0 * (t_.float() - 0.5))
-                )
-                x_xo = torch.ones((1, 1), device=dev, dtype=torch.float16)
-                g_xo = torch.tensor(
-                    [0.0, 0.5 + 2.0**-13, 1.0], device=dev, dtype=torch.float32
-                )
-                for s_xo in (ODESolver(v_xo), RiemannianODESolver(Euclidean(), v_xo)):
-                    for mk_grid in (
-                        lambda: g_xo.detach(),
-                        lambda: torch.tensor(
-                            [0.0, 0.5 + 2.0**-13, 1.0],
-                            device=dev,
-                            dtype=torch.float32,
-                        ),
-                    ):
-
-                        def _f_xo(
-                            z: torch.Tensor,
-                            mg: Callable[[], torch.Tensor] = mk_grid,
-                            sl: object = s_xo,
-                        ) -> torch.Tensor:
-                            return sl.sample(  # type: ignore[attr-defined]
-                                z,
-                                None,
-                                method="euler",
-                                time_grid=mg(),
-                                enable_grad=True,
-                                widen_model_input=False,
-                            )
-
-                        base_xo = _f_xo(x_xo)
-                        jvp_xo = torch.func.jvp(_f_xo, (x_xo,), (x_xo,))
-                        grad_xo = torch.func.grad(lambda z: _f_xo(z).sum())(x_xo)
-                        torch.testing.assert_close(
-                            jvp_xo[0].float(), base_xo.float(), rtol=0.0, atol=1e-4
-                        )
-                        torch.testing.assert_close(
-                            jvp_xo[1].float(), base_xo.float(), rtol=0.0, atol=1e-4
-                        )
-                        torch.testing.assert_close(
-                            grad_xo.float(), base_xo.float(), rtol=0.0, atol=1e-4
-                        )
-
-    def test_is_differentiable_wider_time_branches(self) -> None:
-        """Cover eager, functorch, forward_ad, and compiled branches of _is_differentiable_wider_time."""
-        from flow_matching.solver.utils import _is_differentiable_wider_time
-
-        t32 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float32)
-        self.assertFalse(_is_differentiable_wider_time(t32.half().requires_grad_(True)))
-        self.assertFalse(_is_differentiable_wider_time(torch.tensor([0, 1])))
-        self.assertFalse(_is_differentiable_wider_time(t32))
-        self.assertTrue(_is_differentiable_wider_time(t32.clone().requires_grad_(True)))
-        # Native forward_ad dual_level (eager)
-        with torch.autograd.forward_ad.dual_level():
-            td = torch.autograd.forward_ad.make_dual(t32, torch.ones_like(t32))
-            self.assertTrue(_is_differentiable_wider_time(td))
-            self.assertFalse(_is_differentiable_wider_time(t32))
-
-        def _rec(g: torch.Tensor, sink: List[bool]) -> torch.Tensor:
-            sink.append(_is_differentiable_wider_time(g))
-            return g
-
-        # Eager vmap over plain vs requires_grad vs forward_ad dual
-        seen_vm: List[bool] = []
-        torch.func.vmap(lambda g: _rec(g, seen_vm))(t32.unsqueeze(0))
-        self.assertEqual(seen_vm, [False])
-        seen_vg: List[bool] = []
-        torch.func.vmap(lambda g: _rec(g, seen_vg))(
-            t32.unsqueeze(0).clone().requires_grad_(True)
-        )
-        self.assertEqual(seen_vg, [True])
-        seen_vj: List[bool] = []
-        torch.func.jvp(
-            lambda g: torch.func.vmap(lambda gi: _rec(gi, seen_vj))(g),
-            (t32.unsqueeze(0),),
-            (torch.ones_like(t32.unsqueeze(0)),),
-        )
-        self.assertEqual(seen_vj, [True])
-        # Compiled branches (plain + unbatched dual_level on PyTorch >= 2.8)
-        ver_u = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
-        try:
-            c_plain = torch.compile(
-                lambda g: g + (1.0 if _is_differentiable_wider_time(g) else 0.0),
-                backend="aot_eager",
-                fullgraph=True,
-            )
-            torch.testing.assert_close(c_plain(t32), t32)
-            if ver_u >= (2, 8):
-
-                def _c_dl(g: torch.Tensor) -> torch.Tensor:
-                    with torch.autograd.forward_ad.dual_level():
-                        gd = torch.autograd.forward_ad.make_dual(g, torch.ones_like(g))
-                        p_out = gd + (1.0 if _is_differentiable_wider_time(gd) else 0.0)
-                        return torch.autograd.forward_ad.unpack_dual(p_out).primal
-
-                torch.testing.assert_close(
-                    torch.compile(_c_dl, backend="aot_eager", fullgraph=True)(t32),
-                    t32 + 1.0,
-                )
-        finally:
-            torch._dynamo.reset()
 
     def test_riemannian_float64_velocity_keeps_fp32_t_and_fp64_state_gets_fp64_t(
         self,

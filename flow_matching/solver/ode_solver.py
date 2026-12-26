@@ -21,7 +21,7 @@ except ImportError:
     _ODEINT_SOLVERS = None
 
 from flow_matching.solver.solver import Solver
-from flow_matching.solver.utils import _is_differentiable_wider_time, _is_in_transform
+from flow_matching.solver.utils import _is_in_transform
 from flow_matching.utils import gradient, ModelWrapper
 
 _EXACT_DIVERGENCE_CHUNK_SIZE = 64
@@ -760,7 +760,7 @@ class ODESolver(Solver):
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, keeping the integration ``t`` dtype once ``widen_model_input=True`` widens ``x_model``), except when ``enable_grad=True`` and a wider ``time_grid`` requires gradients (where the integration ``t`` dtype is kept to avoid half-precision time-gradient overflow; Auto-detection covers reverse-mode ``requires_grad`` everywhere, eager forward-mode AD (``dual_level`` / ``torch.func.jvp``, including ``vmap`` combinations), and compiled unbatched forward-mode AD on PyTorch >= 2.8 (pass ``preserve_time_dtype=True`` explicitly for compiled ``vmap``-batched time JVP or compiled forward-mode time AD on PyTorch < 2.8).); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, keeping the integration ``t`` dtype once ``widen_model_input=True`` widens ``x_model``); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` / ``step_size`` are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
             widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
@@ -850,20 +850,7 @@ class ODESolver(Solver):
                     f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
                 )
             state_dtype = x_init.dtype
-            keep_diff_t = (
-                preserve_time_dtype is None
-                and enable_grad
-                and (
-                    _is_differentiable_wider_time(time_grid)
-                    or (
-                        isinstance(step_size_val, Tensor)
-                        and _is_differentiable_wider_time(step_size_val)
-                    )
-                )
-            )
-            narrow_t = preserve_time_dtype is False or (
-                preserve_time_dtype is None and not keep_diff_t
-            )
+            narrow_t = preserve_time_dtype is not True
             sol, log_det, compute_dtype = self._integrate_with_divergence(
                 x_start=x_init,
                 step_size=step_size_val,
@@ -922,17 +909,6 @@ class ODESolver(Solver):
 
         if state_dtype != compute_dtype:
             saw_wider_velocity = False
-            keep_diff_t = (
-                preserve_time_dtype is None
-                and enable_grad
-                and (
-                    _is_differentiable_wider_time(time_grid)
-                    or (
-                        isinstance(step_size_val, Tensor)
-                        and _is_differentiable_wider_time(step_size_val)
-                    )
-                )
-            )
 
             def ode_func(t, x):
                 nonlocal saw_wider_velocity
@@ -941,7 +917,7 @@ class ODESolver(Solver):
                     if (saw_wider_velocity and widen_model_input)
                     else x.to(dtype=state_dtype)
                 )
-                if preserve_time_dtype is True or keep_diff_t:
+                if preserve_time_dtype is True:
                     t_model = t
                 elif preserve_time_dtype is False:
                     t_model = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
@@ -1040,7 +1016,7 @@ class ODESolver(Solver):
             enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box, except when ``enable_grad=True`` and a wider ``time_grid`` requires gradients (where the integration ``t`` dtype is kept to avoid half-precision time-gradient overflow; Auto-detection covers reverse-mode ``requires_grad`` everywhere, eager forward-mode AD (``dual_level`` / ``torch.func.jvp``, including ``vmap`` combinations), and compiled unbatched forward-mode AD on PyTorch >= 2.8 (pass ``preserve_time_dtype=True`` explicitly for compiled ``vmap``-batched time JVP or compiled forward-mode time AD on PyTorch < 2.8).); ``False`` always casts ``t`` to ``x_1.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``). Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box; ``False`` always casts ``t`` to ``x_1.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``) or overflow gradients with respect to ``time_grid`` / ``step_size``, so pass ``preserve_time_dtype=True`` when high-precision stage times or time gradients are required. Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:
@@ -1104,20 +1080,7 @@ class ODESolver(Solver):
             )
 
         state_dtype = x_1.dtype
-        keep_diff_t = (
-            preserve_time_dtype is None
-            and enable_grad
-            and (
-                _is_differentiable_wider_time(time_grid)
-                or (
-                    isinstance(step_size_val, Tensor)
-                    and _is_differentiable_wider_time(step_size_val)
-                )
-            )
-        )
-        narrow_t = preserve_time_dtype is False or (
-            preserve_time_dtype is None and not keep_diff_t
-        )
+        narrow_t = preserve_time_dtype is not True
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
             step_size=step_size_val,

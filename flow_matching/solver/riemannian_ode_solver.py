@@ -14,7 +14,6 @@ import torch
 from torch import Tensor
 
 from flow_matching.solver.solver import Solver
-from flow_matching.solver.utils import _is_differentiable_wider_time
 from flow_matching.utils import ModelWrapper
 from flow_matching.utils.manifolds import (
     geodesic,
@@ -132,7 +131,7 @@ class RiemannianODESolver(Solver):
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             verbose (bool, optional): Whether to print progress bars. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
-            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32`` (for ``float64`` states, ``t`` is promoted to ``float64`` to match ``ODESolver`` and ``SDESolver``). If ``None`` (default), passes ``t`` in ``x_init.dtype`` while ``x_m`` is in ``x_init.dtype`` and keeps the discretization ``t`` dtype once ``widen_model_input=True`` widens ``x_m``, except when ``enable_grad=True`` and a wider ``time_grid`` requires gradients (where the discretization ``t`` dtype is kept to avoid half-precision time-gradient overflow; Auto-detection covers reverse-mode ``requires_grad`` everywhere, eager forward-mode AD (``dual_level`` / ``torch.func.jvp``, including ``vmap`` combinations), and compiled unbatched forward-mode AD on PyTorch >= 2.8 (pass ``preserve_time_dtype=True`` explicitly for compiled ``vmap``-batched time JVP or compiled forward-mode time AD on PyTorch < 2.8).); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``True`` when high-precision stage times are required. Defaults to None.
+            preserve_time_dtype (Optional[bool], optional): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32`` (for ``float64`` states, ``t`` is promoted to ``float64`` to match ``ODESolver`` and ``SDESolver``). If ``None`` (default), passes ``t`` in ``x_init.dtype`` while ``x_m`` is in ``x_init.dtype`` and keeps the discretization ``t`` dtype once ``widen_model_input=True`` widens ``x_m``; ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` preserves the ``float32``/``float64`` integration dtype (also promoting half-precision explicit ``time_grid`` to ``float32`` for any state dtype when ``step_size is None``). Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` are required. Defaults to None.
             widen_model_input (bool, optional): When integrating ``float16``/``bfloat16`` states in ``float32``, controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
 
@@ -197,11 +196,6 @@ class RiemannianODESolver(Solver):
         saw_wider_velocity = False
 
         if promote_half:
-            keep_diff_t = (
-                preserve_time_dtype is None
-                and enable_grad
-                and _is_differentiable_wider_time(time_grid)
-            )
 
             def velocity_func(x, t):
                 nonlocal saw_wider_velocity
@@ -211,7 +205,7 @@ class RiemannianODESolver(Solver):
                     x_m = x.to(dtype=state_dtype)
                     if projx:
                         x_m = _reproj_half_open_domain(self.manifold, x_m)
-                if preserve_time_dtype is True or keep_diff_t:
+                if preserve_time_dtype is True:
                     t_m = t
                 elif preserve_time_dtype is False:
                     t_m = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
