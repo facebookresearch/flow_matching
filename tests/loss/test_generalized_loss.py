@@ -355,6 +355,96 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
         # gathering before exp allocates only log_p_1t (~1 * logits_bytes).
         self.assertLess(peak_delta, int(1.3 * logits_bytes))
 
+    def test_half_precision_returns_fp32_without_overflow_all_reductions(self) -> None:
+        """Verify float16/bfloat16 inputs return float32 across mean/sum/none without FP16 overflow."""
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                # 1. Plain FP16 CondOT sum reduction = 65536 (> FP16 max 65504) must stay exact 65536.0 in FP32.
+                kl_sum = MixturePathGeneralizedKL(path=path, reduction="sum")
+                logits_sum = torch.zeros(
+                    (64, 1024, 2), device=dev, dtype=torch.float16, requires_grad=True
+                )
+                tok_sum = torch.zeros((64, 1024), device=dev, dtype=torch.long)
+                t_sum = torch.full(
+                    (64,), 0.5, device=dev, dtype=torch.float16, requires_grad=True
+                )
+                loss_sum = kl_sum(logits_sum, tok_sum, tok_sum, t_sum)
+                self.assertEqual(loss_sum.dtype, torch.float32)
+                torch.testing.assert_close(
+                    loss_sum,
+                    torch.tensor(65536.0, device=dev, dtype=torch.float32),
+                    rtol=1e-5,
+                    atol=1e-3,
+                )
+                g_lg, g_t = torch.autograd.grad(loss_sum, (logits_sum, t_sum))
+                self.assertEqual(g_lg.dtype, torch.float16)
+                self.assertEqual(g_t.dtype, torch.float16)
+                torch.testing.assert_close(
+                    g_lg[0, 0],
+                    torch.tensor([-0.5, 0.5], device=dev, dtype=torch.float16),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                self.assertTrue(torch.isfinite(g_t).all())
+
+                # 2. All 3 reductions (mean/sum/none) on >65504 per-token loss return finite float32
+                #    across float16 & bfloat16; float64 stays float64.
+                for dt, z_val, t_val in (
+                    (torch.float16, 50.0, 1.0 - 2.0**-11),
+                    (torch.bfloat16, 1024.0, 1.0 - 2.0**-7),
+                ):
+                    for red in ("mean", "sum", "none"):
+                        kl_r = MixturePathGeneralizedKL(path=path, reduction=red)
+                        z_hi = torch.tensor(
+                            [[[z_val, 0.0]]],
+                            device=dev,
+                            dtype=dt,
+                            requires_grad=True,
+                        )
+                        x1_hi = torch.tensor([[1]], device=dev, dtype=torch.long)
+                        xt_hi = torch.tensor([[0]], device=dev, dtype=torch.long)
+                        t_hi = torch.tensor([t_val], device=dev, dtype=dt)
+                        out_e = kl_r(z_hi, x1_hi, xt_hi, t_hi)
+                        self.assertEqual(out_e.dtype, torch.float32)
+                        self.assertTrue(torch.isfinite(out_e).all())
+                        self.assertGreater(float(out_e.item()), 100000.0)
+                        (gz_hi,) = torch.autograd.grad(out_e.sum(), (z_hi,))
+                        self.assertEqual(gz_hi.dtype, dt)
+                        self.assertTrue(torch.isfinite(gz_hi).all())
+
+                # Fullgraph compile parity on the 65536 FP16 sum case!
+                try:
+                    c_sum = torch.compile(
+                        lambda lg, x1, xt, tt: kl_sum(lg, x1, xt, tt),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    out_c = c_sum(logits_sum.detach(), tok_sum, tok_sum, t_sum.detach())
+                    self.assertEqual(out_c.dtype, torch.float32)
+                    torch.testing.assert_close(
+                        out_c, loss_sum.detach(), rtol=1e-5, atol=1e-3
+                    )
+                finally:
+                    torch._dynamo.reset()
+
+                # float64 logits or float64 t preserves float64 output dtype across all reductions.
+                for lg_dt, t_dt in (
+                    (torch.float64, torch.float64),
+                    (torch.float16, torch.float64),
+                    (torch.float64, torch.float16),
+                ):
+                    for red in ("mean", "sum", "none"):
+                        kl64 = MixturePathGeneralizedKL(path=path, reduction=red)
+                        out64 = kl64(
+                            torch.zeros((2, 3, 4), device=dev, dtype=lg_dt),
+                            torch.zeros((2, 3), device=dev, dtype=torch.long),
+                            torch.ones((2, 3), device=dev, dtype=torch.long),
+                            torch.full((2,), 0.5, device=dev, dtype=t_dt),
+                        )
+                        self.assertEqual(out64.dtype, torch.float64)
+
 
 if __name__ == "__main__":
     unittest.main()

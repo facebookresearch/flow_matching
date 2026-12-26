@@ -709,7 +709,12 @@ class MixturePathGeneralizedKL(_Loss):
 
         Returns:
             Tensor: Generalized KL loss (scalar for ``'mean'`` / ``'sum'``, or
-            per-coordinate tensor matching ``x_1.shape`` for ``'none'``).
+            per-coordinate tensor matching ``x_1.shape`` for ``'none'``),
+            returned in at least ``float32`` (``float32`` for ``float16`` /
+            ``bfloat16`` inputs, ``float64`` when ``logits`` or ``t`` is
+            ``float64``, matching :class:`ConditionalFlowMatchingLoss`) to
+            prevent overflow from a final cast back to ``float16`` /
+            ``bfloat16``; gradients retain the input dtypes.
 
         Raises:
             TypeError: If ``logits`` is not a floating-point tensor, or if ``x_1`` or
@@ -839,10 +844,11 @@ class MixturePathGeneralizedKL(_Loss):
                 dtype=acc_dtype
             )
 
-        # Reduce in acc_dtype before narrowing to out_dtype so fp16/bf16 mean
-        # reductions do not overflow individual per-token terms to +inf first.
+        # Return in acc_dtype (>= float32, preserving float64, matching
+        # ConditionalFlowMatchingLoss) to prevent overflow from a final cast back
+        # to float16/bfloat16; autograd gradients still retain the input dtypes.
         if self.reduction == "mean":
-            return torch.mean(loss_acc).to(dtype=out_dtype)
+            return torch.mean(loss_acc)
         if self.reduction == "sum":
-            return torch.sum(loss_acc).to(dtype=out_dtype)
-        return loss_acc.to(dtype=out_dtype)
+            return torch.sum(loss_acc)
+        return loss_acc
