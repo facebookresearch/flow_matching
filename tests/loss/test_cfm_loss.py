@@ -1928,6 +1928,21 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     loss_inf = cfg_inf(p_inf, smp_inf, mask=mk_inf)
                     (g_inf,) = torch.autograd.grad(loss_inf, (p_inf,))
                     self.assertTrue(torch.isfinite(g_inf).all().item())
+                # Empty batch (B=0) with inference_mode t and trainable callable loss_weight!
+                with torch.inference_mode():
+                    s_empty_inf = cond_ot.sample(
+                        torch.empty(0, 4, device=dev),
+                        torch.empty(0, 4, device=dev),
+                        torch.empty(0, device=dev),
+                    )
+                a_empty = nn.Parameter(torch.tensor(2.0, device=dev))
+                p_empty_inf = torch.empty(0, 4, device=dev, requires_grad=True)
+                l_empty_inf = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: a_empty * tt
+                )(p_empty_inf, s_empty_inf)
+                self.assertEqual(float(l_empty_inf.item()), 0.0)
+                (gp_empty_inf,) = torch.autograd.grad(l_empty_inf, (p_empty_inf,))
+                self.assertEqual(tuple(gp_empty_inf.shape), (0, 4))
                 # PoincareBall CFM origin Hessian is exact 16*I (both HVP and torch.func.hessian)!
                 x_orig = torch.zeros(1, 2, device=dev, requires_grad=True)
                 res_orig = torch.tensor([[1.0, 0.0]], device=dev)

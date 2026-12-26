@@ -802,6 +802,8 @@ class ConditionalFlowMatchingLoss(_Loss):
         t_1d: Optional[Tensor] = None
         if not (isinstance(self.loss_weight, str) and self.loss_weight == "uniform"):
             t_1d = self._extract_batch_times(path_sample, batch_size, prediction.device)
+            if torch.is_grad_enabled() and not _is_compiling() and t_1d.is_inference():
+                t_1d = t_1d.clone()
 
         with _autocast_disabled(prediction.device.type):
             if batch_size == 0:
@@ -868,17 +870,13 @@ class ConditionalFlowMatchingLoss(_Loss):
                     self._prepare_mask(mask, mask_target, prediction.device, acc_dtype)
                 )
 
-            weights: Optional[Tensor] = None
-            if t_1d is not None:
-                if (
-                    torch.is_grad_enabled()
-                    and not _is_compiling()
-                    and t_1d.is_inference()
-                ):
-                    t_1d = t_1d.clone()
-                weights = self._compute_time_weight(
+            weights: Optional[Tensor] = (
+                self._compute_time_weight(
                     t_1d, batch_size, acc_dtype, sample_valid=sample_valid
                 )
+                if t_1d is not None
+                else None
+            )
 
             # Promote residual accumulation to match weights.dtype AND non-boolean
             # mask_w.dtype (e.g. float64 for min_snr_gamma=1e40, float64 t, or
