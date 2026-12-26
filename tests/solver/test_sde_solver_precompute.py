@@ -516,6 +516,37 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=0.0,
                     )
+                    # Poly(0.5) at t=0.25, x=3*b (0.375*fmax) must return 6*b (not inf from numer/t)!
+                    x_p25 = 3.0 * b_t
+                    torch.testing.assert_close(
+                        score_to_velocity(
+                            torch.zeros_like(x_p25),
+                            x_p25,
+                            torch.tensor([0.25], dtype=dt_b, device=dev),
+                            PolynomialConvexScheduler(0.5),
+                        ),
+                        6.0 * b_t,
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    # Interior VP(3, 5), u=6*b, x=0, t=0.5 -> value=3*b, dt/b=1.5!
+                    t_35 = torch.tensor(
+                        [0.5], dtype=dt_b, device=dev, requires_grad=True
+                    )
+                    y_35 = velocity_to_score(
+                        6.0 * b_t,
+                        torch.zeros_like(b_t),
+                        t_35,
+                        VPScheduler(beta_min=3.0, beta_max=5.0),
+                    )
+                    torch.testing.assert_close(y_35, 3.0 * b_t, rtol=1e-5, atol=0.0)
+                    (gt_35,) = torch.autograd.grad(y_35.sum(), (t_35,))
+                    torch.testing.assert_close(
+                        gt_35,
+                        (1.5 * b_t).reshape(1),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
                 # CondOT/Poly(0.5) at subnormal t = 2^-132 must not overflow n / t -> inf/NaN!
                 t_132 = torch.tensor([2.0**-132], dtype=torch.float32, device=dev)
                 z_132 = torch.zeros((1, 1), dtype=torch.float32, device=dev)

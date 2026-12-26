@@ -258,10 +258,10 @@ def _bool_flags_cpu(flags: Tensor) -> Optional[List[bool]]:
             t = primal
             continue
         break
-    # Inside active functorch grad/jvp on PyTorch 2.1-2.5, calling .cpu() re-enters
-    # the dispatcher and re-wraps the tensor without storage; per-element .item()
-    # unwraps cleanly in C++ on every PyTorch version without re-wrapping.
-    return [bool(flags[i].item()) for i in range(flags.shape[0])]
+    # Inside active functorch grad/jvp on PyTorch 2.1-2.5, calling .tolist()
+    # on a re-wrapped CPU tensor raises "doesn't have storage", whereas one
+    # .detach().cpu().unbind() performs ONE D2H transfer and reads bool(f) cleanly.
+    return [bool(f) for f in t.detach().cpu().unbind()]
 
 
 def _poly_direct_numer(
@@ -747,10 +747,10 @@ def score_to_velocity(
             vel_poly = torch.where(use_split, vel_split, vel_unsplit)
         else:
             numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
-            # Use (n / t) * numer when n <= t (so numer / t never overflows for
-            # n < 1, e.g. Poly(0.5) at t = 0.5, x = 0.75 * fmax), and n * (numer / t)
-            # when n > t (so n / t never overflows for subnormal t = 2^-132!).
-            div_first = n > t_safe.detach()
+            # Use (n / t) * numer whenever n / t is finite (so Poly(0.5) at t = 0.25,
+            # x = 3 * 2^125 returns exact 6 * 2^125 without numer / t overflowing),
+            # and switch to n * (numer / t) ONLY when n / t overflows (subnormal t = 2^-132).
+            div_first = ~torch.isfinite(n / t_safe.detach())
             one_t = t_safe.new_ones(())
             zero_n = numer.new_zeros(())
             t_df = torch.where(div_first, t_safe, one_t)
