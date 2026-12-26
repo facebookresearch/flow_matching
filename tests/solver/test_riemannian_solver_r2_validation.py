@@ -968,3 +968,184 @@ class TestRiemannianSolverEnableGradAndValidation(unittest.TestCase):
                         rtol=1e-6,
                         atol=1e-6,
                     )
+
+    def test_r4_duplicate_intermediates_int_projx_functorch_ptd_half_layers_and_flags(
+        self,
+    ) -> None:
+        """Verify duplicate-grid intermediates without NaN, int x_init pre-step projx, functorch grad, preserve_time_dtype, half layers, and strict validation."""
+
+        class _SingAt1(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return x / (1.0 - t)
+
+        class _RecordX(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen_x: list[torch.Tensor] = []
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                self.seen_x.append(x.detach().clone())
+                return torch.zeros_like(x)
+
+        class _StrictNoExtras(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+                self.seen_t_dtypes: list[torch.dtype] = []
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                if extras:
+                    raise TypeError(f"Unexpected extras: {sorted(extras.keys())}")
+                self.seen_t_dtypes.append(t.dtype)
+                return torch.zeros_like(x)
+
+        class _HalfLinearFloatOut(ModelWrapper):
+            def __init__(self, dtype: torch.dtype, device: str) -> None:
+                super().__init__(torch.nn.Identity())
+                with torch.random.fork_rng(
+                    devices=[] if device == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if device == "cpu":
+                        torch.default_generator.manual_seed(0)
+                    else:
+                        torch.cuda.manual_seed(0)
+                    self.lin = torch.nn.Linear(
+                        3, 3, bias=False, device=device, dtype=dtype
+                    )
+                with torch.no_grad():
+                    self.lin.weight.copy_(
+                        torch.eye(3, device=device).to(dtype=dtype) * 0.5
+                    )
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                return self.lin(x).float()
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. return_intermediates=True on all-duplicate time_grid = ones(2) avoids 0 * inf = NaN
+            for px in (True, False):
+                with self.subTest(
+                    device=dev, case="all_dup_ones2_intermediates", projx=px
+                ):
+                    out_dup = RiemannianODESolver(Euclidean(), _SingAt1()).sample(
+                        torch.zeros((1, 2), device=dev),
+                        step_size=None,
+                        projx=px,
+                        time_grid=torch.ones(2, device=dev),
+                        return_intermediates=True,
+                    )
+                    self.assertEqual(tuple(out_dup.shape), (2, 1, 2))
+                    self.assertTrue(torch.equal(out_dup, torch.zeros_like(out_dup)))
+
+            # 2. Integer x_init = [[3, 4]] on Sphere projects BEFORE step 0
+            with self.subTest(device=dev, case="int_x_init_pre_step_projx"):
+                rec = _RecordX()
+                out_i = RiemannianODESolver(Sphere(), rec).sample(
+                    torch.tensor([[3, 4]], device=dev, dtype=torch.int64),
+                    step_size=None,
+                    projx=True,
+                    time_grid=torch.tensor([0.0, 1.0], device=dev),
+                )
+                self.assertTrue(rec.seen_x[0].is_floating_point())
+                torch.testing.assert_close(
+                    rec.seen_x[0],
+                    torch.tensor([[0.6, 0.8]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    out_i,
+                    torch.tensor([[0.6, 0.8]], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+            # 3. torch.func.grad & vmap over x_init work cleanly without .tolist() errors
+            with self.subTest(device=dev, case="functorch_grad_over_x"):
+                s_fg = RiemannianODESolver(Sphere(), _StrictNoExtras())
+                x_fg = torch.tensor([[1.0, 0.0, 0.0]], device=dev)
+                g_fg = torch.func.grad(
+                    lambda xi: s_fg.sample(
+                        xi,
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0], device=dev),
+                        return_intermediates=True,
+                        enable_grad=True,
+                    ).sum()
+                )(x_fg)
+                self.assertTrue(torch.isfinite(g_fg).all())
+
+            # 4. preserve_time_dtype is consumed (not forwarded in **model_extras) & respected
+            with self.subTest(device=dev, case="preserve_time_dtype_param"):
+                for ptd, tg_dt, exp_t_dt in (
+                    (True, torch.bfloat16, torch.float32),
+                    (False, torch.float32, torch.bfloat16),
+                    (None, torch.float32, torch.float32),
+                ):
+                    m_st = _StrictNoExtras()
+                    RiemannianODESolver(Euclidean(), m_st).sample(
+                        torch.ones((1, 2), device=dev, dtype=torch.bfloat16),
+                        step_size=None,
+                        time_grid=torch.tensor([0.0, 1.0], device=dev, dtype=tg_dt),
+                        preserve_time_dtype=ptd,
+                    )
+                    self.assertEqual(m_st.seen_t_dtypes, [exp_t_dt])
+                with self.assertRaises(TypeError):
+                    RiemannianODESolver(Euclidean(), _StrictNoExtras()).sample(
+                        torch.ones((1, 2), device=dev),
+                        step_size=0.5,
+                        preserve_time_dtype=1,  # type: ignore[arg-type]
+                    )
+
+            # 5. Half-weight nn.Linear returning float32 does not crash on step 1+
+            for h_dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and h_dt == torch.float16:
+                    continue
+                with self.subTest(device=dev, case="half_linear_fp32_out", dtype=h_dt):
+                    y_hl = RiemannianODESolver(
+                        Euclidean(), _HalfLinearFloatOut(h_dt, dev)
+                    ).sample(
+                        torch.ones((1, 3), device=dev, dtype=h_dt),
+                        step_size=0.25,
+                        method="euler",
+                    )
+                    self.assertEqual(y_hl.dtype, h_dt)
+                    torch.testing.assert_close(
+                        y_hl.float(),
+                        torch.full((1, 3), 1.125**4, device=dev),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+
+            # 6. Reject complex/bool x_init and non-bool flags with TypeError
+            with self.subTest(device=dev, case="strict_x_init_and_flag_validation"):
+                s_val = RiemannianODESolver(Euclidean(), _StrictNoExtras())
+                for bad_x in (
+                    torch.ones((1, 2), device=dev, dtype=torch.complex64),
+                    torch.ones((1, 2), device=dev, dtype=torch.bool),
+                ):
+                    with self.assertRaises(TypeError):
+                        s_val.sample(bad_x, step_size=0.5)
+                for flag_kw in (
+                    {"projx": 1},
+                    {"proju": 0},
+                    {"return_intermediates": 1},
+                    {"verbose": 1},
+                    {"enable_grad": 1},
+                ):
+                    with self.assertRaises(TypeError):
+                        s_val.sample(
+                            torch.ones((1, 2), device=dev),
+                            step_size=0.5,
+                            **flag_kw,  # type: ignore[arg-type]
+                        )
