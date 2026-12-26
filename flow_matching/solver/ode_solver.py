@@ -259,7 +259,7 @@ _ADAPTIVE_METHODS = frozenset(
 # Explicit fixed-grid solvers in torchdiffeq that completely ignore atol/rtol
 # (unlike implicit_adams/fixed_adams, which use rtol/atol for Adams-Moulton iteration).
 _TOLERANCE_FREE_METHODS = frozenset(
-    {"euler", "midpoint", "rk4", "heun3", "explicit_adams"}
+    {"euler", "midpoint", "rk4", "heun2", "heun3", "explicit_adams"}
 )
 
 
@@ -701,9 +701,9 @@ class ODESolver(Solver):
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, ``batched_divergence``, or ``widen_model_input`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
-                or ``rtol`` is empty, negative, non-finite, or both are zero,
+                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1), ``log_p0`` is provided with
                 ``x_init.ndim < 2``, or ``log_p0`` returns a shape that does not
@@ -933,9 +933,9 @@ class ODESolver(Solver):
                 ``return_intermediates``, ``enable_grad``, ``exact_divergence``,
                 ``allow_unused_x``, or ``batched_divergence`` is not a ``bool``, ``preserve_time_dtype`` is neither ``bool`` nor ``None``,
                 ``step_size`` is a ``bool``, non-real value, or empty/multi-element
-                tensor or array, ``atol`` or ``rtol`` is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
+                tensor or array, ``atol`` or ``rtol`` (for adaptive or implicit-Adams methods) is a ``bool`` or has a non-real type or dtype, or ``time_grid`` does not have a floating-point dtype.
             ValueError: If ``step_size`` is non-positive or non-finite, ``atol``
-                or ``rtol`` is empty, negative, non-finite, or both are zero,
+                or ``rtol`` (for adaptive or implicit-Adams methods) is empty, negative, non-finite, or both are zero,
                 ``time_grid`` is empty, non-1D, non-finite, or not strictly
                 monotonic (when length > 1), ``x_1.ndim < 2``, or ``log_p0``
                 returns a shape that does not match the batch size.
@@ -993,7 +993,7 @@ class ODESolver(Solver):
         sol, log_det, compute_dtype = self._integrate_with_divergence(
             x_start=x_1,
             step_size=step_size_val,
-            method=method,
+            method=effective_method,
             atol=atol,
             rtol=rtol,
             time_grid=time_grid,

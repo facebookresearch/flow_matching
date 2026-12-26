@@ -1447,6 +1447,29 @@ class TestODESolverInputValidation(unittest.TestCase):
                 self.assertTrue(
                     torch.isfinite(x0_et).all() and torch.isfinite(ll_et).all()
                 )
+                # heun2 (torchdiffeq >= 0.2.5) is also tolerance-free, and method=None handles empty compute_likelihood
+                from flow_matching.solver.ode_solver import _ODEINT_SOLVERS
+
+                if _ODEINT_SOLVERS is not None and "heun2" in _ODEINT_SOLVERS:
+                    y_h2 = ODESolver(lambda x, t: x).sample(
+                        torch.ones((1, 1), device=dev, dtype=torch.float64),
+                        step_size=0.5,
+                        method="heun2",
+                        atol=0.0,
+                        rtol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        y_h2.item(), 2.640625, rtol=1e-12, atol=1e-12
+                    )
+                x0_ne, ll_ne = ODESolver(lambda x, t: x).compute_likelihood(
+                    torch.empty((0, 1), device=dev, dtype=torch.float32),
+                    log_p0=lambda z: z.sum(dim=-1) * 0.0,
+                    step_size=None,
+                    method=None,  # type: ignore[arg-type]
+                    exact_divergence=True,
+                )
+                self.assertEqual(tuple(x0_ne.shape), (0, 1))
+                self.assertEqual(tuple(ll_ne.shape), (0,))
                 # Adaptive, implicit/fixed Adams, and method=None still reject invalid tolerances
                 for tol_method in ("dopri5", "implicit_adams", "fixed_adams", None):
                     with self.assertRaises(ValueError):
