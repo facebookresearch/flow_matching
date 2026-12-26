@@ -287,8 +287,6 @@ def _poly_score_from_precomputed(
     active_mask: Optional[Tensor] = None,
     *,
     t_known_le_half: bool = False,
-    inv_omt_pre: Optional[Tensor] = None,
-    t_over_n_omt_pre: Optional[Tensor] = None,
     one_m_t_over_omt_pre: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Evaluate cancellation-free & overflow-safe polynomial score for any ``n > 0``."""
@@ -325,17 +323,27 @@ def _poly_score_from_precomputed(
         )
         or torch._C._are_functorch_transforms_active()
     )
-    if not needs_grad_mask and t_known_le_half and inv_omt_pre is not None:
-        # For t <= 0.5 under no_grad, direct ((t / n) * u - x) * inv_omt has zero
-        # near-1 cancellation and subtracts BEFORE scaling so 0.65 * fmax stays finite;
-        # fall back to dividing by one_minus_t_pow when inv_omt_pre overflows (tiny n).
+    if not needs_grad_mask and t_known_le_half:
+        # For t <= 0.5 under no_grad, direct ((t / n) * u - x) / (1 - t^n) has zero
+        # near-1 cancellation, subtracts BEFORE dividing so 0.65 * fmax stays finite,
+        # and matches the masked branch bitwise (independent of autograd/compile state).
         numer = _poly_direct_numer(t_b, u, x, n, fmax)
-        inv_ok = torch.isfinite(inv_omt_pre.detach())
-        score_poly = torch.where(inv_ok, numer * inv_omt_pre, numer / one_minus_t_pow)
+        score_poly = numer / one_minus_t_pow
         return torch.where(is_cusp_zero, -x, score_poly), singular_mask
 
     t_safe = torch.where(skip, t_b.new_full((), 0.5), t_b)
     omt_safe = torch.where(skip, one_minus_t_pow.new_full((), 0.5), one_minus_t_pow)
+    if n == 1.0:
+        ratio = omt_safe  # (1 - t) / (1 - t) is not used for n == 1
+    elif one_m_t_over_omt_pre is not None:
+        ratio = one_m_t_over_omt_pre
+    else:
+        # Evaluate (1 - t) / (1 - t^n) at t = 0.75 where t <= 0.5 so log1p(t - 1)
+        # at t = 0 cannot leak 0 * inf = NaN into time_grid.grad.
+        near = t_safe.detach() > 0.5
+        t_rt = torch.where(near, t_safe, t_safe.new_full((), 0.75))
+        omt_rt = torch.where(near, omt_safe, omt_safe.new_full((), 1.0 - 0.75**n))
+        ratio = _poly_one_minus_t_over_omt(t_rt, omt_rt, n)
 
     # Use cancellation-free (t*(u - n*x))/(n*(1 - t^n)) - ((1 - t)/(1 - t^n))*x
     # near t = 1 when u is close to n*x AND neither n*x nor the quotient can
@@ -349,49 +357,24 @@ def _poly_score_from_precomputed(
     n_omt_d = n * omt_d
     # Divide diff_d * t_d by n rather than multiplying 0.25 * fmax by n so n > 4 never overflows,
     # and require positive finite n * omt_d so tiny n (e.g. 1e-25 in fp32) avoids 0 / 0 = NaN.
+    # inf / NaN in n * x or u - n * x fail the finite overflow bound below, so no
+    # separate isfinite() masks are needed on the full state.
+    scalar_ok = (t_d > 0.5) & (n_omt_d > 0.0) & torch.isfinite(n_omt_d)
     use_cancel = (
-        (t_d > 0.5)
-        & torch.isfinite(nx_d)
-        & torch.isfinite(diff_d)
-        & (n_omt_d > 0.0)
-        & torch.isfinite(n_omt_d)
+        scalar_ok
         & (diff_d <= 0.25 * (nx_d.abs() + u_d.abs()))
         & ((diff_d * t_d) / n <= (0.25 * fmax) * omt_d)
     )
     if not needs_grad_mask:
-        # Under no_grad, unselected torch.where branches cannot leak backward NaN,
-        # eliminating 8 full-state masking temporaries per SDE step.
-        inv_omt = inv_omt_pre if inv_omt_pre is not None else (1.0 / omt_safe)
-        inv_omt_ok = torch.isfinite(inv_omt.detach())
-        t_n_omt = (
-            t_over_n_omt_pre
-            if t_over_n_omt_pre is not None
-            else ((t_safe if n == 1.0 else (t_safe / n)) * inv_omt)
-        )
+        # Under no_grad, unselected torch.where branches cannot leak backward NaN, so
+        # skip the masking temporaries while keeping the exact division arithmetic of
+        # the masked branch below (bitwise identical across no_grad, grad, and compile).
         if n == 1.0:
-            score_cancel = t_n_omt * (u - x) - x
-            numer_dir = t_safe * u - x
-            score_direct = torch.where(
-                inv_omt_ok, numer_dir * inv_omt, numer_dir / omt_safe
-            )
+            score_cancel = (t_safe * (u - x)) / (1.0 - t_safe) - x
+            score_direct = (t_safe * u - x) / (1.0 - t_safe)
         else:
-            omt_ratio = (
-                one_m_t_over_omt_pre
-                if one_m_t_over_omt_pre is not None
-                else ((1.0 - t_safe) * inv_omt)
-            )
-            # Fall back to dividing by (n * omt_safe) / omt_safe if inv_omt or t_n_omt
-            # overflowed for tiny subnormal n (e.g. n = 2^-128 or 1e-20 in fp32).
-            t_n_omt_ok = inv_omt_ok & torch.isfinite(t_n_omt.detach())
-            cancel_pre = t_n_omt * (u - n * x) - omt_ratio * x
-            cancel_div = (t_safe * (u - n * x)) / (n * omt_safe) - (
-                _poly_one_minus_t_over_omt(t_safe, omt_safe, n) * x
-            )
-            score_cancel = torch.where(t_n_omt_ok, cancel_pre, cancel_div)
-            numer_dir = _poly_direct_numer(t_safe, u, x, n, fmax)
-            score_direct = torch.where(
-                inv_omt_ok, numer_dir * inv_omt, numer_dir / omt_safe
-            )
+            score_cancel = (t_safe * (u - n * x)) / (n * omt_safe) - ratio * x
+            score_direct = _poly_direct_numer(t_safe, u, x, n, fmax) / omt_safe
         score_poly = torch.where(use_cancel, score_cancel, score_direct)
         return torch.where(is_cusp_zero, -x, score_poly), singular_mask
 
@@ -409,9 +392,8 @@ def _poly_score_from_precomputed(
     else:
         omt_c = torch.where(use_cancel, omt_safe, half_t)
         omt_r = torch.where(use_cancel, omt_safe.new_ones(()), omt_safe)
-        score_cancel = (t_c * (u_c - n * x_c)) / (n * omt_c) - (
-            _poly_one_minus_t_over_omt(t_c, omt_c, n) * x_c
-        )
+        ratio_c = torch.where(use_cancel, ratio, ratio.new_ones(()))
+        score_cancel = (t_c * (u_c - n * x_c)) / (n * omt_c) - ratio_c * x_c
         score_direct = _poly_direct_numer(t_r, u_r, x_r, n, fmax) / omt_r
     score_poly = torch.where(use_cancel, score_cancel, score_direct)
     score_poly = torch.where(is_cusp_zero, -x, score_poly)
@@ -858,11 +840,15 @@ def _precompute_schedule_table(
             is_cusp_zero | is_sing_one, eval_times.new_full((), 0.5), eval_times
         )
         omt_all = _poly_one_minus_t_pow(t_safe, n_poly)
-        inv_omt_all = 1.0 / omt_all
-        t_over_n_omt_all = (
-            t_safe if n_poly == 1.0 else (t_safe / n_poly)
-        ) * inv_omt_all
-        one_m_t_over_omt_all = (1.0 - t_safe) * inv_omt_all
+        if n_poly == 1.0:
+            one_m_t_over_omt_all: Optional[Tensor] = None
+        else:
+            near = t_safe.detach() > 0.5
+            t_rt = torch.where(near, t_safe, t_safe.new_full((), 0.75))
+            omt_rt = torch.where(
+                near, omt_all, omt_all.new_full((), 1.0 - 0.75**n_poly)
+            )
+            one_m_t_over_omt_all = _poly_one_minus_t_over_omt(t_rt, omt_rt, n_poly)
         return (
             "poly",
             (
@@ -871,8 +857,6 @@ def _precompute_schedule_table(
                 is_cusp_zero,
                 is_sing_one,
                 t_le_half_list,
-                inv_omt_all,
-                t_over_n_omt_all,
                 one_m_t_over_omt_all,
             ),
         )
@@ -949,8 +933,6 @@ def _score_from_precomputed_step(
             is_cusp_all,
             is_sing_all,
             t_le_half_list,
-            inv_omt_all,
-            t_over_n_omt_all,
             one_m_t_over_omt_all,
         ) = data
         return _poly_score_from_precomputed(
@@ -966,9 +948,11 @@ def _score_from_precomputed_step(
             t_known_le_half=(
                 t_le_half_list[step_idx] if t_le_half_list is not None else False
             ),
-            inv_omt_pre=inv_omt_all[step_idx],
-            t_over_n_omt_pre=t_over_n_omt_all[step_idx],
-            one_m_t_over_omt_pre=one_m_t_over_omt_all[step_idx],
+            one_m_t_over_omt_pre=(
+                one_m_t_over_omt_all[step_idx]
+                if one_m_t_over_omt_all is not None
+                else None
+            ),
         )
     alpha_all, d_alpha_all, denom_all, needs_src_all, safe_ssq_all, sing_all = data
     needs_src = needs_src_all[step_idx]
@@ -1013,7 +997,11 @@ class SDESolver(Solver):
     Note:
         When supplying an explicit ``score_model``, in eager mode calls are
         skipped whenever ``g(t) == 0`` for all batch elements at that step
-        (both with ``enable_grad=False`` and ``enable_grad=True``); under
+        (both with ``enable_grad=False`` and ``enable_grad=True``), so a
+        ``score_model`` that draws random numbers (for example dropout in
+        train mode) or has hooks or other side effects is called only at steps
+        with some ``g(t) > 0``, and its fixed-seed results depend on
+        ``diffusion_coeff``; under
         ``torch.compile`` (or mixed-batch ``g`` where some rows are non-zero),
         ``score_model`` must remain finite and differentiable wherever evaluated. When inferring the score from
         ``velocity_model`` and a terminal-singular scheduler whose denominator

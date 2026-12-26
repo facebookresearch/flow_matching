@@ -1028,7 +1028,8 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 )(g_scales)
         self.assertTrue(torch.isfinite(vm_exp).all())
 
-        # Forward-AD dual tensor on time_grid (both outside and inside torch.func.jvp).
+        # Forward-AD dual tensor on time_grid (both outside and inside torch.func.jvp):
+        # analytical sensitivity is -0.005 per entry (-0.02 sum for 2x2 state).
         with torch.autograd.forward_ad.dual_level():
             tg_dual = torch.autograd.forward_ad.make_dual(tg_s, torch.ones_like(tg_s))
             out_d = sol_cot.sample(
@@ -1040,7 +1041,12 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 enable_grad=True,
                 generator=torch.Generator().manual_seed(0),
             )
-            self.assertTrue(torch.isfinite(out_d).all())
+            tang_d = torch.autograd.forward_ad.unpack_dual(out_d).tangent
+            self.assertIsNotNone(tang_d)
+            assert tang_d is not None
+            torch.testing.assert_close(
+                tang_d, torch.full_like(x0, -0.005), rtol=1e-4, atol=1e-6
+            )
         jvp_tg = torch.func.jvp(
             lambda tt: sol_cot.sample(
                 x0,
@@ -1054,7 +1060,140 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
             (tg_s,),
             (torch.ones_like(tg_s),),
         )
-        self.assertTrue(torch.isfinite(jvp_tg[1]).all())
+        torch.testing.assert_close(
+            jvp_tg[1], torch.tensor(-0.02, dtype=torch.float32), rtol=1e-4, atol=1e-6
+        )
+
+    def test_partial_zero_rows_vp_poly_near_one_half_state_and_mode_bitwise_parity(
+        self,
+    ) -> None:
+        """Verify partial-zero rows never skip score, VP(300)/Poly(2) oracles, bf16 Heun, and no_grad==grad parity."""
+
+        def _ref_sde(
+            x_in: Tensor,
+            grid: Tensor,
+            g: float,
+            drift_fn,
+            heun: bool,
+        ) -> Tensor:
+            gen = torch.Generator().manual_seed(0)
+            draws = [
+                torch.randn(x_in.shape, generator=gen, dtype=torch.float32)
+                for _ in range(grid.shape[0] - 1)
+            ]
+            x_cur = x_in.double()
+            for i, eps in enumerate(draws):
+                t0, t1 = grid[i].double(), grid[i + 1].double()
+                dt = t1 - t0
+                noise = g * dt.sqrt() * eps.double()
+                b0 = drift_fn(x_cur, t0)
+                if heun:
+                    x_cur = (
+                        x_cur
+                        + 0.5 * dt * (b0 + drift_fn(x_cur + dt * b0 + noise, t1))
+                        + noise
+                    )
+                else:
+                    x_cur = x_cur + dt * b0 + noise
+            return x_cur
+
+        # 1. Partial-zero rows must NEVER skip score_model (detects .any() -> .all()).
+        calls = 0
+
+        def _score(x: Tensor, t: Tensor, **kw: object) -> Tensor:
+            nonlocal calls
+            calls += 1
+            return -x
+
+        rows = torch.tensor([[0.0], [0.5]])
+        solver_s = SDESolver(lambda x, t, **kw: torch.zeros_like(x), score_model=_score)
+        for enable_grad in (False, True):
+            calls = 0
+            solver_s.sample(
+                torch.ones(2, 1),
+                step_size=None,
+                method="heun",
+                diffusion_coeff=lambda _t: rows,
+                time_grid=torch.tensor([0.0, 0.25, 0.5]),
+                enable_grad=enable_grad,
+                generator=torch.Generator().manual_seed(0),
+            )
+            self.assertEqual(calls, 4)
+
+        # 2. Large-beta VP(300, 300) sample matches float64 closed-form oracle.
+        grid_vp = torch.tensor([0.0, 0.2, 0.4, 0.6, 0.8])
+        x0_8 = torch.linspace(-2.0, 2.0, 8).reshape(8, 1)
+        out_vp = SDESolver(
+            lambda x, t, **kw: torch.tanh(x), scheduler=VPScheduler(300.0, 300.0)
+        ).sample(
+            x0_8,
+            step_size=None,
+            diffusion_coeff=0.3,
+            time_grid=grid_vp,
+            generator=torch.Generator().manual_seed(0),
+        )
+        ref_vp = _ref_sde(
+            x0_8,
+            grid_vp,
+            0.3,
+            lambda x, t: torch.tanh(x) + 0.5 * 0.09 * (2.0 * torch.tanh(x) / 300.0 - x),
+            heun=False,
+        )
+        torch.testing.assert_close(out_vp.double(), ref_vp, rtol=1e-5, atol=1e-6)
+
+        # 3. Poly(2) near-1 no_grad sample matches float64 closed-form oracle.
+        grid_p2 = torch.tensor([0.0, 0.5, 0.999, 0.999999])
+        out_p2 = SDESolver(
+            lambda x, t, **kw: 2.0 * x, scheduler=PolynomialConvexScheduler(2.0)
+        ).sample(
+            x0_8,
+            step_size=None,
+            method="heun",
+            diffusion_coeff=2.0,
+            time_grid=grid_p2,
+            generator=torch.Generator().manual_seed(0),
+        )
+        ref_p2 = _ref_sde(
+            x0_8,
+            grid_p2,
+            2.0,
+            lambda x, t: 2.0 * x - 2.0 * x / (1.0 + t),
+            heun=True,
+        )
+        torch.testing.assert_close(out_p2.double(), ref_p2, rtol=2e-6, atol=1e-6)
+
+        # 4. BF16 Heun near t = 1 matches float32 state run (score uses rounded x_model).
+        solver_bf = SDESolver(lambda x, t, **kw: x, scheduler=CondOTScheduler())
+        grid_bf = torch.tensor([0.0, 0.99, 0.9999])
+        x0_64 = torch.linspace(-2.0, 2.0, 64).reshape(64, 1)
+        outs_bf = [
+            solver_bf.sample(
+                x_i,
+                step_size=None,
+                method="heun",
+                diffusion_coeff=1.0,
+                time_grid=grid_bf,
+                preserve_time_dtype=True,
+                generator=torch.Generator().manual_seed(0),
+            ).float()
+            for x_i in (x0_64, x0_64.to(torch.bfloat16))
+        ]
+        err_bf = (
+            (outs_bf[1] - outs_bf[0]).abs() / outs_bf[0].abs().clamp_min(0.1)
+        ).median()
+        self.assertLess(float(err_bf), 0.02)
+
+        # 5. CondOT & Poly(0.5) outputs are bitwise equal across no_grad and enable_grad/requires_grad.
+        u_m = torch.linspace(-1.0, 1.0, 64).reshape(32, 2)
+        x_m = torch.linspace(0.5, -0.5, 64).reshape(32, 2)
+        t_m = torch.linspace(0.05, 0.95, 32)
+        for sch_m in (CondOTScheduler(), PolynomialConvexScheduler(0.5)):
+            with torch.no_grad():
+                s_ng = velocity_to_score(u_m, x_m, t_m, sch_m)
+            s_rg = velocity_to_score(
+                u_m.clone().requires_grad_(True), x_m, t_m, sch_m
+            ).detach()
+            self.assertTrue(torch.equal(s_ng, s_rg))
 
 
 if __name__ == "__main__":
