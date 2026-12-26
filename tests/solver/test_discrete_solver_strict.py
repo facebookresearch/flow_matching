@@ -954,6 +954,169 @@ class TestDiscreteSolverStrict(unittest.TestCase):
                         delta=0.02,
                     )
 
+    def test_r4_h0_overflow_tiny_other_mass_time_grid_bounds_dtype_cat_and_subclasses(
+        self,
+    ) -> None:
+        """Verify tiny other_mass log-space h0_norm, [0, 1] time_grid bounds, dtype_categorical validation, and unmodified built-in subclasses."""
+
+        class _ConstPointMassModel(ModelWrapper):
+            def __init__(self, target_tok: int, vocab_size: int) -> None:
+                super().__init__(torch.nn.Identity())
+                self.target_tok = target_tok
+                self.vocab_size = vocab_size
+
+            def forward(
+                self, x: torch.Tensor, t: torch.Tensor, **extras: object
+            ) -> torch.Tensor:
+                out = torch.zeros(
+                    (*x.shape, self.vocab_size), device=x.device, dtype=torch.float32
+                )
+                out[..., self.target_tok] = 1.0
+                return out
+
+        class _MyCondOT(CondOTScheduler):
+            pass
+
+        class _MyPoly(PolynomialConvexScheduler):
+            pass
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. [SLV-P1-4] h0_coef overflow (h=0.5, t=2^-1025) * tiny other_mass (q=2^-1026) -> exact hazard 0.25
+            #    so jump probability is 1 - exp(-0.25) = 0.221199... (not 1.0!).
+            with self.subTest(device=dev, case="h0_overflow_tiny_other_mass"):
+                q = 2.0**-1026
+                src_p = torch.tensor([1.0, 0.0, q], device=dev, dtype=torch.float64)
+                model0 = _ConstPointMassModel(target_tok=0, vocab_size=3)
+                solver_q = MixtureDiscreteEulerSolver(
+                    model=model0,
+                    path=MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                    source_distribution_p=src_p,
+                )
+                n_samples = 4000
+                x0_q = torch.zeros((n_samples, 1), device=dev, dtype=torch.long)
+                tg_q = torch.tensor(
+                    [2.0**-1025, 2.0**-1025 + 0.5, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                with torch.random.fork_rng(
+                    devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                ):
+                    if dev == "cpu":
+                        torch.default_generator.manual_seed(2026)
+                    else:
+                        torch.cuda.manual_seed(2026)
+                    traj_q = solver_q.sample(
+                        x_init=x0_q,
+                        step_size=None,
+                        div_free=1.0,
+                        time_grid=tg_q,
+                        return_intermediates=True,
+                    )
+                # At step 1 (t = 0.5 + 2^-1025), expected jump fraction to token 2 is 1 - exp(-0.25) ~= 0.2212
+                # (SE ~= 0.0066; 5-sigma band [0.18, 0.26]; parent 6a91fa8 gives 1.0!).
+                emp_jump = float((traj_q[1] == 2).float().mean().item())
+                expected_jump = -math.expm1(-0.25)
+                self.assertAlmostEqual(emp_jump, expected_jump, delta=0.04)
+
+            # 2. time_grid outside [0, 1] raises ValueError
+            with self.subTest(device=dev, case="time_grid_out_of_unit_interval"):
+                base_solver = MixtureDiscreteEulerSolver(
+                    model=_ConstPointMassModel(target_tok=0, vocab_size=3),
+                    path=MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                )
+                x_s = torch.zeros((2, 1), device=dev, dtype=torch.long)
+                for bad_tg in (
+                    torch.tensor([-0.1, 1.0], device=dev),
+                    torch.tensor([0.0, 1.1], device=dev),
+                    torch.tensor([-0.5, 0.5], device=dev),
+                ):
+                    with self.assertRaises(ValueError):
+                        base_solver.sample(x_s, step_size=None, time_grid=bad_tg)
+                    with self.assertRaises(ValueError):
+                        base_solver.sample(x_s, step_size=0.2, time_grid=bad_tg)
+
+            # 3. Upfront dtype_categorical validation rejects non-floating dtypes and non-dtypes
+            with self.subTest(device=dev, case="dtype_categorical_validation"):
+                called = False
+
+                class _FailIfCalled(ModelWrapper):
+                    def __init__(self) -> None:
+                        super().__init__(torch.nn.Identity())
+
+                    def forward(
+                        self, x: torch.Tensor, t: torch.Tensor, **extras: object
+                    ) -> torch.Tensor:
+                        nonlocal called
+                        called = True
+                        return torch.ones((*x.shape, 3), device=x.device) / 3.0
+
+                s_dt = MixtureDiscreteEulerSolver(
+                    model=_FailIfCalled(),
+                    path=MixtureDiscreteProbPath(CondOTScheduler()),
+                    vocabulary_size=3,
+                )
+                for bad_dt in (torch.int64, torch.bool, torch.complex64, "float32"):
+                    with self.assertRaises(TypeError):
+                        s_dt.sample(
+                            torch.empty((0, 2), device=dev, dtype=torch.long),
+                            step_size=0.5,
+                            dtype_categorical=bad_dt,  # type: ignore[arg-type]
+                        )
+                self.assertFalse(called)
+
+            # 4. Unmodified CondOT / Poly subclasses use exact built-in rate components & vectorized precomputation
+            with self.subTest(device=dev, case="unmodified_builtin_subclasses"):
+                model1 = _ConstPointMassModel(target_tok=1, vocab_size=3)
+                src_u = torch.tensor([0.5, 0.25, 0.25], device=dev, dtype=torch.float64)
+                for sub_s, ref_s in (
+                    (_MyCondOT(), CondOTScheduler()),
+                    (_MyPoly(16.0), PolynomialConvexScheduler(16.0)),
+                ):
+                    s_sub = MixtureDiscreteEulerSolver(
+                        model=model1,
+                        path=MixtureDiscreteProbPath(sub_s),
+                        vocabulary_size=3,
+                        source_distribution_p=src_u,
+                    )
+                    s_ref = MixtureDiscreteEulerSolver(
+                        model=model1,
+                        path=MixtureDiscreteProbPath(ref_s),
+                        vocabulary_size=3,
+                        source_distribution_p=src_u,
+                    )
+                    t_sub = torch.tensor([2.0**-10], device=dev, dtype=torch.float32)
+                    c_sub = s_sub._scheduler_rate_components(t_sub)
+                    c_ref = s_ref._scheduler_rate_components(t_sub)
+                    for a_c, b_c in zip(c_sub, c_ref):
+                        self.assertTrue(torch.equal(a_c, b_c))
+                    x_b = torch.zeros((4, 2), device=dev, dtype=torch.long)
+                    tg_b = torch.tensor([0.0, 2.0**-10, 0.5, 1.0], device=dev)
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(77)
+                        else:
+                            torch.cuda.manual_seed(77)
+                        out_sub = s_sub.sample(
+                            x_b, step_size=None, div_free=1.0, time_grid=tg_b
+                        )
+                    with torch.random.fork_rng(
+                        devices=[] if dev == "cpu" else [torch.cuda.current_device()]
+                    ):
+                        if dev == "cpu":
+                            torch.default_generator.manual_seed(77)
+                        else:
+                            torch.cuda.manual_seed(77)
+                        out_ref = s_ref.sample(
+                            x_b, step_size=None, div_free=1.0, time_grid=tg_b
+                        )
+                    self.assertTrue(torch.equal(out_sub, out_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

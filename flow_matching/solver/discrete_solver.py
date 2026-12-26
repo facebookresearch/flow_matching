@@ -28,6 +28,28 @@ except ImportError:
     TQDM_AVAILABLE = False
 
 
+def _is_builtin_condot(scheduler: Any) -> bool:
+    """Return True when ``scheduler`` uses unmodified ``CondOTScheduler.__call__``."""
+    cls = scheduler.__class__
+    if cls is CondOTScheduler:
+        return True
+    return (
+        isinstance(scheduler, CondOTScheduler)
+        and cls.__call__ is CondOTScheduler.__call__
+    )
+
+
+def _is_builtin_poly(scheduler: Any) -> bool:
+    """Return True when ``scheduler`` uses unmodified ``PolynomialConvexScheduler.__call__``."""
+    cls = scheduler.__class__
+    if cls is PolynomialConvexScheduler:
+        return True
+    return (
+        isinstance(scheduler, PolynomialConvexScheduler)
+        and cls.__call__ is PolynomialConvexScheduler.__call__
+    )
+
+
 def _validate_div_free_value(val: Any) -> float:
     """Validate a scalar divergence-free coefficient and return a finite non-negative float."""
     if isinstance(val, Tensor):
@@ -194,9 +216,9 @@ class MixtureDiscreteEulerSolver(Solver):
         #   without overflowing t^(n - 1) at tiny t (e.g. n=0.01, t=2^-1040);
         # - rev_num / rev_den = n / t directly so high-degree polynomials at
         #   small t (e.g. n=16 at t=2^-10) never underflow k_t to 0.
-        if type(scheduler) is PolynomialConvexScheduler:
+        if _is_builtin_poly(scheduler):
             t_f64 = t.to(device=calc_device, dtype=torch.float64)
-            n = float(scheduler.n)
+            n = float(cast(PolynomialConvexScheduler, scheduler).n)
             in_unit = (t_f64 > 0.0) & (t_f64 < 1.0)
             safe_t = torch.where(in_unit, t_f64, torch.ones_like(t_f64))
             one_minus_kt = torch.where(
@@ -294,6 +316,9 @@ class MixtureDiscreteEulerSolver(Solver):
             sample the per-coordinate entrance marginal
             ``(1 - k_next) * p0 + k_next * p_{1|0}``. Independent coordinate
             draws need not reproduce the joint law for a correlated target.
+            On the final integration step (``i == n_steps - 1``), the solver
+            always sets ``x_t = x_1`` drawn from ``model(x_t, t)`` (including
+            when ``time_grid[-1] < 1.0`` such as ``[0, 1 - eps]``).
             Repeated checkpoints do not cause additional model evaluations.
             A callable ``div_free`` is evaluated and validated once for every
             non-final step (and once at ``t_0`` when ``n_steps == 1``) before
@@ -319,9 +344,10 @@ class MixtureDiscreteEulerSolver(Solver):
             TypeError: If ``return_intermediates`` or ``verbose`` is not a ``bool``,
                 ``time_grid`` is not a real numeric ``Tensor``, ``step_size`` is a
                 boolean, non-real value, or empty/multi-element tensor or array, or
+                ``dtype_categorical`` is not a floating-point ``torch.dtype``, or
                 ``div_free`` (or a value returned by a ``div_free`` callable) is a
                 boolean or non-real type.
-            ValueError: ``time_grid`` is not a finite non-empty 1-D tensor,
+            ValueError: ``time_grid`` is not a finite non-empty 1-D tensor in ``[0, 1]``,
                 explicit integration times are not nondecreasing,
                 ``step_size`` is not a finite positive real number,
                 ``div_free`` (or a value returned by a ``div_free`` callable) is
@@ -336,6 +362,13 @@ class MixtureDiscreteEulerSolver(Solver):
             )
         if type(verbose) is not bool:
             raise TypeError(f"verbose must be a bool, got {type(verbose).__name__}.")
+        if (
+            not isinstance(dtype_categorical, torch.dtype)
+            or not dtype_categorical.is_floating_point
+        ):
+            raise TypeError(
+                f"dtype_categorical must be a floating-point torch.dtype, got {dtype_categorical!r}."
+            )
         if not isinstance(time_grid, Tensor):
             raise TypeError(
                 f"time_grid must be a Tensor, got {type(time_grid).__name__}."
@@ -380,8 +413,11 @@ class MixtureDiscreteEulerSolver(Solver):
             )
         scheduler = self.path.scheduler
         need_singular_guard = not (
-            type(scheduler) is CondOTScheduler
-            or (type(scheduler) is PolynomialConvexScheduler and scheduler.n >= 1.0)
+            _is_builtin_condot(scheduler)
+            or (
+                _is_builtin_poly(scheduler)
+                and cast(PolynomialConvexScheduler, scheduler).n >= 1.0
+            )
         )
 
         # Plan integration times and snapshots once, outside the sampling loop.
@@ -389,6 +425,8 @@ class MixtureDiscreteEulerSolver(Solver):
         time_grid = time_grid.to(device="cpu", dtype=t_dtype)
         if not bool(torch.isfinite(time_grid).all()):
             raise ValueError("time_grid must contain only finite values.")
+        if bool(((time_grid < 0.0) | (time_grid > 1.0)).any()):
+            raise ValueError("time_grid values must lie in [0, 1].")
         t_final = time_grid[-1].item()
         if step_size is None:
             if (time_grid[1:] < time_grid[:-1]).any():
@@ -543,9 +581,8 @@ class MixtureDiscreteEulerSolver(Solver):
         h0_coef_all: Optional[Tensor] = None
         need_fallback_cpu: Optional[List[bool]] = None
         pre_rate_dtype: Optional[torch.dtype] = None
-        if n_steps > 1 and type(scheduler) in (
-            CondOTScheduler,
-            PolynomialConvexScheduler,
+        if n_steps > 1 and (
+            _is_builtin_condot(scheduler) or _is_builtin_poly(scheduler)
         ):
             t_sched = t_discretization[:-1]
             (
@@ -573,15 +610,16 @@ class MixtureDiscreteEulerSolver(Solver):
             if any_div_free_positive:
                 # For exact PolynomialConvexScheduler, kappa(t) == 0 iff t == 0
                 # (avoiding float32 underflow of t**n to 0 for large n at small t).
-                if type(scheduler) is PolynomialConvexScheduler:
-                    k_is_zero_cpu = (t_sched == 0).to(device="cpu").tolist()
-                    k_is_pos_cpu = (t_sched > 0).to(device="cpu").tolist()
-                else:
-                    k_is_zero_cpu = (k_all == 0).to(device="cpu").tolist()
-                    k_is_pos_cpu = (k_all > 0).to(device="cpu").tolist()
                 # Vectorized once-per-call precomputation of div_free > 0 jump
                 # hazards across all n_steps - 1 steps (eliminating per-step
-                # log/exp/where hazard and fallback dispatch overhead).
+                # log/exp/where hazard and fallback dispatch overhead) and one
+                # combined host transfer for all step-control flags.
+                if _is_builtin_poly(scheduler):
+                    k_zero_t = t_sched == 0
+                    k_pos_t = t_sched > 0
+                else:
+                    k_zero_t = k_all == 0
+                    k_pos_t = k_all > 0
                 p0_left_excl_pre = cast(Tensor, p0_left_excl)
                 pre_rate_dtype = torch.promote_types(
                     fwd_num_all.dtype, p0_left_excl_pre.dtype
@@ -613,11 +651,14 @@ class MixtureDiscreteEulerSolver(Solver):
                     rev_num_all[:-1].to(dtype=pre_rate_dtype),
                     rev_den_all[:-1].to(dtype=pre_rate_dtype),
                 ).to(dtype=pre_rate_dtype)
-                need_fallback_cpu = (
-                    (torch.isinf(h1_coef_all) | torch.isinf(h0_coef_all))
-                    .to(device="cpu")
-                    .tolist()
+                fb_t = torch.isinf(h1_coef_all) | torch.isinf(h0_coef_all)
+                packed_flags = (
+                    torch.cat([k_zero_t, k_pos_t, fb_t]).to(device="cpu").tolist()
                 )
+                n_k = len(t_sched)
+                k_is_zero_cpu = packed_flags[:n_k]
+                k_is_pos_cpu = packed_flags[n_k : 2 * n_k]
+                need_fallback_cpu = packed_flags[2 * n_k :]
 
         if verbose:
             if not TQDM_AVAILABLE:
@@ -853,11 +894,24 @@ class MixtureDiscreteEulerSolver(Solver):
                                 (), device=x_t.device, dtype=rate_dtype
                             )
                             h1_norm = torch.where(x_1 != x_t, h1_coef, zero_rate)
-                            h0_norm = torch.where(
-                                other_mass > 0,
-                                h0_coef * other_mass.to(dtype=rate_dtype),
-                                zero_rate,
-                            )
+                            other_mass_r = other_mass.to(dtype=rate_dtype)
+                            if check_fallback:
+                                h0_norm = torch.where(
+                                    other_mass > 0,
+                                    _safe_hazard_coef(
+                                        h.to(dtype=rate_dtype).reshape(()),
+                                        (div_free_scalar / scale_c) * other_mass_r,
+                                        rev_num.to(dtype=rate_dtype).reshape(()),
+                                        rev_den.to(dtype=rate_dtype).reshape(()),
+                                    ).to(dtype=rate_dtype),
+                                    zero_rate,
+                                )
+                            else:
+                                h0_norm = torch.where(
+                                    other_mass > 0,
+                                    h0_coef * other_mass_r,
+                                    zero_rate,
+                                )
                             total_hazard = (h1_norm + h0_norm) * scale_c
                             jump_prob = -torch.expm1(-total_hazard)
                             mask_jump = (
