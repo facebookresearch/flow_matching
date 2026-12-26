@@ -125,12 +125,18 @@ def _vp_beta_and_masks(
     non_fin = ~torch.isfinite(t_det)
     t_clean = torch.where(non_fin, t_b.new_full((), 0.5), t_b)
     finfo = torch.finfo(acc_dtype)
-    min_pos = min((v for v in (abs(b_min), abs(b_max)) if v > 0.0), default=1.0)
+    ab_min, ab_max = abs(b_min), abs(b_max)
+    if ab_min > 0.0 and ab_max > 0.0:
+        min_pos = min(ab_min, ab_max)
+    elif ab_min > 0.0 or ab_max > 0.0:
+        min_pos = max(ab_min, ab_max)
+    else:
+        min_pos = 1.0
     needs_f64 = (
         acc_dtype != torch.float64
         and t_b.device.type != "mps"
         and (
-            max(abs(b_min), abs(b_max)) > 0.25 * float(finfo.max)
+            max(ab_min, ab_max) > 0.25 * float(finfo.max)
             or min_pos < 4.0 * float(finfo.tiny)
         )
     )
@@ -171,25 +177,46 @@ def _poly_one_minus_t_pow(t_safe: Tensor, n: float) -> Tensor:
     return torch.where(use_expm1, -torch.expm1(n * log_t), 1.0 - t_pow)
 
 
+def _expm1_over_z(z: Tensor) -> Tensor:
+    """Compute ``expm1(z) / z`` accurately near ``z = 0`` with smooth high-order AD."""
+    small = z.detach().abs() <= 0.01
+    zs = torch.where(small, z, z.new_zeros(()))
+    zl = torch.where(small, z.new_ones(()), z)
+    poly = 1.0 + zs * (
+        0.5
+        + zs
+        * (
+            (1.0 / 6.0)
+            + zs
+            * (
+                (1.0 / 24.0)
+                + zs * ((1.0 / 120.0) + zs * ((1.0 / 720.0) + zs * (1.0 / 5040.0)))
+            )
+        )
+    )
+    return torch.where(small, poly, torch.expm1(zl) / zl)
+
+
 def _poly_one_minus_t_over_omt(t_c: Tensor, omt_c: Tensor, n: float) -> Tensor:
     """Compute ``(1 - t) / (1 - t^n)`` without ``0 / 0`` derivative cancellation near ``t = 1``.
 
     Uses exact algebraic cancellation ``1 / (1 + t)`` for ``n == 2``,
-    ``1 / (1 + t + t^2)`` for ``n == 3``, and a 4-term Taylor denominator in
-    ``delta = t - 1`` when ``|t - 1| < 1e-3`` for general ``n > 0``.
+    ``1 / (1 + t + t^2)`` for ``n == 3``, and ``E(z) / (n * E(n * z))`` with
+    ``z = log1p(t - 1)`` and ``E(z) = expm1(z) / z`` for general ``n > 0``
+    (exact across all ``n`` from ``1e-8`` to ``1e5`` including ``Poly(8192)``).
     """
     if n == 2.0:
         return 1.0 / (1.0 + t_c)
     if n == 3.0:
         return 1.0 / (1.0 + t_c + t_c * t_c)
-    delta = t_c - 1.0
-    very_near = delta.detach().abs() < 1e-3
-    d_s = torch.where(very_near, delta, delta.new_zeros(()))
-    c1 = 0.5 * (n - 1.0)
-    c2 = c1 * (n - 2.0) / 3.0
-    c3 = c2 * (n - 3.0) / 4.0
-    series_ratio = 1.0 / (n * (1.0 + d_s * (c1 + d_s * (c2 + d_s * c3))))
-    return torch.where(very_near, series_ratio, (1.0 - t_c) / omt_c)
+    z = torch.log1p(t_c - 1.0)
+    nz = n * z
+    # Fall back to (1 - t) / omt_c only when n * z would overflow or underflow expm1 cleanly.
+    use_ez = torch.isfinite(nz.detach()) & (nz.detach().abs() < 60.0)
+    z_s = torch.where(use_ez, z, z.new_zeros(()))
+    nz_s = torch.where(use_ez, nz, nz.new_zeros(()))
+    ez_ratio = _expm1_over_z(z_s) / (n * _expm1_over_z(nz_s))
+    return torch.where(use_ez, ez_ratio, (1.0 - t_c) / omt_c)
 
 
 def _exact_poly_exponent(scheduler: Scheduler) -> Optional[float]:
@@ -273,6 +300,7 @@ def _poly_score_from_precomputed(
         # Under no_grad, unselected torch.where branches cannot leak backward NaN,
         # eliminating 8 full-state masking temporaries per SDE step.
         inv_omt = inv_omt_pre if inv_omt_pre is not None else (1.0 / omt_safe)
+        inv_omt_ok = torch.isfinite(inv_omt.detach())
         t_n_omt = (
             t_over_n_omt_pre
             if t_over_n_omt_pre is not None
@@ -280,21 +308,28 @@ def _poly_score_from_precomputed(
         )
         if n == 1.0:
             score_cancel = t_n_omt * (u - x) - x
-            score_direct = (t_safe * u - x) * inv_omt
+            numer_dir = t_safe * u - x
+            score_direct = torch.where(
+                inv_omt_ok, numer_dir * inv_omt, numer_dir / omt_safe
+            )
         else:
             omt_ratio = (
                 one_m_t_over_omt_pre
                 if one_m_t_over_omt_pre is not None
                 else ((1.0 - t_safe) * inv_omt)
             )
-            # Fall back to dividing by (n * omt_safe) if t_n_omt overflowed for tiny n (e.g. n=1e-20).
-            t_n_omt_ok = torch.isfinite(t_n_omt.detach())
+            # Fall back to dividing by (n * omt_safe) / omt_safe if inv_omt or t_n_omt
+            # overflowed for tiny subnormal n (e.g. n = 2^-128 or 1e-20 in fp32).
+            t_n_omt_ok = inv_omt_ok & torch.isfinite(t_n_omt.detach())
             cancel_pre = t_n_omt * (u - n * x) - omt_ratio * x
             cancel_div = (t_safe * (u - n * x)) / (n * omt_safe) - (
-                (1.0 - t_safe) / omt_safe
-            ) * x
+                _poly_one_minus_t_over_omt(t_safe, omt_safe, n) * x
+            )
             score_cancel = torch.where(t_n_omt_ok, cancel_pre, cancel_div)
-            score_direct = ((t_safe / n) * u - x) * inv_omt
+            numer_dir = (t_safe / n) * u - x
+            score_direct = torch.where(
+                inv_omt_ok, numer_dir * inv_omt, numer_dir / omt_safe
+            )
         score_poly = torch.where(use_cancel, score_cancel, score_direct)
         return torch.where(is_cusp_zero, -x, score_poly), singular_mask
 
@@ -337,15 +372,19 @@ def _vp_score_from_beta(
     else:
         singular_mask = is_sing
     beta_safe = torch.where(skip, beta_t.new_ones(()), beta_t)
-    # Divide (2 * u) by beta_safe in beta_safe.dtype (float64 for extreme beta
-    # such as 1e-40) instead of forming an overflowing 2 / beta reciprocal first.
+    # Associate as ((u / beta) - 0.5 * x) * 2.0 in beta_safe.dtype (float64 for
+    # extreme beta like 1e-40 or 1e50) so neither 2 * u (at u = 5 * 2^125) nor
+    # 2 / beta (at beta = 1e-40) overflows before subtracting x!
     if beta_safe.dtype != u.dtype:
         score_vp = (
-            (2.0 * u.to(dtype=beta_safe.dtype)) / beta_safe
-            - x.to(dtype=beta_safe.dtype)
+            (
+                u.to(dtype=beta_safe.dtype) / beta_safe
+                - 0.5 * x.to(dtype=beta_safe.dtype)
+            )
+            * 2.0
         ).to(dtype=u.dtype)
     else:
-        score_vp = (2.0 * u) / beta_safe - x
+        score_vp = (u / beta_safe - 0.5 * x) * 2.0
     score_vp = torch.where(is_src_inf, -x, score_vp)
     return score_vp, singular_mask
 
@@ -569,11 +608,14 @@ def score_to_velocity(
         beta_safe = torch.where(non_fin, beta_t.new_zeros(()), beta_t)
         if beta_safe.dtype != acc_dtype:
             vel_vp = (
-                (0.5 * beta_safe)
-                * (x.to(dtype=beta_safe.dtype) + s.to(dtype=beta_safe.dtype))
+                beta_safe
+                * (
+                    0.5 * x.to(dtype=beta_safe.dtype)
+                    + 0.5 * s.to(dtype=beta_safe.dtype)
+                )
             ).to(dtype=acc_dtype)
         else:
-            vel_vp = (0.5 * beta_safe) * (x + s)
+            vel_vp = beta_safe * (0.5 * x + 0.5 * s)
         vel_vp = torch.where(non_fin, vel_vp.new_full((), float("nan")), vel_vp)
         return vel_vp.to(dtype=out_dtype)
 
@@ -612,24 +654,18 @@ def score_to_velocity(
             numer_ns = torch.where(
                 small_pow, (x_ns + s_ns) - t_pow_ns * s_ns, x_ns + omt_ns * s_ns
             )
-            vel_unsplit = (n / t_ns) * numer_ns
+            vel_unsplit = n * (numer_ns / t_ns)
 
             t_sp = torch.where(use_split, t_safe, one_t)
             x_sp = torch.where(use_split, x, zero_x)
             s_sp = torch.where(use_split, s, zero_x)
-            if acc_dtype != torch.float64 and t_sp.device.type != "mps":
-                t64 = t_sp.to(dtype=torch.float64)
-                x64 = x_sp.to(dtype=torch.float64)
-                s64 = s_sp.to(dtype=torch.float64)
-                vel_split = ((n / t64) * (x64 + s64) - (n * t64.pow(n - 1.0)) * s64).to(
-                    dtype=acc_dtype
-                )
-            else:
-                vel_split = (n / t_sp) * (x_sp + s_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
+            # Associate as n * ((x + s) / t) so DivBackward0 evaluates -(a/t)/t
+            # instead of (-n / t^2) * a (avoiding inf * 0 = NaN even at float64 t=2^-550!).
+            vel_split = n * ((x_sp + s_sp) / t_sp) - (n * t_sp.pow(n - 1.0)) * s_sp
             vel_poly = torch.where(use_split, vel_split, vel_unsplit)
         else:
             numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
-            vel_poly = (n / t_safe) * numer
+            vel_poly = n * (numer / t_safe)
         vel_poly = torch.where(is_zero, vel_poly.new_full((), float("nan")), vel_poly)
         return vel_poly.to(dtype=out_dtype)
 
@@ -773,9 +809,18 @@ def _precompute_schedule_table(
     t_safe_src = torch.where(src_active, eval_times, surr_t)
     sigma_sq_src = scheduler(t_safe_src).sigma_t.to(dtype=acc_dtype).square()
     safe_sigma_sq = torch.where(src_active, sigma_sq_src, sigma_sq_src.new_ones(()))
+    # Expand all 6 outputs to eval_times.shape so custom Schedulers returning 0-D
+    # scalar derivatives (e.g. d_alpha_t = t.new_tensor(1.0)) index cleanly by step_idx.
     return (
         "general",
-        (alpha_all, d_alpha_all, denom_all, needs_src, safe_sigma_sq, sing_non_src),
+        (
+            alpha_all.expand_as(eval_times),
+            d_alpha_all.expand_as(eval_times),
+            denom_all.expand_as(eval_times),
+            needs_src.expand_as(eval_times),
+            safe_sigma_sq.expand_as(eval_times),
+            sing_non_src.expand_as(eval_times),
+        ),
     )
 
 
@@ -1245,7 +1290,11 @@ class SDESolver(Solver):
                     (), float(diffusion_arg), device=x_init.device, dtype=acc_dtype
                 )
             )
-            if not compiling and not is_zero_diffusion:
+            # Never call .cpu().tolist() under torch.compile OR active functorch
+            # transforms (GradTrackingTensor/BatchedTensor lack direct storage on
+            # PyTorch 2.1-2.5, so torch.func.grad/jvp must stay purely on-device).
+            skip_host_sync = compiling or torch._C._are_functorch_transforms_active()
+            if not skip_host_sync and not is_zero_diffusion:
                 if callable(diffusion_arg):
                     g_list: List[Tensor] = [
                         self._eval_diffusion_coeff(diffusion_arg, t_steps[k], acc_dtype)
@@ -1316,7 +1365,7 @@ class SDESolver(Solver):
                             "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                         )
                     t_le_half_cpu = [bool(f) for f in flags_cpu[1:]]
-            elif compiling and not is_zero_diffusion and callable(diffusion_arg):
+            elif skip_host_sync and not is_zero_diffusion and callable(diffusion_arg):
                 # Under torch.compile, precompute g(t) once per unique grid point
                 # (zero host syncs) so inactive g(t) == 0 cusp steps are masked
                 # inside _precompute_schedule_table too.
