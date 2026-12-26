@@ -4,7 +4,9 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import math
+import pickle
 import unittest
 
 import torch
@@ -78,6 +80,32 @@ class _SubclassedPoly(PolynomialConvexScheduler):
     def __call__(self, t: torch.Tensor) -> SchedulerOutput:
         self.call_count += 1
         return super().__call__(t)
+
+
+class _R4ConstModel(ModelWrapper):
+    def __init__(self, val: float = 1.0) -> None:
+        super().__init__(torch.nn.Identity())
+        self.val = val
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
+        return torch.full_like(x, self.val)
+
+
+class _R4TimeModel(ModelWrapper):
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+
+    def forward(self, x: torch.Tensor, t: torch.Tensor, **extras) -> torch.Tensor:
+        return t.view(-1, *([1] * (x.ndim - 1))).expand_as(x)
+
+
+_R4_GLOBAL_STM: ScheduleTransformedModel = ScheduleTransformedModel(
+    _R4ConstModel(1.0), PolynomialConvexScheduler(2.0), CondOTScheduler()
+)
+
+
+def _r4_call_global_stm(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    return _R4_GLOBAL_STM(x, t)
 
 
 class TestScheduleTransformRound2Fixes(unittest.TestCase):
@@ -1027,3 +1055,619 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 (gt_d2,) = torch.autograd.grad(out_d2[1].sum(), (t_d2,))
                 self.assertEqual(gt_d2[0].item(), 0.0)
                 self.assertTrue(torch.isfinite(gt_d2).all())
+
+    def test_r4_reassignment_vp_scale_declining_large_T_and_r1_limits(self) -> None:
+        """Verify scheduler reassignment (incl. nn.Module), disparate/extreme/declining VP, large-T Poly->VP, and r=1 limits."""
+
+        class _ModuleCosineScheduler(CosineScheduler, torch.nn.Module):
+            def __init__(self) -> None:
+                torch.nn.Module.__init__(self)
+                CosineScheduler.__init__(self)
+
+        def _poly2_to_cosine_oracle(x_val: float, r_val: float) -> float:
+            # Independent closed-form oracle for Poly(2) -> Cosine with u_orig = 1:
+            # a = sin(pi*r/2), b = cos(pi*r/2), s = a + b,
+            # u_bar = (pi*(b - a)/(2*s))*x + pi/(4*s*sqrt(a/s)).
+            a = math.sin(0.5 * math.pi * r_val)
+            b = math.cos(0.5 * math.pi * r_val)
+            s = a + b
+            return (0.5 * math.pi * (b - a) / s) * x_val + (
+                0.25 * math.pi / (s * math.sqrt(a / s))
+            )
+
+        def _condot_to_cosine_oracle(x_val: float, r_val: float) -> float:
+            # Independent closed-form oracle for CondOT -> Cosine with u_orig = 1:
+            # d_log_s = pi*(b - a)/(2*s), s*dt = pi/(2*s).
+            a = math.sin(0.5 * math.pi * r_val)
+            b = math.cos(0.5 * math.pi * r_val)
+            s = a + b
+            return (0.5 * math.pi * (b - a) / s) * x_val + (0.5 * math.pi / s)
+
+        parts = torch.__version__.split("+", 1)[0].split(".")
+        torch_mm = (
+            (int(parts[0]), int(parts[1]))
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit()
+            else (0, 0)
+        )
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            # 1. Reassigning original_scheduler / new_scheduler (including nn.Module
+            #    subclasses) refreshes cached tags in eager, pickle/deepcopy, and compile.
+            with self.subTest(device=dev, case="scheduler_reassignment_and_pickle"):
+                x = torch.tensor([[1.0], [2.0]], device=dev, dtype=torch.float64)
+                r = torch.tensor([0.25, 0.75], device=dev, dtype=torch.float64)
+                m = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    PolynomialConvexScheduler(2.0),
+                    CondOTScheduler(),
+                )
+                # Poly(2) -> Cosine verified against independent analytical oracle
+                m.new_scheduler = CosineScheduler()
+                exp_cos = torch.tensor(
+                    [
+                        [_poly2_to_cosine_oracle(1.0, 0.25)],
+                        [_poly2_to_cosine_oracle(2.0, 0.75)],
+                    ],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                torch.testing.assert_close(m(x, r), exp_cos, rtol=0.0, atol=1e-12)
+
+                # Poly(2) -> Poly(4) at r = 0.25 has exact velocity dt/dr = 2*r = 0.5
+                # and d/dr = 2.0 (stale CondOT tag gave 1.0 and -2.0).
+                m.new_scheduler = PolynomialConvexScheduler(4.0)
+                r_g = torch.tensor(
+                    [0.25], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                y_p4 = m(torch.ones((1, 1), device=dev, dtype=torch.float64), r_g)
+                torch.testing.assert_close(y_p4.item(), 0.5, rtol=0.0, atol=1e-12)
+                (gr_p4,) = torch.autograd.grad(y_p4.sum(), (r_g,))
+                torch.testing.assert_close(gr_p4.item(), 2.0, rtol=0.0, atol=1e-12)
+
+                # Switching back to CondOT must not read nonexistent .n attribute
+                m.new_scheduler = CondOTScheduler()
+                torch.testing.assert_close(
+                    m(x, r),
+                    torch.tensor(
+                        [[0.5 / math.sqrt(0.25)], [0.5 / math.sqrt(0.75)]],
+                        device=dev,
+                        dtype=torch.float64,
+                    ),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # nn.Module-valued custom scheduler assignment & roundtrip back to plain
+                s_mod = _ModuleCosineScheduler()
+                m_mod = ScheduleTransformedModel(
+                    _R4ConstModel(1.0), CondOTScheduler(), CondOTScheduler()
+                )
+                m_mod.new_scheduler = s_mod
+                self.assertIs(m_mod.new_scheduler, s_mod)
+                self.assertIn("new_scheduler", m_mod._modules)
+                exp_mod = torch.tensor(
+                    [
+                        [_condot_to_cosine_oracle(1.0, 0.25)],
+                        [_condot_to_cosine_oracle(2.0, 0.75)],
+                    ],
+                    device=dev,
+                    dtype=torch.float64,
+                )
+                torch.testing.assert_close(m_mod(x, r), exp_mod, rtol=0.0, atol=1e-12)
+                m_mod.new_scheduler = CondOTScheduler()
+                self.assertNotIn("new_scheduler", m_mod._modules)
+                torch.testing.assert_close(
+                    m_mod(x, r),
+                    torch.ones((2, 1), device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # Switching original_scheduler validates snr_inverse & refreshes tags.
+                with self.assertRaises(AssertionError):
+                    m.original_scheduler = object()  # type: ignore[assignment]
+                m.original_scheduler = CondOTScheduler()
+                m.new_scheduler = PolynomialConvexScheduler(2.0)
+                torch.testing.assert_close(
+                    m(x, r),
+                    torch.tensor([[0.5], [1.5]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # Pickle, deepcopy, and legacy pickle state restoration (via super().__setstate__)
+                for m_copy in (copy.deepcopy(m), pickle.loads(pickle.dumps(m))):
+                    torch.testing.assert_close(
+                        m_copy(x, r),
+                        torch.tensor([[0.5], [1.5]], device=dev, dtype=torch.float64),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                legacy_m = ScheduleTransformedModel.__new__(ScheduleTransformedModel)
+                legacy_state = {
+                    k: v
+                    for k, v in m.__dict__.items()
+                    if not k.startswith(("_orig", "_new", "_uses", "_vp_"))
+                }
+                legacy_state["original_scheduler"] = PolynomialConvexScheduler(2.0)
+                legacy_state["new_scheduler"] = PolynomialConvexScheduler(4.0)
+                legacy_m.__setstate__(legacy_state)
+                torch.testing.assert_close(
+                    legacy_m(x, r),
+                    torch.tensor([[0.5], [1.5]], device=dev, dtype=torch.float64),
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+                # Compiled reassignment: PyTorch >= 2.4 tracks nn.Module attribute
+                # mutation automatically; PyTorch 2.1-2.3 requires a dynamo reset.
+                orig_saved = _R4_GLOBAL_STM.original_scheduler
+                new_saved = _R4_GLOBAL_STM.new_scheduler
+                try:
+                    _R4_GLOBAL_STM.original_scheduler = PolynomialConvexScheduler(2.0)
+                    _R4_GLOBAL_STM.new_scheduler = CondOTScheduler()
+                    c_stm = torch.compile(
+                        _r4_call_global_stm, backend="aot_eager", fullgraph=True
+                    )
+                    x1 = torch.ones((1, 1), device=dev, dtype=torch.float64)
+                    r25 = torch.tensor([0.25], device=dev, dtype=torch.float64)
+                    torch.testing.assert_close(
+                        c_stm(x1, r25).item(), 1.0, rtol=0.0, atol=1e-12
+                    )
+                    _R4_GLOBAL_STM.new_scheduler = PolynomialConvexScheduler(4.0)
+                    if torch_mm < (2, 4):
+                        torch._dynamo.reset()
+                    torch.testing.assert_close(
+                        c_stm(x1, r25).item(), 0.5, rtol=0.0, atol=1e-12
+                    )
+                    _R4_GLOBAL_STM.new_scheduler = CosineScheduler()
+                    if torch_mm < (2, 4):
+                        torch._dynamo.reset()
+                    torch.testing.assert_close(
+                        c_stm(x1, r25).item(),
+                        _poly2_to_cosine_oracle(1.0, 0.25),
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                    _R4_GLOBAL_STM.original_scheduler = CondOTScheduler()
+                    _R4_GLOBAL_STM.new_scheduler = PolynomialConvexScheduler(2.0)
+                    if torch_mm < (2, 4):
+                        torch._dynamo.reset()
+                    torch.testing.assert_close(
+                        c_stm(x1, r25).item(), 0.5, rtol=0.0, atol=1e-12
+                    )
+                finally:
+                    _R4_GLOBAL_STM.original_scheduler = orig_saved
+                    _R4_GLOBAL_STM.new_scheduler = new_saved
+                    torch._dynamo.reset()
+
+            # 2. Declining VP -> VP r = 0 cancellation: VP(2, 2^-30) -> VP(1, 1 + 2^-30)
+            #    has exact disc(0) = e^2, dt/dr = (1 + e) / e = 1 + 2^30 = 1073741825.0.
+            with self.subTest(device=dev, case="declining_vp_r0_cancellation"):
+                eps = 2.0**-30
+                stm_dec = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(2.0, eps),
+                    VPScheduler(1.0, 1.0 + eps),
+                )
+                r_dec = torch.tensor(
+                    [0.0, eps * eps],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_dec = stm_dec(
+                    torch.zeros((2, 1), device=dev, dtype=torch.float64), r_dec
+                )
+                torch.testing.assert_close(
+                    out_dec[0].item(), 1073741825.0, rtol=1e-12, atol=0.0
+                )
+                self.assertTrue(torch.isfinite(out_dec).all())
+                (gr_dec,) = torch.autograd.grad(out_dec.sum(), (r_dec,))
+                self.assertTrue(torch.isfinite(gr_dec).all())
+
+            # 3. Scale-invariant VP -> VP (1e-180, 1.0, 1e155), constant tiny VP,
+            #    and disparate finite betas VP(1, 1e200) / VP(1e-100, 1e80) at r = 1.
+            with self.subTest(device=dev, case="scale_invariant_and_disparate_vp"):
+                exp_dt = 2.25 / math.sqrt(2.875)
+                exp_t_r = 2.0 - math.sqrt(2.875)
+                x0 = torch.zeros((1, 1), device=dev, dtype=torch.float64)
+                r5 = torch.tensor([0.5], device=dev, dtype=torch.float64)
+                for k in (1e-180, 1.0, 1e155):
+                    stm_u1 = ScheduleTransformedModel(
+                        _R4ConstModel(1.0),
+                        VPScheduler(k, 2.0 * k),
+                        VPScheduler(1.5 * k, 3.0 * k),
+                    )
+                    torch.testing.assert_close(
+                        stm_u1(x0, r5).item(), exp_dt, rtol=1e-12, atol=0.0
+                    )
+                    stm_ut = ScheduleTransformedModel(
+                        _R4TimeModel(),
+                        VPScheduler(k, 2.0 * k),
+                        VPScheduler(1.5 * k, 3.0 * k),
+                    )
+                    torch.testing.assert_close(
+                        stm_ut(x0, r5).item(), exp_dt * exp_t_r, rtol=1e-12, atol=0.0
+                    )
+                stm_const_tiny = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-200, 1e-200),
+                    VPScheduler(5e-201, 5e-201),
+                )
+                torch.testing.assert_close(
+                    stm_const_tiny(x0, r5).item(), 0.5, rtol=1e-12, atol=0.0
+                )
+                # Disparate finite betas where (b_o / scale)^2 underflows float64:
+                # VP(1, 1e200) -> VP(2, 3) / LinearVP / CondOT and VP(1e-100, 1e80) -> VP(2e-100, 1e80)
+                x2 = torch.zeros((2, 1), device=dev, dtype=torch.float64)
+                for big_B in (1e155, 1e161, 1e200, 1e307):
+                    r_75_1 = torch.tensor(
+                        [0.75, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                    )
+                    out_disp_vp = ScheduleTransformedModel(
+                        _R4ConstModel(1.0),
+                        VPScheduler(1.0, big_B),
+                        VPScheduler(2.0, 3.0),
+                    )(x2, r_75_1)
+                    torch.testing.assert_close(
+                        out_disp_vp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                    )
+                    self.assertTrue(torch.isfinite(out_disp_vp).all())
+                    if big_B <= 1e305:
+                        # Exact endpoint oracle: d^2t/dr^2 = [(b_n - B_n) + (B_o - b_o)*(b_n/b_o)^2] / b_o
+                        (gr_disp,) = torch.autograd.grad(out_disp_vp.sum(), (r_75_1,))
+                        self.assertTrue(torch.isfinite(gr_disp).all())
+                        torch.testing.assert_close(
+                            gr_disp[1].item(), 4.0 * big_B, rtol=1e-12, atol=0.0
+                        )
+
+                r_lvp_d = torch.tensor(
+                    [0.75, 1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_disp_lvp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1.0, 1e155),
+                    LinearVPScheduler(),
+                )(x2, r_lvp_d)
+                torch.testing.assert_close(
+                    out_disp_lvp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                )
+                (gr_disp_lvp,) = torch.autograd.grad(out_disp_lvp.sum(), (r_lvp_d,))
+                torch.testing.assert_close(
+                    gr_disp_lvp[1].item(), 4e155, rtol=1e-12, atol=0.0
+                )
+                # Extreme B_o / b_o exceeding float64 max: VP(0.1, 2e307) -> VP(0.2, 0.3) and LinearVP
+                r_ext = torch.tensor([0.75, 1.0], device=dev, dtype=torch.float64)
+                out_ext_vp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    VPScheduler(0.2, 0.3),
+                )(x2, r_ext)
+                exp_ext_vp_0 = 0.225 / (math.sqrt(2.0 * 0.053125) * math.sqrt(2e307))
+                torch.testing.assert_close(
+                    out_ext_vp[0].item(), exp_ext_vp_0, rtol=1e-12, atol=0.0
+                )
+                torch.testing.assert_close(
+                    out_ext_vp[1].item(), 2.0, rtol=1e-12, atol=0.0
+                )
+                out_ext_lvp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    LinearVPScheduler(),
+                )(x2, r_ext)
+                T_lvp_75 = -2.0 * math.log(0.75)
+                exp_ext_lvp_0 = (2.0 / 0.75) / (
+                    math.sqrt(2.0 * T_lvp_75) * math.sqrt(2e307)
+                )
+                torch.testing.assert_close(
+                    out_ext_lvp[0].item(), exp_ext_lvp_0, rtol=1e-12, atol=0.0
+                )
+                torch.testing.assert_close(
+                    out_ext_lvp[1].item(), 20.0, rtol=1e-12, atol=0.0
+                )
+                # Extreme disparate scales where s_n / b_o or T / b overflows float64,
+                # declining VP Fraction overflow, b_o == b_n == 0 extreme ratio, and
+                # finite r = 1.0 derivative when B_o / b_o > float64 max.
+                out_160 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-160, 1e160),
+                    VPScheduler(2e-160, 1e160),
+                )(x2, r_ext)
+                torch.testing.assert_close(
+                    out_160[:, 0],
+                    torch.tensor([1.0, 2.0], device=dev, dtype=torch.float64),
+                    rtol=1e-12,
+                    atol=0.0,
+                )
+                stm_120 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-120, 1e200),
+                    VPScheduler(1e200, 1e200),
+                )
+                r5_g = torch.tensor(
+                    [0.5], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_120 = stm_120(x0, r5_g)
+                torch.testing.assert_close(out_120.item(), 1.0, rtol=1e-12, atol=0.0)
+                (g_120,) = torch.autograd.grad(out_120.sum(), (r5_g,))
+                torch.testing.assert_close(g_120.item(), 1.0, rtol=1e-12, atol=0.0)
+                out_120_r1 = stm_120(
+                    x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                )
+                self.assertEqual(out_120_r1.item(), float("inf"))
+                out_250 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-200, 1e250),
+                    CondOTScheduler(),
+                )(x0, r5)
+                exp_250 = (math.hypot(0.5, 0.5) * 4.0) / (
+                    math.sqrt(2.0 * math.log(2.0)) * 1e125
+                )
+                torch.testing.assert_close(
+                    out_250.item(), exp_250, rtol=1e-12, atol=0.0
+                )
+
+                # Finite r = 1.0 derivative when (B_o - b_o) / b_o > float64 max
+                r_g307 = torch.tensor(
+                    [1.0], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                out_g307 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.1, 2e307),
+                    VPScheduler(1e-10, 1e-10),
+                )(x0, r_g307)
+                (g307,) = torch.autograd.grad(out_g307.sum(), (r_g307,))
+                torch.testing.assert_close(g307.item(), 2e290, rtol=1e-12, atol=0.0)
+
+                # Declining VP Fraction overflow must not raise OverflowError in __init__/forward
+                stm_ovf = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1.0, 0.0),
+                    VPScheduler(1e308, 1e308),
+                )
+                out_ovf_1 = stm_ovf(
+                    x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                )
+                torch.testing.assert_close(
+                    out_ovf_1.item(), 1e308, rtol=1e-12, atol=0.0
+                )
+
+                # b_o == b_n == 0 extreme B_n / B_o > float64 max avoids sqrt(B_n / B_o) overflow
+                out_b0 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(0.0, 1e-200),
+                    VPScheduler(0.0, 1e200),
+                )(x0, r5)
+                torch.testing.assert_close(out_b0.item(), 1e200, rtol=1e-12, atol=0.0)
+                # Disparate new betas (s_n / s_o overflow or b_n / s_n underflow) keep exact b_n / b_o at r = 1.0
+                r1_only = torch.tensor([1.0], device=dev, dtype=torch.float64)
+                out_dn1 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-5, 1e-3),
+                    VPScheduler(2e-5, 1e307),
+                )(x0, r1_only)
+                torch.testing.assert_close(out_dn1.item(), 2.0, rtol=1e-12, atol=0.0)
+                out_dn2 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-150, 1e-100),
+                    VPScheduler(1e-150, 1e180),
+                )(x0, r1_only)
+                torch.testing.assert_close(out_dn2.item(), 1.0, rtol=1e-12, atol=0.0)
+                # VP(2000, 2000) -> LinearVP at subnormal r = 1e-310 must stay finite (1e307, not inf)
+                out_310 = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(2000.0, 2000.0),
+                    LinearVPScheduler(),
+                )(x0, torch.tensor([1e-310], device=dev, dtype=torch.float64))
+                torch.testing.assert_close(out_310.item(), 1e307, rtol=1e-12, atol=0.0)
+
+                # Direct in-place beta_max mutation on declining VP before fullgraph compile
+                # must stay Dynamo-traceable without hitting Fraction on PyTorch 2.1.2-2.16.
+                vp_mut = VPScheduler(2.0, 0.5)
+                stm_mut = ScheduleTransformedModel(
+                    _R4ConstModel(1.0), vp_mut, VPScheduler(1.0, 1.0)
+                )
+                vp_mut.beta_max = 0.25
+                r_mut = torch.tensor([0.5, 1.0], device=dev, dtype=torch.float64)
+                torch.testing.assert_close(
+                    stm_mut(x2, r_mut)[:, 0],
+                    torch.tensor(
+                        [1.0 / math.sqrt(2.25), 0.5], device=dev, dtype=torch.float64
+                    ),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
+                try:
+                    c_mut = torch.compile(
+                        lambda x_i, r_i: stm_mut(x_i, r_i),
+                        backend="aot_eager",
+                        fullgraph=True,
+                    )
+                    torch.testing.assert_close(
+                        c_mut(x2, r_mut)[:, 0],
+                        torch.tensor(
+                            [1.0 / math.sqrt(2.25), 0.5],
+                            device=dev,
+                            dtype=torch.float64,
+                        ),
+                        rtol=1e-12,
+                        atol=1e-12,
+                    )
+                finally:
+                    torch._dynamo.reset()
+                # Direct mutation with tiny beta_max = 1e-18 matches fresh construction
+                # in both eager and fullgraph compile (exact Shewchuk expansion sum).
+                for b_o_m, new_vp_m, exp_r0 in (
+                    (1.0, VPScheduler(0.5, 0.5), 5e8),
+                    (1.0, VPScheduler(1e-18, 1.0), 1e18),
+                    (3.0, VPScheduler(1.0, 2.0), 2.0 / math.sqrt(3e-18)),
+                ):
+                    vp_tiny = VPScheduler(b_o_m, 0.25)
+                    stm_tiny = ScheduleTransformedModel(
+                        _R4ConstModel(1.0), vp_tiny, new_vp_m
+                    )
+                    vp_tiny.beta_max = 1e-18
+                    if b_o_m == 3.0:
+                        new_vp_m.beta_max = 2  # type: ignore[assignment]
+                    r0_m = torch.tensor([0.0], device=dev, dtype=torch.float64)
+                    torch.testing.assert_close(
+                        stm_tiny(x0, r0_m).item(), exp_r0, rtol=1e-12, atol=0.0
+                    )
+                    try:
+                        c_tiny = torch.compile(
+                            lambda x_i, r_i: stm_tiny(x_i, r_i),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        torch.testing.assert_close(
+                            c_tiny(x0, r0_m).item(), exp_r0, rtol=1e-12, atol=0.0
+                        )
+                    finally:
+                        torch._dynamo.reset()
+                # Eager coverage for extreme declining-VP mutation overflow and ratio = inf
+                vp_ovf_m = VPScheduler(1e-160, 0.5e-160)
+                stm_ovf_m = ScheduleTransformedModel(
+                    _R4ConstModel(1.0), vp_ovf_m, VPScheduler(1e160, 1e160)
+                )
+                vp_ovf_m.beta_max = 0.25e-160
+                self.assertEqual(
+                    stm_ovf_m(
+                        x0, torch.tensor([1.0], device=dev, dtype=torch.float64)
+                    ).item(),
+                    float("inf"),
+                )
+                # Warm compiled VP beta reassignment (B = 5 -> 7 -> 9) triggers SymFloat
+                # recompilation on PyTorch 2.16 and must stay fullgraph-traceable.
+                for orig_s_sym, new_fn_sym in (
+                    (VPScheduler(0.1, 20.0), lambda bv: VPScheduler(1.0, bv)),
+                    (VPScheduler(0.0, 20.0), lambda bv: VPScheduler(0.0, bv)),
+                    (VPScheduler(1.0, 1e200), lambda bv: VPScheduler(2.0, bv)),
+                    (VPScheduler(20.0, 0.1), lambda bv: VPScheduler(1.0, bv)),
+                ):
+                    stm_sym = ScheduleTransformedModel(
+                        _R4ConstModel(1.0), orig_s_sym, new_fn_sym(5.0)
+                    )
+                    try:
+                        c_sym = torch.compile(
+                            lambda xi, ri, m=stm_sym: m(xi, ri),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        r_sym = torch.tensor(
+                            [0.25, 0.75], device=dev, dtype=torch.float64
+                        )
+                        for b_max_new in (5.0, 7.0, 9.0):
+                            stm_sym.new_scheduler = new_fn_sym(b_max_new)
+                            if torch_mm < (2, 4):
+                                torch._dynamo.reset()
+                            torch.testing.assert_close(
+                                c_sym(x2, r_sym),
+                                stm_sym(x2, r_sym),
+                                rtol=1e-12,
+                                atol=1e-12,
+                            )
+                    finally:
+                        torch._dynamo.reset()
+                out_disp_ot = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1.0, 1e200),
+                    CondOTScheduler(),
+                )(x2, torch.tensor([0.75, 1.0], device=dev, dtype=torch.float64))
+                torch.testing.assert_close(
+                    out_disp_ot[1].item(), 0.0, rtol=0.0, atol=1e-12
+                )
+                out_disp_small = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e-100, 1e80),
+                    VPScheduler(2e-100, 1e80),
+                )(x2, torch.tensor([0.75, 1.0], device=dev, dtype=torch.float64))
+                torch.testing.assert_close(
+                    out_disp_small[1].item(), 2.0, rtol=1e-12, atol=0.0
+                )
+
+                # VP(1e155, 2e155) -> CondOT also avoids b^2 overflow
+                stm_vp_ot = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    VPScheduler(1e155, 2e155),
+                    CondOTScheduler(),
+                )
+                out_vp_ot = stm_vp_ot(x0, r5)
+                self.assertTrue(torch.isfinite(out_vp_ot).all())
+                self.assertGreater(out_vp_ot.item(), 0.0)
+
+            # 4. Large-T Poly(n) -> VP: Poly(128) -> VP(2048, 2048) at r = 0.25 has
+            #    T = 1536, t_r = exp(-6), dt/dr = 8 * exp(-6) (no alpha_r -> 0 NaN).
+            with self.subTest(device=dev, case="poly_to_large_T_vp_log_space"):
+                stm_pvp = ScheduleTransformedModel(
+                    _R4ConstModel(1.0),
+                    PolynomialConvexScheduler(128.0),
+                    VPScheduler(2048.0, 2048.0),
+                )
+                r_pvp = torch.tensor(
+                    [1.0 - 1450.0 / 2048.0, 0.25, 1.0],
+                    device=dev,
+                    dtype=torch.float64,
+                    requires_grad=True,
+                )
+                out_pvp = stm_pvp(
+                    torch.zeros((3, 1), device=dev, dtype=torch.float64), r_pvp
+                )
+                torch.testing.assert_close(
+                    out_pvp[1].item(), 8.0 * math.exp(-6.0), rtol=1e-12, atol=0.0
+                )
+                # Exact log1p(exp(-log_ratio)) (no softplus threshold=20 jump at T = 40.1)
+                for n_sp in (0.1, 0.5, 1.0, 2.0):
+                    r_40 = 1.0 - 40.1 / 50.0
+                    stm_sp = ScheduleTransformedModel(
+                        _R4ConstModel(1.0),
+                        PolynomialConvexScheduler(n_sp),
+                        VPScheduler(50.0, 50.0),
+                    )
+                    out_sp = stm_sp(
+                        torch.zeros((1, 1), device=dev, dtype=torch.float64),
+                        torch.tensor([r_40], device=dev, dtype=torch.float64),
+                    )
+                    # Independent float64 scalar oracle at T = 40.1
+                    v40 = -math.expm1(-40.1)
+                    lr40 = 0.5 * (40.1 + math.log(v40))
+                    lk40 = -(lr40 + math.log1p(math.exp(-lr40)))
+                    s40 = math.exp(-20.05) + math.sqrt(v40)
+                    exp_sp = (
+                        s40
+                        * (1.0 / n_sp)
+                        * math.exp(lk40 / n_sp)
+                        * (1.0 / (1.0 + math.exp(-lr40)))
+                        * (25.0 / v40)
+                    )
+                    torch.testing.assert_close(
+                        out_sp.item(), exp_sp, rtol=1e-13, atol=0.0
+                    )
+                self.assertTrue(torch.isfinite(out_pvp[:2]).all())
+                (gr_pvp,) = torch.autograd.grad(out_pvp[:2].sum(), (r_pvp,))
+                self.assertTrue(torch.isfinite(gr_pvp).all())
+                self.assertEqual(gr_pvp[2].item(), 0.0)
+
+            # 5. CondOT / Poly(n) -> LinearVP / VP(b > 0) at r = 1.0 returns exact
+            #    one-sided limit (-inf) * (x - u / n) instead of (-inf) + (+inf) = NaN.
+            with self.subTest(device=dev, case="condot_poly_to_lvp_vp_r1_signed_inf"):
+                x_h = torch.full((1, 1), 0.5, device=dev, dtype=torch.float64)
+                r_1 = torch.tensor([1.0], device=dev, dtype=torch.float64)
+                for orig_s, n_val in (
+                    (CondOTScheduler(), 1.0),
+                    (PolynomialConvexScheduler(2.0), 2.0),
+                ):
+                    for new_r1_s in (LinearVPScheduler(), VPScheduler(0.1, 20.0)):
+                        o_neg = ScheduleTransformedModel(
+                            _R4ConstModel(0.4 * n_val), orig_s, new_r1_s
+                        )(x_h, r_1)
+                        o_pos = ScheduleTransformedModel(
+                            _R4ConstModel(0.6 * n_val), orig_s, new_r1_s
+                        )(x_h, r_1)
+                        o_ind = ScheduleTransformedModel(
+                            _R4ConstModel(0.5 * n_val), orig_s, new_r1_s
+                        )(x_h, r_1)
+                        self.assertEqual(o_neg.item(), float("-inf"))
+                        self.assertEqual(o_pos.item(), float("inf"))
+                        self.assertTrue(torch.isnan(o_ind).all())
