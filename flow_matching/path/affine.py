@@ -307,24 +307,31 @@ def _poly_scaled_subnormal_dx(
     half = half_w.to(dtype=safe_t.dtype) if wide else half_w
     use_row = pos_still_inf & torch.isfinite(half.detach())
     half = torch.where(use_row, half, torch.zeros_like(half))
-    if _needs_grad(t_r, diff_x):
-        # Keep reverse-mode isolation with one (B, 1, ...) row check instead of
-        # full-size masks: on a recovered row whose max|x1 - x0| * half (or * half^2)
-        # overflows or holds inf/NaN, detach half so no 0 * inf reaches t.
-        red = tuple(range(1, diff_x.ndim))
-        amax = (
-            torch.linalg.vector_norm(
-                diff_x.detach(), ord=float("inf"), dim=red, keepdim=True
+    if _needs_grad(t_r):
+        if (
+            not _is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and not torch.jit.is_tracing()
+            and not _is_proxy_or_fake(diff_x, half)
+            and not _has_forward_ad_tangent(diff_x, half)
+        ):
+            scaled_dx = _SubnormalHalfSquareMulFn.apply(diff_x, half, use_row)
+        else:
+            mid_det = diff_x.detach() * half.detach()
+            el_ok = (
+                use_row
+                & torch.isfinite(mid_det)
+                & torch.isfinite(mid_det * half.detach())
             )
-            if red
-            else diff_x.detach().abs()
-        )
-        amax_h = amax * half.detach()
-        row_ok = (
-            use_row & torch.isfinite(amax_h) & torch.isfinite(amax_h * half.detach())
-        )
-        half = torch.where(row_ok, half, half.detach())
-    scaled_dx = (diff_x * half) * half
+            safe_d = torch.where(el_ok, diff_x, torch.zeros_like(diff_x))
+            safe_h = torch.where(el_ok, half, torch.zeros_like(half))
+            scaled_dx = torch.where(
+                el_ok,
+                (safe_d * safe_h) * safe_h,
+                (diff_x.detach() * half.detach()) * half.detach(),
+            )
+    else:
+        scaled_dx = (diff_x * half) * half
     return torch.where(use_row, scaled_dx, finite_dx), is_sing & (~use_row)
 
 
@@ -437,6 +444,57 @@ class _F64GradRowMulFn(torch.autograd.Function):
                     gx = gx.sum(dim=red_x, keepdim=True)
             grad_x = gx
         return None, grad64, grad_x
+
+
+class _SubnormalHalfSquareMulFn(torch.autograd.Function):
+    """Compute ``(x * half) * half`` isolating overflowing elements from ``grad_half``."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any, x: Tensor, half: Tensor, use_row: Tensor
+    ) -> Tensor:
+        out = (x * half) * half
+        ctx.save_for_backward(x, half, use_row)
+        return out
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_out: Tensor
+    ) -> tuple[Optional[Tensor], Optional[Tensor], None]:
+        x, half, use_row = ctx.saved_tensors
+        grad_x: Optional[Tensor] = None
+        grad_half: Optional[Tensor] = None
+        if ctx.needs_input_grad[0]:
+            gx = (grad_out * half) * half
+            if gx.shape != x.shape:
+                red_x = tuple(
+                    i for i, sz in enumerate(x.shape) if sz == 1 and gx.shape[i] != 1
+                )
+                if red_x:
+                    gx = gx.sum(dim=red_x, keepdim=True)
+            grad_x = gx
+        if ctx.needs_input_grad[1]:
+            mid = x * half
+            el_ok = use_row & torch.isfinite(mid) & torch.isfinite(mid * half)
+            term = torch.where(
+                el_ok,
+                (2.0 * grad_out) * torch.where(el_ok, mid, torch.zeros_like(mid)),
+                torch.zeros_like(grad_out),
+            )
+            dims = tuple(
+                i for i in range(term.ndim) if half.shape[i] == 1 and term.shape[i] != 1
+            )
+            acc_dt = (
+                torch.float64
+                if term.device.type != "mps" and term.dtype != torch.float64
+                else term.dtype
+            )
+            if dims:
+                gh = torch.sum(term, dim=dims, keepdim=True, dtype=acc_dt)
+            else:
+                gh = term.to(dtype=acc_dt)
+            grad_half = gh.to(dtype=half.dtype) if gh.dtype != half.dtype else gh
+        return grad_x, grad_half, None
 
 
 def _safe_div_grad(num: Tensor, denom: Tensor) -> Tensor:

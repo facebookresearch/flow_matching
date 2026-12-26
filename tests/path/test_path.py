@@ -3256,6 +3256,63 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                 self.assertEqual(gx0_mo2[0, 0].item(), 0.0)
                 self.assertEqual(gx1_mo2[0, 0].item(), 0.0)
                 self.assertEqual(gt_mo2[0].item(), 0.0)
+                # Empty event dimensions (2, 0) and (2, 0, 3) succeed under grad on Poly(n < 1)
+                for emp_shape in ((2, 0), (2, 0, 3)):
+                    x0_e = torch.empty(emp_shape, device=dev, requires_grad=True)
+                    x1_e = torch.empty(emp_shape, device=dev, requires_grad=True)
+                    t_e = torch.tensor([0.5, 0.25], device=dev, requires_grad=True)
+                    ps_e = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                        x0_e, x1_e, t_e
+                    )
+                    self.assertEqual(tuple(ps_e.dx_t.shape), emp_shape)
+                    gx0_e, gx1_e, gt_e = torch.autograd.grad(
+                        ps_e.dx_t.sum(), (x0_e, x1_e, t_e)
+                    )
+                    self.assertTrue(
+                        torch.equal(gt_e, torch.zeros_like(gt_e))
+                        and tuple(gx0_e.shape) == emp_shape
+                        and tuple(gx1_e.shape) == emp_shape
+                    )
+                # Sibling overflow in same subnormal row keeps finite VJP on finite element
+                t_sib = torch.tensor([2.0**-140], device=dev, requires_grad=True)
+                x1_sib = torch.tensor([[1e20, 2.0**-149]], device=dev)
+                dx_sib = (
+                    AffineProbPath(PolynomialConvexScheduler(0.01))
+                    .sample(torch.zeros_like(x1_sib), x1_sib, t_sib)
+                    .dx_t
+                )
+                (gt_sib,) = torch.autograd.grad(dx_sib[0, 1], (t_sib,))
+                torch.testing.assert_close(
+                    gt_sib[0].item(), -1.02122781e37, rtol=1e-4, atol=0.0
+                )
+                t_sib16 = torch.tensor([2.0**-149], device=dev, requires_grad=True)
+                x1_sib16 = torch.tensor([[2.0**-149, 1.0]], device=dev)
+                dx_sib16 = (
+                    AffineProbPath(PolynomialConvexScheduler(1.0 / 16.0))
+                    .sample(torch.zeros_like(x1_sib16), x1_sib16, t_sib16)
+                    .dx_t
+                )
+                (gt_sib16,) = torch.autograd.grad(
+                    dx_sib16[0, 0] * (2.0**-16), (t_sib16,)
+                )
+                torch.testing.assert_close(
+                    gt_sib16[0].item(), -1.00345727e36, rtol=1e-4, atol=0.0
+                )
+                t_sib64 = torch.tensor(
+                    [2.0**-1050], device=dev, dtype=torch.float64, requires_grad=True
+                )
+                x1_sib64 = torch.tensor(
+                    [[1e200, 2.0**-1074]], device=dev, dtype=torch.float64
+                )
+                dx_sib64 = (
+                    AffineProbPath(PolynomialConvexScheduler(0.01))
+                    .sample(torch.zeros_like(x1_sib64), x1_sib64, t_sib64)
+                    .dx_t
+                )
+                (gt_sib64,) = torch.autograd.grad(dx_sib64[0, 1], (t_sib64,))
+                torch.testing.assert_close(
+                    gt_sib64[0].item(), -4.9158e303, rtol=1e-3, atol=0.0
+                )
 
 
 if __name__ == "__main__":
