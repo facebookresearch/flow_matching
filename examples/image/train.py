@@ -10,10 +10,11 @@ import datetime
 import json
 import logging
 import os
+import socket
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -23,7 +24,11 @@ from models.model_configs import instantiate_model
 from train_arg_parser import get_args_parser
 from training import data_transform, distributed_mode
 from training.edm_time_discretization import validate_edm_options
-from training.eval_loop import eval_model
+from training.eval_loop import (
+    eval_model,
+    validate_discrete_fm_steps,
+    validate_ode_options,
+)
 from training.grad_scaler import NativeScalerWithGradNormCount as NativeScaler
 from training.load_and_save import _serialized_args, load_model, save_model
 from training.train_loop import train_one_epoch
@@ -31,11 +36,119 @@ from training.train_loop import train_one_epoch
 logger = logging.getLogger(__name__)
 
 
+def _get_host_id() -> str:
+    return socket.gethostname()
+
+
 def _build_dataset(args: argparse.Namespace) -> torch.utils.data.Dataset:
     transform_train = data_transform.get_train_transform()
     if args.dataset == "imagenet":
         return datasets.ImageFolder(args.data_path, transform=transform_train)
     if args.dataset == "cifar10":
+        if distributed_mode.is_dist_avail_and_initialized():
+            world_size = torch.distributed.get_world_size()
+            rank = torch.distributed.get_rank()
+            ds: Optional[torch.utils.data.Dataset] = None
+            rank0_err: List[Optional[str]] = [None]
+            if rank == 0:
+                try:
+                    ds = datasets.CIFAR10(
+                        root=args.data_path,
+                        train=True,
+                        download=True,
+                        transform=transform_train,
+                    )
+                except Exception as exc:
+                    rank0_err[0] = f"{type(exc).__name__}: {exc}"
+            torch.distributed.broadcast_object_list(rank0_err, src=0)
+            if rank0_err[0] is not None:
+                raise RuntimeError(
+                    f"Rank 0 failed to prepare CIFAR-10 dataset: {rank0_err[0]}"
+                )
+
+            has_cache = ds is not None
+            probe_err: Optional[str] = None
+            if not has_cache:
+                try:
+                    ds = datasets.CIFAR10(
+                        root=args.data_path,
+                        train=True,
+                        download=False,
+                        transform=transform_train,
+                    )
+                    has_cache = True
+                except RuntimeError:
+                    has_cache = False
+                except Exception as exc:
+                    probe_err = f"rank {rank}: {type(exc).__name__}: {exc}"
+
+            host = _get_host_id()
+            rank_status: List[Any] = [None] * world_size
+            torch.distributed.all_gather_object(
+                rank_status, (rank, host, has_cache, probe_err)
+            )
+            first_probe_err = next(
+                (e for _, _, _, e in rank_status if e is not None), None
+            )
+            if first_probe_err is not None:
+                raise RuntimeError(
+                    f"Peer failed to inspect CIFAR-10 cache: {first_probe_err}"
+                )
+
+            # Pick at most one leader rank per host missing a local cache so
+            # multi-node local-storage peers never download concurrently.
+            host_leaders: Dict[str, int] = {}
+            for r_id, r_host, r_has, _ in rank_status:
+                if not r_has and (
+                    r_host not in host_leaders or r_id < host_leaders[r_host]
+                ):
+                    host_leaders[r_host] = r_id
+
+            if host_leaders:
+                leader_err: Optional[str] = None
+                if rank == host_leaders.get(host):
+                    try:
+                        ds = datasets.CIFAR10(
+                            root=args.data_path,
+                            train=True,
+                            download=True,
+                            transform=transform_train,
+                        )
+                    except Exception as exc:
+                        leader_err = (
+                            f"rank {rank} ({host}): {type(exc).__name__}: {exc}"
+                        )
+                all_leader_errs: List[Optional[str]] = [None] * world_size
+                torch.distributed.all_gather_object(all_leader_errs, leader_err)
+                first_err = next((e for e in all_leader_errs if e is not None), None)
+                if first_err is not None:
+                    raise RuntimeError(
+                        f"Host leader failed to prepare CIFAR-10 dataset: {first_err}"
+                    )
+                reopen_err: Optional[str] = None
+                if ds is None:
+                    try:
+                        ds = datasets.CIFAR10(
+                            root=args.data_path,
+                            train=True,
+                            download=False,
+                            transform=transform_train,
+                        )
+                    except Exception as exc:
+                        reopen_err = (
+                            f"rank {rank} ({host}): {type(exc).__name__}: {exc}"
+                        )
+                all_reopen_errs: List[Optional[str]] = [None] * world_size
+                torch.distributed.all_gather_object(all_reopen_errs, reopen_err)
+                first_reopen_err = next(
+                    (e for e in all_reopen_errs if e is not None), None
+                )
+                if first_reopen_err is not None:
+                    raise RuntimeError(
+                        f"Peer failed to reopen CIFAR-10 dataset: {first_reopen_err}"
+                    )
+            assert ds is not None
+            return ds
         return datasets.CIFAR10(
             root=args.data_path,
             train=True,
@@ -56,7 +169,9 @@ def _build_eval_base_dataset(
             eval_base = copy.copy(dataset_train)
             eval_base.transform = eval_tf  # type: ignore[attr-defined]
             if getattr(eval_base, "transforms", None) is not None:
-                std_tf = getattr(datasets.vision, "StandardTransform", None)
+                std_tf = getattr(
+                    getattr(datasets, "vision", None), "StandardTransform", None
+                )
                 if callable(std_tf):
                     eval_base.transforms = std_tf(  # type: ignore[attr-defined]
                         eval_tf, getattr(eval_base, "target_transform", None)
@@ -125,26 +240,12 @@ def _run(args: argparse.Namespace) -> None:
             "CFG scaling is not supported with --discrete_flow_matching; "
             f"pass --cfg_scale 0.0 (got {args.cfg_scale})."
         )
-    if args.discrete_flow_matching and args.discrete_fm_steps <= 0:
-        raise ValueError(
-            f"discrete_fm_steps must be positive, got {args.discrete_fm_steps}."
-        )
+    if args.discrete_flow_matching:
+        validate_discrete_fm_steps(args.discrete_fm_steps)
     if not args.discrete_flow_matching and args.edm_schedule:
         validate_edm_options(args.ode_options)
-    elif not args.discrete_flow_matching and isinstance(args.ode_options, dict):
-        if "nfe" in args.ode_options:
-            raise ValueError(
-                "'nfe' in --ode_options is only used with --edm_schedule; "
-                "pass --edm_schedule or specify 'step_size'."
-            )
-        unknown_ode_keys = sorted(
-            set(args.ode_options.keys()) - {"step_size", "atol", "rtol"}
-        )
-        if unknown_ode_keys:
-            raise ValueError(
-                f"Unsupported key(s) in --ode_options: {unknown_ode_keys}. "
-                "Supported keys without --edm_schedule are 'step_size', 'atol', and 'rtol'."
-            )
+    elif not args.discrete_flow_matching:
+        validate_ode_options(args.ode_options)
     if (
         isinstance(args.accum_iter, bool)
         or not isinstance(args.accum_iter, int)

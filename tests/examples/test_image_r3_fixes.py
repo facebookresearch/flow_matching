@@ -578,6 +578,7 @@ class TestImageR3Fixes(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as td:
             for ws, budget, bs in (
+                (3, 2, 1),
                 (3, 6, 1),
                 (3, 4, 1),
                 (4, 4, 1),

@@ -21,9 +21,9 @@ class PixelEmbedding(nn.Module):
         self.embedding_table = nn.Embedding(n_tokens, hidden_size)
 
     def forward(self, x: torch.Tensor):
-        B, _, H, W = x.shape
+        B, _, *spatial = x.shape
         emb = self.embedding_table(x)
-        result = emb.permute(0, 1, 4, 2, 3).reshape(B, -1, H, W)
+        result = emb.movedim(-1, 2).reshape(B, -1, *spatial)
         return result
 
 
@@ -31,12 +31,12 @@ class PixelEmbedding(nn.Module):
 class DiscreteUNetModel(nn.Module):
     vocab_size: int
     in_channels: int = 3
-    model_channels: int = 128
+    model_channels: Optional[int] = None
     out_channels: int = 3
     num_res_blocks: int = 2
-    attention_resolutions: Tuple[int] = (1, 2, 2, 2)
+    attention_resolutions: Tuple[int, ...] = (1, 2, 2, 2)
     dropout: float = 0.0
-    channel_mult: Tuple[int] = (1, 2, 4, 8)
+    channel_mult: Tuple[int, ...] = (1, 2, 4, 8)
     conv_resample: bool = True
     dims: int = 2
     num_classes: Optional[int] = None
@@ -51,6 +51,10 @@ class DiscreteUNetModel(nn.Module):
 
     def __post_init__(self):
         super().__init__()
+        if self.model_channels is None:
+            self.model_channels = (
+                128 if (128 * self.channel_mult[0]) % self.in_channels == 0 else 96
+            )
         if self.model_channels * self.channel_mult[0] % self.in_channels != 0:
             raise ValueError(
                 "Unet input dimensions must be divisible by the number of channels. "
@@ -90,10 +94,10 @@ class DiscreteUNetModel(nn.Module):
     def forward(
         self, x_t: torch.Tensor, t: torch.Tensor, extra: Mapping[str, torch.Tensor]
     ) -> torch.Tensor:
-        B, _, H, W = x_t.shape
+        B, _, *spatial = x_t.shape
         logits = (
             self.unet(self.pixel_embedding(x_t), t, extra)
-            .reshape(B, self.out_channels, self.vocab_size, H, W)
-            .permute(0, 1, 3, 4, 2)
+            .reshape(B, self.out_channels, self.vocab_size, *spatial)
+            .movedim(2, -1)
         )
         return logits

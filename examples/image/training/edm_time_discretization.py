@@ -35,6 +35,26 @@ def validate_edm_options(ode_options: Mapping[str, Any]) -> int:
             "Cannot specify 'step_size' in --ode_options together with --edm_schedule "
             "(pass only '{\"nfe\": ...}')."
         )
+    unknown_keys = sorted(
+        set(ode_options.keys()) - {"nfe", "atol", "rtol", "step_size"}
+    )
+    if unknown_keys:
+        raise ValueError(
+            f"Unsupported key(s) in --ode_options with --edm_schedule: {unknown_keys}. "
+            "Supported keys are 'nfe', 'atol', and 'rtol'."
+        )
+    for key in ("atol", "rtol"):
+        if key in ode_options:
+            val = ode_options[key]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or float(val) <= 0.0
+            ):
+                raise ValueError(
+                    f"'{key}' in --ode_options must be a positive finite number, got {val!r}."
+                )
     return _parse_integral_nfes(ode_options["nfe"])
 
 
