@@ -13,6 +13,13 @@ import torch
 from torch import Tensor
 from torchdiffeq import odeint  # type: ignore[import-untyped]
 
+try:
+    from torchdiffeq._impl.odeint import (  # type: ignore[import-untyped]
+        SOLVERS as _ODEINT_SOLVERS,
+    )
+except ImportError:
+    _ODEINT_SOLVERS = None
+
 from flow_matching.solver.solver import Solver
 from flow_matching.solver.utils import _is_in_transform
 from flow_matching.utils import gradient, ModelWrapper
@@ -116,12 +123,82 @@ def _validate_one_tolerance(
     return val, val == 0.0
 
 
-def _validate_tolerances(atol: Any, rtol: Any) -> Tuple[Any, Any]:
-    atol_v, atol_zero = _validate_one_tolerance(atol, "atol")
-    rtol_v, rtol_zero = _validate_one_tolerance(rtol, "rtol")
-    if atol_zero and rtol_zero:
-        raise ValueError("atol and rtol cannot both be zero.")
+def _tolerance_zero_mask(value: Any) -> Optional[Union[bool, Tensor]]:
+    if isinstance(value, Tensor):
+        if _is_in_transform(value):
+            return None
+        return value.detach().cpu() == 0
+    if isinstance(value, np.ndarray):
+        return torch.as_tensor(value == 0)
+    return float(value) == 0.0
+
+
+def _check_tolerance_pair_nonzero(a_item: Any, r_item: Any) -> None:
+    a_mask = _tolerance_zero_mask(a_item)
+    r_mask = _tolerance_zero_mask(r_item)
+    if a_mask is None or r_mask is None:
+        return
+    if isinstance(a_mask, bool) and isinstance(r_mask, bool):
+        if a_mask and r_mask:
+            raise ValueError("atol and rtol cannot both be zero.")
+        return
+    a_t = torch.tensor(a_mask, dtype=torch.bool) if isinstance(a_mask, bool) else a_mask
+    r_t = torch.tensor(r_mask, dtype=torch.bool) if isinstance(r_mask, bool) else r_mask
+    try:
+        both_zero = a_t & r_t
+    except RuntimeError as exc:
+        raise ValueError(
+            f"atol and rtol shapes are not broadcast-compatible: {tuple(a_t.shape)} vs {tuple(r_t.shape)}."
+        ) from exc
+    if bool(both_zero.any()):
+        raise ValueError("atol and rtol cannot both be zero at the same coordinate.")
+
+
+def _validate_tolerances(
+    atol: Any, rtol: Any, *, expected_tuple_len: int
+) -> Tuple[Any, Any]:
+    atol_v, _ = _validate_one_tolerance(atol, "atol")
+    rtol_v, _ = _validate_one_tolerance(rtol, "rtol")
+    if isinstance(atol_v, tuple) and len(atol_v) != expected_tuple_len:
+        raise ValueError(
+            f"atol tuple must have length {expected_tuple_len}, got {len(atol_v)}."
+        )
+    if isinstance(rtol_v, tuple) and len(rtol_v) != expected_tuple_len:
+        raise ValueError(
+            f"rtol tuple must have length {expected_tuple_len}, got {len(rtol_v)}."
+        )
+    if isinstance(atol_v, tuple) or isinstance(rtol_v, tuple):
+        a_seq = atol_v if isinstance(atol_v, tuple) else (atol_v,) * expected_tuple_len
+        r_seq = rtol_v if isinstance(rtol_v, tuple) else (rtol_v,) * expected_tuple_len
+        for a_i, r_i in zip(a_seq, r_seq):
+            _check_tolerance_pair_nonzero(a_i, r_i)
+    else:
+        _check_tolerance_pair_nonzero(atol_v, rtol_v)
     return atol_v, rtol_v
+
+
+def _promote_ode_time_grid(time_grid: Tensor, device: torch.device) -> Tensor:
+    t_dtype = torch.promote_types(time_grid.dtype, torch.float32)
+    return time_grid.to(device=device, dtype=t_dtype)
+
+
+def _has_dtype_weights(model: Any, dtype: torch.dtype) -> bool:
+    if not isinstance(model, torch.nn.Module):
+        return False
+    for param in model.parameters():
+        if param.dtype == dtype:
+            return True
+    for buf in model.buffers():
+        if buf.dtype == dtype:
+            return True
+    return False
+
+
+def _validate_method_for_empty(method: str) -> None:
+    if _ODEINT_SOLVERS is not None and method not in _ODEINT_SOLVERS:
+        raise ValueError(
+            f"Invalid method {method!r}. Must be one of {sorted(_ODEINT_SOLVERS.keys())}."
+        )
 
 
 def _validate_time_grid_values(time_grid: Tensor) -> None:
@@ -282,6 +359,30 @@ class ODESolver(Solver):
                 div = div.detach()
             return ut, div
 
+        if x_start.numel() == 0:
+            _validate_method_for_empty(method)
+            with torch.set_grad_enabled(enable_grad):
+                x_init_compute = (
+                    x_start.to(dtype=compute_dtype)
+                    if state_dtype != compute_dtype
+                    else x_start
+                )
+                if enable_grad and x_init_compute.requires_grad:
+                    x_init_compute = x_init_compute + 0
+                elif not enable_grad:
+                    x_init_compute = x_init_compute.detach()
+                sol = (
+                    x_init_compute.unsqueeze(0)
+                    .expand(time_grid.numel(), *x_start.shape)
+                    .clone()
+                )
+                log_det = torch.zeros(
+                    (time_grid.numel(), x_start.shape[0]),
+                    device=x_start.device,
+                    dtype=compute_dtype,
+                )
+            return sol, log_det, compute_dtype
+
         ode_opts = {"step_size": step_size} if step_size is not None else {}
 
         with torch.set_grad_enabled(enable_grad):
@@ -299,7 +400,7 @@ class ODESolver(Solver):
             sol, log_det = odeint(
                 dynamics_func,
                 y_init,
-                time_grid.to(x_start.device),
+                _promote_ode_time_grid(time_grid, x_start.device),
                 method=method,
                 options=ode_opts,
                 atol=atol,
@@ -313,7 +414,7 @@ class ODESolver(Solver):
         if source_log_p.shape == (batch_size,):
             return source_log_p
         if batch_size == 1 and source_log_p.ndim == 0:
-            return source_log_p
+            return source_log_p.reshape(1)
         raise ValueError(
             f"log_p0 must return shape {(batch_size,)}, got {tuple(source_log_p.shape)}."
         )
@@ -508,7 +609,9 @@ class ODESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
-        atol, rtol = _validate_tolerances(atol, rtol)
+        atol, rtol = _validate_tolerances(
+            atol, rtol, expected_tuple_len=2 if log_p0 is not None else 1
+        )
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_init.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:
@@ -557,7 +660,24 @@ class ODESolver(Solver):
             else state_dtype
         )
 
+        if x_init.numel() == 0:
+            _validate_method_for_empty(method)
+            with torch.set_grad_enabled(enable_grad):
+                x_empty = x_init
+                if enable_grad and x_empty.requires_grad:
+                    x_empty = x_empty + 0
+                elif not enable_grad:
+                    x_empty = x_empty.detach()
+                if return_intermediates:
+                    return (
+                        x_empty.unsqueeze(0)
+                        .expand(time_grid.numel(), *x_init.shape)
+                        .clone()
+                    )
+                return x_empty.clone()
+
         if state_dtype != compute_dtype:
+            can_widen_input = not _has_dtype_weights(self.velocity_model, state_dtype)
             saw_wider_velocity = False
 
             def ode_func(t, x):
@@ -575,7 +695,7 @@ class ODESolver(Solver):
                     **model_extras,
                 )
                 if isinstance(ut, Tensor):
-                    if ut.dtype != state_dtype:
+                    if can_widen_input and ut.dtype != state_dtype:
                         saw_wider_velocity = True
                     if ut.dtype in (torch.float16, torch.bfloat16):
                         return ut.to(dtype=compute_dtype)
@@ -598,7 +718,7 @@ class ODESolver(Solver):
             sol = odeint(
                 ode_func,
                 x_start,
-                time_grid.to(x_init.device),
+                _promote_ode_time_grid(time_grid, x_init.device),
                 method=method,
                 options=ode_opts,
                 atol=atol,
@@ -691,7 +811,7 @@ class ODESolver(Solver):
             raise TypeError(
                 f"preserve_time_dtype must be a bool or None, got {type(preserve_time_dtype).__name__}."
             )
-        atol, rtol = _validate_tolerances(atol, rtol)
+        atol, rtol = _validate_tolerances(atol, rtol, expected_tuple_len=2)
         with torch.set_grad_enabled(enable_grad):
             step_size_val = _validate_step_size(step_size, x_1.device)
         if time_grid.ndim != 1 or time_grid.numel() == 0:

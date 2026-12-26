@@ -824,6 +824,177 @@ class TestODESolverInputValidation(unittest.TestCase):
         self.assertEqual(tuple(out_interm.shape), (1, 2, 3))
         torch.testing.assert_close(out_interm[0], x, rtol=0.0, atol=0.0)
 
+    def test_r4_ode_empty_states_tolerances_half_time_grid_scalar_log_p0_and_half_module(
+        self,
+    ) -> None:
+        """Verify empty-state adaptive ODEs, pairwise/tuple tolerance checks, half time_grid promotion, B=1 0-D float64 log_p0, and half-weight fp32-output nn.Module."""
+
+        class _ZeroField(torch.nn.Module):
+            def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return torch.zeros_like(x)
+
+        class _HalfWeightFloatOut(torch.nn.Module):
+            def __init__(self, dtype: torch.dtype, device: str) -> None:
+                super().__init__()
+                self.lin = torch.nn.Linear(4, 4, bias=False, device=device, dtype=dtype)
+                with torch.no_grad():
+                    self.lin.weight.copy_(
+                        torch.eye(4, device=device).to(dtype=dtype) * 0.5
+                    )
+
+            def forward(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                return self.lin(x).float()
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            zero_solver = ODESolver(_ZeroField())
+
+            # 1. Empty states (0, 4) and (2, 0) work cleanly on adaptive dopri5 (sample + likelihood, no hang!)
+            for e_shape in ((0, 4), (2, 0)):
+                with self.subTest(device=dev, case="empty_dopri5", shape=e_shape):
+                    x_e = torch.empty(e_shape, device=dev, requires_grad=True)
+                    tg3 = torch.tensor([0.0, 0.5, 1.0], device=dev)
+                    out_e = zero_solver.sample(
+                        x_e,
+                        step_size=None,
+                        method="dopri5",
+                        time_grid=tg3,
+                        return_intermediates=True,
+                        enable_grad=True,
+                    )
+                    self.assertEqual(tuple(out_e.shape), (3, *e_shape))
+                    self.assertTrue(out_e.requires_grad)
+                    out_ef = zero_solver.sample(
+                        x_e, step_size=None, method="dopri5", time_grid=tg3
+                    )
+                    self.assertEqual(tuple(out_ef.shape), e_shape)
+                    self.assertFalse(out_ef.requires_grad)
+                    sol_l, ll_l = zero_solver.compute_likelihood(
+                        x_e,
+                        lambda z: torch.full(
+                            (z.shape[0],), -1.25, device=z.device, dtype=torch.float64
+                        ),
+                        step_size=None,
+                        method="dopri5",
+                        time_grid=torch.tensor([1.0, 0.0], device=dev),
+                        allow_unused_x=True,
+                    )
+                    self.assertEqual(tuple(sol_l.shape), e_shape)
+                    self.assertEqual(tuple(ll_l.shape), (e_shape[0],))
+                    self.assertEqual(ll_l.dtype, torch.float64)
+                    # Invalid method still fails loudly even on empty states
+                    with self.assertRaises(ValueError):
+                        zero_solver.sample(x_e, step_size=None, method="nonexistent")
+
+            # 2. Pairwise/elementwise partial-zero tolerances & wrong tuple lengths raise ValueError
+            x_tol = torch.ones((2, 2), device=dev)
+            with self.subTest(device=dev, case="tolerance_partial_zero_and_tuple_len"):
+                for bad_a, bad_r in (
+                    (
+                        torch.tensor([0.0, 1e-5], device=dev),
+                        torch.tensor([0.0, 1e-5], device=dev),
+                    ),
+                    (
+                        np.array([0.0, 1e-5], dtype=np.float32),
+                        np.array([0.0, 1e-5], dtype=np.float32),
+                    ),
+                    (torch.tensor([0.0, 1e-5], device=dev), 0.0),
+                    (0.0, torch.tensor([0.0, 1e-5], device=dev)),
+                    (
+                        torch.tensor([1e-5, 1e-5], device=dev),
+                        torch.tensor([1e-5, 1e-5, 1e-5], device=dev),
+                    ),
+                    ((1e-5, 1e-5), 1e-5),
+                    (1e-5, (1e-5, 1e-5)),
+                ):
+                    with self.assertRaises(ValueError):
+                        zero_solver.sample(
+                            x_tol,
+                            step_size=None,
+                            method="dopri5",
+                            atol=bad_a,
+                            rtol=bad_r,
+                        )
+                # Disjoint zero coordinates (atol=[0, 1e-5], rtol=[1e-5, 0]) are valid!
+                ok_disjoint = zero_solver.sample(
+                    x_tol,
+                    step_size=None,
+                    method="dopri5",
+                    atol=torch.tensor([0.0, 1e-5], device=dev),
+                    rtol=torch.tensor([1e-5, 0.0], device=dev),
+                )
+                torch.testing.assert_close(ok_disjoint, x_tol)
+                # Likelihood (2 state tensors) rejects length-1 or length-3 tuples and slot-0 both-zero
+                for bad_la, bad_lr in (
+                    ((0.0, 1e-5), (0.0, 1e-5)),
+                    ((1e-5,), 1e-5),
+                    ((1e-5, 1e-5, 1e-5), 1e-5),
+                ):
+                    with self.assertRaises(ValueError):
+                        zero_solver.compute_likelihood(
+                            x_tol,
+                            lambda z: torch.zeros(z.shape[0], device=z.device),
+                            step_size=None,
+                            method="dopri5",
+                            atol=bad_la,
+                            rtol=bad_lr,
+                            allow_unused_x=True,
+                        )
+
+            # 3. Half-precision time_grid promotes to float32 before odeint (no bf16 midpoint rounding to 1.0)
+            with self.subTest(device=dev, case="half_time_grid_promoted_for_odeint"):
+                seen_stage_t: list[tuple[torch.dtype, float]] = []
+
+                def _record_t(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+                    seen_stage_t.append((t.dtype, float(t.item())))
+                    return torch.ones_like(x) * (2.0 * t)
+
+                tg_bf = torch.tensor(
+                    [0.0, 0.99609375, 1.0], device=dev, dtype=torch.bfloat16
+                )
+                y_bf = ODESolver(_record_t).sample(
+                    torch.zeros((1, 2), device=dev, dtype=torch.float32),
+                    step_size=None,
+                    method="midpoint",
+                    time_grid=tg_bf,
+                )
+                self.assertTrue(all(dt == torch.float32 for dt, _ in seen_stage_t))
+                self.assertTrue(any(0.997 < tv < 0.999 for _, tv in seen_stage_t))
+                torch.testing.assert_close(
+                    y_bf, torch.ones((1, 2), device=dev), rtol=1e-4, atol=1e-4
+                )
+
+            # 4. B = 1 0-D float64 log_p0 reshapes to (1,) and preserves float64 promotion
+            with self.subTest(device=dev, case="b1_scalar_fp64_log_p0_promotion"):
+                _, ll_b1 = zero_solver.compute_likelihood(
+                    torch.ones((1, 2), device=dev, dtype=torch.float32),
+                    lambda z: torch.tensor(-1.5, device=z.device, dtype=torch.float64),
+                    step_size=0.5,
+                    allow_unused_x=True,
+                )
+                self.assertEqual(tuple(ll_b1.shape), (1,))
+                self.assertEqual(ll_b1.dtype, torch.float64)
+                torch.testing.assert_close(ll_b1.item(), -1.5, rtol=0.0, atol=1e-12)
+
+            # 5. Half-weight nn.Module returning fp32 does not crash on step 2
+            for h_dt in (torch.bfloat16, torch.float16):
+                if dev == "cpu" and h_dt == torch.float16:
+                    continue
+                with self.subTest(device=dev, case="half_weight_fp32_out", dtype=h_dt):
+                    mod_hf = _HalfWeightFloatOut(h_dt, dev)
+                    x_hf = torch.ones((2, 4), device=dev, dtype=h_dt)
+                    y_hf = ODESolver(mod_hf).sample(
+                        x_hf, step_size=0.25, method="euler"
+                    )
+                    self.assertEqual(y_hf.dtype, h_dt)
+                    # Exact 4-step Euler for dx/dt = 0.5*x: (1 + 0.125)^4 = 1.601806640625
+                    torch.testing.assert_close(
+                        y_hf.float(),
+                        torch.full((2, 4), 1.125**4, device=dev),
+                        rtol=2e-2,
+                        atol=2e-2,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
