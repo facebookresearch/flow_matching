@@ -2377,6 +2377,127 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                             ).target_to_velocity(x1_e, x0_e, t_e)
                         finally:
                             torch.cuda.set_sync_debug_mode(prev_sync)
+            # 4. Edge regressions: uint8/int8 Poly(0.5), grad-mode large opposite endpoints,
+            #    symmetric Poly(2) x0==x1 == exact 0, complex64 LinearVP/VP at t=1,
+            #    0-D scalar states + 1-D/2-D t, and make_fx(tracing_mode="fake")!
+            with self.subTest(device=dev, case="edge_regressions_all_6"):
+                # (1) uint8 / int8 promotion before subtraction
+                s_u8 = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                    torch.tensor([[255]], device=dev, dtype=torch.uint8),
+                    torch.tensor([[0]], device=dev, dtype=torch.uint8),
+                    torch.tensor([0.25], device=dev, dtype=torch.float32),
+                )
+                torch.testing.assert_close(
+                    s_u8.dx_t.item(), -255.0, rtol=1e-6, atol=1e-6
+                )
+                # (2) Poly(0.5) large opposite-sign endpoints with requires_grad=True
+                x0_lg = torch.tensor(
+                    [[-(2.0**127)]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                x1_lg = torch.tensor(
+                    [[2.0**127]],
+                    device=dev,
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                s_lg = AffineProbPath(PolynomialConvexScheduler(0.5)).sample(
+                    x0_lg, x1_lg, torch.tensor([1.0], device=dev, dtype=torch.float32)
+                )
+                torch.testing.assert_close(
+                    s_lg.dx_t.item(), 2.0**127, rtol=1e-5, atol=0.0
+                )
+                # (3) Poly(2) x0 == x1 symmetric exact 0 across FP16/BF16/FP32
+                for dt_sym in (torch.float16, torch.bfloat16, torch.float32):
+                    x_eq = torch.full((2, 16), 123.45, device=dev, dtype=dt_sym)
+                    s_eq = AffineProbPath(PolynomialConvexScheduler(2.0)).sample(
+                        x_eq,
+                        x_eq,
+                        torch.tensor([0.7, 0.9], device=dev, dtype=dt_sym),
+                    )
+                    self.assertTrue(torch.equal(s_eq.dx_t, torch.zeros_like(x_eq)))
+                # (4) Complex64 LinearVP & VP at t=1 with x0=0j stays finite (no NaN)
+                x0_c = torch.tensor([[0.0j]], device=dev, dtype=torch.complex64)
+                x1_c = torch.tensor([[1.0 + 1.0j]], device=dev, dtype=torch.complex64)
+                t1_f = torch.tensor([1.0], device=dev, dtype=torch.float32)
+                torch.testing.assert_close(
+                    AffineProbPath(LinearVPScheduler()).sample(x0_c, x1_c, t1_f).dx_t,
+                    x1_c,
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    AffineProbPath(VPScheduler(0.1, 20.0))
+                    .sample(x0_c, x1_c, t1_f)
+                    .dx_t,
+                    0.05 * x1_c,
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # (5) 0-D scalar states with 1-D and 2-D t keep standard scalar broadcasting
+                t_sc = torch.tensor([0.25, 0.5, 0.75], device=dev)
+                out_sc = CondOTProbPath().velocity_to_target(
+                    torch.tensor(1.0, device=dev),
+                    torch.tensor(2.0, device=dev),
+                    t_sc,
+                )
+                torch.testing.assert_close(
+                    out_sc,
+                    torch.tensor([2.75, 2.5, 2.25], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                out_sc2 = CondOTProbPath().velocity_to_target(
+                    torch.tensor(1.0, device=dev),
+                    torch.tensor(2.0, device=dev),
+                    t_sc[:, None],
+                )
+                self.assertEqual(tuple(out_sc2.shape), (3, 1))
+                # (6) make_fx(tracing_mode="fake") traces Poly(0.5), LinearVP, and Poly(0.5) t2v
+                from torch.fx.experimental.proxy_tensor import make_fx
+
+                for sched_fx in (
+                    PolynomialConvexScheduler(0.5),
+                    LinearVPScheduler(),
+                ):
+                    p_fx = AffineProbPath(sched_fx)
+                    gm_s = make_fx(
+                        lambda a, b, tm: p_fx.sample(a, b, tm).dx_t,
+                        tracing_mode="fake",
+                    )(
+                        torch.tensor([[1.0], [2.0]], device=dev),
+                        torch.tensor([[3.0], [4.0]], device=dev),
+                        torch.tensor([0.25, 0.75], device=dev),
+                    )
+                    self.assertTrue(
+                        torch.isfinite(
+                            gm_s(
+                                torch.tensor([[1.0], [2.0]], device=dev),
+                                torch.tensor([[3.0], [4.0]], device=dev),
+                                torch.tensor([0.25, 0.75], device=dev),
+                            )
+                        ).all()
+                    )
+                p_p05 = AffineProbPath(PolynomialConvexScheduler(0.5))
+                gm_t2v = make_fx(
+                    lambda a, b, tm: p_p05.target_to_velocity(a, b, tm),
+                    tracing_mode="fake",
+                )(
+                    torch.tensor([[1.0], [2.0]], device=dev),
+                    torch.tensor([[3.0], [4.0]], device=dev),
+                    torch.tensor([0.25, 0.75], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(
+                        gm_t2v(
+                            torch.tensor([[1.0], [2.0]], device=dev),
+                            torch.tensor([[3.0], [4.0]], device=dev),
+                            torch.tensor([0.25, 0.75], device=dev),
+                        )
+                    ).all()
+                )
 
 
 if __name__ == "__main__":
