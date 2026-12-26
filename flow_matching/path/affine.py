@@ -662,7 +662,12 @@ class AffineProbPath(ProbPath[PathSample]):
     ``ValueError`` is raised asking for explicit axes (``v[:, None]`` for a
     batch, ``v[None]`` for a shared tensor). With a 0-D scalar ``t`` (such as
     unbatched calls or inside ``torch.vmap``), conversions keep standard
-    right-aligned broadcasting.
+    right-aligned broadcasting. For higher-rank time tensors, a column time
+    tensor ``(B, 1)`` (or ``(B, 1, ..., 1)``) is read as ``(B,)`` when its
+    leading size equals the operands' leading size (or is ``1``); otherwise it
+    broadcasts against a shared state (e.g. ``t`` of shape ``(3, 1)`` with
+    ``x`` of shape ``(4,)`` gives ``(3, 4)``), and non-singleton trailing axes
+    beyond the operand rank raise ``ValueError``.
 
     Using ``AffineProbPath`` in the flow matching framework:
 
@@ -765,16 +770,20 @@ class AffineProbPath(ProbPath[PathSample]):
         d_alpha_t = expand_tensor_like(scheduler_output.d_alpha_t, x1)
         d_sigma_t = expand_tensor_like(scheduler_output.d_sigma_t, x1)
 
-        can_inplace_sample = (
-            not _needs_grad(sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1)
-            and not _is_compiling()
-            and not torch._C._are_functorch_transforms_active()
-            and not torch.jit.is_tracing()
-            and not _is_proxy_or_fake(x0, x1, d_sigma_t, d_alpha_t)
-            and not _has_forward_ad_tangent(
-                sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1
+        def _can_inplace_sample() -> bool:
+            # Evaluated only on masked branches (not direct CondOT/Cosine/Poly(n>=1))
+            # so default CondOT sample() keeps 1.00x host speed on CPU and CUDA.
+            return (
+                not _needs_grad(sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1)
+                and not _is_compiling()
+                and not torch._C._are_functorch_transforms_active()
+                and not torch.jit.is_tracing()
+                and not _is_proxy_or_fake(x0, x1, d_sigma_t, d_alpha_t)
+                and not _has_forward_ad_tangent(
+                    sigma_t, alpha_t, d_sigma_t, d_alpha_t, x0, x1
+                )
             )
-        )
+
         x_t = sigma_t * x0 + alpha_t * x1
         if (
             kind == "condot"
@@ -882,7 +891,7 @@ class AffineProbPath(ProbPath[PathSample]):
                     )
                 else:
                     finite_dx = safe_da * diff_x
-                    if can_inplace_sample and diff_x.device.type == "cpu":
+                    if _can_inplace_sample() and diff_x.device.type == "cpu":
                         if bool(ov_diff.any()):
                             safe_ds = torch.where(
                                 is_sing, torch.zeros_like(d_sigma_t), d_sigma_t
@@ -935,6 +944,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 )
             else:
                 is_lvp = kind == "linear_vp"
+                can_inplace_sample = _can_inplace_sample()
                 same_flat_dt = (
                     can_inplace_sample
                     and not x0.dtype.is_complex
