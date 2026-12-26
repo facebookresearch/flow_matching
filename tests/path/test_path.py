@@ -1835,6 +1835,75 @@ class TestAffineProbPathR3Endpoints(unittest.TestCase):
                     gt_v0g.item(), -math.sqrt(10.0), rtol=1e-12, atol=1e-12
                 )
 
+                # Tiny nonzero denominator (1/d overflow) matches identically in grad & no_grad
+                for n_tiny, t_tiny, dt_tiny in (
+                    (65.0, [0.25, 0.5], torch.float32),
+                    (10.0, [2.0**-13, 0.5], torch.float32),
+                    (103.0, [2.0**-10, 0.5], torch.float64),
+                ):
+                    p_tn = AffineProbPath(PolynomialConvexScheduler(n_tiny))
+                    x_tn = torch.tensor(
+                        [1.0, 2.0], device=dev, dtype=dt_tiny, requires_grad=True
+                    )
+                    t_tn = torch.tensor(
+                        t_tiny, device=dev, dtype=dt_tiny, requires_grad=True
+                    )
+                    with torch.no_grad():
+                        o_tn_ng = p_tn.epsilon_to_target(x_tn, x_tn, t_tn)
+                    o_tn_g = p_tn.epsilon_to_target(x_tn, x_tn, t_tn)
+                    self.assertTrue(torch.equal(o_tn_ng, o_tn_g))
+                    torch.testing.assert_close(
+                        o_tn_g,
+                        torch.tensor([1.0, 2.0], device=dev, dtype=dt_tiny),
+                        rtol=1e-6,
+                        atol=1e-6,
+                    )
+
+                # Subnormal operands survive division without 0.5 underflow, and large grad_outputs stay finite
+                for dt_sub, x_sub, t_sub, exp_sub in (
+                    (
+                        torch.float32,
+                        [2.0**-149, 3.0 * 2.0**-149],
+                        2.0**-121,
+                        [2.0**-28, 3.0 * 2.0**-28],
+                    ),
+                    (
+                        torch.float64,
+                        [2.0**-1074, 3.0 * 2.0**-1074],
+                        2.0**-1000,
+                        [2.0**-74, 3.0 * 2.0**-74],
+                    ),
+                ):
+                    x_s = torch.tensor(x_sub, device=dev, dtype=dt_sub)
+                    e_s = torch.zeros_like(x_s)
+                    t_s = torch.full((2,), t_sub, device=dev, dtype=dt_sub)
+                    exp_s = torch.tensor(exp_sub, device=dev, dtype=dt_sub)
+                    torch.testing.assert_close(
+                        CondOTProbPath().epsilon_to_velocity(e_s, x_s, t_s),
+                        exp_s,
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        CondOTProbPath().epsilon_to_target(e_s, x_s, t_s),
+                        exp_s,
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                fmax = torch.finfo(torch.float32).max
+                e_lm = torch.tensor([1.0], device=dev, requires_grad=True)
+                x_lm = torch.tensor([1.0], device=dev, requires_grad=True)
+                t_lm = torch.tensor([0.75], device=dev)
+                o_lm = CondOTProbPath().epsilon_to_target(e_lm, x_lm, t_lm)
+                ge_lm, gx_lm = torch.autograd.grad(
+                    o_lm,
+                    (e_lm, x_lm),
+                    grad_outputs=torch.tensor([0.55 * fmax], device=dev),
+                )
+                self.assertTrue(
+                    torch.isfinite(ge_lm).all() and torch.isfinite(gx_lm).all()
+                )
+
                 # Extreme VP(0, 1e40) FP32 & VP(0, 1e-310) FP64 velocity_to_epsilon at t = 1.0
                 torch.testing.assert_close(
                     AffineProbPath(VPScheduler(0.0, 1e40))
