@@ -1571,135 +1571,135 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 )
                 if torch_mm >= (2, 4):
                     try:
-                        comp_jvp = torch.compile(
-                            _jvp_fn,
-                            backend="aot_eager",
-                            fullgraph=True,
-                            dynamic=True,
-                        )
-                        comp_tang = comp_jvp(u_j, du_j)
-                        torch.testing.assert_close(
-                            comp_tang[0, 0],
-                            torch.tensor(-1.0, device=dev, dtype=torch.float16),
-                            rtol=1e-3,
-                            atol=1e-3,
-                        )
-
-                        # 7. Compiled jvp(vmap(...)) over time_grid must not crash on
-                        #    aten::_unpack_dual batching rule (PyTorch >= 2.8 Dynamo
-                        #    supports tracing is_batchedtensor).
+                        # On PyTorch >= 2.8, Dynamo traces is_batchedtensor cleanly so
+                        # compiled unbatched torch.func.jvp auto-detects dual time_grid.
                         if torch_mm >= (2, 8):
-                            ub = torch.tensor(
-                                [0.4, 0.5 + 2.0**-13],
-                                device=dev,
-                                dtype=torch.float32,
+                            comp_jvp = torch.compile(
+                                _jvp_fn,
+                                backend="aot_eager",
+                                fullgraph=True,
+                                dynamic=True,
                             )
-                            dub = torch.ones_like(ub)
-
-                            def _jvp_vmap_nograd(
-                                x_: Tensor, ub_: Tensor, dub_: Tensor
-                            ) -> Tensor:
-                                def _inner(u_b: Tensor) -> Tensor:
-                                    return torch.func.vmap(
-                                        lambda u_: s_jvp.sample(
-                                            x_,
-                                            None,
-                                            time_grid=torch.stack(
-                                                [
-                                                    u_.new_zeros(()),
-                                                    u_,
-                                                    u_.new_ones(()),
-                                                ]
-                                            ),
-                                            enable_grad=False,
-                                        ).sum()
-                                    )(u_b)
-
-                                return torch.func.jvp(_inner, (ub_,), (dub_,))[1]
-
-                            c_jv_ng = torch.compile(
-                                _jvp_vmap_nograd, fullgraph=True, backend="aot_eager"
-                            )
-                            out_jv_ng = c_jv_ng(
-                                torch.zeros((1, 4), device=dev, dtype=torch.float32),
-                                ub,
-                                dub,
-                            )
-                            self.assertEqual(out_jv_ng.shape, (2,))
-                            self.assertTrue(torch.isfinite(out_jv_ng).all())
-
-                            def _jvp_vmap_grad(
-                                x_: Tensor, ub_: Tensor, dub_: Tensor
-                            ) -> Tensor:
-                                def _inner(u_b: Tensor) -> Tensor:
-                                    return torch.func.vmap(
-                                        lambda u_: s_jvp.sample(
-                                            x_,
-                                            None,
-                                            time_grid=torch.stack(
-                                                [
-                                                    u_.new_zeros(()),
-                                                    u_,
-                                                    u_.new_ones(()),
-                                                ]
-                                            ),
-                                            enable_grad=True,
-                                            preserve_time_dtype=True,
-                                        )[0, 0]
-                                    )(u_b)
-
-                                return torch.func.jvp(_inner, (ub_,), (dub_,))[1]
-
-                            c_jv_g = torch.compile(
-                                _jvp_vmap_grad, fullgraph=True, backend="aot_eager"
-                            )
-                            out_jv_g = c_jv_g(x, ub, dub)
+                            comp_tang = comp_jvp(u_j, du_j)
                             torch.testing.assert_close(
-                                out_jv_g[1],
+                                comp_tang[0, 0],
                                 torch.tensor(-1.0, device=dev, dtype=torch.float16),
                                 rtol=1e-3,
                                 atol=1e-3,
                             )
 
-                            # Differentiating ONLY x inside compiled jvp(vmap) over a
-                            # detached wider time_grid must match ordinary vmap ([0, 0]).
-                            s_jx = SDESolver(
-                                lambda x, t: x.float()
-                                + torch.relu(8192.0 * (t.float() - 0.5))
-                            )
-                            xs_jx = torch.zeros(
-                                (2, 1, 32), device=dev, dtype=torch.float16
-                            )
-                            gs_jx = torch.tensor(
-                                [
-                                    [0.0, 0.5 + 2.0**-13, 1.0],
-                                    [0.0, 0.5 + 2.0**-14, 1.0],
-                                ],
-                                device=dev,
-                                dtype=torch.float32,
-                            )
+                        # 7. Compiled jvp(vmap(...)) over time_grid must not crash on
+                        #    aten::_unpack_dual batching rule across PyTorch >= 2.4, and
+                        #    state-only jvp(vmap) over detached grids must match plain vmap.
+                        ub = torch.tensor(
+                            [0.4, 0.5 + 2.0**-13],
+                            device=dev,
+                            dtype=torch.float32,
+                        )
+                        dub = torch.ones_like(ub)
 
-                            def _just_x(x_b: Tensor, g_b: Tensor) -> Tensor:
-                                return torch.func.jvp(
-                                    lambda z: torch.func.vmap(
-                                        lambda xi, gi: s_jx.sample(
-                                            xi, None, time_grid=gi, enable_grad=True
-                                        )
-                                    )(z, g_b),
-                                    (x_b,),
-                                    (torch.ones_like(x_b),),
-                                )[0]
+                        def _jvp_vmap_nograd(
+                            x_: Tensor, ub_: Tensor, dub_: Tensor
+                        ) -> Tensor:
+                            def _inner(u_b: Tensor) -> Tensor:
+                                return torch.func.vmap(
+                                    lambda u_: s_jvp.sample(
+                                        x_,
+                                        None,
+                                        time_grid=torch.stack(
+                                            [
+                                                u_.new_zeros(()),
+                                                u_,
+                                                u_.new_ones(()),
+                                            ]
+                                        ),
+                                        enable_grad=False,
+                                    ).sum()
+                                )(u_b)
 
-                            c_just_x = torch.compile(
-                                _just_x, fullgraph=True, backend="aot_eager"
+                            return torch.func.jvp(_inner, (ub_,), (dub_,))[1]
+
+                        c_jv_ng = torch.compile(
+                            _jvp_vmap_nograd, fullgraph=True, backend="aot_eager"
+                        )
+                        out_jv_ng = c_jv_ng(
+                            torch.zeros((1, 4), device=dev, dtype=torch.float32),
+                            ub,
+                            dub,
+                        )
+                        self.assertEqual(out_jv_ng.shape, (2,))
+                        self.assertTrue(torch.isfinite(out_jv_ng).all())
+
+                        def _jvp_vmap_grad(
+                            x_: Tensor, ub_: Tensor, dub_: Tensor
+                        ) -> Tensor:
+                            def _inner(u_b: Tensor) -> Tensor:
+                                return torch.func.vmap(
+                                    lambda u_: s_jvp.sample(
+                                        x_,
+                                        None,
+                                        time_grid=torch.stack(
+                                            [
+                                                u_.new_zeros(()),
+                                                u_,
+                                                u_.new_ones(()),
+                                            ]
+                                        ),
+                                        enable_grad=True,
+                                        preserve_time_dtype=True,
+                                    )[0, 0]
+                                )(u_b)
+
+                            return torch.func.jvp(_inner, (ub_,), (dub_,))[1]
+
+                        c_jv_g = torch.compile(
+                            _jvp_vmap_grad, fullgraph=True, backend="aot_eager"
+                        )
+                        out_jv_g = c_jv_g(x, ub, dub)
+                        torch.testing.assert_close(
+                            out_jv_g[1],
+                            torch.tensor(-1.0, device=dev, dtype=torch.float16),
+                            rtol=1e-3,
+                            atol=1e-3,
+                        )
+
+                        # Differentiating ONLY x inside compiled jvp(vmap) over a
+                        # detached wider time_grid must match ordinary vmap ([0, 0]).
+                        s_jx = SDESolver(
+                            lambda x, t: x.float()
+                            + torch.relu(8192.0 * (t.float() - 0.5))
+                        )
+                        xs_jx = torch.zeros((2, 1, 32), device=dev, dtype=torch.float16)
+                        gs_jx = torch.tensor(
+                            [
+                                [0.0, 0.5 + 2.0**-13, 1.0],
+                                [0.0, 0.5 + 2.0**-14, 1.0],
+                            ],
+                            device=dev,
+                            dtype=torch.float32,
+                        )
+
+                        def _just_x(x_b: Tensor, g_b: Tensor) -> Tensor:
+                            return torch.func.jvp(
+                                lambda z: torch.func.vmap(
+                                    lambda xi, gi: s_jx.sample(
+                                        xi, None, time_grid=gi, enable_grad=True
+                                    )
+                                )(z, g_b),
+                                (x_b,),
+                                (torch.ones_like(x_b),),
+                            )[0]
+
+                        c_just_x = torch.compile(
+                            _just_x, fullgraph=True, backend="aot_eager"
+                        )
+                        jx_got = c_just_x(xs_jx, gs_jx)[:, 0, 0]
+                        self.assertTrue(
+                            torch.equal(
+                                jx_got,
+                                torch.zeros(2, device=dev, dtype=torch.float16),
                             )
-                            jx_got = c_just_x(xs_jx, gs_jx)[:, 0, 0]
-                            self.assertTrue(
-                                torch.equal(
-                                    jx_got,
-                                    torch.zeros(2, device=dev, dtype=torch.float16),
-                                )
-                            )
+                        )
 
                         # 8. Compiled pure vmap over a detached wider time_grid (no forward
                         #    AD active) must match the stacked scalar loop (cast t to fp16 -> [0, 0]).

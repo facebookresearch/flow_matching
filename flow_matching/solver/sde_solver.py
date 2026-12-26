@@ -112,9 +112,11 @@ def _has_forward_ad_tangent(tensor: Tensor) -> bool:
         while torch._C._functorch.is_batchedtensor(unwrapped):
             unwrapped = torch._C._functorch.get_unwrapped(unwrapped)
         return torch.autograd.forward_ad.unpack_dual(unwrapped).tangent is not None
-    if _TORCH_MAJOR_MINOR >= (2, 8) and torch._C._functorch.is_batchedtensor(tensor):
-        # aten::_unpack_dual has no vmap batching rule and Dynamo cannot unwrap a
-        # BatchedTensor without breaking the graph; do not assume a batched grid is dual.
+    if _TORCH_MAJOR_MINOR < (2, 8):
+        # PyTorch < 2.8 Dynamo cannot trace is_batchedtensor to guard aten::_unpack_dual
+        # (which lacks a vmap batching rule), so avoid dual probing under compile there.
+        return False
+    if torch._C._functorch.is_batchedtensor(tensor):
         return False
     return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
