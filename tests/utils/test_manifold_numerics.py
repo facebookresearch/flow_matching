@@ -1569,6 +1569,16 @@ class TestManifoldNumerics(unittest.TestCase):
                 pn = sp.projx(xn_g)
                 pn_ref = sp.projx(xn.double()).float()
                 torch.testing.assert_close(pn.detach(), pn_ref, rtol=1e-6, atol=1e-6)
+                with torch.no_grad():
+                    torch.testing.assert_close(
+                        sp.projx(xn), pn_ref, rtol=1e-6, atol=1e-6
+                    )
+                    torch.testing.assert_close(
+                        sp.projx(xn.to(torch.bfloat16)),
+                        pn_ref.to(torch.bfloat16),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
                 (gxn,) = torch.autograd.grad(pn.sum(), (xn_g,))
                 xn_d = xn.double().requires_grad_(True)
                 (gxn_ref,) = torch.autograd.grad(sp.projx(xn_d).sum(), (xn_d,))
@@ -1684,6 +1694,16 @@ class TestManifoldNumerics(unittest.TestCase):
                     torch.full((4,), 0.5, dtype=torch.float32, device=dev),
                 )
                 self.assertTrue(torch.isnan(p_mid_mix[3]).all())
+
+                # Radial 1e38 upstream gradient on unit D=64 rows must stay exact zero
+                # (requires_grad=True stays on float64 division on CPU and CUDA).
+                x_rad = torch.full(
+                    (2, 64), 0.125, dtype=torch.float32, device=dev, requires_grad=True
+                )
+                (g_rad,) = torch.autograd.grad(
+                    sp.projx(x_rad), (x_rad,), grad_outputs=torch.full_like(x_rad, 1e38)
+                )
+                self.assertTrue(torch.equal(g_rad, torch.zeros_like(x_rad)))
 
                 if dev == "cpu":
                     from torch.fx.experimental.proxy_tensor import make_fx

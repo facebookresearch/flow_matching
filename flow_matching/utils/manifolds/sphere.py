@@ -289,6 +289,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
                 and not torch.jit.is_tracing()
                 and not _are_functorch_transforms_active()
                 and not _is_fake_or_proxy(x)
+                and not (torch.is_grad_enabled() and x.requires_grad)
                 and torch.autograd.forward_ad.unpack_dual(x).tangent is None
             ):
                 x32 = x if x.dtype == torch.float32 else x.to(dtype=torch.float32)
