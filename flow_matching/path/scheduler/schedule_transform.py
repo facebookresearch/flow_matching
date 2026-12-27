@@ -222,20 +222,18 @@ def _eval_new_scheduler(
 
 
 def _endpoint_limit_3(
-    c1: Tensor,
-    c2: Tensor,
-    c3: Tensor,
-    *,
-    k: float = 2.0,
-    sample_dtype: Optional[torch.dtype] = None,
+    c1: Tensor, c2: Tensor, c3: Tensor, *, k: float = 2.0
 ) -> "tuple[Tensor, Tensor]":
-    """Extrapolate a coefficient from three geometric samples at ``h, k*h, k^2*h``.
+    """Extrapolate a float64 coefficient from three geometric samples at ``h, k*h, k^2*h``.
 
     Compares the two Richardson extrapolations ``E12 = (k*c1 - c2) / (k - 1)``
-    and ``E23 = (k*c2 - c3) / (k - 1)`` relative to ``max(|E12|, |E23|)`` plus
-    floating-point roundoff (never scaled by large raw sample magnitudes ``|c3|``
-    that can mask disagreement on near-zero mixtures), returning ``(limit,
-    finite_all)``. Divergent, oscillating, and fractional-power limits stay ``NaN``.
+    and ``E23 = (k*c2 - c3) / (k - 1)`` relative to ``max(|E12|, |E23|)`` (tolerance
+    ``1e-4``) plus floating-point roundoff of the raw samples and an absolute floor
+    of ``1e-15``, returning ``(limit, finite_all)``. A limit smaller than half of the
+    largest raw sample is not certified (a zero limit cannot be told apart from a
+    small term hidden below the probe step, such as ``w t^2`` under ``t^4``), unless
+    all samples are below ``1e-12``. Divergent, oscillating, fractional-power, and
+    uncertified limits stay ``NaN``.
     """
     finite_all = torch.isfinite(c1) & torch.isfinite(c2) & torch.isfinite(c3)
     inv_km1 = 1.0 / (k - 1.0)
@@ -243,13 +241,15 @@ def _endpoint_limit_3(
     e23 = (k * c2 - c3) * inv_km1
     extrap_scale = torch.maximum(e12.abs(), e23.abs())
     raw_scale = torch.maximum(c1.abs(), torch.maximum(c2.abs(), c3.abs()))
-    eff_dt = sample_dtype if sample_dtype is not None else c1.dtype
-    eps = torch.finfo(eff_dt).eps
-    tol = 2e-3 if eff_dt == torch.float32 else 1e-3
+    eps = torch.finfo(c1.dtype).eps
     agree = finite_all & (
-        (e12 - e23).abs() <= tol * extrap_scale + 16.0 * eps * raw_scale + 2.0 * eps
+        (e12 - e23).abs() <= 1e-4 * extrap_scale + 16.0 * eps * raw_scale + 1e-15
     )
-    return torch.where(agree, e12, torch.full_like(c1, float("nan"))), finite_all
+    resolved = (e12.abs() >= 0.5 * raw_scale) | (raw_scale <= 1e-12)
+    return (
+        torch.where(agree & resolved, e12, torch.full_like(c1, float("nan"))),
+        finite_all,
+    )
 
 
 def _primal_zero_tangent(t: Tensor) -> Tensor:
@@ -520,7 +520,20 @@ class ScheduleTransformedModel(ModelWrapper):
         ``NaN`` where it is infinite or the samples do not resolve it (note that
         this numerical estimate assumes well-separated endpoint orders and cannot
         distinguish nearly equal powers such as :math:`t^{1.999}` vs :math:`t^2`
-        from constants in finite precision). Extrapolated coefficients at exact ``0 / 0`` endpoints are detached from
+        from constants in finite precision). The limit is extrapolated only when
+        the time is evaluated in float64 (a float64 ``t``, or an integer ``t``
+        under a float64 default dtype); in lower precision these coefficients stay
+        ``NaN``, because float32 probes cannot tell a small hidden term (such as
+        :math:`w t^2` with a small :math:`w` under :math:`t^4`) from zero. A
+        returned limit is one where two Richardson estimates agree and the
+        limit is not small against the samples, so zero limits (for example
+        :math:`t^2 \to t^4`) also stay ``NaN``. On the family
+        :math:`\kappa = w t^2 + (1 - w) t^p` (:math:`2.1 \le p \le 5`,
+        :math:`10^{-25} \le w \le 0.5`) the measured relative error of a returned
+        limit is below ``1e-3``. This is a measured bound, not a guarantee for
+        every schedule: a feature of the schedule finer than the probe step is not
+        seen.
+        Extrapolated coefficients at exact ``0 / 0`` endpoints are detached from
         ``t`` and from custom scheduler parameters (their contribution to those
         derivatives is zero there, while non-extrapolated terms stay live).
 
@@ -1225,18 +1238,18 @@ class ScheduleTransformedModel(ModelWrapper):
                                 )
                                 t_p = torch.where(r_grad_bad, t_p.detach(), t_p)
                             # 0 * inf: the limit depends on the order of kappa at
-                            # r = 0. For a custom new scheduler, probe dt just inside
-                            # r = 0 in acc_dtype and detach probe outputs immediately
-                            # (preserving float32 nn.Module & autograd.grad schedulers
-                            # and isolating trainable parameters). Only apply at exact
+                            # r = 0. For a custom new scheduler evaluated in float64,
+                            # probe dt just inside r = 0 and detach probe outputs
+                            # immediately (preserving autograd.grad schedulers and
+                            # isolating trainable parameters). Only apply at exact
                             # r == 0 (never at interior times where kappa underflows).
+                            # Lower precision keeps NaN: float32 probes cannot tell a
+                            # small hidden term (such as w t^2 under t^4) from zero.
                             dt_unknown = torch.full_like(kappa_p, float("nan"))
-                            if not new_kind:
+                            if not new_kind and acc_dtype == torch.float64:
                                 eps_p = torch.finfo(acc_dtype).eps
                                 h_pf = math.sqrt(eps_p)
-                                h_pw = (
-                                    0.04 if acc_dtype == torch.float32 else eps_p**0.25
-                                )
+                                h_pw = eps_p**0.25
                                 r_primal_p = _primal_zero_tangent(r)
 
                                 def _poly_dt_probe(step: float) -> Tensor:
@@ -1267,13 +1280,11 @@ class ScheduleTransformedModel(ModelWrapper):
                                     _poly_dt_probe(h_pf),
                                     _poly_dt_probe(2.0 * h_pf),
                                     _poly_dt_probe(4.0 * h_pf),
-                                    sample_dtype=acc_dtype,
                                 )
                                 dt_lw, _ = _endpoint_limit_3(
                                     _poly_dt_probe(h_pw),
                                     _poly_dt_probe(2.0 * h_pw),
                                     _poly_dt_probe(4.0 * h_pw),
-                                    sample_dtype=acc_dtype,
                                 )
                                 # Fall back to wide probes only when fine samples were
                                 # lost to non-finite/zero-resolution arithmetic, never
@@ -1465,22 +1476,22 @@ class ScheduleTransformedModel(ModelWrapper):
                     d_sigma_r,
                     isolate_zero_div=is_custom_pair,
                 )
-                if is_custom_pair:
+                if is_custom_pair and acc_dtype == torch.float64:
                     # A custom schedule may have zero slope at an exact endpoint
                     # (e.g. alpha_t = t^2 at r = 0 or 1 - (1 - t)^3 at r = 1), where
-                    # the first-order formulas above give 0 / 0. Probe at r's exact
-                    # shape with 3 geometric steps (h, 2h, 4h), detaching outputs
-                    # immediately, and use the wide fallback only where raw fine
-                    # samples were non-finite; replace only NaN coefficients per entry.
+                    # the first-order formulas above give 0 / 0. In float64, probe at
+                    # r's exact shape with 3 geometric steps (h, 2h, 4h), detaching
+                    # outputs immediately, and use the wide fallback only where raw
+                    # fine samples were non-finite; replace only NaN coefficients per
+                    # entry. Lower precision keeps NaN (float32 probes cannot tell a
+                    # small hidden term from zero).
                     eps_g = torch.finfo(acc_dtype).eps
                     # Probes just inside r = 0 are exact (h, 2h, 4h); probes at 1 - k h
                     # round with an absolute error of about eps, so the r = 1 side
-                    # uses a larger fine step in float64.
+                    # uses a larger fine step.
                     h_fine0 = math.sqrt(eps_g)
-                    h_fine1 = (
-                        math.sqrt(eps_g) if acc_dtype == torch.float32 else eps_g**0.375
-                    )
-                    h_wide = 0.04 if acc_dtype == torch.float32 else eps_g**0.25
+                    h_fine1 = eps_g**0.375
+                    h_wide = eps_g**0.25
                     r_primal = _primal_zero_tangent(r)
                     is_end1 = r_primal == 1.0
                     is_end = (r_primal == 0.0) | is_end1

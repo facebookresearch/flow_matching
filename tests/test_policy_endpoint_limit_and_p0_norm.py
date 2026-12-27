@@ -140,6 +140,33 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
         for dev in devices:
             for dt in (torch.float64, torch.float32):
                 with self.subTest(device=dev, dtype=dt):
+                    if dt == torch.float32:
+                        # Float32 time keeps NaN at zero-slope custom endpoints
+                        # (float32 probes cannot tell a small hidden term from zero);
+                        # all other times are unchanged and match float64.
+                        r_sc = torch.tensor([0.0, 0.5, 1.0], device=dev, dtype=dt)
+                        x_sc = torch.full((3, 1), 0.75, device=dev, dtype=dt)
+                        for orig_sc, new_sc, end_row in (
+                            (_QuadCustom(), _QuadCustom(), 0),
+                            (PolynomialConvexScheduler(2.0), _QuadCustom(), 0),
+                            (_QuadCustom(), PolynomialConvexScheduler(2.0), 0),
+                            (_SquaredNoiseCustom(), _CubicNoiseCustom(), 2),
+                        ):
+                            st_sc = ScheduleTransformedModel(
+                                _NonlinearField(), orig_sc, new_sc
+                            )
+                            out_sc = st_sc(x=x_sc, t=r_sc)
+                            ref_sc = st_sc(x=x_sc.double(), t=r_sc.double())
+                            self.assertTrue(torch.isfinite(ref_sc).all())
+                            self.assertTrue(torch.isnan(out_sc[end_row]).all())
+                            keep = [i for i in range(3) if i != end_row]
+                            torch.testing.assert_close(
+                                out_sc[keep],
+                                ref_sc[keep].to(dt),
+                                rtol=1e-4,
+                                atol=1e-4,
+                            )
+                        continue
                     x = torch.tensor([[0.75], [-0.5]], device=dev, dtype=dt)
                     tol = 1e-10 if dt == torch.float64 else 1e-4
                     for name, orig, new, r_val, scale in (
@@ -233,11 +260,15 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                             atol=tol,
                         )
 
-                    # Integer time tensor at r=0 must not crash torch.finfo
+                    # Integer time tensor at r=0 must not crash torch.finfo; it is
+                    # evaluated in the default dtype (float32 keeps NaN there)
                     out_int = ScheduleTransformedModel(
                         _NonlinearField(), _QuadCustom(), _QuadCustom()
                     )(x=x, t=torch.zeros((2,), device=dev, dtype=torch.int64))
-                    self.assertTrue(torch.isfinite(out_int).all())
+                    if torch.get_default_dtype() == torch.float64:
+                        self.assertTrue(torch.isfinite(out_int).all())
+                    else:
+                        self.assertTrue(torch.isnan(out_int).all())
 
                     # Divergent limits stay non-finite (Poly(3) -> _QuadCustom NaN; _CubicCustom -> CondOT +-inf)
                     self.assertTrue(
@@ -460,6 +491,91 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                                     out_m24, math.sqrt(w24), rtol=1e-2, atol=0.0
                                 )
 
+                    # Mixed powers k = w t^2 + (1 - w) t^p at r = 0 (exact value sqrt(w)):
+                    # every finite value is within the documented 1e-3 relative bound,
+                    # and w down to 1e-9 is resolved by the fine probes.
+                    class _PowerMixP(ConvexScheduler):
+                        def __init__(self, w: float, p: float) -> None:
+                            self.w = w
+                            self.p = p
+
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            a = self.w * t * t + (1.0 - self.w) * t**self.p
+                            da = 2.0 * self.w * t + self.p * (1.0 - self.w) * t ** (
+                                self.p - 1.0
+                            )
+                            return SchedulerOutput(
+                                alpha_t=a, sigma_t=1.0 - a, d_alpha_t=da, d_sigma_t=-da
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            raise NotImplementedError
+
+                    for orig_pm in (PolynomialConvexScheduler(2.0), _QuadCustom()):
+                        for p_pm, w_pm in (
+                            (p_i, w_i)
+                            for p_i in (2.25, 2.5, 3.5, 4.0)
+                            for w_i in (1e-25, 1e-21, 1e-9, 1e-4, 3e-4, 0.0316, 0.5)
+                        ):
+                            with self.subTest(
+                                case="power mix",
+                                orig=type(orig_pm).__name__,
+                                p=p_pm,
+                                w=w_pm,
+                            ):
+                                out_pm = ScheduleTransformedModel(
+                                    _OnesField(), orig_pm, _PowerMixP(w_pm, p_pm)
+                                )(
+                                    x=torch.ones((1, 1), device=dev, dtype=dt),
+                                    t=torch.zeros((1,), device=dev, dtype=dt),
+                                ).item()
+                                if (p_pm == 4.0 and 1e-10 < w_pm < 1e-3) or (
+                                    p_pm == 3.5 and 1e-5 < w_pm < 1e-3
+                                ):
+                                    self.assertTrue(math.isfinite(out_pm))
+                                if math.isfinite(out_pm):
+                                    self.assertLessEqual(
+                                        abs(out_pm - math.sqrt(w_pm)),
+                                        1e-3 * math.sqrt(w_pm),
+                                        msg=f"p={p_pm} w={w_pm}: {out_pm}",
+                                    )
+                                else:
+                                    self.assertTrue(math.isnan(out_pm))
+
+                    # Cancellation-prone k = (1 - cos(pi t / 2) + w t^2) / (1 + w): the probes
+                    # must not see only the w t^2 term (exact value sqrt((pi^2/8 + w) / (1 + w))).
+                    class _CosMix(ConvexScheduler):
+                        def __init__(self, w: float) -> None:
+                            self.w = w
+
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            c = 1.0 + self.w
+                            a = (1.0 - torch.cos(torch.pi * t / 2) + self.w * t * t) / c
+                            da = (
+                                torch.pi / 2 * torch.sin(torch.pi * t / 2)
+                                + 2.0 * self.w * t
+                            ) / c
+                            return SchedulerOutput(
+                                alpha_t=a, sigma_t=1.0 - a, d_alpha_t=da, d_sigma_t=-da
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            raise NotImplementedError
+
+                    for w_cm in (1e-20, 1e-5):
+                        out_cm = ScheduleTransformedModel(
+                            _OnesField(), PolynomialConvexScheduler(2.0), _CosMix(w_cm)
+                        )(
+                            x=torch.ones((1, 1), device=dev, dtype=dt),
+                            t=torch.zeros((1,), device=dev, dtype=dt),
+                        ).item()
+                        exact_cm = math.sqrt((math.pi**2 / 8 + w_cm) / (1 + w_cm))
+                        self.assertTrue(
+                            math.isnan(out_cm)
+                            or abs(out_cm - exact_cm) <= 1e-3 * exact_cm,
+                            msg=f"w={w_cm}: {out_cm}",
+                        )
+
                     # Interior times where high-power custom kappa/d_kappa underflow to 0 must stay NaN (never extrapolated as r=0)
                     class _HighPow(ConvexScheduler):
                         def __init__(self, p: float) -> None:
@@ -489,6 +605,70 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                         t=torch.tensor(r_int_u, device=dev, dtype=dt),
                     )
                     self.assertTrue(torch.isnan(out_u[1:]).all())
+
+                    # The r = 0 estimate is used only at exact r == 0: under Poly(64), the
+                    # custom kappa = (r (1 + r))^64 underflows at r = 1e-6, which keeps NaN,
+                    # while r = 0 and r = 0.5 give the exact 1 + 2 r (t_r = r (1 + r)).
+                    class _Pow64Shift(ConvexScheduler):
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            u = t * (1.0 + t)
+                            a = u**64
+                            da = 64.0 * u**63 * (1.0 + 2.0 * t)
+                            return SchedulerOutput(
+                                alpha_t=a, sigma_t=1.0 - a, d_alpha_t=da, d_sigma_t=-da
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            raise NotImplementedError
+
+                    out_64 = ScheduleTransformedModel(
+                        _OnesField(), PolynomialConvexScheduler(64.0), _Pow64Shift()
+                    )(
+                        x=torch.ones((3, 1), device=dev, dtype=dt),
+                        t=torch.tensor([0.0, 1e-6, 0.5], device=dev, dtype=dt),
+                    ).flatten()
+                    torch.testing.assert_close(
+                        out_64[[0, 2]],
+                        torch.tensor([1.0, 2.0], device=dev, dtype=dt),
+                        rtol=1e-10,
+                        atol=1e-10,
+                    )
+                    self.assertTrue(torch.isnan(out_64[1]))
+
+                    # Extrapolated endpoint coefficients are detached from trainable
+                    # scheduler parameters (documented zero contribution) on both paths
+                    class _TrainableQuadMix(ConvexScheduler, torch.nn.Module):
+                        def __init__(self) -> None:
+                            torch.nn.Module.__init__(self)
+                            self.theta = torch.nn.Parameter(
+                                torch.tensor(0.7, device=dev, dtype=dt)
+                            )
+
+                        def __call__(self, t: torch.Tensor) -> SchedulerOutput:
+                            th = self.theta
+                            a = t * t * (1.0 + th * t) / (1.0 + th)
+                            da = (2.0 * t + 3.0 * th * t * t) / (1.0 + th)
+                            return SchedulerOutput(
+                                alpha_t=a, sigma_t=1.0 - a, d_alpha_t=da, d_sigma_t=-da
+                            )
+
+                        def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
+                            raise NotImplementedError
+
+                    for orig_tq in (PolynomialConvexScheduler(2.0), _QuadCustom()):
+                        new_tq = _TrainableQuadMix()
+                        y_tq = ScheduleTransformedModel(_OnesField(), orig_tq, new_tq)(
+                            x=torch.ones((1, 1), device=dev, dtype=dt),
+                            t=torch.zeros((1,), device=dev, dtype=dt),
+                        )
+                        torch.testing.assert_close(
+                            y_tq,
+                            torch.full((1, 1), 1.7**-0.5, device=dev, dtype=dt),
+                            rtol=1e-10,
+                            atol=1e-10,
+                        )
+                        (g_tq,) = torch.autograd.grad(y_tq.sum(), (new_tq.theta,))
+                        self.assertEqual(g_tq.item(), 0.0)
 
                     # Reflected custom cubics k = 1 - (1 - t)^3 stay finite at r = 1 & RK4
                     class _ReflectedCubic(ConvexScheduler):
@@ -520,7 +700,7 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                     y_rc = ODESolver(st_rc).sample(x0, 0.25, method="rk4")
                     self.assertTrue(torch.isfinite(y_rc).all())
 
-                    # Distinct custom t^2 -> t^4 integrates to 1.0 in both FP32 and FP64
+                    # Custom t^2 and built-in Poly(2) -> custom t^4 (t_r = r^2)
                     class _QuarticCustom(ConvexScheduler):
                         def __call__(self, t: torch.Tensor) -> SchedulerOutput:
                             t2 = t * t
@@ -537,20 +717,21 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                         st_24 = ScheduleTransformedModel(
                             _OnesField(), orig_24, _QuarticCustom()
                         )
-                        for meth in ("midpoint", "rk4"):
-                            y_24 = ODESolver(st_24).sample(
-                                torch.zeros((2, 1), device=dev, dtype=dt),
-                                1.0 / 16.0,
-                                method=meth,
-                            )
-                            torch.testing.assert_close(
-                                y_24,
-                                torch.ones((2, 1), device=dev, dtype=dt),
-                                rtol=1e-4 if dt == torch.float32 else 1e-10,
-                                atol=1e-4 if dt == torch.float32 else 1e-10,
-                            )
+                        out_24 = st_24(
+                            x=torch.ones((3, 1), device=dev, dtype=dt),
+                            t=torch.tensor([0.0, 1e-3, 0.5], device=dev, dtype=dt),
+                        )
+                        # dt -> 0 at r = 0 is not certified (a zero limit cannot be
+                        # told apart from a hidden small term), so it stays NaN
+                        self.assertTrue(torch.isnan(out_24[0]).all())
+                        torch.testing.assert_close(
+                            out_24[1:],
+                            torch.tensor([[2e-3], [1.0]], device=dev, dtype=dt),
+                            rtol=1e-10,
+                            atol=1e-10,
+                        )
 
-                    # Linear-slope finite limit (small nonzero 0.001 & sqrt(3) in FP32/FP64)
+                    # Linear-slope finite limit (small nonzero 0.001 & sqrt(3))
                     class _SmallSteep(ConvexScheduler):
                         def __init__(self) -> None:
                             self.b = 1.0 - 1e-6 ** (1.0 / 100.0)
@@ -660,12 +841,13 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                     return torch.sqrt(kappa)
 
             r_ag = torch.tensor(
-                [0.25, 0.75], device=dev, dtype=torch.float64, requires_grad=True
+                [0.0, 0.25, 0.75], device=dev, dtype=torch.float64, requires_grad=True
             )
-            x_ag = torch.ones((2, 1), device=dev, dtype=torch.float64)
+            x_ag = torch.ones((3, 1), device=dev, dtype=torch.float64)
             for orig_ag, new_ag in (
                 (PolynomialConvexScheduler(2.0), _AutogradQuad()),
                 (_AutogradQuad(), PolynomialConvexScheduler(2.0)),
+                (_QuadCustom(), _AutogradQuad()),
             ):
                 y_ag = ScheduleTransformedModel(_OnesField(), orig_ag, new_ag)(
                     x=x_ag, t=r_ag
@@ -673,7 +855,7 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                 torch.testing.assert_close(
                     y_ag, torch.ones_like(x_ag), rtol=1e-12, atol=1e-12
                 )
-            # jvp(vmap), vmap(jvp), and native dual-over-vmap work at both interior and r=0 endpoints
+            # jvp(vmap), vmap(jvp), and native dual-over-vmap work at interior times
             st_vj = ScheduleTransformedModel(
                 _XPlusTField(), _QuadCustom(), _QuadCustom()
             )
