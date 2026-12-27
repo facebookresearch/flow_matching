@@ -57,15 +57,26 @@ class FlatTorus(Manifold):
         return cls.expmap is FlatTorus.expmap and cls.logmap is FlatTorus.logmap
 
     @staticmethod
+    def _wrap_f64_exact(v: Tensor) -> Tensor:
+        two_pi = 2.0 * math.pi
+        v_det = v.detach()
+        is_fin = torch.isfinite(v_det)
+        is_big = is_fin & (v_det.abs() > 1e3)
+        safe_big = torch.where(is_big, v, v.new_zeros(()))
+        ang = torch.atan2(torch.sin(safe_big), torch.cos(safe_big))
+        rem_big = torch.where(ang < 0.0, ang + two_pi, ang)
+        safe_small = torch.where(is_fin & (~is_big), v, v.new_zeros(()))
+        return torch.where(
+            ~is_fin,
+            v.new_full((), float("nan")),
+            torch.where(is_big, rem_big, safe_small % two_pi),
+        )
+
+    @staticmethod
     def _wrap_int_exact_f64(val: Tensor) -> Tensor:
         two_pi = 2.0 * math.pi
         hi, lo = _split_int_exact(val)
-        is_big = hi.abs() > 1e3
-        safe_hi_big = torch.where(is_big, hi, hi.new_zeros(()))
-        ang_big = torch.atan2(torch.sin(safe_hi_big), torch.cos(safe_hi_big))
-        rem_big = (ang_big + lo) % two_pi
-        rem_small = ((hi % two_pi) + (lo % two_pi)) % two_pi
-        return torch.where(is_big, rem_big, rem_small)
+        return (FlatTorus._wrap_f64_exact(hi) + (lo % two_pi)) % two_pi
 
     @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
@@ -108,20 +119,33 @@ class FlatTorus(Manifold):
                 )
                 return self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
             # Split integer operands into exact (hi, lo) float64 parts before
-            # adding so 64-bit integer low bits are preserved across expmap, then
-            # re-wrap after narrowing so out_dtype stays strictly in [0, 2*pi).
+            # adding so 64-bit integer low bits are preserved across expmap.
+            # When hi parts cancel (Sterbenz-exact, e.g. int64(2**50) + (-2**50)),
+            # add hi first before wrapping; otherwise reduce both sides with the
+            # same exact Payne-Hanek helper so large angles never mismatch on 2*pi.
             two_pi = 2.0 * math.pi
-            x_r = (
-                self._wrap_int_exact_f64(x)
+            x_hi, x_lo = (
+                _split_int_exact(x)
                 if not x.is_floating_point()
-                else (x.to(dtype=torch.float64) % two_pi)
+                else (x.to(dtype=torch.float64), x.new_zeros((), dtype=torch.float64))
             )
-            u_r = (
-                self._wrap_int_exact_f64(u)
+            u_hi, u_lo = (
+                _split_int_exact(u)
                 if not u.is_floating_point()
-                else (u.to(dtype=torch.float64) % two_pi)
+                else (u.to(dtype=torch.float64), u.new_zeros((), dtype=torch.float64))
             )
-            wrapped = self._wrap_to_half_open((x_r + u_r) % two_pi)
+            hi_sum = x_hi + u_hi
+            can_cancel = torch.isfinite(hi_sum.detach()) & (
+                hi_sum.detach().abs()
+                <= 0.5 * torch.maximum(x_hi.detach().abs(), u_hi.detach().abs())
+            )
+            r_cancel = self._wrap_f64_exact(hi_sum) + x_lo + u_lo
+            r_sep = (
+                self._wrap_f64_exact(x_hi) + self._wrap_f64_exact(u_hi) + x_lo + u_lo
+            )
+            wrapped = self._wrap_to_half_open(
+                torch.where(can_cancel, r_cancel, r_sep) % two_pi
+            )
             return (
                 wrapped
                 if out_dtype == torch.float64

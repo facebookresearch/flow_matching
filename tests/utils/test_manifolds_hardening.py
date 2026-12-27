@@ -269,6 +269,17 @@ class TestManifoldsHardening(unittest.TestCase):
             torch.tensor([0.25, 0.25], dtype=torch.float64),
         )
         self.assertGreater(abs(e_i64[1].item() - e_i64[0].item()), 0.5)
+        # Mixed int64 + canceling float64 (both argument orders) matches exact [0, 1, 2]
+        for k_big in (2**50, 2**60):
+            x_k = torch.tensor([k_big, k_big + 1, k_big + 2], dtype=torch.int64)
+            u_k = torch.full((3,), -float(k_big), dtype=torch.float64)
+            exp_012 = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float64)
+            torch.testing.assert_close(
+                m.expmap(x_k, u_k), exp_012, rtol=0.0, atol=1e-12
+            )
+            torch.testing.assert_close(
+                m.expmap(u_k, x_k), exp_012, rtol=0.0, atol=1e-12
+            )
 
         orig_def = torch.get_default_dtype()
         try:
