@@ -406,6 +406,41 @@ class TestImageOvernightFixes(unittest.TestCase):
                     torch.equal(ema_oom.shadow_params[0].detach(), sh_before)
                 )
 
+                # 2e) Internal-overlap shadow (e.g. expand(2, 2) via assign=True or
+                #     direct mutation) must never half-mutate sibling shadows in place!
+                class _Two2x2(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.a = nn.Parameter(torch.full((2, 2), 8.0))
+                        self.b = nn.Parameter(torch.full((2, 2), 6.0))
+
+                ema_exp = ema_mod.EMA(_Two2x2(), decay=0.999)
+                sd_exp = ema_exp.state_dict()
+                sd_exp["shadow_params.1"] = torch.tensor(6.0).expand(2, 2)
+                ema_exp.load_state_dict(sd_exp, strict=True, assign=True)
+                ema_exp.update_ema()
+                self.assertTrue(
+                    torch.equal(
+                        ema_exp.shadow_params[0].detach(), torch.full((2, 2), 8.0)
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        ema_exp.shadow_params[1].detach(), torch.full((2, 2), 6.0)
+                    )
+                )
+                # Direct post-load internal-overlap assignment also keeps shadow[0] intact
+                ema_exp2 = ema_mod.EMA(_Two2x2(), decay=0.999)
+                with torch.no_grad():
+                    ema_exp2.shadow_params[1].data = torch.tensor(6.0).expand(2, 2)
+                with self.assertRaises(RuntimeError):
+                    ema_exp2.update_ema()
+                self.assertTrue(
+                    torch.equal(
+                        ema_exp2.shadow_params[0].detach(), torch.full((2, 2), 8.0)
+                    )
+                )
+
                 # 3) Frozen-parameter mismatch rejected via state_dict _metadata across weights_only=True!
                 class _TwoParams(nn.Module):
                     def __init__(self) -> None:

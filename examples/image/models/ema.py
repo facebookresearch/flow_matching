@@ -12,6 +12,15 @@ from torch.nn import Module, Parameter, ParameterList
 logger = logging.getLogger(__name__)
 
 
+def _has_internal_overlap(t: torch.Tensor) -> bool:
+    if t.layout != torch.strided or t.numel() <= 1 or t.is_meta:
+        return False
+    checker = getattr(torch, "_debug_has_internal_overlap", None)
+    if callable(checker):
+        return bool(checker(t) != 0)
+    return any(stride == 0 and size > 1 for stride, size in zip(t.stride(), t.shape))
+
+
 def _set_submodule_param(root: Module, dotted_name: str, param: Parameter) -> None:
     parent_path, _, attr_name = dotted_name.rpartition(".")
     parent = root.get_submodule(parent_path) if parent_path else root
@@ -818,7 +827,11 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             sh = module.shadow_params[idx]
             if sh.layout == torch.strided and sh.numel() > 0 and not sh.is_meta:
                 skey = (sh.device, sh.untyped_storage().data_ptr())
-                if skey in live_storage_keys or skey in seen_shadow_storages:
+                if (
+                    skey in live_storage_keys
+                    or skey in seen_shadow_storages
+                    or _has_internal_overlap(sh)
+                ):
                     with torch.inference_mode(False), torch.no_grad():
                         detached_sh = Parameter(
                             sh.detach().clone(), requires_grad=False
@@ -1034,6 +1047,7 @@ class EMA(Module):
                     and shadow.device.type in ("cpu", "cuda")
                     and shadow.dtype == param.dtype
                     and shadow.shape == param.shape
+                    and not _has_internal_overlap(shadow)
                     and shadow.dtype.is_floating_point
                 ):
                     key = (shadow.device, shadow.dtype)
