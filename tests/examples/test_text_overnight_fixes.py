@@ -199,6 +199,52 @@ class TestTextOvernightFixes(unittest.TestCase):
             self.assertEqual(shutdown_calls, [True])
             self.assertIsNone(fake_dl._iterator)
 
+            # 2b) Non-__dict__ iterables (e.g. plain list) still work cleanly
+            list_gen = du_mod.cycle_loader(
+                [{"input_ids": torch.tensor([[1, 2]])}]  # type: ignore[arg-type]
+            )
+            self.assertEqual(next(list_gen)["input_ids"].tolist(), [[1, 2]])
+            list_gen.close()
+
+            # 3) Handover: closing older cycle_loader(dl) does NOT shut down a newer
+            #    cycle_loader(dl) iterator sharing the same persistent DataLoader!
+            shutdown_calls.clear()
+            a_fake = du_mod.cycle_loader(fake_dl)  # type: ignore[arg-type]
+            _ = next(a_fake)
+            b_fake = du_mod.cycle_loader(fake_dl)  # type: ignore[arg-type]
+            _ = next(b_fake)
+            a_fake.close()
+            self.assertEqual(shutdown_calls, [])
+            self.assertIsNotNone(fake_dl._iterator)
+            b_fake.close()
+            self.assertEqual(shutdown_calls, [True])
+            self.assertIsNone(fake_dl._iterator)
+
+            with torch.random.fork_rng(devices=[]):
+                handover_sampler = du_mod.StatefulDistributedSampler(
+                    _SeqDS(64), num_replicas=1, rank=0, shuffle=False
+                )
+                dl_real = torch.utils.data.DataLoader(
+                    _SeqDS(64),
+                    batch_size=4,
+                    sampler=handover_sampler,
+                    num_workers=0,
+                    generator=torch.Generator().manual_seed(0),
+                )
+                a = du_mod.cycle_loader(dl_real)
+                b1 = next(a)
+                self.assertEqual(b1["input_ids"].squeeze(-1).tolist(), [0, 1, 2, 3])
+                handover_sampler.load_state_dict(handover_sampler.state_dict())
+                b = du_mod.cycle_loader(dl_real)
+                b2 = next(b)
+                self.assertEqual(b2["input_ids"].squeeze(-1).tolist(), [4, 5, 6, 7])
+                a.close()  # must NOT disrupt b!
+                b3 = next(b)
+                self.assertEqual(b3["input_ids"].squeeze(-1).tolist(), [8, 9, 10, 11])
+                self.assertEqual(handover_sampler.state_dict()["yielded"], 12)
+                self.assertEqual(handover_sampler.state_dict()["epoch"], 0)
+                b.close()
+
     def test_generate_wrapped_model_preserves_float64_precision(self) -> None:
         stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
         if not _HAS_OMEGACONF:
@@ -288,6 +334,12 @@ class TestTextOvernightFixes(unittest.TestCase):
                             model.load_state_dict(bad_sd, strict=True, assign=True)
                         self.assertEqual(model.rotary_emb._out_dtype, torch.float32)
                         self.assertIsNone(model.rotary_emb.cos_cached)
+                        for p_name, p_val in model.named_parameters():
+                            self.assertEqual(
+                                p_val.dtype,
+                                torch.float32,
+                                f"Failed assign=True left {p_name} as {p_val.dtype}",
+                            )
 
     def test_eval_script_releases_outer_ddp_wrapper_before_evaluation(self) -> None:
         import gc

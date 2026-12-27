@@ -38,6 +38,11 @@ def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
 
     def _iter_batches():
         consecutive_empty_epochs = 0
+        owner_token = object()
+        try:
+            setattr(dataloader, "_cycle_loader_owner", owner_token)
+        except (AttributeError, TypeError):
+            pass
         try:
             while True:
                 started_mid_epoch = (
@@ -71,13 +76,20 @@ def cycle_loader(dataloader: DataLoader, sampler: Optional[Sampler] = None):
                     next_epoch = getattr(tracked_sampler, "epoch", 0) + 1
                     tracked_sampler.set_epoch(next_epoch)
         finally:
-            dl_iter = getattr(dataloader, "_iterator", None)
-            if dl_iter is not None:
-                shutdown = getattr(dl_iter, "_shutdown_workers", None)
-                if callable(shutdown):
-                    shutdown()
+            # Only shut down persistent DataLoader workers if no newer
+            # cycle_loader(dataloader) iterator has taken ownership.
+            if getattr(dataloader, "_cycle_loader_owner", None) is owner_token:
+                dl_iter = getattr(dataloader, "_iterator", None)
+                if dl_iter is not None:
+                    shutdown = getattr(dl_iter, "_shutdown_workers", None)
+                    if callable(shutdown):
+                        shutdown()
+                    try:
+                        dataloader._iterator = None
+                    except AttributeError:
+                        pass
                 try:
-                    dataloader._iterator = None
+                    delattr(dataloader, "_cycle_loader_owner")
                 except AttributeError:
                     pass
 
@@ -146,7 +158,8 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
             self._DATASET_LEN: len(self.dataset),
         }
 
-    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+    def validate_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Non-mutating preflight validation of a sampler checkpoint state_dict."""
         if not isinstance(state_dict, Mapping) or self._YIELDED not in state_dict:
             raise ValueError("Invalid state_dict")
         if self._DATASET_LEN in state_dict:
@@ -177,14 +190,20 @@ class StatefulDistributedSampler(torch.utils.data.distributed.DistributedSampler
                 raise ValueError(
                     f"Sampler epoch must be a non-negative exact int, got {raw_epoch!r}"
                 )
-            self.set_epoch(raw_epoch)
         if self._SEED in state_dict:
             raw_seed = state_dict[self._SEED]
             if type(raw_seed) is not int:
                 raise ValueError(
                     f"Sampler seed must be an exact int, got {type(raw_seed).__name__}: {raw_seed!r}"
                 )
-            self.seed = raw_seed
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        self.validate_state_dict(state_dict)
+        raw = state_dict[self._YIELDED]
+        if self._EPOCH in state_dict:
+            self.set_epoch(state_dict[self._EPOCH])
+        if self._SEED in state_dict:
+            self.seed = state_dict[self._SEED]
         else:
             # Legacy checkpoints predating seed persistence shuffled with seed=0.
             self.seed = 0

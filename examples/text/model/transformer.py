@@ -258,7 +258,7 @@ class Transformer(nn.Module):
             state_dict, "time_embedding.", strict=(strict and not has_user_hooks)
         )
         orig_rotary_out_dtype = self.rotary_emb._out_dtype
-        if not has_user_hooks:
+        if not has_user_hooks and not assign:
             try:
                 return super().load_state_dict(state_dict, strict=strict, assign=assign)
             except BaseException:
