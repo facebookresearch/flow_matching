@@ -146,8 +146,8 @@ class ConditionalFlowMatchingLoss(_Loss):
     r"""Conditional Flow Matching (CFM) loss for continuous and Riemannian paths.
 
     Implements the continuous and Riemannian Conditional Flow Matching objectives
-    from *Flow Matching Guide and Code* (Lipman et al., 2024, Sections 3.2,
-    4.4–4.6, and 5):
+    from *Flow Matching Guide and Code* (Lipman et al., 2024, Sections 4.4–4.6,
+    4.8.1, and 5):
 
     .. math::
 
@@ -191,6 +191,11 @@ class ConditionalFlowMatchingLoss(_Loss):
       (such as ``VPScheduler`` / ``LinearVPScheduler`` at :math:`t = 1` or
       ``PolynomialConvexScheduler(n < 1)`` at :math:`t = 0`) remain non-finite
       unless those samples are masked out or sampled inside :math:`(0, 1)`.
+      Note that ``velocity_equivalent`` grows without bound at one endpoint (on
+      ``CondOTScheduler``, :math:`1 / (1 - t)^2` for ``"x_1"`` and
+      :math:`1 / t^2` for ``"x_0"`` prediction); with low-precision training
+      (e.g. ``float16``), sample :math:`t` away from that endpoint (for example
+      in ``[0.02, 0.98]``) or use ``"min_snr"`` / ``"uniform"`` weighting.
     - ``"min_snr"``: Min-SNR-:math:`\gamma` weighting using
       :math:`\operatorname{SNR}(t) = (\alpha_t / \sigma_t)^2` from ``path``:
       :math:`\min(\operatorname{SNR}(t), \gamma)` for ``"x_1"``,
@@ -761,11 +766,13 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"got shape {tuple(prediction.shape)}."
                 )
             x_t = path_sample.x_t
-            if not isinstance(x_t, Tensor) or tuple(x_t.shape) != tuple(
-                prediction.shape
-            ):
+            if not isinstance(x_t, Tensor):
+                raise TypeError(
+                    f"path_sample.x_t must be a Tensor, got {type(x_t).__name__}."
+                )
+            if tuple(x_t.shape) != tuple(prediction.shape):
                 raise ValueError(
-                    f"path_sample.x_t shape {getattr(x_t, 'shape', None)} must match "
+                    f"path_sample.x_t shape {tuple(x_t.shape)} must match "
                     f"prediction shape {tuple(prediction.shape)}."
                 )
             if x_t.dtype.is_complex:

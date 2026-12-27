@@ -397,6 +397,12 @@ class CFGModelWrapper(ModelWrapper):
             raise TypeError(f"batched must be a bool, got {type(batched).__name__}.")
         self.batched: bool = batched
 
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        # Objects pickled before nested ``uncond_kwargs`` templates existed (#261)
+        # have no template table; their nested values are plain kwargs.
+        state.setdefault("_uncond_nested_templates", {})
+        super().__setstate__(state)  # type: ignore[no-untyped-call]
+
     @property
     def uncond_kwargs(self) -> Dict[str, Any]:
         """Return a fresh shallow mapping of unconditional keyword replacements."""

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import pickle
 import unittest
 from typing import Any, Optional
 
@@ -1387,6 +1388,30 @@ class TestCFGModelWrapper(unittest.TestCase):
         except Exception as exc:
             raised = exc
         self.assertIsInstance(raised, TypeError)
+
+    def test_unpickles_wrappers_saved_without_nested_uncond_templates(self) -> None:
+        # Wrappers pickled before nested ``uncond_kwargs`` templates existed (#261)
+        # have no ``_uncond_nested_templates`` table; they must stay usable.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _CountingConditionalModel(dim=3)
+            x = torch.randn(4, 3)
+            y = torch.randn(4, 3)
+        t = torch.tensor(0.4)
+        for uncond in ({"y": None}, {"y": torch.zeros(4, 3)}):
+            with self.subTest(uncond=sorted(uncond)):
+                cfg = CFGModelWrapper(model, uncond_kwargs=uncond, guidance_scale=1.5)
+                with torch.no_grad():
+                    expected = cfg(x, t, y=y)
+                del cfg.__dict__["_uncond_nested_templates"]  # old pickle layout
+                restored = pickle.loads(pickle.dumps(cfg))
+                try:
+                    with torch.no_grad():
+                        out = restored(x, t, y=y)
+                except AttributeError as exc:
+                    self.fail(f"unpickled CFGModelWrapper is not usable: {exc}")
+                torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+                self.assertEqual(restored._uncond_nested_templates, {})
 
 
 if __name__ == "__main__":
