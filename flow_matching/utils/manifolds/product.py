@@ -322,7 +322,10 @@ class ProductManifold(Manifold):
             and manifold._custom_dist is not None
         ):
             return True
-        if isinstance(manifold, ProductManifold) and manifold._has_instance_dist:
+        if (
+            isinstance(manifold, (ProductManifold, Sphere, FlatTorus))
+            and manifold._has_instance_dist
+        ):
             return True
         # A plain function or lambda assigned on the instance (traceable on PyTorch 2.1+).
         if not isinstance(manifold.dist, types.MethodType):
@@ -379,6 +382,13 @@ class ProductManifold(Manifold):
 
         Returns:
             Tensor: Product geodesic distances with promoted floating-point dtype.
+
+        Note:
+            Instance-level ``dist`` overrides using plain functions or lambdas
+            compile cleanly on PyTorch 2.1+. Bound ``types.MethodType``
+            overrides compile on PyTorch 2.1+ for ``Sphere``, ``FlatTorus``,
+            ``SO3``, ``PoincareBall``, and nested ``ProductManifold`` factors,
+            and on PyTorch 2.4+ for ``Euclidean`` and custom factors.
         """
         out_dtype = _promoted_float_dtype(x, y)
         components = self._dist_components(x, y)
