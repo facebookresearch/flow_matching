@@ -108,6 +108,9 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         torch.testing.assert_close(out, torch.full((2, 2), 3.0))
         ode.velocity_model = _Wrap()
         self.assertIn("velocity_model", ode._modules)
+        with self.assertRaises(TypeError):
+            ode.velocity_model = 12  # type: ignore[assignment]
+        self.assertIn("velocity_model", ode._modules)
 
     def test_discrete_solver_registers_source_buffer_and_neural_scheduler_and_validates_inputs(
         self,
@@ -160,6 +163,50 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
             sd = torch.load(buf, map_location="cpu", weights_only=True)
             self.assertIn("source_distribution_p", sd)
             self.assertEqual(sd["source_distribution_p"].device.type, "cpu")
+
+        # Legacy strict load (including wrapped in nn.Sequential) succeeds without source_distribution_p / _path_scheduler keys,
+        # while an incomplete new checkpoint still raises RuntimeError under strict=True!
+        seq_s = nn.Sequential(
+            MixtureDiscreteEulerSolver(
+                model=_ConstProbModel(torch.tensor([0.0, 1.0, 0.0])),
+                path=MixtureDiscreteProbPath(_NeuralConvexScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=p0.clone(),
+            )
+        )
+        legacy_sd = {"0.model._probs": torch.tensor([0.0, 0.0, 1.0])}
+        seq_s.load_state_dict(legacy_sd, strict=True)
+        incomplete_new_sd = {
+            "0.model._probs": torch.tensor([0.0, 0.0, 1.0]),
+            "0.source_distribution_p": p0.clone(),
+        }
+        with self.assertRaises(RuntimeError):
+            seq_s.load_state_dict(incomplete_new_sd, strict=True)
+
+        # Mutating solver.path.scheduler directly syncs eval()/double()/parameters()/state_dict()
+        sched_new = _NeuralConvexScheduler()
+        s_dyn = MixtureDiscreteEulerSolver(
+            model=_ConstProbModel(torch.tensor([0.0, 1.0, 0.0])),
+            path=MixtureDiscreteProbPath(CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=p0.clone(),
+        )
+        s_dyn.path.scheduler = sched_new
+        s_dyn.eval().double()
+        self.assertFalse(sched_new.training)
+        self.assertEqual(sched_new.scale.dtype, torch.float64)
+        self.assertIn("_path_scheduler.scale", s_dyn.state_dict())
+
+        # Reject nn.Parameter on source_distribution_p
+        with self.assertRaises(TypeError):
+            MixtureDiscreteEulerSolver(
+                model=model,
+                path=MixtureDiscreteProbPath(CondOTScheduler()),
+                vocabulary_size=3,
+                source_distribution_p=nn.Parameter(torch.tensor([0.5, 0.3, 0.2])),
+            )
+        with self.assertRaises(TypeError):
+            solver.source_distribution_p = nn.Parameter(torch.tensor([0.5, 0.3, 0.2]))
 
         # Reject bool and complex source_distribution_p
         for bad_p in (
@@ -291,19 +338,19 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         p_ent0 = float((ent_sub == 0).float().mean().item())
         self.assertGreater(p_ent0, 0.45, f"Subnormal p0 entrance bias: P(0)={p_ent0}")
         self.assertLess(p_ent0, 0.55, f"Subnormal p0 entrance bias: P(0)={p_ent0}")
-        # Poly(16) div_free=0 at small t draws uniforms in float64 (expect ~0 jumps vs ~150 in float32)
+        # Poly(16) div_free=0 at small t draws uniforms in float64 (seed=87 jumps on parent float32, 0 jumps in float64)
         solver_p16 = MixtureDiscreteEulerSolver(
             model=_ConstProbModel(torch.tensor([0.0, 1.0])),
             path=MixtureDiscreteProbPath(PolynomialConvexScheduler(16.0)),
             vocabulary_size=2,
         )
         with torch.random.fork_rng(devices=[]):
-            torch.default_generator.manual_seed(0)
+            torch.default_generator.manual_seed(87)
             traj_p16 = solver_p16.sample(
-                torch.zeros((200000,), dtype=torch.long),
+                torch.zeros((262144,), dtype=torch.long),
                 step_size=None,
                 div_free=0.0,
-                time_grid=torch.linspace(0.0, 0.2, 5, dtype=torch.float32),
+                time_grid=torch.tensor([0.125, 0.1875, 1.0], dtype=torch.float32),
                 return_intermediates=True,
             )
         self.assertEqual(int((traj_p16[-2] == 1).sum().item()), 0)
@@ -372,11 +419,17 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
                     p_ot.posterior_to_velocity(
                         lg4, x4, torch.full((4, 2, 1), 0.5, device=dev)
                     )
-                # Shared-state broadcast t=(3, 1) with batch_shape=(4,) -> (3, 4, 10)
-                u_sh = p_ot.posterior_to_velocity(
-                    lg4, x4, torch.tensor([[0.2], [0.5], [0.8]], device=dev)
+                # Broadcast batch_shape[0]==1: z=(1, 2, 2), x=[[0, 1]], t=(3, 2, 1) -> (3, 2, 2), u[..., 1].sum() == -3.5
+                z_b1 = torch.zeros((1, 2, 2), device=dev)
+                x_b1 = torch.tensor([[0, 1]], device=dev, dtype=torch.long)
+                t_b1 = torch.tensor(
+                    [[0.0, 0.5], [0.75, 0.875], [0.5, 0.75]], device=dev
                 )
-                self.assertEqual(tuple(u_sh.shape), (3, 4, 10))
+                u_b1 = p_ot.posterior_to_velocity(z_b1, x_b1, t_b1[..., None])
+                self.assertEqual(tuple(u_b1.shape), (3, 2, 2))
+                torch.testing.assert_close(
+                    u_b1[..., 1].sum().item(), -3.5, rtol=0.0, atol=1e-5
+                )
 
                 # 2. CondOT FP32 logits + FP16 t=[255/256] requires_grad -> finite 32768 and point-mass 0
                 t16 = torch.tensor(
@@ -453,6 +506,29 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
                 )
                 (gs_sm,) = torch.autograd.grad((v_sm**2).sum(), (s_p,))
                 self.assertTrue(torch.isfinite(gs_sm).all())
+                # Poly(1/16) at t=2^-140 stays finite and matches between no_grad and grad
+                p_116 = MixtureDiscreteProbPath(PolynomialConvexScheduler(1.0 / 16.0))
+                z_116 = torch.zeros((1, 2), device=dev, dtype=torch.float32)
+                x_116 = torch.tensor([0], device=dev, dtype=torch.long)
+                t_116 = torch.tensor([2.0**-140], device=dev, dtype=torch.float32)
+                with torch.no_grad():
+                    u_116_ng = p_116.posterior_to_velocity(z_116, x_116, t_116)
+                u_116_g = p_116.posterior_to_velocity(
+                    z_116, x_116, t_116.clone().requires_grad_(True)
+                )
+                self.assertTrue(torch.isfinite(u_116_ng).all())
+                self.assertTrue(torch.equal(u_116_ng, u_116_g.detach()))
+                # Poly(0.5) at t=1e-26 func.jvp tangent is finite (-1.25e38, not -inf)
+                jvp_out = torch.func.jvp(
+                    lambda tt: p_05.posterior_to_velocity(
+                        torch.zeros((1, 2), device=dev, dtype=torch.float32),
+                        torch.tensor([0], device=dev, dtype=torch.long),
+                        tt,
+                    )[0, 1],
+                    (torch.tensor([1e-26], device=dev, dtype=torch.float32),),
+                    (torch.ones((1,), device=dev, dtype=torch.float32),),
+                )
+                self.assertTrue(torch.isfinite(jvp_out[1]).all())
 
 
 if __name__ == "__main__":

@@ -208,6 +208,7 @@ class MixtureDiscreteEulerSolver(Solver):
         if source_distribution_p is not None:
             if (
                 not isinstance(source_distribution_p, Tensor)
+                or isinstance(source_distribution_p, torch.nn.Parameter)
                 or source_distribution_p.dtype == torch.bool
                 or source_distribution_p.dtype.is_complex
             ):
@@ -226,19 +227,36 @@ class MixtureDiscreteEulerSolver(Solver):
 
         self.register_buffer("source_distribution_p", source_distribution_p)
 
+    def _sync_path_scheduler(self) -> None:
+        modules = self.__dict__.get("_modules")
+        path_obj = self.__dict__.get("path")
+        if modules is None or path_obj is None:
+            return
+        sched = getattr(path_obj, "scheduler", None)
+        if isinstance(sched, torch.nn.Module):
+            if modules.get("_path_scheduler") is not sched:
+                modules["_path_scheduler"] = sched
+        elif "_path_scheduler" in modules:
+            del modules["_path_scheduler"]
+
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "source_distribution_p":
             buffers = self.__dict__.get("_buffers")
             if buffers is not None and name in buffers:
                 if value is not None and (
                     not isinstance(value, Tensor)
+                    or isinstance(value, torch.nn.Parameter)
                     or value.dtype == torch.bool
                     or value.dtype.is_complex
                 ):
                     dtype_desc = (
-                        value.dtype
-                        if isinstance(value, Tensor)
-                        else type(value).__name__
+                        "Parameter"
+                        if isinstance(value, torch.nn.Parameter)
+                        else (
+                            value.dtype
+                            if isinstance(value, Tensor)
+                            else type(value).__name__
+                        )
                     )
                     raise TypeError(
                         f"source_distribution_p must be a real numeric Tensor or None, got {dtype_desc}."
@@ -251,17 +269,73 @@ class MixtureDiscreteEulerSolver(Solver):
                     )
         super().__setattr__(name, value)
         if name == "path":
-            modules = self.__dict__.get("_modules")
-            if modules is not None:
-                sched = getattr(value, "scheduler", None)
-                if isinstance(sched, torch.nn.Module):
-                    modules["_path_scheduler"] = sched
-                elif "_path_scheduler" in modules:
-                    del modules["_path_scheduler"]
+            self._sync_path_scheduler()
+
+    def train(self, mode: bool = True) -> "MixtureDiscreteEulerSolver":
+        self._sync_path_scheduler()
+        return super().train(mode)
+
+    def named_modules(
+        self,
+        memo: Optional[set[torch.nn.Module]] = None,
+        prefix: str = "",
+        remove_duplicate: bool = True,
+    ):
+        self._sync_path_scheduler()
+        return super().named_modules(
+            memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
+        )
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> Any:
+        self._sync_path_scheduler()
+        return super().state_dict(*args, **kwargs)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        self._sync_path_scheduler()
+        p_key = f"{prefix}source_distribution_p"
+        sched_prefix = f"{prefix}_path_scheduler."
+        has_new_keys = p_key in state_dict or any(
+            k.startswith(sched_prefix) for k in state_dict
+        )
+        if not has_new_keys:
+            # Preserve backward compatibility for legacy checkpoints saved before
+            # source_distribution_p / _path_scheduler registration (including when
+            # wrapped inside parent containers such as nn.Sequential), while still
+            # failing strict load on incomplete new checkpoints. Note that
+            # nn.Module.load_state_dict passes a shallow copy of state_dict, so
+            # populating child _path_scheduler keys here leaves the caller's dict
+            # untouched while making them visible to child _load_from_state_dict.
+            if self._buffers.get("source_distribution_p") is not None:
+                state_dict[p_key] = self._buffers["source_distribution_p"]
+            sched_mod = self._modules.get("_path_scheduler")
+            if sched_mod is not None:
+                for sub_k, sub_v in sched_mod.state_dict().items():
+                    full_k = f"{sched_prefix}{sub_k}"
+                    if full_k not in state_dict:
+                        state_dict[full_k] = sub_v
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def _apply(
         self, fn: Callable[[Tensor], Tensor], recurse: bool = True
     ) -> "MixtureDiscreteEulerSolver":
+        self._sync_path_scheduler()
         orig_p = self._buffers.get("source_distribution_p")
         orig_dtype = orig_p.dtype if orig_p is not None else None
         super()._apply(fn, recurse=recurse)

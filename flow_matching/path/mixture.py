@@ -93,22 +93,12 @@ def _is_builtin_condot_call(scheduler: ConvexScheduler) -> bool:
 
 
 def _align_time_to_batch(t: Tensor, batch_shape: torch.Size) -> Tensor:
-    """Align validated ``t`` to ``(*batch_shape, 1)``, squeezing matching trailing singletons."""
-    target_ndim = len(batch_shape)
+    """Align validated ``t`` to ``len(batch_shape) + 1`` axes, squeezing extra trailing singletons."""
+    target_ndim = len(batch_shape) + 1
+    if t.ndim > target_ndim:
+        return t.reshape(t.shape[:target_ndim])
     t_aligned = t
-    if t_aligned.ndim > target_ndim:
-        if target_ndim == 0:
-            t_aligned = t_aligned.reshape(())
-        elif _guard_or_false(t_aligned.shape[0] == batch_shape[0]) or _guard_or_false(
-            t_aligned.shape[0] == 1
-        ):
-            t_aligned = t_aligned.reshape(t_aligned.shape[:target_ndim])
-    if t_aligned.ndim <= target_ndim:
-        for _ in range(target_ndim + 1 - t_aligned.ndim):
-            t_aligned = t_aligned.unsqueeze(-1)
-    else:
-        # Shared-state broadcast (e.g. t=(3, 1) with batch_shape=(4,)): keep leading
-        # axes and append a trailing singleton for the vocabulary dimension.
+    for _ in range(target_ndim - t_aligned.ndim):
         t_aligned = t_aligned.unsqueeze(-1)
     return t_aligned
 
@@ -325,13 +315,11 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
                 # small-t rates (e.g. FP16 t = 2^-24, n = 0.25/0.3/0.5) never overflow
                 # or poison sibling grads, while keeping bitwise parity on regular fp32/bf16.
                 use_expm1 = in_pos & ((t_w > 0.9) | (raw_denom_w < 0.05))
-                if n < 1.0 and (
-                    t_aligned.dtype in (torch.float16, torch.bfloat16)
-                    or (
-                        track_t_grad
-                        and t_aligned.dtype == torch.float32
-                        and work_dt == torch.float64
-                    )
+                if (
+                    n < 1.0
+                    and work_dt == torch.float64
+                    and t_aligned.dtype
+                    in (torch.float16, torch.bfloat16, torch.float32)
                 ):
                     use_wide = in_pos
                 else:

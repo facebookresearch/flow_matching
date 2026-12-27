@@ -20,6 +20,7 @@ class Solver(ABC, nn.Module):
             and name in modules
             and value is not None
             and not isinstance(value, nn.Module)
+            and callable(value)
         ):
             del modules[name]
         super().__setattr__(name, value)
