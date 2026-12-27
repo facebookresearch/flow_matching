@@ -5,12 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import ast
+import errno
 import importlib
 import importlib.util
 import io
 import os
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -327,6 +329,38 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                         "utf-16"
                     ),
                 ),
+                (
+                    "utf8_xml_stylesheet_pi",
+                    b'<?xml-stylesheet type="text/css" href="https://evil.example/x.css"?>'
+                    b'<svg xmlns="http://www.w3.org/2000/svg"/>',
+                ),
+                (
+                    "utf8_cdata",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text><![CDATA[x]]></text></svg>',
+                ),
+                ("root_not_svg", b'<g xmlns="http://www.w3.org/2000/svg"/>'),
+                (
+                    "javascript_value_on_rect",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect fill="javascript:alert(1)"/></svg>',
+                ),
+                (
+                    "href_on_rect",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect href="https://evil.example/"/></svg>',
+                ),
+                (
+                    "style_attr",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red"/></svg>',
+                ),
+                (
+                    "css_escaped_url",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b'<rect fill="u\\72 l(https://evil.example/x.svg#g)"/></svg>',
+                ),
+                (
+                    "image_set",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<g cursor=\"image-set('https://evil.example/c.png' 1x), auto\"/></svg>",
+                ),
             ):
                 script_svg_resp = MagicMock()
                 script_svg_resp.__enter__.return_value = script_svg_resp
@@ -358,17 +392,50 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mod._fetch_image(badge_url)
 
-                # Symlink at cache path must be rejected by O_NOFOLLOW.
+                # Symlink at cache path must be rejected by O_NOFOLLOW without re-downloading.
                 cache_path.unlink()
                 real_svg = pathlib.Path(tmpdir) / "real.svg"
                 real_svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
                 os.symlink(real_svg, cache_path)
-                with self.assertRaises(OSError):
+                with (
+                    patch.object(
+                        mod.requests,
+                        "get",
+                        side_effect=AssertionError("a cache hit must not download"),
+                    ),
+                    self.assertRaises(OSError) as symlink_ctx,
+                ):
                     mod._fetch_image(badge_url)
+                self.assertIn(symlink_ctx.exception.errno, (errno.ELOOP, errno.EMLINK))
+
+                # A FIFO or a directory at the cache path must fail fast (no blocking open).
+                cache_path.unlink()
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(cache_path)
+                    fifo_result: dict = {}
+
+                    def _fetch_fifo() -> None:
+                        try:
+                            mod._fetch_image(badge_url)
+                        except Exception as exc:
+                            fifo_result["exc"] = exc
+
+                    fifo_thread = threading.Thread(target=_fetch_fifo, daemon=True)
+                    fifo_thread.start()
+                    fifo_thread.join(10)
+                    if fifo_thread.is_alive():
+                        os.close(os.open(cache_path, os.O_WRONLY | os.O_NONBLOCK))
+                        fifo_thread.join(10)
+                        self.fail("_fetch_image blocked on a FIFO at the cache path")
+                    self.assertIsInstance(fifo_result.get("exc"), ValueError)
+                    cache_path.unlink()
+                cache_path.mkdir()
+                with self.assertRaises(ValueError):
+                    mod._fetch_image(badge_url)
+                cache_path.rmdir()
 
                 # Clean regular cached shields.io-style SVG with local `#id` fragments
                 # returns /gen_images/<sha>.svg under SOURCEDIR.
-                cache_path.unlink()
                 cache_path.write_bytes(
                     b'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">'
                     b'<defs><linearGradient id="s"><stop offset="0" stop-color="#bbb"/></linearGradient>'

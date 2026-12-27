@@ -965,6 +965,12 @@ def _extract_job_metadata_fallback(
         job_uses: Optional[str] = None
         extra_steps: List[Tuple[int, int, List[str]]] = []
 
+        # A job body that is a YAML alias (`pwn: *base`) cannot be read without PyYAML:
+        # fail closed and require the main-branch push guard.
+        if jrhs.startswith("*"):
+            results.append((jname, job_if, True, job_uses, extra_steps))
+            continue
+
         # Flow-mapping job: `pwn: { runs-on: ..., permissions: write-all, steps: [...] }`
         if jrhs.startswith("{"):
             flow_job = " ".join([jrhs] + [ln.strip() for ln in jlines]).strip()
@@ -973,10 +979,16 @@ def _extract_job_metadata_fallback(
                 job_if = _unquote_yaml_scalar(parsed_flow["if"])
             if "uses" in parsed_flow:
                 job_uses = _unquote_yaml_scalar(parsed_flow["uses"])
+            if "<<" in parsed_flow:
+                job_has_write = True
             if "permissions" in parsed_flow:
                 p_val = parsed_flow["permissions"]
-                if "write-all" in p_val or re.search(
-                    r"\bwrite\b", p_val.replace("'", " ").replace('"', " ")
+                if (
+                    p_val.lstrip().startswith("*")
+                    or "write-all" in p_val
+                    or re.search(
+                        r"\bwrite\b", p_val.replace("'", " ").replace('"', " ")
+                    )
                 ):
                     job_has_write = True
             if "steps" in parsed_flow and parsed_flow["steps"].startswith("["):
@@ -1007,8 +1019,13 @@ def _extract_job_metadata_fallback(
                     job_if = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
                 elif re.match(r"^(?:['\"])?uses(?:['\"])?:", jstp):
                     job_uses = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
+                elif re.match(r"^<<\s*:", jstp):
+                    # A merge key can bring in `permissions` that the fallback cannot see.
+                    job_has_write = True
                 elif re.match(r"^(?:['\"])?permissions(?:['\"])?:", jstp):
                     p_rhs = jstp.split(":", 1)[1].strip()
+                    if p_rhs.startswith("*"):
+                        job_has_write = True
                     perm_parts = [p_rhs] if p_rhs else []
                     j_idx += 1
                     while j_idx < len(jlines):
@@ -1329,12 +1346,19 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f'jobs:\n  j:\n    steps:\n      - "uses": actions/setup-python@{sha_old}\n',
             ),
         ]
+        # Job-level reusable workflow calls must be part of the same consistency check.
+        reusable = "org/repo/.github/workflows/reusable.yml"
+        drift_workflows += [
+            ("c.yaml", f"jobs:\n  call:\n    uses: {reusable}@{sha_new}\n"),
+            ("d.yaml", f"jobs:\n  call:\n    uses: {reusable}@{sha_old}\n"),
+        ]
         for cname, collector in collectors:
             with self.subTest(drift_collector=cname):
                 drift_map = collector(drift_workflows)
                 self.assertEqual(
                     set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
                 )
+                self.assertEqual(set(drift_map[reusable].keys()), {sha_new, sha_old})
 
         # Require one consistent non-empty `# vX.Y.Z` version comment per pinned SHA step.
         pin_versions = _collect_pin_version_comments(workflows)
@@ -2232,7 +2256,43 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n"
                 f"    steps: [{{ name: Runner's checkout, uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}, {{ uses: actions/setup-python@v6 }}]\n"
             ),
+            "alias_job_permissions_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions: &w {{ contents: write }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: *w\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "merge_key_job_permissions_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a: &base\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b:\n"
+                f"    <<: *base\n"
+                f"    if: always()\n"
+            ),
         }
+
+        cases_needing_unpinned_error = frozenset(
+            {
+                "quoted_steps_unpinned_action",
+                "flow_steps_unpinned_action",
+                "flow_steps_apostrophe_unpinned",
+            }
+        )
 
         for vname, validator in validators:
             for case_name, content in valid_cases.items():
@@ -2240,11 +2300,19 @@ class TestWorkflowSecurity(unittest.TestCase):
                     self.assertEqual(validator(content, f"{case_name}.yaml"), [])
             for case_name, content in invalid_cases.items():
                 with self.subTest(validator=vname, invalid_case=case_name):
+                    errs = validator(content, f"{case_name}.yaml")
                     self.assertGreater(
-                        len(validator(content, f"{case_name}.yaml")),
+                        len(errs),
                         0,
                         f"{vname} failed to reject {case_name}",
                     )
+                    # These cases must fail for the parsed step, not because no step
+                    # was found at all ("expected at least one ..." errors).
+                    if case_name in cases_needing_unpinned_error:
+                        self.assertTrue(
+                            any("uses unpinned action" in e for e in errs),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
 
 
 if __name__ == "__main__":

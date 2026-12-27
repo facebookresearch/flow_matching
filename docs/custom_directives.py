@@ -109,10 +109,21 @@ def _validate_safe_svg(payload: bytes) -> None:
                     f"Shield download payload contains disallowed SVG attribute {local_attr!r}."
                 )
             val_str = str(attr_val)
+            if "\\" in val_str:
+                # CSS escapes (e.g. `u\72 l(...)`) would hide url() from the checks below.
+                raise ValueError(
+                    f"Shield download payload contains a CSS escape in {local_attr!r}."
+                )
             val_compact = "".join(val_str.lower().split())
             if any(
                 bad in val_compact
-                for bad in ("javascript:", "vbscript:", "data:", "expression(")
+                for bad in (
+                    "javascript:",
+                    "vbscript:",
+                    "data:",
+                    "expression(",
+                    "image-set(",
+                )
             ):
                 raise ValueError(
                     f"Shield download payload contains unsafe SVG attribute value in {local_attr!r}."
