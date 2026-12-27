@@ -848,11 +848,12 @@ class VPScheduler(Scheduler):
             and is_pos_inf_snr is not None
         ):
             finfo_c = torch.finfo(calc_dtype)
-            if B < float(finfo_c.tiny):
-                # Subnormal B (e.g. 1e-310 or 5e-324 in float64): evaluate q in
-                # log-space when -2*log_snr <= -40 so both value and derivative
-                # stay exact even when T underflows calc_dtype.
+            if B <= 1.0:
+                # For small/subnormal B (including normal B = finfo.tiny..256*tiny
+                # where T itself can be subnormal at large SNR), evaluate q in
+                # log-space when -2*log_snr <= -40 so value and derivative stay exact.
                 half_log_2_over_B = 0.5 * (math.log(2.0) - math.log(B))
+                log_fmax_c = math.log(float(finfo_c.max))
                 use_asym_b0 = (-2.0 * log_snr.detach()) <= -40.0
                 is_pos_b0 = (
                     torch.isfinite(log_snr.detach())
@@ -862,14 +863,16 @@ class VPScheduler(Scheduler):
                 safe_ls_b0 = torch.where(
                     use_asym_b0 & is_pos_b0, log_snr, torch.zeros_like(log_snr)
                 )
+                log_q_b0 = half_log_2_over_B - safe_ls_b0
+                q_ov_b0 = use_asym_b0 & is_pos_b0 & (log_q_b0.detach() >= log_fmax_c)
                 q_asym_b0 = torch.exp(
                     torch.where(
-                        use_asym_b0 & is_pos_b0,
-                        half_log_2_over_B - safe_ls_b0,
+                        use_asym_b0 & is_pos_b0 & (~q_ov_b0),
+                        log_q_b0,
                         torch.zeros_like(log_snr),
                     )
                 )
-                is_inf_T = torch.isinf(T) | is_zero_snr
+                is_inf_T = torch.isinf(T) | is_zero_snr | q_ov_b0
                 is_zero_T = is_pos_inf_snr | ((~use_asym_b0) & (T == 0) & (~is_inf_T))
                 safe_T = torch.where(
                     is_zero_T | is_inf_T | use_asym_b0, torch.ones_like(T), T

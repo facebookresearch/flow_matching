@@ -1023,6 +1023,30 @@ class TestScheduler(unittest.TestCase):
             torch.testing.assert_close(
                 (s_b0 * g_b0)[0].item(), 0.5, rtol=1e-12, atol=1e-12
             )
+            # Normal B = tiny / 2*tiny / 256*tiny with subnormal T at large SNR
+            for dt_n in (torch.float32, torch.float64):
+                tiny_n = float(torch.finfo(dt_n).tiny)
+                for mul_b, q_n in (
+                    (1.0, 0.125),
+                    (2.0, 0.125),
+                    (1.0, 2.0**-12),
+                    (256.0, 2.0**-12),
+                ):
+                    B_n = mul_b * tiny_n
+                    s_n = torch.tensor(
+                        [math.sqrt(2.0) / math.sqrt(B_n) / q_n],
+                        dtype=dt_n,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    y_n = VPScheduler(0.0, B_n).snr_inverse(s_n)
+                    (g_n,) = torch.autograd.grad(y_n.sum(), (s_n,))
+                    torch.testing.assert_close(
+                        y_n[0].item(), 1.0 - q_n, rtol=1e-5, atol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        (s_n * g_n)[0].item(), q_n, rtol=1e-4, atol=1e-5
+                    )
 
 
 if __name__ == "__main__":
