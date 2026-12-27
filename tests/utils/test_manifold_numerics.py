@@ -1495,6 +1495,33 @@ class TestManifoldNumerics(unittest.TestCase):
                     one64,
                 )
                 self.assertEqual(xt_i.item(), 1.0)
+                # Huge d_alpha (0.75 * finfo.max on b=[0.25, 0.0]) AND fp16 d_alpha=40000
+                # with fp32 points must NOT overflow d_alpha * 2 -> inf -> inf * 0 = NaN!
+                for dt_hd in (torch.float32, torch.float64):
+                    n_hd = 0.75 * float(torch.finfo(dt_hd).max)
+                    z_hd = torch.zeros(1, 2, dtype=dt_hd, device=dev)
+                    b_hd = torch.tensor([[0.25, 0.0]], dtype=dt_hd, device=dev)
+                    s_hd = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=n_hd), euc
+                    ).sample(z_hd, b_hd, torch.ones(1, dtype=dt_hd, device=dev))
+                    torch.testing.assert_close(
+                        s_hd.dx_t,
+                        torch.tensor([[0.25 * n_hd, 0.0]], dtype=dt_hd, device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                _, dx_h32 = euc.geodesic_and_velocity(
+                    torch.zeros(1, 2, dtype=torch.float32, device=dev),
+                    torch.tensor([[0.5, 0.0]], dtype=torch.float32, device=dev),
+                    torch.tensor([[0.5]], dtype=torch.float16, device=dev),
+                    torch.tensor([[40000.0]], dtype=torch.float16, device=dev),
+                )
+                torch.testing.assert_close(
+                    dx_h32,
+                    torch.tensor([[20000.0, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
