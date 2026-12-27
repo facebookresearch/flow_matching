@@ -18,7 +18,11 @@ from flow_matching.utils.manifolds.manifold import (
     _TrackedOverrideMixin,
     Manifold,
 )
-from flow_matching.utils.manifolds.so3 import _broadcast_pair, _mark_dynamo_constant
+from flow_matching.utils.manifolds.so3 import (
+    _broadcast_pair,
+    _mark_dynamo_constant,
+    _promoted_geodesic_float_dtype,
+)
 
 
 def _validate_curvature(value: float) -> Tuple[float, float]:
@@ -197,7 +201,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             if dim == 0:
                 return x.new_ones((*x.shape[:-1], 1), dtype=torch.float64)
             max_abs = x.detach().abs().amax(dim=-1, keepdim=True)
-            if _is_compiling():
+            if _is_compiling() or isinstance(dim, torch.SymInt):
                 thresh: Any = 0.5 * torch.rsqrt(
                     x.new_full((), dim, dtype=torch.float64)
                 )
@@ -254,7 +258,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         # same dimension-aware bound on a device-local scalar tensor (avoiding
         # type(SymInt) on PyTorch 2.1 and math.nextafter(SymFloat) on PyTorch 2.5).
         safe_half = math.nextafter(0.49 * bound, 0.0)
-        if _is_compiling() and ref is not None:
+        if (_is_compiling() or isinstance(dim, torch.SymInt)) and ref is not None:
             sc_dtype = torch.float32 if ref.device.type == "mps" else torch.float64
             d_t = ref.new_full((), dim, dtype=sc_dtype)
             m_t = (bound - 0.5 * torch.sqrt(d_t.clamp_min(1.0)) * step) / (
@@ -664,11 +668,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
         ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        base_dtype = _promoted_float_dtype(x_0, x_1)
-        coeff_dtype = _promoted_float_dtype(alpha_t, d_alpha_t)
-        out_dtype = _promoted_float_dtype(
-            torch.empty((), dtype=base_dtype), torch.empty((), dtype=coeff_dtype)
-        )
+        out_dtype = _promoted_geodesic_float_dtype(x_0, x_1, alpha_t, d_alpha_t)
         acc_dtype = self._acc_dtype(out_dtype, x_0.device.type)
 
         x0, x1 = _broadcast_pair(x_0.to(dtype=acc_dtype), x_1.to(dtype=acc_dtype))
@@ -720,7 +720,7 @@ class PoincareBall(_TrackedOverrideMixin, Manifold):
             else:
                 d_max = diff_raw.detach().abs().amax(dim=-1, keepdim=True)
                 d_dim = diff_raw.shape[-1]
-                if _is_compiling():
+                if _is_compiling() or isinstance(d_dim, torch.SymInt):
                     d_thresh: Any = 0.5 * torch.rsqrt(
                         diff_raw.new_full((), d_dim, dtype=torch.float64)
                     )

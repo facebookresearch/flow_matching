@@ -4,7 +4,8 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast, Iterator, List, Tuple
+import types
+from typing import Any, cast, Iterator, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -18,7 +19,11 @@ from flow_matching.utils.manifolds.manifold import (
     Manifold,
 )
 from flow_matching.utils.manifolds.poincare import PoincareBall
-from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant, SO3
+from flow_matching.utils.manifolds.so3 import (
+    _mark_dynamo_constant,
+    _TORCH_MAJOR_MINOR,
+    SO3,
+)
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
 
@@ -64,6 +69,28 @@ class ProductManifold(Manifold):
 
             manifold = ProductManifold((Sphere(), 3), (FlatTorus(), 2), (Euclidean(), 4))
     """
+
+    _has_instance_expmap: bool = False
+    _has_instance_logmap: bool = False
+    _has_instance_dist: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+        elif name == "logmap":
+            object.__setattr__(self, "_has_instance_logmap", True)
+        elif name == "dist":
+            object.__setattr__(self, "_has_instance_dist", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
+        elif name == "logmap" and "_has_instance_logmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_logmap")
+        elif name == "dist" and "_has_instance_dist" in self.__dict__:
+            object.__delattr__(self, "_has_instance_dist")
 
     def __init__(self, *manifolds_and_dims: Tuple[Manifold, int]) -> None:
         super().__init__()
@@ -295,6 +322,17 @@ class ProductManifold(Manifold):
             and manifold._custom_dist is not None
         ):
             return True
+        if isinstance(manifold, ProductManifold) and manifold._has_instance_dist:
+            return True
+        # A plain function or lambda assigned on the instance (traceable on PyTorch 2.1+).
+        if not isinstance(manifold.dist, types.MethodType):
+            return True
+        # Any other instance override (e.g. types.MethodType(fn, manifold)). TorchDynamo
+        # before 2.4 cannot read ``__dict__``, so there it is only checked in eager mode.
+        if (_TORCH_MAJOR_MINOR >= (2, 4) or not _is_compiling()) and (
+            "dist" in manifold.__dict__
+        ):
+            return True
         return ProductManifold._class_uses_custom_dist(type(manifold))
 
     def _dist_components(self, x: Tensor, y: Tensor) -> Tensor:
@@ -365,7 +403,11 @@ class ProductManifold(Manifold):
             Tuple[Tensor, Tensor]: ``(x_t, dx_t)`` with shapes matching the
             common broadcast shape of ``x_0`` and ``x_1``.
         """
-        if type(self) is not ProductManifold:
+        if (
+            type(self) is not ProductManifold
+            or self._has_instance_expmap
+            or self._has_instance_logmap
+        ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
         runs = self._factor_runs()

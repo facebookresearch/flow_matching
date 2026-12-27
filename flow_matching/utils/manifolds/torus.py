@@ -15,6 +15,7 @@ from flow_matching.utils.manifolds.manifold import (
     _exact_diff_to_float64,
     _is_compiling,
     _promoted_float_dtype,
+    _split_int_exact,
 )
 from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant
 
@@ -56,9 +57,39 @@ class FlatTorus(Manifold):
         return cls.expmap is FlatTorus.expmap and cls.logmap is FlatTorus.logmap
 
     @staticmethod
+    def _wrap_f64_exact(v: Tensor) -> Tensor:
+        two_pi = 2.0 * math.pi
+        v_det = v.detach()
+        is_fin = torch.isfinite(v_det)
+        is_big = is_fin & (v_det.abs() > 1e3)
+        safe_big = torch.where(is_big, v, v.new_zeros(()))
+        ang = torch.atan2(torch.sin(safe_big), torch.cos(safe_big))
+        rem_big = torch.where(ang < 0.0, ang + two_pi, ang)
+        safe_small = torch.where(is_fin & (~is_big), v, v.new_zeros(()))
+        return torch.where(
+            ~is_fin,
+            v.new_full((), float("nan")),
+            torch.where(is_big, rem_big, safe_small % two_pi),
+        )
+
+    @staticmethod
+    def _wrap_int_exact_f64(val: Tensor) -> Tensor:
+        two_pi = 2.0 * math.pi
+        hi, lo = _split_int_exact(val)
+        return (FlatTorus._wrap_f64_exact(hi) + (lo % two_pi)) % two_pi
+
+    @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
         two_pi = 2.0 * math.pi
-        wrapped = val % two_pi
+        if not val.is_floating_point():
+            out_dtype = _promoted_float_dtype(val, val)
+            if val.device.type == "mps":
+                wrapped_w = val.to(dtype=torch.float32) % two_pi
+            else:
+                wrapped_w = FlatTorus._wrap_int_exact_f64(val)
+            wrapped = wrapped_w.to(dtype=out_dtype)
+        else:
+            wrapped = val % two_pi
         # Match IEEE-754 tie-to-even thresholds for fp16/bf16 so TorchInductor
         # fp32-fused comparisons also wrap values that round up to dtype(2*pi),
         # and subtract wrapped.detach() to yield exact 0.0 with unit derivative.
@@ -80,6 +111,46 @@ class FlatTorus(Manifold):
         Returns:
             Tensor: Resulting point wrapped into half-open :math:`[0, 2\pi)^D`.
         """
+        if not x.is_floating_point() or not u.is_floating_point():
+            out_dtype = _promoted_float_dtype(x, u)
+            if x.device.type == "mps":
+                wrapped = self._wrap_to_half_open(
+                    x.to(dtype=torch.float32) + u.to(dtype=torch.float32)
+                )
+                return self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
+            # Split integer operands into exact (hi, lo) float64 parts before
+            # adding so 64-bit integer low bits are preserved across expmap.
+            # When hi parts cancel (Sterbenz-exact, e.g. int64(2**50) + (-2**50)),
+            # add hi first before wrapping; otherwise reduce both sides with the
+            # same exact Payne-Hanek helper so large angles never mismatch on 2*pi.
+            two_pi = 2.0 * math.pi
+            x_hi, x_lo = (
+                _split_int_exact(x)
+                if not x.is_floating_point()
+                else (x.to(dtype=torch.float64), x.new_zeros((), dtype=torch.float64))
+            )
+            u_hi, u_lo = (
+                _split_int_exact(u)
+                if not u.is_floating_point()
+                else (u.to(dtype=torch.float64), u.new_zeros((), dtype=torch.float64))
+            )
+            hi_sum = x_hi + u_hi
+            can_cancel = torch.isfinite(hi_sum.detach()) & (
+                hi_sum.detach().abs()
+                <= 0.5 * torch.maximum(x_hi.detach().abs(), u_hi.detach().abs())
+            )
+            r_cancel = self._wrap_f64_exact(hi_sum) + x_lo + u_lo
+            r_sep = (
+                self._wrap_f64_exact(x_hi) + self._wrap_f64_exact(u_hi) + x_lo + u_lo
+            )
+            wrapped = self._wrap_to_half_open(
+                torch.where(can_cancel, r_cancel, r_sep) % two_pi
+            )
+            return (
+                wrapped
+                if out_dtype == torch.float64
+                else self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
+            )
         return self._wrap_to_half_open(x + u)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
@@ -248,15 +319,17 @@ class FlatTorus(Manifold):
             and _promoted_float_dtype(x_0, x_1) in (torch.float16, torch.bfloat16)
         ):
             # Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and
-            # ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).
+            # ``d_alpha_t * u`` (0-D scalar coefficients promote 0-D half points
+            # but do not promote >= 1-D half points).
+            both_scalar = x_0.ndim == 0 and x_1.ndim == 0
             xt_dtype = (
                 _promoted_float_dtype(alpha_t, x_0)
-                if alpha_t.ndim > 0 and alpha_t.is_floating_point()
+                if (alpha_t.ndim > 0 or both_scalar) and alpha_t.is_floating_point()
                 else x_0.dtype
             )
             out_dtype = (
                 _promoted_float_dtype(d_alpha_t, x_0)
-                if d_alpha_t.ndim > 0 and d_alpha_t.is_floating_point()
+                if (d_alpha_t.ndim > 0 or both_scalar) and d_alpha_t.is_floating_point()
                 else x_0.dtype
             )
             acc_dtype = (
@@ -282,11 +355,17 @@ class FlatTorus(Manifold):
             )
             dx_t = (da_w * u_w).to(dtype=out_dtype)
             if alpha_t.requires_grad and not d_alpha_t.requires_grad:
-                dx_t = dx_t + 0.0 * alpha_t
+                safe_a = torch.where(
+                    torch.isfinite(alpha_t.detach()), alpha_t, alpha_t.new_zeros(())
+                )
+                dx_t = dx_t + (0.0 * safe_a).to(dtype=dx_t.dtype)
             return x_t, dx_t
         u = self.logmap(x_0, x_1)
         x_t = self.expmap(x_0, alpha_t * u)
         dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
-            dx_t = dx_t + 0.0 * alpha_t
+            safe_a = torch.where(
+                torch.isfinite(alpha_t.detach()), alpha_t, alpha_t.new_zeros(())
+            )
+            dx_t = dx_t + (0.0 * safe_a).to(dtype=dx_t.dtype)
         return x_t, dx_t
