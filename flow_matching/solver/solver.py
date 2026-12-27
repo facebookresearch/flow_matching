@@ -13,6 +13,18 @@ from torch import nn, Tensor
 class Solver(ABC, nn.Module):
     """Abstract base class for solvers."""
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        modules = self.__dict__.get("_modules")
+        if (
+            modules is not None
+            and name in modules
+            and value is not None
+            and not isinstance(value, nn.Module)
+            and callable(value)
+        ):
+            del modules[name]
+        super().__setattr__(name, value)
+
     @abstractmethod
     def sample(
         self, x_init: Tensor, step_size: Optional[float], *args: Any, **kwargs: Any

@@ -60,6 +60,14 @@ def _validate_div_free_value(val: Any) -> float:
         if val.dtype == torch.bool or val.dtype.is_complex:
             raise TypeError(f"div_free must be a real number, got dtype {val.dtype}.")
         scalar: Any = val.item()
+    elif isinstance(val, np.ndarray):
+        if val.size != 1:
+            raise ValueError(
+                f"div_free must be a scalar, got shape {tuple(val.shape)}."
+            )
+        if val.dtype.kind in ("b", "c") or not np.issubdtype(val.dtype, np.number):
+            raise TypeError(f"div_free must be a real number, got dtype {val.dtype}.")
+        scalar = val.item()
     elif getattr(val, "ndim", None) == 0 and hasattr(val, "item"):
         scalar = val.item()
     else:
@@ -68,7 +76,12 @@ def _validate_div_free_value(val: Any) -> float:
         raise TypeError(
             f"div_free must be a real number or callable, got {type(val).__name__}."
         )
-    scalar_f = float(scalar)
+    try:
+        scalar_f = float(scalar)
+    except OverflowError as exc:
+        raise ValueError(
+            f"div_free must be finite and non-negative, got {val!r}."
+        ) from exc
     if not math.isfinite(scalar_f) or scalar_f < 0.0:
         raise ValueError(f"div_free must be finite and non-negative, got {val!r}.")
     return scalar_f
@@ -168,9 +181,11 @@ class MixtureDiscreteEulerSolver(Solver):
 
     Raises:
         AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
-        TypeError: If ``vocabulary_size`` is not an ``int`` (booleans are rejected).
+        TypeError: If ``vocabulary_size`` is not an ``int`` (booleans are rejected), or if ``source_distribution_p`` is not a real numeric ``Tensor`` or ``None``.
         ValueError: If ``vocabulary_size`` is not positive.
     """
+
+    _version = 2
 
     def __init__(
         self,
@@ -192,13 +207,156 @@ class MixtureDiscreteEulerSolver(Solver):
         self.path = path
         self.vocabulary_size = vocabulary_size
 
+        if isinstance(source_distribution_p, torch.nn.Parameter):
+            # Store a Parameter's data as the buffer (main registered it as a
+            # parameter; sampling never differentiates through it).
+            source_distribution_p = source_distribution_p.detach()
         if source_distribution_p is not None:
+            if (
+                not isinstance(source_distribution_p, Tensor)
+                or source_distribution_p.dtype == torch.bool
+                or source_distribution_p.dtype.is_complex
+            ):
+                dtype_desc = (
+                    source_distribution_p.dtype
+                    if isinstance(source_distribution_p, Tensor)
+                    else type(source_distribution_p).__name__
+                )
+                raise TypeError(
+                    f"source_distribution_p must be a real numeric Tensor or None, got {dtype_desc}."
+                )
             if source_distribution_p.shape != torch.Size([vocabulary_size]):
                 raise AssertionError(
                     f"Source distribution p dimension must match the vocabulary size {vocabulary_size}. Got {source_distribution_p.shape}."
                 )
 
-        self.source_distribution_p = source_distribution_p
+        self.register_buffer("source_distribution_p", source_distribution_p)
+
+    def _sync_path_scheduler(self) -> None:
+        modules = self.__dict__.get("_modules")
+        path_obj = self.__dict__.get("path")
+        if modules is None or path_obj is None:
+            return
+        sched = getattr(path_obj, "scheduler", None)
+        if isinstance(sched, torch.nn.Module):
+            if modules.get("_path_scheduler") is not sched:
+                modules["_path_scheduler"] = sched
+        elif "_path_scheduler" in modules:
+            del modules["_path_scheduler"]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "source_distribution_p":
+            buffers = self.__dict__.get("_buffers")
+            if buffers is not None and name in buffers:
+                if isinstance(value, torch.nn.Parameter):
+                    value = value.detach()
+                if value is not None and (
+                    not isinstance(value, Tensor)
+                    or value.dtype == torch.bool
+                    or value.dtype.is_complex
+                ):
+                    dtype_desc = (
+                        value.dtype
+                        if isinstance(value, Tensor)
+                        else type(value).__name__
+                    )
+                    raise TypeError(
+                        f"source_distribution_p must be a real numeric Tensor or None, got {dtype_desc}."
+                    )
+                if value is not None and value.shape != torch.Size(
+                    [self.vocabulary_size]
+                ):
+                    raise AssertionError(
+                        f"Source distribution p dimension must match the vocabulary size {self.vocabulary_size}. Got {value.shape}."
+                    )
+        super().__setattr__(name, value)
+        if name == "path":
+            self._sync_path_scheduler()
+
+    def train(self, mode: bool = True) -> "MixtureDiscreteEulerSolver":
+        self._sync_path_scheduler()
+        return super().train(mode)
+
+    def named_modules(
+        self,
+        memo: Optional[set[torch.nn.Module]] = None,
+        prefix: str = "",
+        remove_duplicate: bool = True,
+    ):
+        self._sync_path_scheduler()
+        return super().named_modules(
+            memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
+        )
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> Any:
+        self._sync_path_scheduler()
+        return super().state_dict(*args, **kwargs)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: List[str],
+        unexpected_keys: List[str],
+        error_msgs: List[str],
+    ) -> None:
+        self._sync_path_scheduler()
+        p_key = f"{prefix}source_distribution_p"
+        sched_prefix = f"{prefix}_path_scheduler."
+        version = local_metadata.get("version", None)
+        is_legacy = version is None or version < 2
+        if (
+            is_legacy
+            and p_key not in state_dict
+            and not any(k.startswith(sched_prefix) for k in state_dict)
+        ):
+            # Preserve backward compatibility for legacy checkpoints saved before
+            # source_distribution_p / _path_scheduler registration (including when
+            # wrapped inside parent containers such as nn.Sequential), while still
+            # failing strict load on incomplete new checkpoints. Note that
+            # nn.Module.load_state_dict passes a shallow copy of state_dict, so
+            # populating child _path_scheduler keys here leaves the caller's dict
+            # untouched while making them visible to child _load_from_state_dict.
+            if self._buffers.get("source_distribution_p") is not None:
+                state_dict[p_key] = self._buffers["source_distribution_p"]
+            sched_mod = self._modules.get("_path_scheduler")
+            if sched_mod is not None:
+                for sub_k, sub_v in sched_mod.state_dict().items():
+                    full_k = f"{sched_prefix}{sub_k}"
+                    if full_k not in state_dict:
+                        state_dict[full_k] = sub_v
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def _apply(
+        self, fn: Callable[[Tensor], Tensor], recurse: bool = True
+    ) -> "MixtureDiscreteEulerSolver":
+        self._sync_path_scheduler()
+        orig_p = self._buffers.get("source_distribution_p")
+        orig_dtype = orig_p.dtype if orig_p is not None else None
+        super()._apply(fn, recurse=recurse)
+        new_p = self._buffers.get("source_distribution_p")
+        if (
+            orig_p is not None
+            and new_p is not None
+            and orig_dtype in (torch.float32, torch.float64)
+            and new_p.dtype in (torch.float16, torch.bfloat16)
+        ):
+            # Keep source_distribution_p in >= float32 across .half()/.bfloat16()
+            # so small source weights never underflow while following device moves.
+            self._buffers["source_distribution_p"] = orig_p.to(
+                device=new_p.device, dtype=orig_dtype
+            )
+        return self
 
     def _scheduler_rate_components(
         self, t: Tensor
@@ -271,7 +429,16 @@ class MixtureDiscreteEulerSolver(Solver):
         self,
         x_init: Tensor,
         step_size: Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]],
-        div_free: Union[float, Callable[[Tensor], Union[float, Tensor]]] = 0.0,
+        div_free: Union[
+            float,
+            np.floating,
+            np.integer,
+            np.ndarray,
+            Tensor,
+            Callable[
+                [Tensor], Union[float, np.floating, np.integer, np.ndarray, Tensor]
+            ],
+        ] = 0.0,
         dtype_categorical: torch.dtype = torch.float32,
         time_grid: Tensor = torch.tensor([0.0, 1.0]),
         return_intermediates: bool = False,
@@ -312,7 +479,7 @@ class MixtureDiscreteEulerSolver(Solver):
         Args:
             x_init (Tensor): The initial state.
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): If float then time discretization is uniform with the given step size. If None then time discretization is set to be time_grid.
-            div_free (Union[float, Callable[[Tensor], Union[float, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
+            div_free (Union[float, np.floating, np.integer, np.ndarray, Tensor, Callable[[Tensor], Union[float, np.floating, np.integer, np.ndarray, Tensor]]]): The coefficient of the divergence-free term in the probability velocity. Can be either a float or a time dependent function receiving a 1-element time tensor. Defaults to 0.0.
             dtype_categorical (torch.dtype): Precision to use for categorical sampler. Defaults to torch.float32.
             time_grid (Tensor): The CTMC process is solved in the interval [time_grid[0], time_grid[-1]] and if step_size is None then time discretization is set by the time grid. Defaults to torch.tensor([0.0,1.0]).
             return_intermediates (bool): If True then return intermediate time steps according to time_grid. Defaults to False.
@@ -471,7 +638,12 @@ class MixtureDiscreteEulerSolver(Solver):
                 raise TypeError(
                     f"step_size must be a real number, got {type(step_size).__name__}."
                 )
-            step_size_f = float(step_val)
+            try:
+                step_size_f = float(step_val)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"step_size must be finite, got {step_size!r}."
+                ) from exc
             if not math.isfinite(step_size_f) or step_size_f <= 0.0:
                 raise ValueError(f"step_size must be positive, got {step_size!r}.")
             t_init = time_grid[0].item()
@@ -520,7 +692,9 @@ class MixtureDiscreteEulerSolver(Solver):
         if div_free_fn is not None:
             n_df_evals = (n_steps - 1) if n_steps > 1 else n_steps
             div_free_vals_cpu = [
-                _validate_div_free_value(div_free_fn(t_discretization[i : i + 1]))
+                _validate_div_free_value(
+                    div_free_fn(t_discretization[i : i + 1].clone())
+                )
                 for i in range(n_df_evals)
             ]
             any_div_free_positive = any(v > 0.0 for v in div_free_vals_cpu)
@@ -539,7 +713,22 @@ class MixtureDiscreteEulerSolver(Solver):
         p0_suffix_rev: Optional[Tensor] = None
         p0_left_excl: Optional[Tensor] = None
         p0_right_excl: Optional[Tensor] = None
+        p0_prefix_sub: Optional[Tensor] = None
+        p0_suffix_sub: Optional[Tensor] = None
+        p0_total_subnormal = False
+        subnormal_scale = float(2.0**60)
+        subnormal_thresh = float(2.0**-969)
         if self.source_distribution_p is not None and any_div_free_positive:
+            if (
+                not isinstance(self.source_distribution_p, Tensor)
+                or self.source_distribution_p.dtype == torch.bool
+                or self.source_distribution_p.dtype.is_complex
+            ):
+                raise TypeError("source_distribution_p must be a real numeric Tensor.")
+            if self.source_distribution_p.shape != torch.Size([self.vocabulary_size]):
+                raise AssertionError(
+                    f"Source distribution p dimension must match the vocabulary size {self.vocabulary_size}. Got {self.source_distribution_p.shape}."
+                )
             p0_cpu = self.source_distribution_p.detach().to(
                 device="cpu", dtype=torch.float64
             )
@@ -570,6 +759,18 @@ class MixtureDiscreteEulerSolver(Solver):
             zero_dev = torch.zeros(1, device=x_init.device, dtype=cdf_dtype)
             p0_left_excl = torch.cat([zero_dev, p0_prefix_inc[:-1]])
             p0_right_excl = torch.cat([zero_dev, p0_suffix_rev[:-1]]).flip(0)
+            if cdf_dtype == torch.float64 and bool(
+                ((p0_cpu > 0.0) & (p0_cpu < subnormal_thresh)).any()
+            ):
+                # Scale subnormal float64 CDF entries by 2^60 into full-precision
+                # normal numbers so u * mass does not suffer nearest-even rounding bias.
+                p0_prefix_sub = (
+                    p0_prefix_inc_cpu.clamp(max=float(2.0**-900)) * subnormal_scale
+                ).to(device=x_init.device, dtype=torch.float64)
+                p0_suffix_sub = (
+                    p0_suffix_rev_cpu.clamp(max=float(2.0**-900)) * subnormal_scale
+                ).to(device=x_init.device, dtype=torch.float64)
+                p0_total_subnormal = bool(p0_prefix_inc_cpu[-1] < subnormal_thresh)
 
         # Precompute scheduler rate components once across the full time grid
         # for exact built-in convex schedulers so the sampling loop avoids
@@ -607,10 +808,16 @@ class MixtureDiscreteEulerSolver(Solver):
             h_fwd_all = _safe_hazard_coef(
                 h_all.to(dtype=fwd_num_all.dtype), 1.0, fwd_num_all, fwd_den_all
             )
-            zero_df_jump_prob_all = (-torch.expm1(-h_fwd_all)).to(dtype=k_all.dtype)
+            jp_dtype = torch.float32 if x_init.device.type == "mps" else torch.float64
+            zero_df_jump_prob_all = (-torch.expm1(-h_fwd_all)).to(dtype=jp_dtype)
             if need_singular_guard:
-                k_next_all = self.path.scheduler(t=t_discretization[1:]).alpha_t
-                integrated_all = ((k_next_all - k_all) / (1 - k_all)).clamp(0.0, 1.0)
+                k_next_all = self.path.scheduler(t=t_discretization[1:]).alpha_t.to(
+                    dtype=jp_dtype
+                )
+                k_all_jp = k_all.to(dtype=jp_dtype)
+                integrated_all = ((k_next_all - k_all_jp) / (1.0 - k_all_jp)).clamp(
+                    0.0, 1.0
+                )
                 zero_df_jump_prob_all = torch.where(
                     torch.isinf(h_fwd_all) & (k_all < 1),
                     integrated_all,
@@ -747,26 +954,34 @@ class MixtureDiscreteEulerSolver(Solver):
                                 (h_r * fwd_num) / fwd_den,
                                 h_r * rate,
                             )
-                            jump_prob = (-torch.expm1(-h_fwd)).to(dtype=k_t.dtype)
+                            jp_dt = (
+                                torch.float32
+                                if x_t.device.type == "mps"
+                                else torch.float64
+                            )
+                            jump_prob = (-torch.expm1(-h_fwd)).to(dtype=jp_dt)
                             if need_singular_guard:
                                 # At singular initial points where the forward hazard
                                 # diverges while k_t < 1 (e.g. PolynomialConvexScheduler(n=0.5)
                                 # at t=0), use the exact integrated conditional jump
                                 # probability (k_next - k_t) / (1 - k_t).
                                 is_singular = torch.isinf(h_fwd) & (k_t < 1)
-                                k_next = self.path.scheduler(t=t_next).alpha_t
-                                integrated_prob = ((k_next - k_t) / (1 - k_t)).clamp(
-                                    0.0, 1.0
+                                k_next = self.path.scheduler(t=t_next).alpha_t.to(
+                                    dtype=jp_dt
                                 )
+                                k_t_jp = k_t.to(dtype=jp_dt)
+                                integrated_prob = (
+                                    (k_next - k_t_jp) / (1.0 - k_t_jp)
+                                ).clamp(0.0, 1.0)
                                 jump_prob = torch.where(
                                     is_singular, integrated_prob, jump_prob
                                 )
-                        mask_jump = (
-                            torch.rand(
-                                size=x_t.shape, device=x_t.device, dtype=jump_prob.dtype
-                            )
-                            < jump_prob
+                        u_dt = (
+                            torch.float32 if x_t.device.type == "mps" else torch.float64
                         )
+                        mask_jump = torch.rand(
+                            size=x_t.shape, device=x_t.device, dtype=u_dt
+                        ) < jump_prob.to(dtype=u_dt)
                         x_t = torch.where(mask_jump, x_1, x_t)
                     else:
                         p0_prefix_inc_t = cast(Tensor, p0_prefix_inc)
@@ -831,18 +1046,30 @@ class MixtureDiscreteEulerSolver(Solver):
                             )
                             if x_t.numel() > 0 and k_next_positive:
                                 total = p0_prefix_inc_t[-1]
-                                u_ent = torch.minimum(
-                                    torch.rand(
-                                        size=x_t.shape,
-                                        device=x_t.device,
-                                        dtype=p0_prefix_inc_t.dtype,
+                                u_ent_raw = torch.rand(
+                                    size=x_t.shape,
+                                    device=x_t.device,
+                                    dtype=p0_prefix_inc_t.dtype,
+                                )
+                                if p0_prefix_sub is not None and p0_total_subnormal:
+                                    total_sc = total * subnormal_scale
+                                    u_ent = torch.minimum(
+                                        u_ent_raw * total_sc,
+                                        torch.nextafter(
+                                            total_sc, torch.zeros_like(total_sc)
+                                        ),
                                     )
-                                    * total,
-                                    torch.nextafter(total, torch.zeros_like(total)),
-                                )
-                                source_token = torch.searchsorted(
-                                    p0_prefix_inc_t, u_ent, right=True
-                                )
+                                    source_token = torch.searchsorted(
+                                        p0_prefix_sub, u_ent, right=True
+                                    )
+                                else:
+                                    u_ent = torch.minimum(
+                                        u_ent_raw * total,
+                                        torch.nextafter(total, torch.zeros_like(total)),
+                                    )
+                                    source_token = torch.searchsorted(
+                                        p0_prefix_inc_t, u_ent, right=True
+                                    )
                                 gate = torch.rand(
                                     size=x_t.shape,
                                     device=x_t.device,
@@ -1004,6 +1231,46 @@ class MixtureDiscreteEulerSolver(Solver):
                             right_sample = (
                                 self.vocabulary_size - 1
                             ) - torch.searchsorted(p0_suffix_rev_t, u_right, right=True)
+                            if p0_prefix_sub is not None and p0_suffix_sub is not None:
+                                sub_l = (left_mass > 0.0) & (
+                                    left_mass < subnormal_thresh
+                                )
+                                lm_sc = torch.where(
+                                    sub_l,
+                                    left_mass * subnormal_scale,
+                                    torch.ones_like(left_mass),
+                                )
+                                ul_sc = torch.minimum(
+                                    u_side * lm_sc,
+                                    torch.nextafter(lm_sc, torch.zeros_like(lm_sc)),
+                                )
+                                left_sample = torch.where(
+                                    sub_l,
+                                    torch.searchsorted(
+                                        p0_prefix_sub, ul_sc, right=True
+                                    ),
+                                    left_sample,
+                                )
+                                sub_r = (right_mass > 0.0) & (
+                                    right_mass < subnormal_thresh
+                                )
+                                rm_sc = torch.where(
+                                    sub_r,
+                                    right_mass * subnormal_scale,
+                                    torch.ones_like(right_mass),
+                                )
+                                ur_sc = torch.minimum(
+                                    u_side * rm_sc,
+                                    torch.nextafter(rm_sc, torch.zeros_like(rm_sc)),
+                                )
+                                right_sample = torch.where(
+                                    sub_r,
+                                    (self.vocabulary_size - 1)
+                                    - torch.searchsorted(
+                                        p0_suffix_sub, ur_sc, right=True
+                                    ),
+                                    right_sample,
+                                )
                             p0_sample = torch.where(
                                 pick_left, left_sample, right_sample
                             )
