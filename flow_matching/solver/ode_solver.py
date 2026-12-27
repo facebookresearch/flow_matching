@@ -810,9 +810,12 @@ class ODESolver(Solver):
             if not (_is_in_transform(time_grid) and x_init.numel() == 0) and not (
                 time_grid[0] == 0.0 and time_grid[-1] == 1.0
             ):
-                raise AssertionError(
-                    f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
+                msg = (
+                    "Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling."
+                    if _is_compiling()
+                    else f"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got {time_grid}"
                 )
+                raise AssertionError(msg)
             state_dtype = x_init.dtype
             narrow_t = preserve_time_dtype is not True
             sol, log_det, compute_dtype = self._integrate_with_divergence(
@@ -1025,9 +1028,12 @@ class ODESolver(Solver):
         if not (_is_in_transform(time_grid) and x_1.numel() == 0) and not (
             time_grid[0] == 1.0 and time_grid[-1] == 0.0
         ):
-            raise AssertionError(
-                f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
+            msg = (
+                "Time grid must start at 1.0 and end at 0.0."
+                if _is_compiling()
+                else f"Time grid must start at 1.0 and end at 0.0. Got {time_grid}"
             )
+            raise AssertionError(msg)
 
         state_dtype = x_1.dtype
         narrow_t = preserve_time_dtype is not True
