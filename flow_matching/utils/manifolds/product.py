@@ -384,11 +384,19 @@ class ProductManifold(Manifold):
             Tensor: Product geodesic distances with promoted floating-point dtype.
 
         Note:
-            Instance-level ``dist`` overrides using plain functions or lambdas
-            compile cleanly on PyTorch 2.1+. Bound ``types.MethodType``
-            overrides compile on PyTorch 2.1+ for ``Sphere``, ``FlatTorus``,
-            ``SO3``, ``PoincareBall``, and nested ``ProductManifold`` factors,
-            and on PyTorch 2.4+ for ``Euclidean`` and custom factors.
+            Pre-installed instance-level ``dist`` overrides using plain
+            functions or lambdas are used in eager and compiled calls on
+            PyTorch 2.1+. Pre-installed bound ``types.MethodType`` overrides
+            compile on PyTorch 2.1+ for ``Sphere``, ``FlatTorus``, ``SO3``,
+            ``PoincareBall``, and nested ``ProductManifold`` factors, and on
+            PyTorch 2.4+ for ``Euclidean`` and custom factors (on PyTorch
+            2.1–2.3, compiled calls ignore ``types.MethodType`` overrides on
+            ``Euclidean`` factors and return the built-in distance). After
+            setting, replacing, or deleting an override on an already compiled
+            function, call ``torch._dynamo.reset()`` on PyTorch 2.1–2.3 (and on
+            PyTorch 2.4–2.5 for ``Euclidean`` and custom factors, or when
+            replacing one bound ``types.MethodType`` override with another on
+            PyTorch 2.5–2.11).
         """
         out_dtype = _promoted_float_dtype(x, y)
         components = self._dist_components(x, y)

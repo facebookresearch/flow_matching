@@ -62,16 +62,15 @@ def _is_eager_no_grad(*tensors: Tensor) -> bool:
 def _nonfinite_rows(t: Tensor) -> Tensor:
     """Return a detached ``(..., 1)`` mask of rows with a non-finite entry.
 
-    Uses one NaN-propagating reduction without full-size temporaries (fused
-    ``aminmax`` on CPU, fused ``vector_norm(..., ord=inf)`` on CUDA) instead of
-    full-size ``isfinite`` masks; other devices (e.g. MPS, where ``ord=inf``
-    ignores ``NaN``) use explicit ``isfinite`` reductions.
+    Uses one NaN-propagating max-abs reduction (``abs().amax()`` on CPU, fused
+    ``vector_norm(..., ord=inf)`` on CUDA) instead of full-size ``isfinite``
+    masks; other devices (e.g. MPS, where ``ord=inf`` ignores ``NaN``) use
+    explicit ``isfinite`` reductions.
     """
     t = t.detach()
     last = t.ndim - 1
     if t.device.type == "cpu":
-        row_min, row_max = torch.aminmax(t, dim=last, keepdim=True)
-        return ~(torch.isfinite(row_min) & torch.isfinite(row_max))
+        return ~torch.isfinite(t.abs().amax(dim=last, keepdim=True))
     if t.device.type == "cuda":
         return ~torch.isfinite(
             torch.linalg.vector_norm(t, ord=float("inf"), dim=last, keepdim=True)
