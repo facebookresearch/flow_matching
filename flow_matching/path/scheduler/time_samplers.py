@@ -6,6 +6,7 @@
 
 import math
 import numbers
+import types
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -34,7 +35,9 @@ def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
         if shape < 0:
             raise ValueError(f"shape dimensions must be non-negative, got {shape}.")
         return (shape,)
-    if isinstance(shape, (tuple, list)):
+    if isinstance(shape, Sequence) and not isinstance(
+        shape, (str, bytes, bytearray, memoryview)
+    ):
         dims = []
         for dim in shape:
             if isinstance(dim, bool) or not isinstance(dim, int):
@@ -289,8 +292,47 @@ def _py_sigmoid(x: float) -> float:
     return ex / (1.0 + ex)
 
 
+_TORCH_MAJOR_MINOR = tuple(
+    int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+)
+
+
+def _is_bound_class_method(obj: object, attr: str, cls_fn: object) -> bool:
+    """Check whether ``getattr(obj, attr)`` is the unmodified bound class method.
+
+    Uses ``type(fn) is types.MethodType`` instead of ``__dict__`` or ``hasattr``
+    so TorchDynamo traces cleanly on PyTorch 2.7+.
+    """
+    fn = getattr(obj, attr)
+    return type(fn) is types.MethodType and fn.__func__ is cls_fn and fn.__self__ is obj
+
+
+def _has_instance_inverse_override(sched: Scheduler) -> bool:
+    """Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""
+    # PyTorch 2.1-2.6 TorchDynamo cannot reflect on bound methods; detect
+    # instance overrides eagerly on all versions and under compile on 2.7+.
+    if _is_compiling() and _TORCH_MAJOR_MINOR < (2, 7):
+        return False
+    cls = sched.__class__
+    if not _is_bound_class_method(sched, "snr_inverse", cls.snr_inverse):
+        return True
+    cls_kappa = getattr(cls, "kappa_inverse", None)
+    if cls_kappa is not None and not _is_bound_class_method(
+        sched, "kappa_inverse", cls_kappa
+    ):
+        return True
+    return False
+
+
+# Below this max(beta_min, beta_max) (the smallest normal float64), VP log-SNR
+# inverses form T / s in log space so subnormal T and CUDA Inductor 1/s never fail.
+_VP_LOG_SPACE_MAX_BETA = 2.0**-1022
+
+
 def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
     """Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""
+    if _has_instance_inverse_override(sched):
+        return None
     cls = sched.__class__
     if cls is CondOTScheduler:
         return _py_sigmoid(0.5 * logsnr)
@@ -309,21 +351,40 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
         b = sched.beta_min
         B = sched.beta_max
-        T = _py_softplus(-logsnr)
-        disc = b * b + 2.0 * (B - b) * T
+        # Scale by s = max(b, B) so b^2 never overflows (e.g. b = B = 1e155) or
+        # underflows (e.g. b = B = 1e-200) in float64!
+        s = max(b, B)
+        if s == 0.0:
+            return math.nan
+        if s < _VP_LOG_SPACE_MAX_BETA:
+            # T = softplus(-logsnr) <= s is subnormal or underflows here, so form
+            # T / s = exp(-logsnr - log(s)) directly (softplus(-x) == exp(-x) to
+            # < 1e-260 relative error for x >= 600, and t(0) needs logsnr > 708).
+            if logsnr < 600.0:
+                return math.nan
+            T_s = math.exp(-logsnr - math.log(s))
+        else:
+            T_s = _py_softplus(-logsnr) / s
+        if T_s == 0.0:
+            return 1.0
+        b_s = b / s
+        d_s = (B - b) / s
+        disc = b_s * b_s + 2.0 * d_s * T_s
         if disc < 0.0:
             return math.nan
         # Cancellation-free rationalized quadratic root (works identically as B -> b):
-        # q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2T / (b + sqrt(b^2 + 2(B-b)T)).
-        denom = b + math.sqrt(disc)
+        # q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2(T/s) / (b/s + sqrt((b/s)^2 + 2((B-b)/s)(T/s))).
+        denom = b_s + math.sqrt(disc)
         if denom == 0.0:
             return math.nan
-        return 1.0 - (2.0 * T) / denom
+        return 1.0 - (2.0 * T_s) / denom
     return None
 
 
 def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     """Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space."""
+    if _has_instance_inverse_override(sched):
+        return sched.snr_inverse(torch.exp(0.5 * logsnrs))
     cls = sched.__class__
     zeros = torch.zeros_like(logsnrs)
     if cls is CondOTScheduler:
@@ -343,11 +404,24 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     if cls is LinearVPScheduler:
         return torch.exp(-0.5 * torch.logaddexp(zeros, -logsnrs))
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
-        T = torch.logaddexp(zeros, -logsnrs)
         b = sched.beta_min
         B = sched.beta_max
-        denom = b + torch.sqrt(b * b + 2.0 * (B - b) * T)
-        return 1.0 - (2.0 * T) / denom
+        s = max(b, B)
+        b_s = b / s
+        d_s = (B - b) / s
+        if s < _VP_LOG_SPACE_MAX_BETA:
+            # Log-space T / s (see _builtin_logsnr_inverse_py): never divides by a
+            # subnormal s, which CUDA eager and Inductor compute as T * (1 / s) = inf.
+            T_s = torch.exp(-logsnrs - math.log(s))
+        else:
+            T = torch.logaddexp(zeros, -logsnrs)
+            T_s = T / T.new_full((), s)
+        denom = b_s + torch.sqrt(b_s * b_s + 2.0 * d_s * T_s)
+        is_zero = T_s == 0.0
+        safe_denom = torch.where(is_zero, torch.ones_like(denom), denom)
+        return torch.where(
+            is_zero, torch.ones_like(T_s), 1.0 - (2.0 * T_s) / safe_denom
+        )
     return sched.snr_inverse(torch.exp(0.5 * logsnrs))
 
 
@@ -437,7 +511,23 @@ def sample_logit_normal(
     )
 
     z = _randn(norm_shape, generator, device, work_dtype)
-    t = torch.sigmoid(z * std_f + mean_f)
+    # torch.sigmoid(x) overflows exp(-x) for large negative x (x < -88.72 in
+    # float32, x < -709.78 in float64), flushing representable subnormal
+    # probabilities to exact 0.0. Below neg_thresh, exp(x) matches sigmoid(x) to
+    # < 0.05 ULP while preserving every representable subnormal draw. A draw more
+    # than 64 standard deviations below the mean never occurs, so the default path
+    # skips this branch and runs no extra full-size ops or peak memory.
+    flush_logit = -700.0 if work_dtype == torch.float64 else -80.0
+    if mean_f - 64.0 * std_f < flush_logit:
+        logits = z * std_f + mean_f
+        neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
+        t = torch.where(
+            logits < neg_thresh,
+            torch.exp(logits.clamp(max=neg_thresh)),
+            torch.sigmoid(logits),
+        )
+    else:
+        t = torch.sigmoid(z * std_f + mean_f)
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
 
@@ -584,10 +674,12 @@ def _edm_logsnrs_py(
     denom = float(n_steps - 1)
     logsnrs: List[float] = []
     for i in range(n_steps):
-        frac = float(i) / denom
-        # Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling
-        # s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).
-        base = (1.0 - frac) * s_max_inv + frac * s_min_inv
+        w_max = 1.0 if i == 0 else float(n_steps - 1 - i) / denom
+        w_min = 1.0 if i == n_steps - 1 else float(i) / denom
+        # Exact complementary weights w_max = (N - 1 - i) / (N - 1), w_min = i / (N - 1)
+        # guarantee w_max == 0.0 at i = N - 1 and w_min == 0.0 at i = 0 without
+        # cancelling s_min_inv against s_max_inv at low rho (e.g. rho = 0.15, 0.25).
+        base = w_max * s_max_inv + w_min * s_min_inv
         if not (_is_finite_real(base) and base > 0.0):
             raise ValueError(
                 f"edm_time_grid produced invalid noise scale at step {i} (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f})."
@@ -621,10 +713,15 @@ def _edm_logsnrs_tensor(
             f"EDM schedule parameters (sigma_min={s_min}, sigma_max={s_max}, rho={rho_f}) "
             "overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."
         )
-    ramp = torch.arange(n_steps, device=device, dtype=torch.float64) / float(
-        n_steps - 1
-    )
-    base = (1.0 - ramp) * s_max_inv + ramp * s_min_inv
+    steps_i = torch.arange(n_steps, device=device, dtype=torch.float64)
+    denom = float(n_steps - 1)
+    one = torch.ones((), device=device, dtype=torch.float64)
+    # Compute complementary weights directly from (N - 1 - i) / (N - 1) and
+    # i / (N - 1) with exact endpoint 1.0 so CUDA float64 division (e.g. 49/49 =
+    # 1 - 1.11e-16) never leaks huge s_max^(1/rho) into sigma_min at low rho!
+    w_max = torch.where(steps_i == 0.0, one, (denom - steps_i) / denom)
+    w_min = torch.where(steps_i == denom, one, steps_i / denom)
+    base = w_max * s_max_inv + w_min * s_min_inv
     return -2.0 * rho_f * torch.log(base)
 
 
@@ -654,7 +751,10 @@ def edm_time_grid(
     ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
     older PyTorch versions). Custom ``Scheduler`` subclasses are validated
     eagerly on the target device (1 device sync on CUDA) and rejected under
-    ``torch.compile``.
+    ``torch.compile``. A built-in scheduler instance with an instance-level
+    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom
+    scheduler; on PyTorch < 2.7, ``torch.compile`` cannot detect the override
+    and uses the built-in inverse.
 
     Args:
         num_steps (int): Number of solver intervals :math:`N` (must be
@@ -849,7 +949,10 @@ def logsnr_time_grid(
     ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
     older PyTorch versions). Custom ``Scheduler`` subclasses are validated
     eagerly on the target device (1 device sync on CUDA) and rejected under
-    ``torch.compile``.
+    ``torch.compile``. A built-in scheduler instance with an instance-level
+    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom
+    scheduler; on PyTorch < 2.7, ``torch.compile`` cannot detect the override
+    and uses the built-in inverse.
 
     Args:
         num_steps (int): Number of solver intervals (must be ``>= 1``). Output
