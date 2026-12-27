@@ -222,7 +222,12 @@ def _eval_new_scheduler(
 
 
 def _endpoint_limit_3(
-    c1: Tensor, c2: Tensor, c3: Tensor, *, k: float = 2.0
+    c1: Tensor,
+    c2: Tensor,
+    c3: Tensor,
+    *,
+    k: float = 2.0,
+    sample_dtype: Optional[torch.dtype] = None,
 ) -> "tuple[Tensor, Tensor]":
     """Extrapolate a coefficient from three geometric samples at ``h, k*h, k^2*h``.
 
@@ -238,8 +243,9 @@ def _endpoint_limit_3(
     e23 = (k * c2 - c3) * inv_km1
     extrap_scale = torch.maximum(e12.abs(), e23.abs())
     raw_scale = torch.maximum(c1.abs(), torch.maximum(c2.abs(), c3.abs()))
-    eps = torch.finfo(c1.dtype).eps
-    tol = 2e-3 if c1.dtype == torch.float32 else 1e-3
+    eff_dt = sample_dtype if sample_dtype is not None else c1.dtype
+    eps = torch.finfo(eff_dt).eps
+    tol = 2e-3 if eff_dt == torch.float32 else 1e-3
     agree = finite_all & (
         (e12 - e23).abs() <= tol * extrap_scale + 16.0 * eps * raw_scale + 2.0 * eps
     )
@@ -1261,11 +1267,13 @@ class ScheduleTransformedModel(ModelWrapper):
                                     _poly_dt_probe(h_pf),
                                     _poly_dt_probe(2.0 * h_pf),
                                     _poly_dt_probe(4.0 * h_pf),
+                                    sample_dtype=acc_dtype,
                                 )
                                 dt_lw, _ = _endpoint_limit_3(
                                     _poly_dt_probe(h_pw),
                                     _poly_dt_probe(2.0 * h_pw),
                                     _poly_dt_probe(4.0 * h_pw),
+                                    sample_dtype=acc_dtype,
                                 )
                                 # Fall back to wide probes only when fine samples were
                                 # lost to non-finite/zero-resolution arithmetic, never

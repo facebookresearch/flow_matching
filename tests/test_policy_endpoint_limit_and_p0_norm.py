@@ -533,21 +533,22 @@ class TestPolicyCustomEndpointLimitAndP0Norm(unittest.TestCase):
                         def kappa_inverse(self, kappa: torch.Tensor) -> torch.Tensor:
                             return torch.pow(kappa, 0.25)
 
-                    st_24 = ScheduleTransformedModel(
-                        _OnesField(), _QuadCustom(), _QuarticCustom()
-                    )
-                    for meth in ("midpoint", "rk4"):
-                        y_24 = ODESolver(st_24).sample(
-                            torch.zeros((2, 1), device=dev, dtype=dt),
-                            1.0 / 16.0,
-                            method=meth,
+                    for orig_24 in (_QuadCustom(), PolynomialConvexScheduler(2.0)):
+                        st_24 = ScheduleTransformedModel(
+                            _OnesField(), orig_24, _QuarticCustom()
                         )
-                        torch.testing.assert_close(
-                            y_24,
-                            torch.ones((2, 1), device=dev, dtype=dt),
-                            rtol=1e-4 if dt == torch.float32 else 1e-10,
-                            atol=1e-4 if dt == torch.float32 else 1e-10,
-                        )
+                        for meth in ("midpoint", "rk4"):
+                            y_24 = ODESolver(st_24).sample(
+                                torch.zeros((2, 1), device=dev, dtype=dt),
+                                1.0 / 16.0,
+                                method=meth,
+                            )
+                            torch.testing.assert_close(
+                                y_24,
+                                torch.ones((2, 1), device=dev, dtype=dt),
+                                rtol=1e-4 if dt == torch.float32 else 1e-10,
+                                atol=1e-4 if dt == torch.float32 else 1e-10,
+                            )
 
                     # Linear-slope finite limit (small nonzero 0.001 & sqrt(3) in FP32/FP64)
                     class _SmallSteep(ConvexScheduler):
