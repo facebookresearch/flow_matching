@@ -30,6 +30,10 @@ def _get_hf_dataset(
 ) -> DatasetDict:
     if type(block_size) is not int or block_size <= 0:
         raise ValueError(f"block_size must be a positive integer, got {block_size!r}.")
+    if type(num_proc) is not int or num_proc < 0:
+        raise ValueError(
+            f"num_proc (data.num_workers) must be a non-negative integer, got {num_proc!r}."
+        )
     detokenizer = None
 
     if name == "wikitext103":
@@ -137,10 +141,16 @@ def _get_dataset(
     ngpus: int,
     seed: int = 0,
 ) -> Dataset:
-    if ngpus <= 0 or batch_size <= 0 or batch_size % ngpus != 0:
+    if (
+        type(ngpus) is not int
+        or type(batch_size) is not int
+        or ngpus <= 0
+        or batch_size <= 0
+        or batch_size % ngpus != 0
+    ):
         raise ValueError(
-            f"{mode} batch size ({batch_size}) must be positive and divisible by "
-            f"number of gpus ({ngpus})."
+            f"{mode} batch size ({batch_size!r}) must be a positive integer divisible "
+            f"by number of gpus ({ngpus!r})."
         )
 
     dataset = _get_hf_dataset(

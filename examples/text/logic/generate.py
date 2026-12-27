@@ -24,8 +24,11 @@ class WrappedModel(ModelWrapper):
         self.mask_token = mask_token
 
     def forward(self, x: Tensor, t: Tensor, **extras) -> Tensor:
-        # Note: logit's precision is important.
-        logits = self.model(x_t=x, time=t).float()
+        # Upcast low-precision (float16/bfloat16) logits to float32 while
+        # preserving float64 precision (matching logic/evaluate.py:WrappedModel).
+        logits = self.model(x_t=x, time=t)
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
         if self.mask_token is not None:
             logits = logits.clone()
             logits[..., self.mask_token] = float("-inf")

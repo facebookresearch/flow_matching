@@ -11,8 +11,8 @@ logging:
   log_freq: 100
   log_lr_every: ${logging.log_freq}
   log_file_name: stdout.log
-  enable_wandb: True
-  entity: flows
+  enable_wandb: False
+  entity: null
   project: flow_matching
   group: null
 
