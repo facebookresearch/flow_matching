@@ -11,6 +11,7 @@ from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
+    _euclidean_half_disp,
     _euclidean_interp,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
@@ -136,20 +137,20 @@ def geodesic(
             )
             x0_e = start_point.to(dtype=acc_euc_dtype)
             x1_e = end_point.to(dtype=acc_euc_dtype)
-            u_e = (
-                deferred_disp.to(dtype=acc_euc_dtype)
+            half_e = (
+                deferred_disp.to(dtype=acc_euc_dtype) * 0.5
                 if deferred_disp is not None
-                else (x1_e - x0_e)
+                else _euclidean_half_disp(x0_e, x1_e)
             )
             t_e = t.to(dtype=acc_euc_dtype)
             if t.ndim == 0:
-                out_e = _euclidean_interp(x0_e, x1_e, t_e, u_e)
+                out_e = _euclidean_interp(x0_e, x1_e, t_e, half_e)
             else:
                 out_e = _euclidean_interp(
                     x0_e.unsqueeze(-2),
                     x1_e.unsqueeze(-2),
                     t_e.unsqueeze(-1),
-                    u_e.unsqueeze(-2),
+                    half_e.unsqueeze(-2),
                 )
             return (
                 out_e.to(dtype=out_euc_dtype) if out_e.dtype != out_euc_dtype else out_e

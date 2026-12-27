@@ -1463,6 +1463,38 @@ class TestManifoldNumerics(unittest.TestCase):
                     .all()
                     .item()
                 )
+                # 0-D complex coefficients raise TypeError (no silent imaginary drop)!
+                with self.assertRaises(TypeError):
+                    euc.geodesic_and_velocity(
+                        torch.zeros(1, 2, device=dev),
+                        torch.ones(1, 2, device=dev),
+                        torch.tensor(0.5 + 0.5j, device=dev),
+                        torch.tensor(0.5 + 0.5j, device=dev),
+                    )
+                # 0-D geodesic() endpoint, FP64 promotion on float32 endpoints, and
+                # integer-endpoint anchoring (kills all 4 precision/anchoring mutants)!
+                geo_0d = geodesic(euc, a_1e8[0], b_1[0])(torch.tensor(1.0, device=dev))
+                self.assertEqual(float(geo_0d.item()), 1.0)
+                x_a = torch.ones(1, 1, device=dev)
+                x_b = torch.full((1, 1), 2.0**-30, device=dev)
+                half64 = torch.full((1, 1), 0.5, dtype=torch.float64, device=dev)
+                xt_p, dx_p = euc.geodesic_and_velocity(
+                    x_a, x_b, half64, torch.ones_like(half64)
+                )
+                self.assertEqual(xt_p.item(), 0.5 + 2.0**-31)
+                self.assertEqual(dx_p.item(), 2.0**-30 - 1.0)
+                geo_p = geodesic(euc, x_a[0], x_b[0])(
+                    torch.tensor(0.5, dtype=torch.float64, device=dev)
+                )
+                self.assertEqual(geo_p.item(), 0.5 + 2.0**-31)
+                one64 = torch.ones(1, 1, dtype=torch.float64, device=dev)
+                xt_i, _ = euc.geodesic_and_velocity(
+                    torch.tensor([[2**60]], device=dev),
+                    torch.tensor([[1]], device=dev),
+                    one64,
+                    one64,
+                )
+                self.assertEqual(xt_i.item(), 1.0)
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))

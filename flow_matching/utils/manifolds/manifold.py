@@ -445,34 +445,30 @@ class _TrackedOverrideMixin:
                 )
 
 
-def _euclidean_interp(x_0: Tensor, x_1: Tensor, alpha: Tensor, u: Tensor) -> Tensor:
-    """Interpolate ``x_0 -> x_1`` anchoring at the nearer endpoint with overflow fallback.
+def _euclidean_half_disp(x_0: Tensor, x_1: Tensor) -> Tensor:
+    """Return ``(x_1 - x_0) / 2``, which cannot overflow for finite endpoints.
 
-    Uses ``x_0 + alpha * u`` for ``alpha <= 0.5`` and ``x_1 - (1 - alpha) * u`` for
-    ``alpha > 0.5`` when ``u = x_1 - x_0`` is finite (preserving exact ``x_0 == x_1``
-    and exact ``t = 1`` endpoints like ``1e8 -> 1``), falling back to convex
-    ``(1 - alpha) * x_0 + alpha * x_1`` where ``u`` overflows on ``0 <= alpha <= 1``
-    (e.g. ``+-0.75 * finfo.max``) with double-where gradient isolation.
+    Halving each endpoint is exact for normal floats, so the result equals the
+    correctly rounded ``x_1 - x_0`` times ``0.5`` whenever that difference is finite.
     """
-    a = alpha if alpha.is_floating_point() else alpha.to(dtype=u.dtype)
-    one_minus_a = 1.0 - a
-    u_fin = torch.isfinite(u)
-    safe_u = torch.where(u_fin, u, torch.zeros_like(u))
-    anchored = torch.where(a > 0.5, x_1 - one_minus_a * safe_u, x_0 + a * safe_u)
-    return torch.where(u_fin, anchored, one_minus_a * x_0 + a * x_1)
+    return torch.add(x_1 * 0.5, x_0, alpha=-0.5)
 
 
-def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, u: Tensor) -> Tensor:
-    """Compute ``d_alpha * (x_1 - x_0)`` with overflow-safe fallback and grad isolation.
+def _euclidean_interp(
+    x_0: Tensor, x_1: Tensor, alpha: Tensor, half_u: Tensor
+) -> Tensor:
+    """Interpolate ``x_0 -> x_1`` anchored at the nearer endpoint.
 
-    When ``u = x_1 - x_0`` overflows on large opposite-sign finite endpoints (e.g.
-    ``+-0.75 * finfo.max``), evaluates ``d_alpha * x_1 - d_alpha * x_0`` so small
-    ``|d_alpha|`` yields exact finite velocities and zero NaN leaks into sibling rows.
+    Evaluates ``x_0 + alpha * u`` for ``alpha <= 0.5`` and ``x_1 - (1 - alpha) * u``
+    for ``alpha > 0.5`` from ``half_u = u / 2`` (``u = x_1 - x_0``): exact ``x_0`` /
+    ``x_1`` endpoints and ``x_0 == x_1`` parity, no overflow on ``0 <= alpha <= 1``
+    for finite endpoints, and NaN propagation for every ``alpha``.
     """
-    da = d_alpha if d_alpha.is_floating_point() else d_alpha.to(dtype=u.dtype)
-    u_fin = torch.isfinite(u)
-    safe_u = torch.where(u_fin, u, torch.zeros_like(u))
-    return torch.where(u_fin, da * safe_u, da * x_1 - da * x_0)
+    a = alpha if alpha.is_floating_point() else alpha.to(dtype=half_u.dtype)
+    near_end = a > 0.5
+    base = torch.where(near_end, x_1, x_0)
+    coef = torch.where(near_end, (a - 1.0) * 2.0, a * 2.0).to(dtype=half_u.dtype)
+    return base + coef * half_u
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
@@ -630,8 +626,8 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
 
         Evaluates :math:`x_t = x_0 + \alpha_t (x_1 - x_0)` and
         :math:`\dot{x}_t = \dot{\alpha}_t (x_1 - x_0)` (delegating to
-        ``super().geodesic_and_velocity`` for subclasses or instance ``logmap``
-        overrides).
+        ``super().geodesic_and_velocity`` for subclasses or instance
+        ``logmap``/``expmap`` overrides).
 
         Args:
             x_0 (Tensor): Source point.
@@ -651,13 +647,15 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
         if type(self) is not Euclidean or not self._has_default_expmap_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        # Reject complex coefficients up front (TypeError, matching other built-ins).
+        _promoted_float_dtype(alpha_t, d_alpha_t)
         if not x_0.is_floating_point() or not x_1.is_floating_point():
             acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
             u = _exact_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
             x_0_base = x_0.to(dtype=acc_dtype)
             x_1_base = x_1.to(dtype=acc_dtype)
             a_w = alpha_t.to(dtype=acc_dtype)
-            x_t = _euclidean_interp(x_0_base, x_1_base, a_w, u)
+            x_t = _euclidean_interp(x_0_base, x_1_base, a_w, u * 0.5)
             dx_t = d_alpha_t.to(dtype=acc_dtype) * u
         else:
             pt_dtype = _promoted_float_dtype(x_0, x_1)
@@ -691,15 +689,19 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 x_0_f = x_0.to(dtype=work_dtype)
                 x_1_f = x_1.to(dtype=work_dtype)
                 a_f = alpha_t.to(dtype=work_dtype)
-                u_f = x_1_f - x_0_f
-                x_t = _euclidean_interp(x_0_f, x_1_f, a_f, u_f).to(dtype=out_x_dtype)
-                dx_t = _euclidean_vel(
-                    x_0_f, x_1_f, d_alpha_t.to(dtype=work_dtype), u_f
-                ).to(dtype=out_dx_dtype)
+                half_u_f = _euclidean_half_disp(x_0_f, x_1_f)
+                x_t = _euclidean_interp(x_0_f, x_1_f, a_f, half_u_f).to(
+                    dtype=out_x_dtype
+                )
+                dx_t = ((d_alpha_t.to(dtype=work_dtype) * 2.0) * half_u_f).to(
+                    dtype=out_dx_dtype
+                )
             else:
-                u = x_1 - x_0
-                x_t = _euclidean_interp(x_0, x_1, alpha_t, u)
-                dx_t = _euclidean_vel(x_0, x_1, d_alpha_t, u)
+                x_0_p = x_0.to(dtype=pt_dtype)
+                x_1_p = x_1.to(dtype=pt_dtype)
+                half_u = _euclidean_half_disp(x_0_p, x_1_p)
+                x_t = _euclidean_interp(x_0_p, x_1_p, alpha_t, half_u)
+                dx_t = (d_alpha_t * 2.0) * half_u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t
