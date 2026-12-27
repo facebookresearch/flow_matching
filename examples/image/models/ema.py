@@ -983,6 +983,15 @@ class EMA(Module):
         return super().train(mode)
 
     def update_ema(self) -> None:
+        tracked = self._tracked_params()
+        pairs = list(zip(self.shadow_params, tracked))
+        for shadow, param in pairs:
+            if shadow.shape != param.shape:
+                raise ValueError(
+                    f"EMA shadow shape {tuple(shadow.shape)} does not match its "
+                    f"parameter shape {tuple(param.shape)}; re-create the EMA after "
+                    "changing the model."
+                )
         with torch.inference_mode(self.num_updates.is_inference()), torch.no_grad():
             self.num_updates += 1
         # Compute lerp weight without GPU-CPU syncs:
@@ -1010,9 +1019,6 @@ class EMA(Module):
                     (1.0 + num_updates_f) / (10.0 + num_updates_f), max=self.decay
                 )
                 weight_t = 1.0 - decay_t
-
-        tracked = self._tracked_params()
-        pairs = list(zip(self.shadow_params, tracked))
 
         # Verify no two strided tensors share underlying storage (e.g. overlapping
         # views installed by load_state_dict(assign=True)) before using in-place

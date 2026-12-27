@@ -96,9 +96,6 @@ def _unit_interval_float(raw: str) -> float:
 _ADAPTIVE_ODE_METHODS = frozenset(
     {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
 )
-_UNIFORM_STEP_ODE_METHODS = frozenset(
-    {"explicit_adams", "implicit_adams", "fixed_adams"}
-)
 
 
 class _ValidatedArgumentParser(argparse.ArgumentParser):
@@ -136,16 +133,6 @@ class _ValidatedArgumentParser(argparse.ArgumentParser):
                 "--edm_schedule specifies fixed step times and cannot be used with "
                 f"adaptive ODE solver {parsed.ode_method!r}; use a fixed-step solver "
                 "such as 'heun2', 'midpoint', or 'euler'."
-            )
-        if (
-            getattr(parsed, "edm_schedule", False)
-            and not getattr(parsed, "discrete_flow_matching", False)
-            and getattr(parsed, "ode_method", None) in _UNIFORM_STEP_ODE_METHODS
-        ):
-            self.error(
-                "--edm_schedule uses a non-uniform time grid and cannot be used with "
-                f"uniform-step multi-step ODE solver {parsed.ode_method!r}; use a "
-                "single-step solver such as 'heun2', 'midpoint', 'rk4', or 'euler'."
             )
         return parsed, extras
 

@@ -208,6 +208,12 @@ class TrainState:
         require_exists: bool = False,
     ) -> None:
         ckpt_path = Path(ckpt_dir)
+        if ckpt_path.is_symlink() and not ckpt_path.exists():
+            # A dangling symlink (for example, unmounted storage) must not
+            # silently restart the run from step 1.
+            raise FileNotFoundError(
+                f"Checkpoint symlink {ckpt_path} points to a missing file."
+            )
         loaded_state: Optional[Any] = None
         try:
             with _open_regular_checkpoint_readonly(ckpt_path) as ckpt_fp:

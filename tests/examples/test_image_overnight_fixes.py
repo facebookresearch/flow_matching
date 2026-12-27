@@ -441,6 +441,22 @@ class TestImageOvernightFixes(unittest.TestCase):
                     )
                 )
 
+                # 2f) Broadcastable shape mismatch (4, 4) vs (4,) fails loud before
+                #     mutating shadow_params or num_updates!
+                m_shape = nn.Linear(4, 4, bias=False)
+                with torch.no_grad():
+                    m_shape.weight.fill_(2.0)
+                ema_shape = ema_mod.EMA(m_shape, decay=0.5)
+                m_shape.weight = nn.Parameter(torch.full((4,), 4.0))
+                with self.assertRaisesRegex(ValueError, "EMA shadow shape"):
+                    ema_shape.update_ema()
+                self.assertEqual(int(ema_shape.num_updates.item()), 0)
+                self.assertTrue(
+                    torch.equal(
+                        ema_shape.shadow_params[0].detach(), torch.full((4, 4), 2.0)
+                    )
+                )
+
                 # 3) Frozen-parameter mismatch rejected via state_dict _metadata across weights_only=True!
                 class _TwoParams(nn.Module):
                     def __init__(self) -> None:
@@ -891,7 +907,7 @@ class TestImageOvernightFixes(unittest.TestCase):
         _HAS_TORCHVISION and _HAS_PIL and _HAS_TORCHMETRICS,
         "Requires torchvision, Pillow, and torchmetrics",
     )
-    def test_edm_schedule_rejects_uniform_step_adams_solvers_across_cli_eval_and_notebook(
+    def test_edm_schedule_accepts_adams_solvers_across_cli_eval_and_notebook(
         self,
     ) -> None:
         with _scoped_image_env():
@@ -908,22 +924,23 @@ class TestImageOvernightFixes(unittest.TestCase):
                 [c for c in nb["cells"] if c["cell_type"] == "code"][2]["source"]
             )
 
-            class _ZeroVel(nn.Module):
+            class _LinearVel(nn.Module):
                 def forward(
                     self, x: torch.Tensor, t: torch.Tensor, extra: Any = None
                 ) -> torch.Tensor:
-                    return torch.zeros_like(x)
+                    return -0.5 * x
 
             solver = el_mod._build_solver(
-                el_mod.CFGScaledModel(_ZeroVel()),
+                el_mod.CFGScaledModel(_LinearVel()),
                 torch.device("cpu"),
                 argparse.Namespace(discrete_flow_matching=False),
             )
             with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(0)
                 for method in ("explicit_adams", "implicit_adams", "fixed_adams"):
                     with self.subTest(method=method):
-                        with self.assertRaises(SystemExit):
-                            parser.parse_args(
+                        try:
+                            parsed = parser.parse_args(
                                 [
                                     "--class_drop_prob",
                                     "1.0",
@@ -934,30 +951,32 @@ class TestImageOvernightFixes(unittest.TestCase):
                                     '{"nfe": 10}',
                                 ]
                             )
-                        with self.assertRaisesRegex(
-                            ValueError, "non-uniform time grid"
-                        ):
-                            el_mod._sample_batch(
-                                solver=solver,
-                                sample_shape=torch.Size((2, 3, 4, 4)),
-                                labels=torch.zeros(2, dtype=torch.long),
-                                device=torch.device("cpu"),
-                                args=argparse.Namespace(
-                                    discrete_flow_matching=False,
-                                    edm_schedule=True,
-                                    ode_method=method,
-                                    ode_options={"nfe": 10},
-                                    cfg_scale=0.0,
-                                    class_drop_prob=1.0,
-                                ),
-                            )
+                        except SystemExit:
+                            self.fail(f"--edm_schedule rejected for {method}")
+                        self.assertTrue(parsed.edm_schedule)
+                        out = el_mod._sample_batch(
+                            solver=solver,
+                            sample_shape=torch.Size((2, 3, 4, 4)),
+                            labels=torch.zeros(2, dtype=torch.long),
+                            device=torch.device("cpu"),
+                            args=argparse.Namespace(
+                                discrete_flow_matching=False,
+                                edm_schedule=True,
+                                ode_method=method,
+                                ode_options={"nfe": 10},
+                                cfg_scale=0.0,
+                                class_drop_prob=1.0,
+                            ),
+                        )
+                        self.assertEqual(tuple(out.shape), (2, 3, 4, 4))
+                        self.assertTrue(bool(torch.isfinite(out).all()))
                         nb_ns: Dict[str, Any] = {
                             "torch": torch,
                             "is_discrete": False,
                             "batch_size": 2,
                             "sample_resolution": 4,
                             "device": torch.device("cpu"),
-                            "model": _ZeroVel(),
+                            "model": _LinearVel(),
                             "CFGScaledModel": el_mod.CFGScaledModel,
                             "ODESolver": importlib.import_module(
                                 "flow_matching.solver.ode_solver"
@@ -977,10 +996,10 @@ class TestImageOvernightFixes(unittest.TestCase):
                                 "ode_options": {"nfe": 10},
                             },
                         }
-                        with self.assertRaisesRegex(
-                            ValueError, "non-uniform time grid"
-                        ):
-                            exec(sample_cell, nb_ns)
+                        exec(sample_cell, nb_ns)
+                        nb_out = nb_ns["synthetic_samples"]
+                        self.assertEqual(tuple(nb_out.shape), (2, 3, 4, 4))
+                        self.assertTrue(bool(torch.isfinite(nb_out).all()))
 
 
 if __name__ == "__main__":

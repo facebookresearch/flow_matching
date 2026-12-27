@@ -37,9 +37,6 @@ PRINT_FREQUENCY = 50
 _ADAPTIVE_ODE_METHODS = frozenset(
     {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
 )
-_UNIFORM_STEP_ODE_METHODS = frozenset(
-    {"explicit_adams", "implicit_adams", "fixed_adams"}
-)
 
 
 def _validate_positive_finite_float(name: str, value: Any) -> float:
@@ -222,12 +219,6 @@ def _sample_batch(
                 f"--edm_schedule specifies fixed step times and cannot be used with "
                 f"adaptive ODE solver {args.ode_method!r}; use a fixed-step solver "
                 "such as 'heun2', 'midpoint', or 'euler'."
-            )
-        if args.ode_method in _UNIFORM_STEP_ODE_METHODS:
-            raise ValueError(
-                f"--edm_schedule uses a non-uniform time grid and cannot be used with "
-                f"uniform-step multi-step ODE solver {args.ode_method!r}; use a "
-                "single-step solver such as 'heun2', 'midpoint', 'rk4', or 'euler'."
             )
         nfe = validate_edm_options(ode_opts)
         time_grid = get_time_discretization(nfes=nfe).to(device=device)

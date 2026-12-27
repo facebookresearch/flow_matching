@@ -604,12 +604,38 @@ class TestTextOvernightFixes(unittest.TestCase):
 
                 # 4) FIFO at checkpoint path fails immediately without blocking!
                 if hasattr(os, "mkfifo"):
+                    import threading
+
                     fifo_ckpt = pathlib.Path(td) / "fifo_checkpoint.pth"
                     os.mkfifo(fifo_ckpt)
-                    with self.assertRaisesRegex(ValueError, "regular file"):
-                        ts_ok.restore_checkpoint(
-                            fifo_ckpt, device=torch.device("cpu"), rank=0
-                        )
+                    box: Dict[str, Any] = {}
+
+                    def _restore_fifo() -> None:
+                        try:
+                            ts_ok.restore_checkpoint(
+                                fifo_ckpt, device=torch.device("cpu"), rank=0
+                            )
+                        except BaseException as exc:
+                            box["exc"] = exc
+
+                    th = threading.Thread(target=_restore_fifo, daemon=True)
+                    th.start()
+                    th.join(timeout=20)
+                    if th.is_alive():
+                        os.close(os.open(fifo_ckpt, os.O_WRONLY | os.O_NONBLOCK))
+                        th.join(timeout=20)
+                        self.fail("restore_checkpoint blocked on a FIFO")
+                    self.assertIsInstance(box.get("exc"), ValueError)
+                    self.assertIn("regular file", str(box["exc"]))
+
+                # 5) A dangling symlink must fail loud instead of restarting at step 1!
+                dangling = pathlib.Path(td) / "dangling_checkpoint.pth"
+                dangling.symlink_to(pathlib.Path(td) / "missing" / "checkpoint.pth")
+                with self.assertRaisesRegex(FileNotFoundError, "missing file"):
+                    ts_ok.restore_checkpoint(
+                        dangling, device=torch.device("cpu"), rank=0
+                    )
+                self.assertEqual(ts_ok.step, 3)
 
     def _train_test_stubs(self) -> Dict[str, Any]:
         stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
@@ -736,7 +762,7 @@ class TestTextOvernightFixes(unittest.TestCase):
                         SimpleNamespace(from_pretrained=_fail_tok),
                     ),
                 ):
-                    for bad_opt in ("SGD", "Adam", None, 123):
+                    for bad_opt in ("SGD", "Adam", "adamw", None, 123):
                         bad_cfg = self._train_test_cfg(td, bad_opt)
                         with self.assertRaisesRegex(
                             ValueError, "Unsupported optim.optimizer"
