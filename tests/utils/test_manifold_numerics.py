@@ -1510,15 +1510,37 @@ class TestManifoldNumerics(unittest.TestCase):
                         rtol=1e-5,
                         atol=0.0,
                     )
+                x_h32 = torch.zeros(
+                    1, 2, dtype=torch.float32, device=dev, requires_grad=True
+                )
                 _, dx_h32 = euc.geodesic_and_velocity(
-                    torch.zeros(1, 2, dtype=torch.float32, device=dev),
-                    torch.tensor([[0.5, 0.0]], dtype=torch.float32, device=dev),
-                    torch.tensor([[0.5]], dtype=torch.float16, device=dev),
+                    x_h32,
+                    torch.tensor([[0.25, 0.0]], dtype=torch.float32, device=dev),
+                    torch.tensor([[0.25]], dtype=torch.float16, device=dev),
                     torch.tensor([[40000.0]], dtype=torch.float16, device=dev),
                 )
                 torch.testing.assert_close(
                     dx_h32,
-                    torch.tensor([[20000.0, 0.0]], dtype=torch.float32, device=dev),
+                    torch.tensor([[10000.0, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                (gx_h32,) = torch.autograd.grad(dx_h32[0, 0], (x_h32,))
+                torch.testing.assert_close(
+                    gx_h32,
+                    torch.tensor([[-40000.0, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                # Huge extrapolation t = 2^127 on 0 -> 0.25 stays exact 2^125 (no inf)!
+                geo_big_t = geodesic(
+                    euc,
+                    torch.tensor([0.0], device=dev),
+                    torch.tensor([0.25], device=dev),
+                )(torch.tensor(2.0**127, device=dev))
+                torch.testing.assert_close(
+                    geo_big_t,
+                    torch.tensor([2.0**125], device=dev),
                     rtol=1e-5,
                     atol=0.0,
                 )

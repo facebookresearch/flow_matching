@@ -467,8 +467,11 @@ def _euclidean_interp(
     a = alpha.to(dtype=half_u.dtype)
     near_end = a > 0.5
     base = torch.where(near_end, x_1, x_0)
-    coef = torch.where(near_end, (a - 1.0) * 2.0, a * 2.0)
-    return base + coef * half_u
+    raw_c = torch.where(near_end, a - 1.0, a)
+    big_c = raw_c.abs() > (0.25 * float(torch.finfo(half_u.dtype).max))
+    c_first = torch.where(big_c, raw_c, raw_c * 2.0)
+    c_post = torch.where(big_c, raw_c.new_full((), 2.0), raw_c.new_ones(()))
+    return base + (c_first * half_u) * c_post
 
 
 def _euclidean_half_vel(d_alpha: Tensor, half_u: Tensor) -> Tensor:
