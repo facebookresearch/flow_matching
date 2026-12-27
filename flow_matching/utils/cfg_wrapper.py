@@ -45,7 +45,10 @@ def _promote_cfg_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     if d1.is_complex or d2.is_complex:
         return (
             torch.complex128
-            if (d1 == torch.complex128 or d2 == torch.complex128)
+            if (
+                d1 in (torch.complex128, torch.float64)
+                or d2 in (torch.complex128, torch.float64)
+            )
             else torch.complex64
         )
     if d1 == torch.float64 or d2 == torch.float64:
@@ -68,6 +71,10 @@ def _blend_cfg(
     uc = u_cond.to(dtype=acc_dtype)
     uu = u_uncond.to(dtype=acc_dtype)
     if mode == "log_prob":
+        if uc.dtype.is_complex:
+            raise TypeError(
+                f"mode='log_prob' requires real-valued probability tensors, got {out_dtype}."
+            )
         # Exact power-product semantics p_guided(i) \propto p_u(i)^(1-w) * p_c(i)^w:
         # - For 0 < w < 1, any token with p_c == 0 OR p_u == 0 has exact 0 mass whenever
         #   the support intersection is non-empty; on disjoint-support rows, fall back to
@@ -90,13 +97,28 @@ def _blend_cfg(
         pref_has_pos = (~pref_zero).any(dim=-1, keepdim=True)
         mask_zero = torch.where(pref_has_pos, pref_zero, both_zero & union_has_pos)
         tiny = float(torch.finfo(acc_dtype).tiny)
-        log_c = torch.log(uc.clamp_min(tiny))
-        log_u = torch.log(uu.clamp_min(tiny))
+        tiny_t = uc.new_full((), tiny)
+        # (u <= 0.0) is False for NaN so NaNs propagate; valid positive subnormals
+        # keep exact log values while exact zeros keep a bounded finite placeholder
+        # so float32 softmax underflowed tail tokens never hijack guided mass.
+        log_c = torch.log(torch.where(uc <= 0.0, tiny_t, uc))
+        log_u = torch.log(torch.where(uu <= 0.0, tiny_t, uu))
+        # Detach subnormal log entries (< finfo.tiny) so 1/p does not overflow fp32
+        # backward into NaN while keeping forward outputs bitwise identical.
+        log_c = torch.where(uc >= tiny, log_c, log_c.detach())
+        log_u = torch.where(uu >= tiny, log_u, log_u.detach())
         guided_logits = log_u + scale * (log_c - log_u)
         guided_logits = torch.where(
             mask_zero, torch.full_like(guided_logits, float("-inf")), guided_logits
         )
         return torch.softmax(guided_logits, dim=-1).to(dtype=out_dtype)
+    if uc.dtype.is_complex:
+        # Scale is real: blend real and imaginary components with the real path
+        # so complex inputs inherit exact +/-inf handling and equal-endpoint parity.
+        return torch.complex(
+            _blend_cfg(uc.real, uu.real, scale, mode),
+            _blend_cfg(uc.imag, uu.imag, scale, mode),
+        ).to(dtype=out_dtype)
     # Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs
     # using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w
     # fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign
@@ -108,10 +130,25 @@ def _blend_cfg(
     special_inf = both_neginf | both_posinf | uncond_only_inf | cond_only_inf
     safe_uc = torch.where(special_inf, torch.zeros_like(uc), uc)
     safe_uu = torch.where(special_inf, torch.zeros_like(uu), uu)
-    # For convex weights 0 <= w <= 1, (1 - w)*uu + w*uc avoids (uc - uu) overflow on large
-    # opposite-sign finite inputs (e.g. -3e38 and +3e38 at w=0.5 -> 0.0, not +inf).
+    # For convex weights 0 <= w <= 1, use (1 - w)*uu + w*uc on distinct endpoints
+    # (preserving exact convex-hull bounds near w = 1, e.g. uu = 1e8, uc = 1,
+    # w = 1 - 1e-8 -> 2.0, and preventing +/-3e38 subtraction overflow), while
+    # anchoring equal endpoints at the nearer side (uu + w*(uc - uu) for w <= 0.5,
+    # uc + (1 - w)*(uu - uc) for w > 0.5) so equal endpoints stay bitwise exact
+    # AND preserve exact independent gradients (1 - w, w) even near w = 1.
     if 0.0 <= scale <= 1.0:
-        blended = (1.0 - scale) * safe_uu + scale * safe_uc
+        eq = safe_uu == safe_uc
+        if scale <= 0.5:
+            eq_diff = torch.where(eq, safe_uc - safe_uu, torch.zeros_like(safe_uu))
+            eq_val = safe_uu + scale * eq_diff
+        else:
+            eq_diff = torch.where(eq, safe_uu - safe_uc, torch.zeros_like(safe_uc))
+            eq_val = safe_uc + (1.0 - scale) * eq_diff
+        blended = torch.where(
+            eq,
+            eq_val,
+            (1.0 - scale) * safe_uu + scale * safe_uc,
+        )
     else:
         blended = safe_uu + scale * (safe_uc - safe_uu)
     uncond_inf_val = uc if scale == 1.0 else (uu if scale < 1.0 else -uu)
@@ -123,6 +160,15 @@ def _blend_cfg(
     return blended.to(dtype=out_dtype)
 
 
+class _BufferRef:
+    """Placeholder pointing to a registered nested tensor buffer name."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
 def _contains_tensor(obj: Any) -> bool:
     if isinstance(obj, Tensor):
         return True
@@ -131,6 +177,21 @@ def _contains_tensor(obj: Any) -> bool:
     if isinstance(obj, (list, tuple)):
         return any(_contains_tensor(v) for v in obj)
     return False
+
+
+def _materialize_nested(obj: Any, buffers: Mapping[str, Optional[Tensor]]) -> Any:
+    if isinstance(obj, _BufferRef):
+        return buffers[obj.name]
+    if isinstance(obj, dict):
+        return {k: _materialize_nested(v, buffers) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_materialize_nested(v, buffers) for v in obj]
+    if isinstance(obj, tuple):
+        items = [_materialize_nested(v, buffers) for v in obj]
+        if hasattr(obj, "_fields"):
+            return type(obj)(*items)
+        return tuple(items)
+    return obj
 
 
 class CFGModelWrapper(ModelWrapper):
@@ -168,9 +229,12 @@ class CFGModelWrapper(ModelWrapper):
         uncond_kwargs (Mapping[str, Any]): Required non-empty mapping of
             keyword arguments that replace conditional entries in ``**extras``
             when evaluating the unconditional branch (for example
-            ``{"y": null_labels}`` or ``{"y": None}``). Tensor values are
-            registered as persistent buffers so ``.to(device)`` and
-            ``state_dict()`` transfer them cleanly.
+            ``{"y": null_labels}`` or ``{"y": None}``). Top-level tensor values
+            are registered as persistent buffers so ``.to(device)`` and
+            ``state_dict()`` transfer them cleanly; tensor leaves nested inside
+            ``dict``/``list``/``tuple`` values are registered as non-persistent
+            buffers so ``.to(device)`` moves them without altering checkpoint
+            ``state_dict()`` keys.
         guidance_scale (float): Default CFG scale :math:`w`. Can be overridden
             per call via ``guidance_scale=...`` in ``forward``. Defaults to
             ``1.0``.
@@ -195,7 +259,12 @@ class CFGModelWrapper(ModelWrapper):
             Defaults to ``True``.
         mode (str): Guidance combination mode: ``"linear"`` (for continuous
             velocities or logits) or ``"log_prob"`` (for discrete probability
-            posteriors on the simplex). Defaults to ``"linear"``.
+            posteriors on the simplex). For ``"log_prob"`` on subnormal
+            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate
+            probability derivatives ``1 / p`` exceed ``float32`` range; callers
+            needing gradients in that regime should return ``float64``
+            probabilities from the model or apply ``"linear"`` guidance directly
+            to logits. Defaults to ``"linear"``.
         batched_extras (Optional[Sequence[str]]): Optional names of unreplaced
             non-scalar tensor extras whose leading dimension ``0`` is batch-aligned
             and safe to concatenate along dimension ``0`` when ``batched=True``.
@@ -265,13 +334,46 @@ class CFGModelWrapper(ModelWrapper):
         self._batched_extras: FrozenSet[str] = batched_extra_set
 
         self._uncond_buffer_map: Dict[str, str] = {}
+        self._uncond_nested_templates: Dict[str, Any] = {}
         self._uncond_non_tensor_kwargs: Dict[str, Any] = {}
         for key in sorted(uncond_kwargs):
             val = uncond_kwargs[key]
+            key_hex = key.encode("utf-8").hex()
             if isinstance(val, Tensor):
-                buf_name = f"_cfg_uncond_buf_{key.encode('utf-8').hex()}"
+                buf_name = f"_cfg_uncond_buf_{key_hex}"
                 self.register_buffer(buf_name, val.detach().clone())
                 self._uncond_buffer_map[key] = buf_name
+            elif _contains_tensor(val):
+                leaf_idx = [0]
+
+                def _reg_leaf(node: Any) -> Any:
+                    if isinstance(node, Tensor):
+                        bname = f"_cfg_uncond_buf_{key_hex}_leaf_{leaf_idx[0]}"
+                        leaf_idx[0] += 1
+                        self.register_buffer(
+                            bname, node.detach().clone(), persistent=False
+                        )
+                        return _BufferRef(bname)
+                    if isinstance(node, dict):
+                        # Register leaf buffers in canonical sorted-key order so
+                        # state_dict() / load_state_dict() stay insertion-order
+                        # independent, then rebuild the template in caller order!
+                        refs: Dict[Any, Any] = {}
+                        for dk in sorted(
+                            node.keys(), key=lambda x: (type(x).__name__, str(x))
+                        ):
+                            refs[dk] = _reg_leaf(node[dk])
+                        return {dk: refs[dk] for dk in node}
+                    if isinstance(node, list):
+                        return [_reg_leaf(v) for v in node]
+                    if isinstance(node, tuple):
+                        items = [_reg_leaf(v) for v in node]
+                        if hasattr(node, "_fields"):
+                            return type(node)(*items)
+                        return tuple(items)
+                    return node
+
+                self._uncond_nested_templates[key] = _reg_leaf(val)
             else:
                 self._uncond_non_tensor_kwargs[key] = val
 
@@ -301,6 +403,8 @@ class CFGModelWrapper(ModelWrapper):
         out: Dict[str, Any] = dict(self._uncond_non_tensor_kwargs)
         for key, buf_name in self._uncond_buffer_map.items():
             out[key] = self._buffers[buf_name]
+        for key, tmpl in self._uncond_nested_templates.items():
+            out[key] = _materialize_nested(tmpl, self._buffers)
         return out
 
     def _build_uncond_extras(self, extras: Dict[str, Any]) -> Dict[str, Any]:
@@ -309,6 +413,8 @@ class CFGModelWrapper(ModelWrapper):
             uncond_extras[key] = val
         for key, buf_name in self._uncond_buffer_map.items():
             uncond_extras[key] = self._buffers[buf_name]
+        for key, tmpl in self._uncond_nested_templates.items():
+            uncond_extras[key] = _materialize_nested(tmpl, self._buffers)
         return uncond_extras
 
     def _try_batched_forward(
@@ -344,7 +450,9 @@ class CFGModelWrapper(ModelWrapper):
         for key, cond_val in extras.items():
             uncond_val = uncond_extras[key]
             is_replaced = (
-                key in self._uncond_buffer_map or key in self._uncond_non_tensor_kwargs
+                key in self._uncond_buffer_map
+                or key in self._uncond_nested_templates
+                or key in self._uncond_non_tensor_kwargs
             )
             if not is_replaced:
                 if isinstance(cond_val, Tensor):
@@ -418,6 +526,7 @@ class CFGModelWrapper(ModelWrapper):
             k
             for k in (
                 *self._uncond_buffer_map.keys(),
+                *self._uncond_nested_templates.keys(),
                 *self._uncond_non_tensor_kwargs.keys(),
             )
             if k not in call_extras

@@ -1101,6 +1101,293 @@ class TestCFGModelWrapper(unittest.TestCase):
         out_gi = cfg_gi(torch.ones(2, 2), torch.tensor([0.9, 0.9]), y=torch.ones(2, 2))
         self.assertEqual(out_gi.dtype, torch.float64)
 
+        # 5. Subnormal positive probabilities in mode="log_prob" (must NOT clamp 3.78e-44
+        #    up to finfo.tiny!), dtype-independent w>1 / w<0 zero-denominator limit, and
+        #    exact u_cond == u_uncond bitwise parity for 0 < w < 1 in mode="linear"!
+        class _SoftmaxModel(nn.Module):
+            def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                return y.softmax(dim=-1)
+
+        for dev in self._devices():
+            with self.subTest(device=dev):
+                c_sub = torch.tensor([[-46.0, 0.0]], device=dev).repeat(2, 1)
+                u_sub = torch.tensor([[-100.0, 0.0]], device=dev).repeat(2, 1)
+                for batched_flag in (True, False):
+                    cfg_sub = CFGModelWrapper(
+                        _SoftmaxModel(),
+                        uncond_kwargs={"y": u_sub},
+                        guidance_scale=2.0,
+                        mode="log_prob",
+                        guidance_interval=(0.25, 0.75),
+                        batched=batched_flag,
+                    )
+                    out_sub = cfg_sub(
+                        torch.zeros(2, 1, device=dev),
+                        torch.tensor([0.5, 0.125], device=dev),
+                        y=c_sub,
+                    )
+                    self.assertAlmostEqual(
+                        float(out_sub[0, 0].item()), 0.999658934, delta=1e-4
+                    )
+                    torch.testing.assert_close(
+                        out_sub[1], c_sub[1].softmax(dim=-1), rtol=1e-6, atol=1e-6
+                    )
+                # Subnormal log_prob backward stays finite (detached < finfo.tiny)!
+                logits_sub = nn.Parameter(
+                    torch.tensor([[-100.0, 0.0], [-46.0, 0.0]], device=dev)
+                )
+
+                class _TableSoftmax(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, y: Tensor) -> Tensor:
+                        return logits_sub[y].softmax(dim=-1)
+
+                cfg_sub_g = CFGModelWrapper(
+                    _TableSoftmax(),
+                    uncond_kwargs={"y": torch.tensor([0], device=dev)},
+                    guidance_scale=2.0,
+                    mode="log_prob",
+                )
+                out_sub_g = cfg_sub_g(
+                    torch.zeros(1, 1, device=dev),
+                    torch.tensor([0.5], device=dev),
+                    y=torch.tensor([1], device=dev),
+                )
+                (g_sub,) = torch.autograd.grad(out_sub_g[0, 1], (logits_sub,))
+                self.assertTrue(torch.isfinite(g_sub).all().item())
+                g_eq = torch.Generator(device=dev).manual_seed(77)
+                y_eq = torch.randn(1024, 4, device=dev, generator=g_eq)
+                cfg_eq = CFGModelWrapper(
+                    _AddModel(),
+                    uncond_kwargs={"y": y_eq},
+                    guidance_scale=0.3,
+                    mode="linear",
+                    batched=False,
+                )
+                out_eq = cfg_eq(
+                    torch.zeros_like(y_eq), torch.tensor(0.5, device=dev), y=y_eq
+                )
+                self.assertTrue(torch.equal(out_eq, y_eq))
+                # Equal endpoints keep independent gradients (1 - w, w) even at
+                # w = 1 - 2^-27 (near 1.0), while unequal near-1 endpoints stay
+                # strictly inside the convex hull!
+                u_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
+                c_eq_g = torch.tensor([[3.0, -5.0]], device=dev, requires_grad=True)
+                b_eq_g = _blend_cfg(c_eq_g, u_eq_g, 0.3, "linear")
+                self.assertTrue(torch.equal(b_eq_g, c_eq_g))
+                gc_eq, gu_eq = torch.autograd.grad(b_eq_g.sum(), (c_eq_g, u_eq_g))
+                torch.testing.assert_close(
+                    gc_eq, torch.full_like(c_eq_g, 0.3), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    gu_eq, torch.full_like(u_eq_g, 0.7), rtol=1e-6, atol=1e-6
+                )
+                u_near1 = torch.tensor([[0.5]], device=dev, requires_grad=True)
+                c_near1 = torch.tensor([[0.5]], device=dev, requires_grad=True)
+                b_near1 = _blend_cfg(c_near1, u_near1, 1.0 - 2.0**-27, "linear")
+                self.assertTrue(torch.equal(b_near1, c_near1))
+                gu_near1 = torch.autograd.grad(b_near1.sum() * (2.0**27), u_near1)[0]
+                torch.testing.assert_close(
+                    gu_near1, torch.ones_like(u_near1), rtol=1e-6, atol=1e-6
+                )
+                for uu_v, uc_v, w_v, exp_v in (
+                    ([[1e8, 1e8]], [[1.0, 0.0]], 1.0 - 1e-8, [[2.0, 1.0]]),
+                    ([[2.0**27]], [[1.0]], 1.0 - 2.0**-27, [[2.0]]),
+                    ([[2.0**27]], [[1.0]], 1.0 - 2.0**-24, [[9.0]]),
+                ):
+                    cfg_hull = CFGModelWrapper(
+                        _AddModel(),
+                        uncond_kwargs={"y": torch.tensor(uu_v, device=dev)},
+                        guidance_scale=w_v,
+                        mode="linear",
+                        batched=False,
+                    )
+                    out_hull = cfg_hull(
+                        torch.zeros_like(torch.tensor(uc_v, device=dev)),
+                        torch.tensor(0.5, device=dev),
+                        y=torch.tensor(uc_v, device=dev),
+                    )
+                    torch.testing.assert_close(
+                        out_hull,
+                        torch.tensor(exp_v, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                # Complex tensors in mode="linear" promote complex64+float64 -> complex128
+                # cleanly without real-only isneginf crashes, while mode="log_prob" raises TypeError!
+                c_cx = torch.tensor(
+                    [[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex64, device=dev
+                )
+                u_f64 = torch.tensor([[0.5, -0.5]], dtype=torch.float64, device=dev)
+                out_cx = _blend_cfg(c_cx, u_f64, 0.5, "linear")
+                self.assertEqual(out_cx.dtype, torch.complex128)
+                torch.testing.assert_close(
+                    out_cx,
+                    0.5 * u_f64.to(torch.complex128) + 0.5 * c_cx.to(torch.complex128),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                out_cx_ext = _blend_cfg(c_cx, u_f64, 2.0, "linear")
+                self.assertEqual(out_cx_ext.dtype, torch.complex128)
+                with self.assertRaises(TypeError):
+                    _blend_cfg(c_cx, u_f64, 2.0, "log_prob")
+
+                # Nested dict/list/tuple tensors in uncond_kwargs register as persistent
+                # buffers so .to(device) moves them cleanly (e.g. UNetModel extra={"label": ...})!
+                class _ExtraDictModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                        return x + extra["label"].to(dtype=x.dtype) + extra["pair"][0]
+
+                cfg_nested = CFGModelWrapper(
+                    _ExtraDictModel(),
+                    uncond_kwargs={
+                        "extra": {
+                            "label": torch.zeros(1, 2),
+                            "pair": (torch.zeros(1, 2), "tag"),
+                        }
+                    },
+                    guidance_scale=2.0,
+                ).to(dev)
+                out_nested = cfg_nested(
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor(0.5, device=dev),
+                    extra={
+                        "label": torch.ones(1, 2, device=dev),
+                        "pair": (torch.ones(1, 2, device=dev), "tag"),
+                    },
+                )
+                torch.testing.assert_close(
+                    out_nested,
+                    torch.full((1, 2), 5.0, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                self.assertEqual(
+                    cfg_nested.uncond_kwargs["extra"]["label"].device.type, dev
+                )
+                # Missing nested key raises ValueError; dict insertion order & namedtuple stay intact!
+                with self.assertRaises(ValueError):
+                    cfg_nested(
+                        torch.ones(1, 2, device=dev), torch.tensor(0.5, device=dev)
+                    )
+                from collections import namedtuple
+
+                _Pair = namedtuple("_Pair", ["first", "second"])
+
+                class _OrderedModel(nn.Module):
+                    def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                        first_val = next(iter(extra.values()))
+                        return x + first_val.first
+
+                cfg_ord = CFGModelWrapper(
+                    _OrderedModel(),
+                    uncond_kwargs={
+                        "extra": {
+                            "z_first": _Pair(torch.zeros(1, 2), "a"),
+                            "a_second": _Pair(torch.ones(1, 2), "b"),
+                        }
+                    },
+                    guidance_scale=2.0,
+                ).to(dev)
+                self.assertEqual(
+                    list(cfg_ord.uncond_kwargs["extra"].keys()),
+                    ["z_first", "a_second"],
+                )
+                self.assertIsInstance(cfg_ord.uncond_kwargs["extra"]["z_first"], _Pair)
+                out_ord = cfg_ord(
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor(0.5, device=dev),
+                    extra={
+                        "z_first": _Pair(torch.full((1, 2), 0.5, device=dev), "a"),
+                        "a_second": _Pair(torch.ones(1, 2, device=dev), "b"),
+                    },
+                )
+                torch.testing.assert_close(
+                    out_ord, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
+
+    def test_log_prob_underflowed_zeros_match_float64_logit_oracle(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        # float32 softmax rounds tokens ~104 nats below the row max to exact 0;
+        # such zeros must NOT hijack guided mass. Oracle: float64 CFG from logits.
+        g = torch.Generator().manual_seed(2610)
+        lu = torch.randn(128, 4096, generator=g, dtype=torch.float64) * 20.0
+        lc = lu + torch.randn(128, 4096, generator=g, dtype=torch.float64)
+        for dev in self._devices():
+            for w in (1.5, 3.0, -0.5):
+                with self.subTest(device=dev, w=w):
+                    pu = torch.softmax(lu, -1).float().to(dev)
+                    pc = torch.softmax(lc, -1).float().to(dev)
+                    zeros = (pu == 0) & (pc > 0) if w > 1.0 else (pc == 0) & (pu > 0)
+                    self.assertTrue(bool(zeros.any()))
+                    ideal = torch.softmax(
+                        (1.0 - w) * torch.log_softmax(lu, -1)
+                        + w * torch.log_softmax(lc, -1),
+                        -1,
+                    )
+                    out = _blend_cfg(pc, pu, w, "log_prob").double().cpu()
+                    tv = 0.5 * (out - ideal).abs().sum(-1)
+                    self.assertLess(float(tv.max()), 1e-4)
+
+    def test_nested_uncond_buffers_keep_state_dict_keys_and_batching(self) -> None:
+        class _Model(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = nn.Linear(2, 2)
+
+            def forward(self, x: Tensor, t: Tensor, extra: dict) -> Tensor:
+                emb = extra["emb"]
+                return self.lin(x) + (0.0 if emb is None else emb)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            model = _Model()
+        null = torch.full((3, 2), 5.0)
+        cfg = CFGModelWrapper(
+            model, uncond_kwargs={"extra": {"emb": null}}, guidance_scale=2.0
+        )
+        self.assertEqual(len(list(cfg.buffers())), 1)
+        self.assertEqual(
+            sorted(cfg.state_dict().keys()), ["model.lin.bias", "model.lin.weight"]
+        )
+        cfg.load_state_dict(
+            {f"model.{k}": v for k, v in model.state_dict().items()}, strict=True
+        )
+        x = torch.randn(3, 2, generator=torch.Generator().manual_seed(1))
+        t = torch.full((3,), 0.5)
+        with torch.no_grad():
+            out = cfg(x, t, extra={"emb": None})
+            u_c = model(x, t, extra={"emb": None})
+            u_u = model(x, t, extra={"emb": null})
+        torch.testing.assert_close(out, u_u + 2.0 * (u_c - u_u), rtol=0.0, atol=1e-6)
+        try:
+            cfg(x, t)
+            raised: Optional[Exception] = None
+        except Exception as exc:
+            raised = exc
+        self.assertIsInstance(raised, ValueError)
+
+    def test_complex_linear_blend_special_values_and_log_prob_type_error(self) -> None:
+        from flow_matching.utils.cfg_wrapper import _blend_cfg
+
+        c = torch.tensor([[1.0 + 2.0j, 3.0 - 1.0j]], dtype=torch.complex64)
+        u = torch.tensor([[0.5, -0.5]], dtype=torch.float64)
+        out = _blend_cfg(c, u, 2.0, "linear")
+        expected = u.to(torch.complex128) + 2.0 * (c.to(torch.complex128) - u)
+        torch.testing.assert_close(out, expected, rtol=0.0, atol=1e-6)
+        # Complex special values match real path component-wise (inf+0j, not NaN)!
+        c_inf = torch.tensor([[complex(float("inf"), 0.0)]], dtype=torch.complex64)
+        u_one = torch.tensor([[1.0 + 0.0j]], dtype=torch.complex64)
+        out_inf = _blend_cfg(c_inf, u_one, 0.5, "linear")
+        self.assertTrue(torch.isposinf(out_inf.real).all().item())
+        self.assertEqual(float(out_inf.imag.item()), 0.0)
+        try:
+            _blend_cfg(c, u, 2.0, "log_prob")
+            raised: Optional[Exception] = None
+        except Exception as exc:
+            raised = exc
+        self.assertIsInstance(raised, TypeError)
+
 
 if __name__ == "__main__":
     unittest.main()
