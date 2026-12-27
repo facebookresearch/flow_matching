@@ -344,36 +344,9 @@ class CFGModelWrapper(ModelWrapper):
                 self.register_buffer(buf_name, val.detach().clone())
                 self._uncond_buffer_map[key] = buf_name
             elif _contains_tensor(val):
-                leaf_idx = [0]
-
-                def _reg_leaf(node: Any) -> Any:
-                    if isinstance(node, Tensor):
-                        bname = f"_cfg_uncond_buf_{key_hex}_leaf_{leaf_idx[0]}"
-                        leaf_idx[0] += 1
-                        self.register_buffer(
-                            bname, node.detach().clone(), persistent=False
-                        )
-                        return _BufferRef(bname)
-                    if isinstance(node, dict):
-                        # Register leaf buffers in canonical sorted-key order so
-                        # state_dict() / load_state_dict() stay insertion-order
-                        # independent, then rebuild the template in caller order!
-                        refs: Dict[Any, Any] = {}
-                        for dk in sorted(
-                            node.keys(), key=lambda x: (type(x).__name__, str(x))
-                        ):
-                            refs[dk] = _reg_leaf(node[dk])
-                        return {dk: refs[dk] for dk in node}
-                    if isinstance(node, list):
-                        return [_reg_leaf(v) for v in node]
-                    if isinstance(node, tuple):
-                        items = [_reg_leaf(v) for v in node]
-                        if hasattr(node, "_fields"):
-                            return type(node)(*items)
-                        return tuple(items)
-                    return node
-
-                self._uncond_nested_templates[key] = _reg_leaf(val)
+                self._uncond_nested_templates[key] = self._register_nested_uncond(
+                    key, val
+                )
             else:
                 self._uncond_non_tensor_kwargs[key] = val
 
@@ -397,11 +370,50 @@ class CFGModelWrapper(ModelWrapper):
             raise TypeError(f"batched must be a bool, got {type(batched).__name__}.")
         self.batched: bool = batched
 
+    def _register_nested_uncond(self, key: str, val: Any) -> Any:
+        """Register nested tensor leaves as non-persistent buffers and return a template."""
+        key_hex = key.encode("utf-8").hex()
+        leaf_idx = [0]
+
+        def _reg_leaf(node: Any) -> Any:
+            if isinstance(node, Tensor):
+                bname = f"_cfg_uncond_buf_{key_hex}_leaf_{leaf_idx[0]}"
+                leaf_idx[0] += 1
+                self.register_buffer(bname, node.detach().clone(), persistent=False)
+                return _BufferRef(bname)
+            if isinstance(node, dict):
+                # Register leaf buffers in canonical sorted-key order so
+                # state_dict() / load_state_dict() stay insertion-order
+                # independent, then rebuild the template in caller order.
+                refs: Dict[Any, Any] = {}
+                for dk in sorted(node.keys(), key=lambda x: (type(x).__name__, str(x))):
+                    refs[dk] = _reg_leaf(node[dk])
+                return {dk: refs[dk] for dk in node}
+            if isinstance(node, list):
+                return [_reg_leaf(v) for v in node]
+            if isinstance(node, tuple):
+                items = [_reg_leaf(v) for v in node]
+                if hasattr(node, "_fields"):
+                    return type(node)(*items)
+                return tuple(items)
+            return node
+
+        return _reg_leaf(val)
+
     def __setstate__(self, state: Dict[str, Any]) -> None:
         # Objects pickled before nested ``uncond_kwargs`` templates existed (#261)
-        # have no template table; their nested values are plain kwargs.
+        # have no template table; migrate any legacy nested tensors into
+        # non-persistent buffers so subsequent ``.to()``/``.double()`` moves them.
+        had_templates = "_uncond_nested_templates" in state
         state.setdefault("_uncond_nested_templates", {})
         super().__setstate__(state)  # type: ignore[no-untyped-call]
+        if not had_templates:
+            for key, val in list(self._uncond_non_tensor_kwargs.items()):
+                if _contains_tensor(val):
+                    del self._uncond_non_tensor_kwargs[key]
+                    self._uncond_nested_templates[key] = self._register_nested_uncond(
+                        key, val
+                    )
 
     @property
     def uncond_kwargs(self) -> Dict[str, Any]:

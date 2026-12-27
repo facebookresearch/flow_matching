@@ -16,6 +16,13 @@ from flow_matching.utils import CFGModelWrapper, ModelWrapper
 from torch import nn, Tensor
 
 
+class _NestedBasisModel(nn.Module):
+    """Module taking nested tensor kwargs for legacy unpickle + .double() tests."""
+
+    def forward(self, x: Tensor, t: Tensor, cond: dict[str, list[Tensor]]) -> Tensor:
+        return x @ cond["basis"][0]
+
+
 class _CountingConditionalModel(nn.Module):
     """Real linear-plus-condition velocity field that records call count & shapes."""
 
@@ -1412,6 +1419,36 @@ class TestCFGModelWrapper(unittest.TestCase):
                     self.fail(f"unpickled CFGModelWrapper is not usable: {exc}")
                 torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
                 self.assertEqual(restored._uncond_nested_templates, {})
+
+        # Legacy pickle with nested tensors in _uncond_non_tensor_kwargs also
+        # migrates leaves to non-persistent buffers so .double()/.to() moves them!
+        basis_u = torch.eye(3, dtype=torch.float32)
+        cfg_nested = CFGModelWrapper(
+            _NestedBasisModel(),
+            uncond_kwargs={"cond": {"basis": [basis_u]}},
+            guidance_scale=1.5,
+        )
+        # Replicate exact pre-#261 pickle layout (nested value stored as plain kwarg,
+        # no _uncond_nested_templates and no nested leaf buffers).
+        del cfg_nested.__dict__["_uncond_nested_templates"]
+        for bname in [
+            n for n in list(cfg_nested._buffers) if n.startswith("_cfg_uncond_buf_")
+        ]:
+            del cfg_nested._buffers[bname]
+        cfg_nested._uncond_non_tensor_kwargs["cond"] = {"basis": [basis_u.clone()]}
+        restored_nested = pickle.loads(pickle.dumps(cfg_nested))
+        restored_nested.double()
+        self.assertEqual(
+            restored_nested.uncond_kwargs["cond"]["basis"][0].dtype, torch.float64
+        )
+        with torch.no_grad():
+            out_64 = restored_nested(
+                x.double(),
+                t.double(),
+                cond={"basis": [torch.eye(3, dtype=torch.float64) * 2.0]},
+            )
+        self.assertEqual(out_64.dtype, torch.float64)
+        torch.testing.assert_close(out_64, x.double() * 2.5, rtol=1e-12, atol=1e-12)
 
 
 if __name__ == "__main__":

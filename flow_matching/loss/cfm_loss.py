@@ -191,11 +191,15 @@ class ConditionalFlowMatchingLoss(_Loss):
       (such as ``VPScheduler`` / ``LinearVPScheduler`` at :math:`t = 1` or
       ``PolynomialConvexScheduler(n < 1)`` at :math:`t = 0`) remain non-finite
       unless those samples are masked out or sampled inside :math:`(0, 1)`.
-      Note that ``velocity_equivalent`` grows without bound at one endpoint (on
-      ``CondOTScheduler``, :math:`1 / (1 - t)^2` for ``"x_1"`` and
-      :math:`1 / t^2` for ``"x_0"`` prediction); with low-precision training
-      (e.g. ``float16``), sample :math:`t` away from that endpoint (for example
-      in ``[0.02, 0.98]``) or use ``"min_snr"`` / ``"uniform"`` weighting.
+      Note that for endpoint prediction (``"x_1"`` / ``"x_0"``), the analytical
+      ``velocity_equivalent`` weight grows without bound near one endpoint until
+      the denominator reaches ``eps`` (on ``CondOTScheduler``,
+      :math:`1 / (1 - t)^2` for ``"x_1"`` and :math:`1 / t^2` for ``"x_0"``,
+      whereas ``prediction_type="velocity"`` uses weight 1 throughout); with
+      low-precision training (e.g. ``float16``), the clamped weight can still
+      overflow gradients near that endpoint, so sample :math:`t` away from it
+      (for example in ``[0.02, 0.98]``) or use ``"min_snr"`` / ``"uniform"``
+      weighting.
     - ``"min_snr"``: Min-SNR-:math:`\gamma` weighting using
       :math:`\operatorname{SNR}(t) = (\alpha_t / \sigma_t)^2` from ``path``:
       :math:`\min(\operatorname{SNR}(t), \gamma)` for ``"x_1"``,
