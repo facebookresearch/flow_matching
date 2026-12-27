@@ -1287,6 +1287,24 @@ class TestMinibatchOTCoupling(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
+        # 1b. Static fullgraph compile of every cost with normalize_cost=False
+        # (PyTorch 2.1-2.14 cannot trace `del` of closure cells: DELETE_DEREF).
+        for cost_s in ("sq_euclidean", "euclidean"):
+            try:
+                cf_u = torch.compile(
+                    lambda x, y, c=cost_s: sinkhorn_plan(
+                        x, y, cost=c, normalize_cost=False
+                    ),
+                    fullgraph=True,
+                    backend="aot_eager",
+                )
+                torch.testing.assert_close(
+                    cf_u(a_c, b_c),
+                    sinkhorn_plan(a_c, b_c, cost=cost_s, normalize_cost=False),
+                )
+            finally:
+                torch._dynamo.reset()
+
         # 2. make_fx(fake & symbolic) on sample_ot_coupling + symbolic B replay on sinkhorn_plan
         for mode in ("fake", "symbolic"):
             gm_s = make_fx(
@@ -1331,6 +1349,26 @@ class TestMinibatchOTCoupling(unittest.TestCase):
         p32 = sinkhorn_plan(x32, y32, reg=1e-35, num_iters=20)
         gx, gy = torch.autograd.grad(p32.square().sum(), (x32, y32))
         self.assertTrue(torch.isfinite(gx).all() and torch.isfinite(gy).all())
+
+        # 3b. The same tiny-reg annealing cap on the deferred-scale (normalize_cost=False) branch
+        for cost_t in ("sq_euclidean", "euclidean"):
+            c_t = c64 if cost_t == "sq_euclidean" else c64.sqrt()
+            p_t = sinkhorn_plan(
+                x64, y64, reg=1e-250, num_iters=100, cost=cost_t, normalize_cost=False
+            )
+            self.assertLess((p_t * c_t).sum().item(), c_t.mean().item() * 0.75)
+            self.assertGreater(p_t.max().item(), 0.16)
+            x32_t = x64.float().requires_grad_(True)
+            p32_t = sinkhorn_plan(
+                x32_t,
+                y64.float(),
+                reg=1e-35,
+                num_iters=20,
+                cost=cost_t,
+                normalize_cost=False,
+            )
+            (gx_t,) = torch.autograd.grad(p32_t.square().sum(), (x32_t,))
+            self.assertTrue(torch.isfinite(gx_t).all())
 
         # 4. Unnormalized large coordinates: sq_euclidean f64, euclidean f32, manifold_sq f32
         x_sq64 = torch.tensor([[-1.5e308], [-1.5e308], [1.5e308]], dtype=torch.float64)
@@ -1528,17 +1566,41 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 torch.testing.assert_close(
                     ga_hi[0, 1].item(), exp_g, rtol=1e-4, atol=1e-4
                 )
-        # Large elem_w (> 4M) eager differentiable cdist backward path (O(B*D) memory, coincident-safe)
+        # _SqEuclideanCdistFn: exact gradients (and double backward) on its own, and on the
+        # eager sinkhorn path that uses it (B=128, D=1000 is not small_work) against the
+        # functorch path, which bypasses the Function and differentiates direct differences.
+        from flow_matching.path.ot_coupling import _SqEuclideanCdistFn
+
+        g_fn = torch.Generator().manual_seed(29)
+        a_fn = torch.randn(5, 3, dtype=torch.float64, generator=g_fn).requires_grad_(
+            True
+        )
+        b_fn = torch.randn(4, 3, dtype=torch.float64, generator=g_fn).requires_grad_(
+            True
+        )
         with torch.random.fork_rng(devices=[]):
-            torch.default_generator.manual_seed(7)
-            a_cd = torch.randn(100, 420, dtype=torch.float32, requires_grad=True)
-            b_cd = torch.cat(
-                [a_cd[:8].detach(), torch.randn(92, 420, dtype=torch.float32)], dim=0
-            ).requires_grad_(True)
-        P_cd = sinkhorn_plan(a_cd, b_cd, reg=1.0, normalize_cost=False, num_iters=5)
-        ga_cd, gb_cd = torch.autograd.grad(P_cd.sum(), (a_cd, b_cd))
-        self.assertTrue(torch.isfinite(ga_cd).all())
-        self.assertTrue(torch.isfinite(gb_cd).all())
+            torch.default_generator.manual_seed(29)
+            self.assertTrue(
+                torch.autograd.gradcheck(_SqEuclideanCdistFn.apply, (a_fn, b_fn))
+            )
+            self.assertTrue(
+                torch.autograd.gradgradcheck(_SqEuclideanCdistFn.apply, (a_fn, b_fn))
+            )
+        x_fn = torch.randn(128, 1000, dtype=torch.float64, generator=g_fn)
+        y_fn = torch.randn(128, 1000, dtype=torch.float64, generator=g_fn)
+        w_fn = torch.randn(128, 128, dtype=torch.float64, generator=g_fn)
+
+        def _fn_loss(xx: torch.Tensor, yy: torch.Tensor) -> torch.Tensor:
+            return (
+                sinkhorn_plan(xx, yy, reg=0.5, num_iters=5, normalize_cost=False) * w_fn
+            ).sum()
+
+        x_req = x_fn.clone().requires_grad_(True)
+        y_req = y_fn.clone().requires_grad_(True)
+        g_eager = torch.autograd.grad(_fn_loss(x_req, y_req), (x_req, y_req))
+        g_func = torch.func.grad(_fn_loss, argnums=(0, 1))(x_fn, y_fn)
+        for ge, gf in zip(g_eager, g_func):
+            torch.testing.assert_close(ge, gf, rtol=1e-9, atol=1e-12)
 
         # Scale-invariant log_orth_l AD == central FD parity, per-coord shift (D=64000/64001 & D=2 1e9),
         # and high-range float32 manifold_sq Euclidean accuracy

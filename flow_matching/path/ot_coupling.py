@@ -358,15 +358,17 @@ def _pairwise_cost_matrix(
                 ).square()
         else:
             r_rows = max(1, 4_000_000 // max(1, batch_size * feat_w))
-            c_diff = torch.cat(
-                [
+            # Explicit loop (not a comprehension) so a_w / b_w are not closure cells:
+            # `del` of a cell emits DELETE_DEREF, which Dynamo on PyTorch 2.1-2.14
+            # (Python 3.10/3.11) cannot trace under fullgraph=True.
+            c_rows = []
+            for i0 in range(0, batch_size, r_rows):
+                c_rows.append(
                     (a_w[i0 : i0 + r_rows].unsqueeze(1) - b_w.unsqueeze(0))
                     .square()
                     .sum(dim=-1)
-                    for i0 in range(0, batch_size, r_rows)
-                ],
-                dim=0,
-            )
+                )
+            c_diff = torch.cat(c_rows, dim=0)
         del a_w, b_w
 
         # Pure cross-term -2 (w*a_u) @ (w*b_u)^T with symmetric half-row-min +
@@ -583,10 +585,12 @@ def sinkhorn_plan(
         normalize_cost (bool): If ``True``, divide the pairwise cost matrix by
             its mean (when positive, keeping normalization differentiable) so
             ``reg`` is scale-invariant across data scales. With ``False`` and
-            ``cost="sq_euclidean"``, costs are centered in float64 (float32 on
-            MPS) and smoothly blended between scaled squared differences and
-            the pure cross-term ``-2 a @ b^T`` independently of feature
-            dimension. Defaults to ``True``.
+            ``cost="sq_euclidean"``, costs are centered and smoothly blended
+            between scaled squared differences and the pure cross-term
+            ``-2 a @ b^T``; they are computed in float64 (float32 on MPS) when
+            ``x_0`` has at most 1M elements or ``B * B * D <= 16M``, and in the
+            input precision otherwise (float32 for half or float32 inputs).
+            Defaults to ``True``.
 
     Raises:
         TypeError: If arguments have invalid types.
