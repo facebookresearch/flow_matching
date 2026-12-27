@@ -998,6 +998,31 @@ class TestScheduler(unittest.TestCase):
                 torch.testing.assert_close(
                     z_out, torch.ones_like(z_out), rtol=1e-5, atol=1e-5
                 )
+            # Extreme min-subnormal b=B=5e-324 and VP(0, 1e-310) exact log-space value & grad
+            s_min = torch.tensor(
+                [math.exp(-0.5 * (math.log(5e-324) + math.log(0.25)))],
+                dtype=torch.float64,
+                device=dev,
+                requires_grad=True,
+            )
+            t_min = VPScheduler(5e-324, 5e-324).snr_inverse(s_min)
+            (g_min,) = torch.autograd.grad(t_min.sum(), (s_min,))
+            torch.testing.assert_close(t_min[0].item(), 0.75, rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(
+                (s_min * g_min)[0].item(), 0.5, rtol=1e-12, atol=1e-12
+            )
+            s_b0 = torch.tensor(
+                [math.exp(-0.5 * (math.log(1e-310) + math.log(0.125)))],
+                dtype=torch.float64,
+                device=dev,
+                requires_grad=True,
+            )
+            t_b0 = VPScheduler(0.0, 1e-310).snr_inverse(s_b0)
+            (g_b0,) = torch.autograd.grad(t_b0.sum(), (s_b0,))
+            torch.testing.assert_close(t_b0[0].item(), 0.5, rtol=1e-12, atol=1e-12)
+            torch.testing.assert_close(
+                (s_b0 * g_b0)[0].item(), 0.5, rtol=1e-12, atol=1e-12
+            )
 
 
 if __name__ == "__main__":

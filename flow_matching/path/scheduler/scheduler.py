@@ -848,16 +848,43 @@ class VPScheduler(Scheduler):
             and is_pos_inf_snr is not None
         ):
             finfo_c = torch.finfo(calc_dtype)
-            if B > float(finfo_c.max):
-                t_over_b_zero = torch.isfinite(T.detach())
-            elif B >= float(finfo_c.tiny):
-                t_over_b_zero = (T.detach() / T.new_full((), B)) == 0
+            if B < float(finfo_c.tiny):
+                # Subnormal B (e.g. 1e-310 or 5e-324 in float64): evaluate q in
+                # log-space when -2*log_snr <= -40 so both value and derivative
+                # stay exact even when T underflows calc_dtype.
+                half_log_2_over_B = 0.5 * (math.log(2.0) - math.log(B))
+                use_asym_b0 = (-2.0 * log_snr.detach()) <= -40.0
+                is_pos_b0 = (
+                    torch.isfinite(log_snr.detach())
+                    & (~is_zero_snr)
+                    & (~is_pos_inf_snr)
+                )
+                safe_ls_b0 = torch.where(
+                    use_asym_b0 & is_pos_b0, log_snr, torch.zeros_like(log_snr)
+                )
+                q_asym_b0 = torch.exp(
+                    torch.where(
+                        use_asym_b0 & is_pos_b0,
+                        half_log_2_over_B - safe_ls_b0,
+                        torch.zeros_like(log_snr),
+                    )
+                )
+                is_inf_T = torch.isinf(T) | is_zero_snr
+                is_zero_T = is_pos_inf_snr | ((~use_asym_b0) & (T == 0) & (~is_inf_T))
+                safe_T = torch.where(
+                    is_zero_T | is_inf_T | use_asym_b0, torch.ones_like(T), T
+                )
+                q_norm_b0 = (math.sqrt(2.0) / math.sqrt(B)) * torch.sqrt(safe_T)
+                q_fin = torch.where(use_asym_b0 & is_pos_b0, q_asym_b0, q_norm_b0)
             else:
-                t_over_b_zero = torch.zeros_like(is_zero_snr)
-            is_inf_T = torch.isinf(T) | is_zero_snr
-            is_zero_T = ((T == 0) | t_over_b_zero | is_pos_inf_snr) & (~is_inf_T)
-            safe_T = torch.where(is_zero_T | is_inf_T, torch.ones_like(T), T)
-            q_fin = (math.sqrt(2.0) / math.sqrt(B)) * torch.sqrt(safe_T)
+                if B > float(finfo_c.max):
+                    t_over_b_zero = torch.isfinite(T.detach())
+                else:
+                    t_over_b_zero = (T.detach() / T.new_full((), B)) == 0
+                is_inf_T = torch.isinf(T) | is_zero_snr
+                is_zero_T = ((T == 0) | t_over_b_zero | is_pos_inf_snr) & (~is_inf_T)
+                safe_T = torch.where(is_zero_T | is_inf_T, torch.ones_like(T), T)
+                q_fin = (math.sqrt(2.0) / math.sqrt(B)) * torch.sqrt(safe_T)
             q = torch.where(
                 is_zero_T,
                 torch.zeros_like(T),
@@ -869,15 +896,17 @@ class VPScheduler(Scheduler):
         b_s = b / scale
         B_s = B / scale
         finfo_s = None if out_dtype.is_complex else torch.finfo(calc_dtype)
+        used_log_T_s = False
         if (
             finfo_s is not None
             and is_zero_snr is not None
             and is_pos_inf_snr is not None
             and scale < float(finfo_s.tiny)
         ):
-            # Subnormal scale in calc_dtype (e.g. b=B=1e-310 in float64): evaluate
-            # T / scale in log-space so represented subnormal T/scale ratios stay
-            # exact in forward, reverse AD, and JVP without 1 / scale overflow.
+            used_log_T_s = True
+            # Subnormal scale in calc_dtype (e.g. b=B=1e-310 or 5e-324 in float64):
+            # evaluate T / scale in log-space so represented ratios stay exact in
+            # forward, reverse AD, and JVP even when T itself underflows to 0.
             log_scale = math.log(scale)
             log_fmax = math.log(float(finfo_s.max))
             # When -2 * log_snr <= -40, T = log1p(snr^-2) == exp(-2 * log_snr) to full
@@ -918,11 +947,14 @@ class VPScheduler(Scheduler):
             if is_zero_snr is not None
             else (torch.isinf(T) | two_T_s_inf)
         )
-        is_zero_T = (
-            ((T == 0) | (T_s_raw == 0) | is_pos_inf_snr) & (~is_inf_T)
-            if is_pos_inf_snr is not None
-            else ((T == 0) | (T_s_raw == 0)) & (~is_inf_T)
-        )
+        if used_log_T_s and is_pos_inf_snr is not None:
+            is_zero_T = ((T_s_raw == 0) | is_pos_inf_snr) & (~is_inf_T)
+        else:
+            is_zero_T = (
+                ((T == 0) | (T_s_raw == 0) | is_pos_inf_snr) & (~is_inf_T)
+                if is_pos_inf_snr is not None
+                else ((T == 0) | (T_s_raw == 0)) & (~is_inf_T)
+            )
         is_special = is_zero_T | is_inf_T
         T_s = torch.where(is_special, torch.zeros_like(T_s_raw), T_s_raw)
         at_vertex = None
