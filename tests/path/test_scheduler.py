@@ -1048,6 +1048,58 @@ class TestScheduler(unittest.TestCase):
                         (s_n * g_n)[0].item(), q_n, rtol=1e-4, atol=1e-5
                     )
 
+    def test_bf16_exponent_half_kappa_inverse_tiny_n_snr_minus_one_and_f64_poly_grad(
+        self,
+    ) -> None:
+        """bf16 Poly exponents, half kappa_inverse, n < float32.tiny, snr = -1, and float64 Poly(n < 1) d_alpha_t."""
+        # bfloat16 must not round the exponent (1.1 -> 1.1015625, 257 -> 256): compare with
+        # the float64 value rounded once to bfloat16.
+        for n, t_val in ((257.0, 0.69921875), (1.1, 0.30078125)):
+            out = PolynomialConvexScheduler(n)(
+                torch.tensor([t_val], dtype=torch.bfloat16)
+            )
+            exp_alpha = torch.tensor([t_val**n], dtype=torch.float64).to(torch.bfloat16)
+            torch.testing.assert_close(out.alpha_t, exp_alpha, rtol=0.0, atol=0.0)
+        # Half-precision kappa_inverse for an ordinary exponent: k ** (1 / 0.75).
+        for dt in (torch.bfloat16, torch.float16):
+            k = torch.tensor([0.0028820037841796875, 0.3, 0.9], dtype=dt)
+            exp_k = (k.to(torch.float64) ** (1.0 / 0.75)).to(dt)
+            torch.testing.assert_close(
+                PolynomialConvexScheduler(0.75).kappa_inverse(k),
+                exp_k,
+                rtol=0.0,
+                atol=0.0,
+            )
+        # float32 snr_inverse with 1 / n > float32.max (n is subnormal in float32).
+        exp_39 = math.exp(-math.log1p(1.0 / 3.0e38) / 1e-39)
+        torch.testing.assert_close(
+            PolynomialConvexScheduler(1e-39).snr_inverse(
+                torch.tensor([3.0e38], dtype=torch.float32)
+            ),
+            torch.tensor([exp_39], dtype=torch.float32),
+            rtol=1e-6,
+            atol=0.0,
+        )
+        # snr = -1 (kappa = -inf): NaN for non-integer 1 / n, +inf / -inf for even / odd 1 / n.
+        m1 = torch.tensor([-1.0], dtype=torch.float64)
+        for n_nan in (0.75, 3.0):
+            self.assertTrue(
+                torch.isnan(PolynomialConvexScheduler(n_nan).snr_inverse(m1)).all()
+            )
+        self.assertTrue(
+            torch.isposinf(PolynomialConvexScheduler(0.5).snr_inverse(m1)).all()
+        )
+        self.assertTrue(
+            torch.isneginf(PolynomialConvexScheduler(0.2).snr_inverse(m1)).all()
+        )
+        # float64 d_alpha_t of Poly(n < 1) stays within ~2 ulp of n * t ** (n - 1).
+        for n in (0.001, 0.25, 0.5, 0.75):
+            ts = [2.5e-29, 1e-10, 0.3] + ([5e-324] if n in (0.25, 0.5) else [])
+            out64 = PolynomialConvexScheduler(n)(torch.tensor(ts, dtype=torch.float64))
+            exp_d = torch.tensor([n * x ** (n - 1.0) for x in ts], dtype=torch.float64)
+            torch.testing.assert_close(out64.d_alpha_t, exp_d, rtol=4.5e-16, atol=0.0)
+            torch.testing.assert_close(out64.d_sigma_t, -exp_d, rtol=4.5e-16, atol=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

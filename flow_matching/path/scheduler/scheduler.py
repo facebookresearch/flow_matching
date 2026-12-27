@@ -70,9 +70,20 @@ def _zero_safe_neg_pow(x: Tensor, c: float, p: float) -> Tensor:
     is_zero = x_w == 0
     safe_x = torch.where(is_zero, x_w.new_ones(()), x_w)
     inf_signed = x_w.new_full((), math.copysign(float("inf"), c))
-    pow_val = math.copysign(1.0, c) * torch.exp(
-        math.log(abs(c)) + p * torch.log(safe_x)
-    )
+    # x**p overflows work_dt only for x < x_ovf (p near -1: float64 subnormals, or
+    # float32 on MPS). Use the log-space form only there: elsewhere c * x**p keeps
+    # one rounding per step (the log-space form loses up to ~|log(c * x**p)| ulp).
+    x_ovf = math.exp(math.log(float(torch.finfo(work_dt).max)) / p)
+    if x_ovf > 0.0:
+        use_log = safe_x < x_ovf
+        x_pow = torch.where(use_log, x_w.new_ones(()), safe_x)
+        x_log = torch.where(use_log, safe_x, x_w.new_ones(()))
+        log_val = math.copysign(1.0, c) * torch.exp(
+            math.log(abs(c)) + p * torch.log(x_log)
+        )
+        pow_val = torch.where(use_log, log_val, c * torch.pow(x_pow, p))
+    else:
+        pow_val = c * torch.pow(safe_x, p)
     out = torch.where(is_zero, inf_signed, pow_val)
     return out.to(dtype=x.dtype) if work_dt != x.dtype else out
 
@@ -630,9 +641,13 @@ class VPScheduler(Scheduler):
             is_inf_t = torch.isinf(t_acc) | (torch.abs(t_acc - 1.0) >= tail_thresh)
             safe_t = torch.where(is_inf_t, torch.ones_like(t_acc), t_acc)
             sqrt_half_B = (0.5 * B) ** 0.5
-            # Multiply by sqrt(B/2) before squaring so tiny B (e.g. 1e-40) with
-            # large finite t (1e20) does not overflow (1 - t)^2 prematurely.
-            T = ((1.0 - safe_t) * sqrt_half_B).square()
+            if tail_thresh < math.sqrt(float(torch.finfo(acc_dtype).max)):
+                # Unmasked (1 - t)^2 cannot overflow: keep the original evaluation order.
+                T = 0.5 * (1 - safe_t) ** 2 * B
+            else:
+                # Multiply by sqrt(B/2) before squaring so tiny B (e.g. 1e-40) with
+                # large finite t (1e20) does not overflow (1 - t)^2 prematurely.
+                T = ((1.0 - safe_t) * sqrt_half_B).square()
             dT = -(1.0 - safe_t) * B
             variance = -torch.expm1(-T)
             # When beta_min == 0, T = 0.5 * B * (1 - t)^2, so the (1 - t) factor
@@ -756,7 +771,11 @@ class VPScheduler(Scheduler):
             )
             is_tail = torch.isinf(t_w) | (torch.abs(one_minus_t) >= tail_1mt)
             safe_1mt = torch.where(is_tail, one_minus_t.new_zeros(()), one_minus_t)
-            T_w = safe_1mt * (0.5 * d_b * safe_1mt + b)
+            if tail_1mt < math.sqrt(float(torch.finfo(work_dt).max)):
+                # Unmasked (1 - t)^2 cannot overflow: keep the original evaluation order.
+                T_w = 0.5 * safe_1mt * safe_1mt * d_b + safe_1mt * b
+            else:
+                T_w = safe_1mt * (0.5 * d_b * safe_1mt + b)
             dT_w = -safe_1mt * d_b - b
         safe_T_w = T_w
         safe_dT_w = torch.where(is_tail, dT_w.new_zeros(()), dT_w)
@@ -829,10 +848,21 @@ class VPScheduler(Scheduler):
                 is_zero_snr | is_pos_inf_snr, torch.ones_like(snr_calc), snr_calc
             )
             log_snr = torch.log(safe_snr)
+            # T = log1p(snr^-2) = logaddexp(0, x) with x = -2 * log(snr). For x < -40,
+            # log1p(exp(x)) == exp(x) exactly; evaluate it directly there (masked) so
+            # 2nd-order AD stays finite at huge snr, and keep logaddexp elsewhere.
+            x_T = -2.0 * log_snr
+            use_exp = x_T < -40.0
+            x_lo = torch.where(use_exp, x_T, torch.zeros_like(x_T))
+            x_hi = torch.where(use_exp, torch.zeros_like(x_T), x_T)
             T = torch.where(
                 is_pos_inf_snr,
                 torch.zeros_like(log_snr),
-                F.softplus(-2.0 * log_snr, threshold=40),
+                torch.where(
+                    use_exp,
+                    torch.exp(x_lo),
+                    torch.logaddexp(torch.zeros_like(x_hi), x_hi),
+                ),
             )
         else:
             log_snr = torch.log(snr_calc)
@@ -851,10 +881,14 @@ class VPScheduler(Scheduler):
             if B <= 1.0:
                 # For small/subnormal B (including normal B = finfo.tiny..256*tiny
                 # where T itself can be subnormal at large SNR), evaluate q in
-                # log-space when -2*log_snr <= -40 so value and derivative stay exact.
+                # log-space at large SNR so value and derivative stay exact.
                 half_log_2_over_B = 0.5 * (math.log(2.0) - math.log(B))
                 log_fmax_c = math.log(float(finfo_c.max))
-                use_asym_b0 = (-2.0 * log_snr.detach()) <= -40.0
+                # Only where T = snr^-2 or dT/dsnr = -2 / snr^3 leaves the normal range;
+                # elsewhere sqrt(2 / B) * sqrt(T) keeps one rounding per step.
+                use_asym_b0 = (-2.0 * log_snr.detach()) <= min(
+                    -40.0, (2.0 / 3.0) * math.log(float(finfo_c.tiny))
+                )
                 is_pos_b0 = (
                     torch.isfinite(log_snr.detach())
                     & (~is_zero_snr)
