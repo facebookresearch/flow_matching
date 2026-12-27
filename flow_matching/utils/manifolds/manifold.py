@@ -474,20 +474,20 @@ def _euclidean_interp(
     return base + (c_first * half_u) * c_post
 
 
-def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor) -> Tensor:
-    """Compute ``d_alpha * (x_1 - x_0)`` with overflow-safe fallback and exact VJP.
+def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, half_u: Tensor) -> Tensor:
+    """Compute ``d_alpha * (x_1 - x_0)`` with one full-size product.
 
-    Uses ``d_alpha * (x_1 - x_0)`` whenever ``x_1 - x_0`` is finite (preserving
-    translation invariance such as ``1e8 -> 1e8 + 8``, subnormal amplification,
-    and exact large-cotangent / large-``d_alpha`` VJPs without ``*2 / *0.5``
-    overflow), falling back to ``d_alpha * x_1 - d_alpha * x_0`` only where
-    ``x_1 - x_0`` overflows finite opposite-sign spans (e.g. ``+-0.75 * finfo.max``).
+    Points with ``|d_alpha| <= 0.5`` use ``(2 * d_alpha) * half_u``, which stays
+    finite where ``x_1 - x_0`` overflows and whose VJP never exceeds the cotangent.
+    Other points use ``d_alpha * (x_1 - x_0)`` (exact VJP for any ``d_alpha``;
+    for ``0.5 < |d_alpha| < 1`` with ``|x_1 - x_0| > finfo.max``, velocity remains
+    ``+-inf`` as before). For normal values both forms equal the correctly rounded
+    ``d_alpha * (x_1 - x_0)``, and only the per-point coefficient selects the form.
     """
-    da = d_alpha.to(dtype=x_0.dtype)
-    u = x_1 - x_0
-    u_fin = torch.isfinite(u)
-    safe_u = torch.where(u_fin, u, x_0.new_zeros(()))
-    return torch.where(u_fin, da * safe_u, torch.add(da * x_1, da * x_0, alpha=-1.0))
+    da = d_alpha.to(dtype=half_u.dtype)
+    small = da.abs() <= 0.5
+    coef = torch.where(small, da * 2.0, da)
+    return coef * torch.where(small, half_u, x_1 - x_0)
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
@@ -712,13 +712,15 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 x_t = _euclidean_interp(x_0_f, x_1_f, a_f, half_u_f).to(
                     dtype=out_x_dtype
                 )
-                dx_t = _euclidean_vel(x_0_f, x_1_f, d_alpha_t).to(dtype=out_dx_dtype)
+                dx_t = _euclidean_vel(x_0_f, x_1_f, d_alpha_t, half_u_f).to(
+                    dtype=out_dx_dtype
+                )
             else:
                 x_0_p = x_0.to(dtype=pt_dtype)
                 x_1_p = x_1.to(dtype=pt_dtype)
                 half_u = _euclidean_half_disp(x_0_p, x_1_p)
                 x_t = _euclidean_interp(x_0_p, x_1_p, alpha_t, half_u)
-                dx_t = _euclidean_vel(x_0_p, x_1_p, d_alpha_t)
+                dx_t = _euclidean_vel(x_0_p, x_1_p, d_alpha_t, half_u)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t
