@@ -26,6 +26,11 @@ def _is_finite_real(val: float) -> bool:
     return float("-inf") < val < float("inf")
 
 
+def _is_non_integer_exponent(val: float) -> bool:
+    """Return True if finite ``val`` is not an exact integer (Dynamo-safe on PyTorch 2.1–2.16)."""
+    return _is_finite_real(val) and math.floor(val) != val
+
+
 class _InvalidSchedulerArgument(ValueError, AssertionError):
     """Exception matching both ``ValueError`` and ``AssertionError`` checks."""
 
@@ -423,7 +428,7 @@ class PolynomialConvexScheduler(ConvexScheduler):
         else:
             t_in = t
 
-        if not n.is_integer():
+        if _is_non_integer_exponent(n):
             alpha_w = _zero_safe_pow(t_in, n)
             sigma_pow_w = 1.0 - alpha_w
             if n < 1.0:
@@ -525,12 +530,12 @@ class PolynomialConvexScheduler(ConvexScheduler):
                             torch.exp(torch.log(safe_k) / safe_k.new_full((), n)),
                         ),
                     )
-                elif not inv_n.is_integer():
+                elif _is_non_integer_exponent(inv_n):
                     out_w = _zero_safe_pow(k_w, inv_n)
                 else:
                     out_w = torch.pow(k_w, inv_n)
                 return out_w.to(dtype=out_dt)
-        if not inv_n.is_integer():
+        if _is_non_integer_exponent(inv_n):
             return _zero_safe_pow(kappa, inv_n)
         return torch.pow(kappa, inv_n)
 
