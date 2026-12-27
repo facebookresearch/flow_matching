@@ -279,7 +279,7 @@ class ConvexScheduler(Scheduler):
             lo_res = self.kappa_inverse(kappa=kappa_lo)
             neg_inf_scalar = (
                 float("nan")
-                if not inv_n.is_integer()
+                if not _is_finite_real(inv_n) or _is_non_integer_exponent(inv_n)
                 else (float("inf") if int(inv_n) % 2 == 0 else float("-inf"))
             )
             lo_res = torch.where(is_neg_one, snr_w.new_full((), neg_inf_scalar), lo_res)
@@ -293,7 +293,7 @@ class ConvexScheduler(Scheduler):
             inv_n = 1.0 / n_val
             neg_inf_scalar = (
                 float("nan")
-                if not inv_n.is_integer()
+                if not _is_finite_real(inv_n) or _is_non_integer_exponent(inv_n)
                 else (float("inf") if int(inv_n) % 2 == 0 else float("-inf"))
             )
             kappa_t = torch.where(is_inf, one_w, kappa_t)
@@ -801,15 +801,25 @@ class VPScheduler(Scheduler):
         )
         b = self.beta_min
         B = self.beta_max
+        scale = max(b, B)
         if (
-            b == 0.0
-            and B > 0.0
-            and calc_dtype == torch.float32
+            calc_dtype == torch.float32
             and snr.device.type != "mps"
-            and math.sqrt(2.0) / math.sqrt(B) > float(torch.finfo(torch.float32).max)
+            and (
+                (
+                    b == 0.0
+                    and B > 0.0
+                    and (
+                        B < float(torch.finfo(torch.float32).tiny)
+                        or math.sqrt(2.0) / math.sqrt(B)
+                        > float(torch.finfo(torch.float32).max)
+                    )
+                )
+                or (b > 0.0 and scale < float(torch.finfo(torch.float32).tiny))
+            )
         ):
-            # In float64, sqrt(2 / B) <= 6.36e161 << float64.max for every positive
-            # Python float, keeping forward, reverse AD, and JVP exact for tiny B.
+            # Widen float32 to float64 off MPS for subnormal/tiny beta scales so
+            # T, T / scale, and sqrt(2 * T / B) stay normal and differentiable.
             calc_dtype = torch.float64
         snr_calc = snr.to(dtype=calc_dtype)
         is_zero_snr = (snr_calc == 0) if not out_dtype.is_complex else None
@@ -871,20 +881,45 @@ class VPScheduler(Scheduler):
             return (1.0 - q).to(dtype=out_dtype)
         # Normalize by scale = max(b, B) so b_s, B_s in [0, 1] never overflow b**2
         # (e.g. b=1e155) or underflow (e.g. b=B=1e-25) or blow up when b << B.
-        scale = max(b, B)
         b_s = b / scale
         B_s = B / scale
         finfo_s = None if out_dtype.is_complex else torch.finfo(calc_dtype)
-        if finfo_s is not None and scale < float(finfo_s.tiny):
-            # scale underflows calc_dtype to 0.0: any strictly positive T gives +inf,
-            # while T == 0 stays 0 and NaN (from negative/NaN snr) stays NaN.
-            safe_t_zero = torch.where(
-                torch.isfinite(T.detach()), T, torch.zeros_like(T)
+        if (
+            finfo_s is not None
+            and is_zero_snr is not None
+            and is_pos_inf_snr is not None
+            and scale < float(finfo_s.tiny)
+        ):
+            # Subnormal scale in calc_dtype (e.g. b=B=1e-310 in float64): evaluate
+            # T / scale in log-space so represented subnormal T/scale ratios stay
+            # exact in forward, reverse AD, and JVP without 1 / scale overflow.
+            log_scale = math.log(scale)
+            log_fmax = math.log(float(finfo_s.max))
+            # When -2 * log_snr <= -40, T = log1p(snr^-2) == exp(-2 * log_snr) to full
+            # IEEE precision; otherwise T >= 4e-18 is normal and log(T) is exact.
+            use_asym = (-2.0 * log_snr.detach()) <= -40.0
+            safe_T_log = torch.where(
+                (~use_asym) & (T.detach() > 0) & torch.isfinite(T.detach()),
+                T,
+                torch.ones_like(T),
             )
+            log_T_s = torch.where(
+                use_asym,
+                -2.0 * log_snr - log_scale,
+                torch.log(safe_T_log) - log_scale,
+            )
+            is_pos_valid = (
+                torch.isfinite(log_snr.detach()) & (~is_zero_snr) & (~is_pos_inf_snr)
+            )
+            ov_log = is_pos_valid & (log_T_s.detach() >= log_fmax)
+            safe_log_T_s = torch.where(
+                is_pos_valid & (~ov_log), log_T_s, torch.zeros_like(log_T_s)
+            )
+            exp_T_s = torch.exp(safe_log_T_s)
             T_s_raw = torch.where(
-                T > 0,
+                ov_log,
                 torch.full_like(T, float("inf")),
-                torch.where(T == 0, safe_t_zero * 0.0, T),
+                torch.where(is_pos_valid, exp_T_s, T),
             )
         elif finfo_s is not None and scale <= 1.0:
             # Divide by a 0-D tensor so CUDA uses true IEEE division instead of
@@ -1008,7 +1043,14 @@ class LinearVPScheduler(Scheduler):
 
     def snr_inverse(self, snr: Tensor) -> Tensor:
         if snr.dtype.is_complex:
-            return snr / torch.sqrt(snr * snr + 1.0)
+            real_dt = snr.real.dtype
+            big_thresh = 0.25 * math.sqrt(float(torch.finfo(real_dt).max))
+            s_max = torch.maximum(snr.real.detach().abs(), snr.imag.detach().abs())
+            use_scaled = (s_max > big_thresh) & torch.isfinite(s_max)
+            safe_s = torch.where(use_scaled, s_max, s_max.new_ones(()))
+            snr_u = torch.where(use_scaled, snr / safe_s, snr)
+            inv_s = torch.where(use_scaled, 1.0 / safe_s, s_max.new_ones(()))
+            return snr_u / torch.sqrt(snr_u * snr_u + inv_s * inv_s)
         if not snr.dtype.is_floating_point:
             snr = snr.to(dtype=torch.get_default_dtype())
         is_inf = torch.isinf(snr)

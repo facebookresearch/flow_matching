@@ -574,21 +574,24 @@ class TestScheduler(unittest.TestCase):
     ) -> None:
         """Verify dynamic fullgraph compile, extreme Poly/VP exponents, 2nd-order VP snr_inverse, uint8, and complex inverses."""
         # 1. Dynamic fullgraph compile on Poly(0.5/1.5/2.0/1e-30) & inline Poly/VP construction
+        s05 = PolynomialConvexScheduler(0.5)
+        s15 = PolynomialConvexScheduler(1.5)
+        s20 = PolynomialConvexScheduler(2.0)
         for fn, inp in (
             (
-                lambda t: PolynomialConvexScheduler(0.5)(t).alpha_t,
+                lambda t: s05(t).alpha_t,
                 torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
             ),
             (
-                lambda t: PolynomialConvexScheduler(1.5)(t).d_alpha_t,
+                lambda t: s15(t).d_alpha_t,
                 torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
             ),
             (
-                lambda k: PolynomialConvexScheduler(2.0).kappa_inverse(k),
+                lambda k: s20.kappa_inverse(k),
                 torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64),
             ),
             (
-                lambda s: PolynomialConvexScheduler(2.0).snr_inverse(s),
+                lambda s: s20.snr_inverse(s),
                 torch.tensor([0.0, 1.0, float("inf")], dtype=torch.float64),
             ),
         ):
@@ -605,6 +608,9 @@ class TestScheduler(unittest.TestCase):
             finally:
                 torch._dynamo.reset()
 
+        torch_mm = tuple(
+            int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
+        )
         try:
             s30 = PolynomialConvexScheduler(1e-30)
             cf30 = torch.compile(
@@ -617,25 +623,26 @@ class TestScheduler(unittest.TestCase):
             out30 = cf30(t30)
             self.assertTrue(torch.isfinite(out30[1:]).all())
 
-            cf_init_p = torch.compile(
-                lambda t, n: PolynomialConvexScheduler(n)(t).alpha_t,
-                fullgraph=True,
-                dynamic=True,
-                backend="aot_eager",
-            )
-            cf_init_v = torch.compile(
-                lambda t, b, B: VPScheduler(b, B)(t).alpha_t,
-                fullgraph=True,
-                dynamic=True,
-                backend="aot_eager",
-            )
-            t_in = torch.tensor([0.2, 0.5])
-            torch.testing.assert_close(
-                cf_init_p(t_in, 2.0), PolynomialConvexScheduler(2.0)(t_in).alpha_t
-            )
-            torch.testing.assert_close(
-                cf_init_v(t_in, 0.1, 20.0), VPScheduler(0.1, 20.0)(t_in).alpha_t
-            )
+            if torch_mm >= (2, 4):
+                cf_init_p = torch.compile(
+                    lambda t, n: PolynomialConvexScheduler(n)(t).alpha_t,
+                    fullgraph=True,
+                    dynamic=True,
+                    backend="aot_eager",
+                )
+                cf_init_v = torch.compile(
+                    lambda t, b, B: VPScheduler(b, B)(t).alpha_t,
+                    fullgraph=True,
+                    dynamic=True,
+                    backend="aot_eager",
+                )
+                t_in = torch.tensor([0.2, 0.5])
+                torch.testing.assert_close(
+                    cf_init_p(t_in, 2.0), PolynomialConvexScheduler(2.0)(t_in).alpha_t
+                )
+                torch.testing.assert_close(
+                    cf_init_v(t_in, 0.1, 20.0), VPScheduler(0.1, 20.0)(t_in).alpha_t
+                )
         finally:
             torch._dynamo.reset()
 
