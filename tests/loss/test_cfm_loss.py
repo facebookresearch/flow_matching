@@ -32,7 +32,7 @@ from flow_matching.utils.manifolds import (
     SO3,
     Sphere,
 )
-from torch import Tensor
+from torch import nn, Tensor
 from torch.nn import functional as F
 
 
@@ -1304,6 +1304,718 @@ class TestConditionalFlowMatchingLoss(unittest.TestCase):
                     ),
                     0.0,
                 )
+
+                # 4. Extreme-scale float masks (1e38, 1e-40, float64 +/-1e-100) stay
+                #    strictly scale-invariant across Euclidean (1-D/2-D), Riemannian,
+                #    and differentiable masks, and complex x_t raises TypeError!
+                z4 = torch.zeros(1, 4, device=dev)
+                smp4 = PathSample(
+                    x_t=z4,
+                    dx_t=z4,
+                    x_0=z4,
+                    x_1=z4,
+                    t=torch.tensor([0.5], device=dev),
+                )
+                p4_base = torch.tensor([[1.0, 2.0, 3.0, 4.0]], device=dev)
+                cfm_none = ConditionalFlowMatchingLoss(reduction="none")
+                for mval, mdt in (
+                    (1e38, torch.float32),
+                    (1e-40, torch.float32),
+                    (1e-100, torch.float64),
+                ):
+                    p4 = p4_base.clone().requires_grad_(True)
+                    l4 = cfm_none(
+                        p4, smp4, mask=torch.full((1, 4), mval, dtype=mdt, device=dev)
+                    )
+                    g4 = torch.autograd.grad(l4.sum(), p4)[0]
+                    torch.testing.assert_close(
+                        l4, torch.tensor([7.5], device=dev), rtol=1e-5, atol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        g4,
+                        torch.tensor([[0.5, 1.0, 1.5, 2.0]], device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                # 1-D (B,) tiny float64 positive & negative masks validated in source precision!
+                l_1d_pos = cfm_none(
+                    p4_base,
+                    smp4,
+                    mask=torch.tensor([1e-100], dtype=torch.float64, device=dev),
+                )
+                torch.testing.assert_close(
+                    l_1d_pos, torch.tensor([7.5], device=dev), rtol=1e-5, atol=1e-5
+                )
+                for neg_shape in ((1,), (1, 4)):
+                    l_neg_tiny = cfm_none(
+                        p4_base,
+                        smp4,
+                        mask=torch.full(
+                            neg_shape, -1e-100, dtype=torch.float64, device=dev
+                        ),
+                    )
+                    self.assertTrue(torch.isnan(l_neg_tiny).all().item())
+                # Riemannian extreme-scale float mask invariance (PoincareBall)!
+                pb_m = PoincareBall()
+                x_pbm = pb_m.projx(
+                    torch.tensor([[[0.1, 0.2], [0.2, -0.1]]], device=dev)
+                )
+                s_pbm = PathSample(
+                    x_t=x_pbm,
+                    dx_t=torch.zeros_like(x_pbm),
+                    x_0=x_pbm,
+                    x_1=x_pbm,
+                    t=torch.tensor([0.5], device=dev),
+                )
+                p_pbm = torch.tensor([[[1.0, 0.0], [0.0, 2.0]]], device=dev)
+                cfm_pbm = ConditionalFlowMatchingLoss(manifold=pb_m, reduction="none")
+                ref_pbm = cfm_pbm(p_pbm, s_pbm, mask=torch.ones(1, 2, device=dev))
+                for mval, mdt in (
+                    (1e38, torch.float32),
+                    (1e-40, torch.float32),
+                    (1e-100, torch.float64),
+                ):
+                    p_var = p_pbm.clone().requires_grad_(True)
+                    l_pbm = cfm_pbm(
+                        p_var,
+                        s_pbm,
+                        mask=torch.full((1, 2), mval, dtype=mdt, device=dev),
+                    )
+                    g_pbm = torch.autograd.grad(l_pbm.sum(), p_var)[0]
+                    torch.testing.assert_close(l_pbm, ref_pbm, rtol=1e-5, atol=1e-5)
+                    self.assertTrue(torch.isfinite(g_pbm).all().item())
+                # Differentiable float mask gradcheck (pred, mask) & (B, 0) float mask!
+                p_gm = torch.tensor(
+                    [[1.0, 2.0, 3.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_gm = torch.tensor(
+                    [[0.5, 2.0, 1.5]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                s_gm = PathSample(
+                    x_t=torch.zeros_like(p_gm),
+                    dx_t=torch.zeros_like(p_gm),
+                    x_0=torch.zeros_like(p_gm),
+                    x_1=torch.zeros_like(p_gm),
+                    t=torch.tensor([0.5], dtype=torch.float64, device=dev),
+                )
+                self.assertTrue(
+                    torch.autograd.gradcheck(
+                        lambda pp, mm: ConditionalFlowMatchingLoss()(pp, s_gm, mask=mm),
+                        (p_gm, m_gm),
+                    )
+                )
+                # Narrow mask normalized in promote(source, acc_dtype): FP32 [2^-80, 2^80]
+                # with FP64 pred [2^80, 0] preserves loss=1.0 & exact grads; FP16 [2^-24, 65504]
+                # with FP32 pred [2^20, 0] preserves ~1.00048852!
+                x_n64 = torch.zeros(1, 2, dtype=torch.float64, device=dev)
+                s_n64 = cond_ot.sample(
+                    x_n64, x_n64, torch.tensor([0.5], dtype=torch.float64, device=dev)
+                )
+                a_n64 = torch.tensor(
+                    [[2.0**80, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_n32 = torch.tensor(
+                    [[2.0**-80, 2.0**80]],
+                    dtype=torch.float32,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_n64 = ConditionalFlowMatchingLoss()(a_n64, s_n64, mask=m_n32)
+                ga_n, gm_n = torch.autograd.grad(l_n64, (a_n64, m_n32))
+                torch.testing.assert_close(
+                    l_n64,
+                    torch.tensor(1.0, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                torch.testing.assert_close(
+                    ga_n[0, 0],
+                    torch.tensor(2.0**-79, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    gm_n[0, 0],
+                    torch.tensor(2.0**80, dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                x_n32 = torch.zeros(1, 2, dtype=torch.float32, device=dev)
+                s_n32 = cond_ot.sample(
+                    x_n32, x_n32, torch.tensor([0.5], dtype=torch.float32, device=dev)
+                )
+                l_n16 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[2.0**20, 0.0]], dtype=torch.float32, device=dev),
+                    s_n32,
+                    mask=torch.tensor(
+                        [[2.0**-24, 65504.0]], dtype=torch.float16, device=dev
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_n16,
+                    torch.tensor(1.00048852, dtype=torch.float32, device=dev),
+                    rtol=1e-4,
+                    atol=1e-4,
+                )
+                # 1-D (B,) scalar event differentiable mask retains autograd connection (grad=[0, 0])!
+                x_1d_g = torch.zeros(2, device=dev)
+                s_1d_g = cond_ot.sample(
+                    x_1d_g, x_1d_g, torch.tensor([0.5, 0.25], device=dev)
+                )
+                a_1d_g = torch.tensor([2.0, 3.0], device=dev, requires_grad=True)
+                m_1d_g = torch.tensor([1.0, 2.0], device=dev, requires_grad=True)
+                l_1d_g = ConditionalFlowMatchingLoss()(a_1d_g, s_1d_g, mask=m_1d_g)
+                ga_1d, gm_1d = torch.autograd.grad(l_1d_g, (a_1d_g, m_1d_g))
+                torch.testing.assert_close(
+                    l_1d_g, torch.tensor(6.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    ga_1d, torch.tensor([2.0, 3.0], device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    gm_1d, torch.tensor([0.0, 0.0], device=dev), rtol=0.0, atol=0.0
+                )
+                # Unequal FP16 masks: [[2^-10, 32768]] loss=2.0 & [[1, 32768]] finite dm!
+                p_u16 = torch.tensor([[8192.0, 0.0]], device=dev, requires_grad=True)
+                m_u16 = torch.tensor(
+                    [[2.0**-10, 32768.0]],
+                    dtype=torch.float16,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_u16 = ConditionalFlowMatchingLoss()(p_u16, s_n32, mask=m_u16)
+                gp_u16, gm_u16 = torch.autograd.grad(l_u16, (p_u16, m_u16))
+                torch.testing.assert_close(
+                    l_u16, torch.tensor(2.0, device=dev), rtol=1e-4, atol=1e-4
+                )
+                torch.testing.assert_close(
+                    gp_u16[0, 0],
+                    torch.tensor(0.00048828125, device=dev),
+                    rtol=1e-4,
+                    atol=0.0,
+                )
+                self.assertTrue(torch.isfinite(gm_u16).all().item())
+                p_g16 = torch.tensor([[512.0, 0.0]], device=dev, requires_grad=True)
+                m_g16 = torch.tensor(
+                    [[1.0, 32768.0]],
+                    dtype=torch.float16,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_g16 = ConditionalFlowMatchingLoss()(p_g16, s_n32, mask=m_g16)
+                gm_g16 = torch.autograd.grad(l_g16, m_g16)[0]
+                torch.testing.assert_close(
+                    gm_g16[0, 0],
+                    torch.tensor(8.0, dtype=torch.float16, device=dev),
+                    rtol=1e-2,
+                    atol=1e-2,
+                )
+                # Same-dtype wide dynamic-range masks stay unscaled: FP32 p=[[2^60, 0]],
+                # m=[[2^-80, 2^80]] -> loss=2^-40, dm0=2^40; FP64 p=[[2^500, 0]],
+                # m=[[2^-550, 2^550]] -> loss=2^-100, dm0=2^450!
+                for dt_dr, p_exp, m_lo_exp, m_hi_exp in (
+                    (torch.float32, 60, -80, 80),
+                    (torch.float64, 500, -550, 550),
+                ):
+                    z_dr = torch.zeros(1, 2, dtype=dt_dr, device=dev)
+                    s_dr = cond_ot.sample(
+                        z_dr, z_dr, torch.tensor([0.5], dtype=dt_dr, device=dev)
+                    )
+                    p_dr = torch.tensor(
+                        [[2.0**p_exp, 0.0]],
+                        dtype=dt_dr,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    m_dr = torch.tensor(
+                        [[2.0**m_lo_exp, 2.0**m_hi_exp]],
+                        dtype=dt_dr,
+                        device=dev,
+                        requires_grad=True,
+                    )
+                    l_dr = ConditionalFlowMatchingLoss()(p_dr, s_dr, mask=m_dr)
+                    gp_dr, gm_dr = torch.autograd.grad(l_dr, (p_dr, m_dr))
+                    torch.testing.assert_close(
+                        l_dr,
+                        torch.tensor(
+                            2.0 ** (2 * p_exp + m_lo_exp - m_hi_exp),
+                            dtype=dt_dr,
+                            device=dev,
+                        ),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        gm_dr[0, 0],
+                        torch.tensor(
+                            2.0 ** (2 * p_exp - m_hi_exp), dtype=dt_dr, device=dev
+                        ),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    self.assertTrue(torch.isfinite(gp_dr).all().item())
+                # Unsigned integer masks (uint16/uint32/uint64 where supported) convert cleanly!
+                for u_name in ("uint16", "uint32", "uint64"):
+                    u_dt = getattr(torch, u_name, None)
+                    if u_dt is not None:
+                        l_u = ConditionalFlowMatchingLoss()(
+                            torch.tensor([[2.0, 3.0]], device=dev),
+                            s_n32,
+                            mask=torch.tensor([[1, 2]], dtype=u_dt, device=dev),
+                        )
+                        torch.testing.assert_close(
+                            l_u,
+                            torch.tensor(22.0 / 3.0, device=dev),
+                            rtol=1e-5,
+                            atol=1e-5,
+                        )
+                # Custom callable loss_weight receives t verbatim (preserving both
+                # callables with interior poles like 1/(t - 0.5) and batch-level
+                # scalar callables like a * t.sum()), AND extreme FP32 masks
+                # ([1e38, 1.0] * residual^2 and [[2^-26, 2^127]] with 2^61 or NaN)
+                # stay exact in float64 accumulation!
+                u_cw = torch.tensor([0.25, 0.75], device=dev, requires_grad=True)
+                s_cw = torch.tensor(1.0, device=dev, requires_grad=True)
+                z_cw = torch.zeros(2, 1, device=dev)
+                smp_cw = PathSample(x_t=z_cw, dx_t=z_cw, x_0=z_cw, x_1=z_cw, t=u_cw)
+                p_cw = torch.tensor([[2.0], [1.0]], device=dev, requires_grad=True)
+                l_pole = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: s_cw / (tt - 0.5), reduction="sum"
+                )(p_cw, smp_cw, mask=torch.tensor([0.0, 1.0], device=dev))
+                gs_pole = torch.autograd.grad(l_pole, s_cw)[0]
+                torch.testing.assert_close(
+                    l_pole, torch.tensor(4.0, device=dev), rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    gs_pole, torch.tensor(4.0, device=dev), rtol=1e-5, atol=1e-5
+                )
+                l_sc = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: s_cw * tt.sum(), reduction="sum"
+                )(p_cw, smp_cw, mask=torch.tensor([0.0, 1.0], device=dev))
+                gp_sc = torch.autograd.grad(l_sc, p_cw)[0]
+                torch.testing.assert_close(
+                    l_sc, torch.tensor(1.0, device=dev), rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    gp_sc,
+                    torch.tensor([[0.0], [2.0]], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                # [1e38, 1.0] * residual^2=4 (would overflow FP32 4e38) stays exact 2.5!
+                l_prod_ovf = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[2.0], [1.0]], device=dev),
+                    smp_cw,
+                    mask=torch.tensor([1e38, 1.0], device=dev),
+                )
+                torch.testing.assert_close(
+                    l_prod_ovf, torch.tensor(2.5, device=dev), rtol=1e-5, atol=1e-5
+                )
+                # [[2^-26, 2^127]] with p=[[2^61, 0]] -> loss=2^-31, dm0=0.03125; with NaN -> NaN!
+                p_ext = torch.tensor([[2.0**61, 0.0]], device=dev, requires_grad=True)
+                m_ext = torch.tensor(
+                    [[2.0**-26, 2.0**127]], device=dev, requires_grad=True
+                )
+                l_ext = ConditionalFlowMatchingLoss()(p_ext, s_n32, mask=m_ext)
+                gm_ext = torch.autograd.grad(l_ext, m_ext)[0]
+                torch.testing.assert_close(
+                    l_ext, torch.tensor(2.0**-31, device=dev), rtol=1e-5, atol=0.0
+                )
+                torch.testing.assert_close(
+                    gm_ext[0, 0], torch.tensor(0.03125, device=dev), rtol=1e-5, atol=0.0
+                )
+                l_ext_nan = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[float("nan"), 0.0]], device=dev),
+                    s_n32,
+                    mask=torch.tensor([[2.0**-26, 2.0**127]], device=dev),
+                )
+                self.assertTrue(torch.isnan(l_ext_nan).item())
+                # FP64 extreme overflow row m=[[2^-80, 2^1023]] scales minimally (~2x),
+                # preserving p=[[2^505, 0]] loss=2^-93 & dm0=2^-13 AND NaN propagation!
+                p_f64_ov = torch.tensor(
+                    [[2.0**505, 0.0]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                m_f64_ov = torch.tensor(
+                    [[2.0**-80, 2.0**1023]],
+                    dtype=torch.float64,
+                    device=dev,
+                    requires_grad=True,
+                )
+                l_f64_ov = ConditionalFlowMatchingLoss()(p_f64_ov, s_n64, mask=m_f64_ov)
+                gm_f64_ov = torch.autograd.grad(l_f64_ov, m_f64_ov)[0]
+                torch.testing.assert_close(
+                    l_f64_ov,
+                    torch.tensor(2.0**-93, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    gm_f64_ov[0, 0],
+                    torch.tensor(2.0**-13, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                l_f64_nan = ConditionalFlowMatchingLoss()(
+                    torch.tensor(
+                        [[float("nan"), 0.0]], dtype=torch.float64, device=dev
+                    ),
+                    s_n64,
+                    mask=torch.tensor(
+                        [[2.0**-55, 2.0**1023]], dtype=torch.float64, device=dev
+                    ),
+                )
+                self.assertTrue(torch.isnan(l_f64_nan).item())
+                # 1-D tiny scalar mask yields exact 0.0 gradient (not rounding noise)!
+                m_tiny1d = torch.full(
+                    (5,), 10.0 ** (-60.0 / 3.1), device=dev, requires_grad=True
+                )
+                p_tiny1d = torch.tensor([1.1, 0.7, 1.3, 2.2, 1.14], device=dev)
+                z_tiny1d = torch.zeros_like(p_tiny1d)
+                s_tiny1d = PathSample(
+                    x_t=z_tiny1d,
+                    dx_t=z_tiny1d,
+                    x_0=z_tiny1d,
+                    x_1=z_tiny1d,
+                    t=torch.full((5,), 0.5, device=dev),
+                )
+                l_tiny1d = ConditionalFlowMatchingLoss()(
+                    p_tiny1d, s_tiny1d, mask=m_tiny1d
+                )
+                gm_tiny1d = torch.autograd.grad(l_tiny1d, m_tiny1d)[0]
+                self.assertEqual(float(gm_tiny1d.abs().max().item()), 0.0)
+
+                # nn.Module scheduler inside path is registered & loss_weight can be
+                # reassigned from nn.Module back to plain str/callable without TypeError!
+                class _ModSched(CondOTScheduler, nn.Module):
+                    def __init__(self) -> None:
+                        nn.Module.__init__(self)
+                        self.scale = nn.Parameter(torch.tensor(1.0))
+
+                class _ModWeight(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.w = nn.Parameter(torch.tensor(2.0))
+
+                    def forward(self, t: Tensor) -> Tensor:
+                        return self.w * torch.ones_like(t)
+
+                ms = _ModSched()
+                mw = _ModWeight()
+                loss_mod = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms), loss_weight=mw
+                ).to(dev)
+                self.assertEqual(ms.scale.device.type, dev)
+                self.assertIn(ms.scale, list(loss_mod.parameters()))
+                # Replacing loss.path.scheduler after construction syncs parameters & state_dict!
+                ms2 = _ModSched()
+                with torch.no_grad():
+                    ms2.scale.fill_(3.5)
+                assert loss_mod.path is not None
+                loss_mod.path.scheduler = ms2
+                self.assertIn(ms2.scale, list(loss_mod.parameters()))
+                self.assertNotIn(ms.scale, list(loss_mod.parameters()))
+                self.assertEqual(
+                    float(loss_mod.state_dict()["_scheduler_module.scale"].item()), 3.5
+                )
+                # Direct & parent (nn.Sequential) load_state_dict immediately after
+                # mutating loss.path.scheduler loads into the NEW scheduler (never stale)!
+                ms_old = _ModSched()
+                ms_new = _ModSched()
+                ms_src = _ModSched()
+                with torch.no_grad():
+                    ms_old.scale.fill_(1.0)
+                    ms_new.scale.fill_(2.0)
+                    ms_src.scale.fill_(4.0)
+                dst_direct = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms_old)
+                ).to(dev)
+                sd_src = (
+                    ConditionalFlowMatchingLoss(path=AffineProbPath(scheduler=ms_src))
+                    .to(dev)
+                    .state_dict()
+                )
+                assert dst_direct.path is not None
+                dst_direct.path.scheduler = ms_new.to(dev)
+                dst_direct.load_state_dict(sd_src, strict=True)
+                self.assertEqual(float(ms_old.scale.item()), 1.0)
+                self.assertEqual(float(ms_new.scale.item()), 4.0)
+
+                ms_old2 = _ModSched()
+                ms_new2 = _ModSched()
+                with torch.no_grad():
+                    ms_old2.scale.fill_(1.0)
+                    ms_new2.scale.fill_(2.0)
+                dst_child = ConditionalFlowMatchingLoss(
+                    path=AffineProbPath(scheduler=ms_old2)
+                ).to(dev)
+                parent_dst = nn.Sequential(dst_child)
+                parent_src = nn.Sequential(
+                    ConditionalFlowMatchingLoss(
+                        path=AffineProbPath(scheduler=ms_src)
+                    ).to(dev)
+                )
+                assert dst_child.path is not None
+                dst_child.path.scheduler = ms_new2.to(dev)
+                parent_dst.load_state_dict(parent_src.state_dict(), strict=True)
+                self.assertEqual(float(ms_old2.scale.item()), 1.0)
+                self.assertEqual(float(ms_new2.scale.item()), 4.0)
+
+                # Already-infinite sq (p=2^80 in FP32) with wide mask keeps +inf (never NaN)!
+                l_inf_sq = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[2.0**80, 0.0]], device=dev),
+                    s_n32,
+                    mask=torch.tensor([[2.0**-80, 2.0**80]], device=dev),
+                )
+                self.assertTrue(torch.isposinf(l_inf_sq).item())
+                loss_mod.loss_weight = "uniform"
+                self.assertEqual(loss_mod.loss_weight, "uniform")
+                loss_mod.path = None
+                self.assertIsNone(loss_mod._scheduler_module)
+
+                # Float and integer 0/1 masks stay bitwise equal to bool masks (loss & grad)!
+                g_par = torch.Generator(device=dev).manual_seed(7)
+                p_par = torch.randn(4, 6, device=dev, generator=g_par)
+                tg_par = torch.randn(4, 6, device=dev, generator=g_par)
+                s_par = PathSample(
+                    x_t=tg_par,
+                    dx_t=tg_par,
+                    x_0=tg_par,
+                    x_1=tg_par,
+                    t=torch.full((4,), 0.5, device=dev),
+                )
+                m_par = torch.rand(4, 6, device=dev, generator=g_par) > 0.4
+                m_par[1] = False
+                outs_par = []
+                for m_dt in (torch.bool, torch.float32, torch.float16, torch.int64):
+                    pv_par = p_par.clone().requires_grad_(True)
+                    l_par = ConditionalFlowMatchingLoss()(
+                        pv_par, s_par, mask=m_par.to(m_dt)
+                    )
+                    outs_par.append(
+                        (l_par.detach(), torch.autograd.grad(l_par, pv_par)[0])
+                    )
+                for l_o, g_o in outs_par[1:]:
+                    self.assertTrue(torch.equal(l_o, outs_par[0][0]))
+                    self.assertTrue(torch.equal(g_o, outs_par[0][1]))
+                # Differentiable masks: all-zero row & zero 1-D entry get exact zero grad!
+                z_zr = torch.zeros(2, 2, device=dev)
+                m_zr = torch.tensor(
+                    [[0.5, 2.0], [0.0, 0.0]], device=dev, requires_grad=True
+                )
+                l_zr = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[1.0, 2.0], [3.0, 4.0]], device=dev),
+                    PathSample(
+                        x_t=z_zr,
+                        dx_t=z_zr,
+                        x_0=z_zr,
+                        x_1=z_zr,
+                        t=torch.tensor([0.5, 0.5], device=dev),
+                    ),
+                    mask=m_zr,
+                )
+                gm_zr = torch.autograd.grad(l_zr, m_zr)[0]
+                torch.testing.assert_close(
+                    gm_zr[1], torch.zeros(2, device=dev), rtol=0.0, atol=0.0
+                )
+                z_z1 = torch.zeros(2, device=dev)
+                m_z1 = torch.tensor([1.0, 0.0], device=dev, requires_grad=True)
+                l_z1 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([2.0, 3.0], device=dev),
+                    PathSample(
+                        x_t=z_z1,
+                        dx_t=z_z1,
+                        x_0=z_z1,
+                        x_1=z_z1,
+                        t=torch.tensor([0.5, 0.5], device=dev),
+                    ),
+                    mask=m_z1,
+                )
+                gm_z1 = torch.autograd.grad(l_z1, m_z1)[0]
+                torch.testing.assert_close(
+                    gm_z1, torch.zeros(2, device=dev), rtol=0.0, atol=0.0
+                )
+                # FP64 overflowing product [[1e307, 1e307]] * [100, 1] stays exact 50.5!
+                l_ov307 = ConditionalFlowMatchingLoss()(
+                    torch.tensor([[10.0, 1.0]], dtype=torch.float64, device=dev),
+                    s_n64,
+                    mask=torch.tensor(
+                        [[1e307, 1e307]], dtype=torch.float64, device=dev
+                    ),
+                )
+                torch.testing.assert_close(
+                    l_ov307,
+                    torch.tensor(50.5, dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+
+                # Unmodified VPScheduler subclass uses exact analytic x_0 weight!
+                class _MyVP(VPScheduler):
+                    pass
+
+                p_vp_sub = AffineProbPath(
+                    scheduler=_MyVP(beta_min=0.1, beta_max=2000.0)
+                )
+                p_vp_base = AffineProbPath(
+                    scheduler=VPScheduler(beta_min=0.1, beta_max=2000.0)
+                )
+                t_vps = torch.tensor([0.05], dtype=torch.float64, device=dev)
+                z_vps = torch.zeros(1, 2, dtype=torch.float64, device=dev)
+                o_vps = torch.ones(1, 2, dtype=torch.float64, device=dev)
+                s_vps = p_vp_sub.sample(z_vps, o_vps, t_vps)
+                l_vps_sub = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=p_vp_sub,
+                    loss_weight="velocity_equivalent",
+                )(o_vps, s_vps)
+                l_vps_base = ConditionalFlowMatchingLoss(
+                    prediction_type="x_0",
+                    path=p_vp_base,
+                    loss_weight="velocity_equivalent",
+                )(o_vps, s_vps)
+                torch.testing.assert_close(l_vps_sub, l_vps_base, rtol=1e-12, atol=0.0)
+                # torch.inference_mode() path_sample / mask (frozen-encoder latent CFM)
+                # must backpropagate cleanly on default F.mse_loss, masked, weighted, and Riemannian!
+                with torch.inference_mode():
+                    x0_inf = torch.zeros(3, 4, device=dev)
+                    x1_inf = torch.ones(3, 4, device=dev)
+                    t_inf = torch.tensor([0.2, 0.5, 0.8], device=dev)
+                    s_inf = cond_ot.sample(x0_inf, x1_inf, t_inf)
+                    m_inf = torch.tensor([True, True, False], device=dev)
+                    x_pb_inf = PoincareBall().projx(torch.full((3, 4), 0.1, device=dev))
+                    s_pb_inf = PathSample(
+                        x_t=x_pb_inf,
+                        dx_t=x1_inf,
+                        x_0=x0_inf,
+                        x_1=x1_inf,
+                        t=t_inf,
+                    )
+                for cfg_inf, smp_inf, mk_inf in (
+                    (ConditionalFlowMatchingLoss(), s_inf, None),
+                    (ConditionalFlowMatchingLoss(reduction="sum"), s_inf, None),
+                    (ConditionalFlowMatchingLoss(), s_inf, m_inf),
+                    (
+                        ConditionalFlowMatchingLoss(
+                            path=cond_ot, loss_weight="min_snr"
+                        ),
+                        s_inf,
+                        m_inf,
+                    ),
+                    (
+                        ConditionalFlowMatchingLoss(manifold=PoincareBall()),
+                        s_pb_inf,
+                        None,
+                    ),
+                    (
+                        ConditionalFlowMatchingLoss(manifold=PoincareBall()),
+                        s_pb_inf,
+                        m_inf,
+                    ),
+                ):
+                    p_inf = torch.full((3, 4), 2.0, device=dev, requires_grad=True)
+                    loss_inf = cfg_inf(p_inf, smp_inf, mask=mk_inf)
+                    (g_inf,) = torch.autograd.grad(loss_inf, (p_inf,))
+                    self.assertTrue(torch.isfinite(g_inf).all().item())
+                # Empty batch (B=0) with inference_mode t and trainable callable loss_weight!
+                with torch.inference_mode():
+                    s_empty_inf = cond_ot.sample(
+                        torch.empty(0, 4, device=dev),
+                        torch.empty(0, 4, device=dev),
+                        torch.empty(0, device=dev),
+                    )
+                a_empty = nn.Parameter(torch.tensor(2.0, device=dev))
+                p_empty_inf = torch.empty(0, 4, device=dev, requires_grad=True)
+                l_empty_inf = ConditionalFlowMatchingLoss(
+                    loss_weight=lambda tt: a_empty * tt
+                )(p_empty_inf, s_empty_inf)
+                self.assertEqual(float(l_empty_inf.item()), 0.0)
+                (gp_empty_inf,) = torch.autograd.grad(l_empty_inf, (p_empty_inf,))
+                self.assertEqual(tuple(gp_empty_inf.shape), (0, 4))
+                # PoincareBall CFM origin Hessian is exact 16*I (both HVP and torch.func.hessian)!
+                x_orig = torch.zeros(1, 2, device=dev, requires_grad=True)
+                res_orig = torch.tensor([[1.0, 0.0]], device=dev)
+                z_orig = torch.zeros_like(res_orig)
+                t_orig = torch.tensor([0.5], device=dev)
+                cfm_pb0 = ConditionalFlowMatchingLoss(
+                    manifold=PoincareBall(), reduction="sum"
+                )
+                l_orig = cfm_pb0(
+                    res_orig,
+                    PathSample(
+                        x_t=x_orig, dx_t=z_orig, x_0=z_orig, x_1=z_orig, t=t_orig
+                    ),
+                )
+                g_orig = torch.autograd.grad(l_orig, x_orig, create_graph=True)[0]
+                hvp_0 = torch.autograd.grad(g_orig[0, 0], x_orig, retain_graph=True)[0]
+                hvp_1 = torch.autograd.grad(g_orig[0, 1], x_orig)[0]
+                torch.testing.assert_close(
+                    torch.stack([hvp_0[0], hvp_1[0]]),
+                    16.0 * torch.eye(2, device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                hess = torch.func.hessian(
+                    lambda xx: cfm_pb0(
+                        res_orig,
+                        PathSample(
+                            x_t=xx.unsqueeze(0),
+                            dx_t=z_orig,
+                            x_0=z_orig,
+                            x_1=z_orig,
+                            t=t_orig,
+                        ),
+                    )
+                )(torch.zeros(2, device=dev))
+                torch.testing.assert_close(
+                    hess, 16.0 * torch.eye(2, device=dev), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(
+                    float(
+                        ConditionalFlowMatchingLoss()(
+                            torch.empty(2, 0, device=dev),
+                            PathSample(
+                                x_t=torch.empty(2, 0, device=dev),
+                                dx_t=torch.empty(2, 0, device=dev),
+                                x_0=torch.empty(2, 0, device=dev),
+                                x_1=torch.empty(2, 0, device=dev),
+                                t=torch.tensor([0.5, 0.5], device=dev),
+                            ),
+                            mask=torch.ones(2, 0, device=dev),
+                        ).item()
+                    ),
+                    0.0,
+                )
+                # Complex x_t rejected with TypeError on Riemannian loss (no silent cast)!
+                for man_c, d_c in (
+                    (Euclidean(), 3),
+                    (Sphere(), 3),
+                    (PoincareBall(), 3),
+                ):
+                    with self.assertRaises(TypeError):
+                        ConditionalFlowMatchingLoss(manifold=man_c)(
+                            torch.zeros(2, d_c, device=dev),
+                            PathSample(
+                                x_t=torch.zeros(
+                                    2, d_c, dtype=torch.complex64, device=dev
+                                ),
+                                dx_t=torch.zeros(2, d_c, device=dev),
+                                x_0=torch.zeros(2, d_c, device=dev),
+                                x_1=torch.zeros(2, d_c, device=dev),
+                                t=torch.tensor([0.5, 0.5], device=dev),
+                            ),
+                        )
 
 
 if __name__ == "__main__":

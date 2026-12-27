@@ -6,10 +6,10 @@
 
 import math
 import numbers
-from typing import Any, Callable, cast, Optional, Union
+from typing import Any, Callable, cast, Optional, Tuple, Union
 
 import torch
-from torch import Tensor
+from torch import nn, Tensor
 from torch.nn import functional as F
 from torch.nn.modules.loss import _Loss
 
@@ -17,7 +17,7 @@ from flow_matching.path.affine import AffineProbPath
 from flow_matching.path.path_sample import PathSample
 from flow_matching.path.scheduler import VPScheduler
 from flow_matching.utils import unsqueeze_to_match
-from flow_matching.utils.manifolds.manifold import Manifold
+from flow_matching.utils.manifolds.manifold import _is_compiling, Manifold
 from flow_matching.utils.manifolds.poincare import PoincareBall
 from flow_matching.utils.manifolds.product import ProductManifold
 from flow_matching.utils.manifolds.so3 import _autocast_disabled, SO3
@@ -58,7 +58,9 @@ def _poincare_norm_sq(
 ) -> Tensor:
     """Compute Poincare-ball squared tangent norm ``(2 / (1 - c*||x_t||^2))^2 * ||diff||^2``."""
     # Always accumulate in float64 off MPS so near-boundary FP32 points
-    # (e.g. ||x|| = 1 - 1e-7 even at c = 1.0) keep exact 1 - c*||x||^2 precision.
+    # (e.g. ||x|| = 1 - 1e-7 even at c = 1.0) keep exact 1 - c*||x||^2 precision,
+    # and avoid sqrt(||x||^2) so higher-order derivatives (HVP / Hessian) stay
+    # C^infinity-smooth at the origin x_t = 0.
     work_dtype = torch.float64 if x_t.device.type != "mps" else out_dtype
     x_w = x_t.to(dtype=work_dtype)
     d_w = diff.to(dtype=work_dtype)
@@ -66,17 +68,12 @@ def _poincare_norm_sq(
     if x_w.shape[-1] == 0:
         out_empty: Tensor = (4.0 * euclid_sq).to(dtype=out_dtype)
         return out_empty
-    # Detached L-inf scaling avoids ||x_t||^2 overflow/underflow at extreme curvatures.
-    scale = x_w.detach().abs().amax(dim=-1, keepdim=True)
     tiny = float(torch.finfo(work_dtype).tiny)
-    valid_s = (scale > 0.0) & torch.isfinite(scale)
-    safe_s = torch.where(valid_s, scale.clamp_min(tiny), x_w.new_ones(()))
-    x_norm = (x_w / safe_s).norm(dim=-1) * safe_s.squeeze(-1)
-    sqrt_c = math.sqrt(c_val)
-    r_c = sqrt_c * x_norm
-    # Cancellation-free (1 - r_c) * (1 + r_c), floored at tiny so legitimate
-    # near-boundary points retain exact hyperbolic norms.
-    denom = ((1.0 - r_c) * (1.0 + r_c)).clamp_min(tiny)
+    # Scaling by sqrt(c) before squaring keeps ||sqrt(c)*x_t|| < 1 inside the
+    # ball across extreme curvatures (e.g. c = 1e+-40) without overflow/underflow.
+    scaled_x = x_w * math.sqrt(c_val)
+    r_c_sq = (scaled_x * scaled_x).sum(dim=-1)
+    denom = (1.0 - r_c_sq).clamp_min(tiny)
     lam = 2.0 / denom
     out: Tensor = ((lam * lam) * euclid_sq).to(dtype=out_dtype)
     return out
@@ -109,6 +106,40 @@ def _riemannian_norm_sq(
         # so unit-speed geodesic rotations satisfy ||dR/dt||_g == dist_SO3(R_0, R_1).
         return 0.5 * euclid_sq
     return euclid_sq
+
+
+def _masked_row_sums(
+    sq: Tensor, mask_w: Tensor, denom: Tensor
+) -> Tuple[Tensor, Tensor]:
+    """Return per-sample ``(sum(mask_w * sq), denom)`` and rescale overflowing rows.
+
+    ``_prepare_mask`` keeps well-scaled rows bitwise unscaled, but ``mask_w * sq``
+    can still overflow when large weights meet large residuals. A no-grad probe
+    finds such rows, and only those rows are divided by their maximum weight.
+
+    Args:
+        sq (Tensor): Non-negative squared residuals, masked-out entries zeroed.
+        mask_w (Tensor): Mask weights from ``_prepare_mask`` with ``sq``'s shape.
+        denom (Tensor): Per-sample mask sums from ``_prepare_mask``.
+
+    Returns:
+        Tuple[Tensor, Tensor]: Per-sample numerator and denominator.
+    """
+    if sq.ndim == 1:
+        with torch.no_grad():
+            overflow = torch.isfinite(sq) & torch.isinf(sq * mask_w)
+        w = mask_w / torch.where(overflow, mask_w.detach(), torch.ones_like(mask_w))
+        return sq * w, torch.where(overflow, w, denom)
+    dims = tuple(range(1, sq.ndim))
+    if sq.numel() == 0:
+        return (sq * mask_w).sum(dim=dims), denom
+    with torch.no_grad():
+        sq_fin = torch.isfinite(sq).flatten(start_dim=1).all(dim=1)
+        overflow = sq_fin & torch.isinf((sq * mask_w).sum(dim=dims))
+        w_max = mask_w.flatten(start_dim=1).amax(dim=1)
+    scale = torch.where(overflow, w_max, torch.ones_like(w_max))
+    w = mask_w / unsqueeze_to_match(scale, mask_w)
+    return (sq * w).sum(dim=dims), torch.where(overflow, w.sum(dim=dims), denom)
 
 
 class ConditionalFlowMatchingLoss(_Loss):
@@ -201,7 +232,12 @@ class ConditionalFlowMatchingLoss(_Loss):
         loss_weight (Optional[Union[str, Callable[[Tensor], Tensor]]]): Per-time
             weighting scheme: ``None`` / ``"uniform"``,
             ``"velocity_equivalent"``, ``"min_snr"``, or a callable mapping
-            1-D times ``t`` of shape ``(B,)`` to weights. Defaults to ``None``.
+            1-D times ``t`` of shape ``(B,)`` to weights. A callable receives
+            the batch times verbatim, including the times of wholly masked
+            samples, and must be finite and differentiable at every time in the
+            batch (masked samples receive weight 0, but a non-finite derivative
+            at a masked time still yields ``NaN`` parameter gradients).
+            Defaults to ``None``.
         min_snr_gamma (float): Clipping threshold :math:`\gamma > 0` for
             ``loss_weight="min_snr"``. Defaults to ``5.0``.
         eps (float): Positive floor used to clamp singular scheduler
@@ -295,10 +331,73 @@ class ConditionalFlowMatchingLoss(_Loss):
         self.path: Optional[AffineProbPath] = path
         self.manifold: Optional[Manifold] = manifold
         self.loss_weight: Union[str, Callable[[Tensor], Tensor]] = resolved_weight
+        self._scheduler_module: Optional[nn.Module] = (
+            path.scheduler
+            if (path is not None and isinstance(path.scheduler, nn.Module))
+            else None
+        )
         self.min_snr_gamma: float = _validate_positive_float(
             min_snr_gamma, "min_snr_gamma"
         )
         self.eps: float = _validate_positive_float(eps, "eps")
+
+    def _sync_scheduler_module(self) -> None:
+        """Keep ``_scheduler_module`` synchronized with ``self.path.scheduler``."""
+        if "_modules" not in self.__dict__:
+            return
+        path_val = self.__dict__.get("path")
+        sched_mod = (
+            path_val.scheduler
+            if (
+                isinstance(path_val, AffineProbPath)
+                and isinstance(path_val.scheduler, nn.Module)
+            )
+            else None
+        )
+        if self._modules.get("_scheduler_module") is not sched_mod:
+            self._modules["_scheduler_module"] = sched_mod
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Any:
+        self._sync_scheduler_module()
+        return super()._apply(fn, recurse=recurse)  # type: ignore[no-untyped-call]
+
+    def named_children(self) -> Any:
+        self._sync_scheduler_module()
+        return super().named_children()
+
+    def named_modules(
+        self,
+        memo: Optional[Any] = None,
+        prefix: str = "",
+        remove_duplicate: bool = True,
+    ) -> Any:
+        self._sync_scheduler_module()
+        return super().named_modules(
+            memo=memo, prefix=prefix, remove_duplicate=remove_duplicate
+        )
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> Any:
+        self._sync_scheduler_module()
+        return super().state_dict(*args, **kwargs)
+
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._sync_scheduler_module()
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Allow reassigning loss_weight/manifold/path between nn.Module and plain
+        # Python callables/str/None without nn.Module raising TypeError, and keep
+        # _scheduler_module synchronized when path changes.
+        if (
+            name in ("loss_weight", "manifold", "path")
+            and "_modules" in self.__dict__
+            and name in self._modules
+            and not isinstance(value, nn.Module)
+        ):
+            del self._modules[name]
+        super().__setattr__(name, value)
+        if name == "path":
+            self._sync_scheduler_module()
 
     def extra_repr(self) -> str:
         weight_repr = (
@@ -387,7 +486,10 @@ class ConditionalFlowMatchingLoss(_Loss):
                         d_alpha_t
                         - (d_sigma_t / torch.maximum(sigma_t, eps_t)) * alpha_t
                     )
-                elif isinstance(sched, VPScheduler) and type(sched) is VPScheduler:
+                elif (
+                    isinstance(sched, VPScheduler)
+                    and type(sched).__call__ is VPScheduler.__call__
+                ):
                     # Exact analytic VP identity: d_alpha/alpha = 0.5 * beta(t) with
                     # cancellation-free convex beta(t) = beta_min * t + beta_max * (1 - t).
                     # Using d_sigma_t - 0.5 * beta(t) * sigma_t avoids both alpha_t underflow
@@ -428,7 +530,9 @@ class ConditionalFlowMatchingLoss(_Loss):
             denom = torch.maximum(a2 + s2, tiny_t)
             return torch.minimum(a2, gamma_t * s2) / denom
 
-        # Custom callable weight w(t)
+        # Custom callable weight w(t) receives t_1d verbatim (callers may return
+        # batch-level scalars such as a * t.sum() or have interior singularities
+        # such as 1 / (t - 0.5) where substituting 0.5 would alter valid rows).
         w = lw(t_1d)
         if not isinstance(w, Tensor):
             raise TypeError(
@@ -455,7 +559,13 @@ class ConditionalFlowMatchingLoss(_Loss):
         target_shape: torch.Size,
         device: torch.device,
         acc_dtype: torch.dtype,
-    ) -> Tensor:
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Validate ``mask`` and return ``(mask_w, denom, sample_valid, row_bad_mask, active_mask)``.
+
+        Non-boolean masks are accumulated in ``float64`` off MPS (``acc_dtype`` on MPS)
+        with minimal overflow scaling and pre-scale active support tracking so extreme
+        scales never drop positive support or lose negative detection.
+        """
         if not isinstance(mask, Tensor):
             raise TypeError(f"mask must be a Tensor, got {type(mask).__name__}.")
         if mask.dtype.is_complex:
@@ -465,6 +575,8 @@ class ConditionalFlowMatchingLoss(_Loss):
                 f"mask must be on the same device as prediction ({device}), "
                 f"got {mask.device}."
             )
+        if torch.is_grad_enabled() and not _is_compiling() and mask.is_inference():
+            mask = mask.clone()
         m = mask
         if m.ndim == 1 and len(target_shape) > 1 and m.shape[0] == target_shape[0]:
             m = unsqueeze_to_match(m, torch.empty(target_shape, device="meta"))
@@ -482,7 +594,86 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"mask with shape {tuple(mask.shape)} cannot broadcast to "
                     f"loss shape {tuple(target_shape)} without expanding dimensions."
                 )
-        return m.expand(target_shape).to(dtype=acc_dtype)
+
+        m_exp = m.expand(target_shape)
+        batch_size = target_shape[0]
+        if batch_size == 0:
+            empty_w = m_exp.to(dtype=acc_dtype)
+            empty_d = torch.empty((0,), device=device, dtype=acc_dtype)
+            empty_b = torch.empty((0,), device=device, dtype=torch.bool)
+            empty_act = torch.empty(target_shape, device=device, dtype=torch.bool)
+            return empty_w, empty_d, empty_b, empty_b, empty_act
+
+        if m_exp.dtype == torch.bool:
+            mask_w = m_exp.to(dtype=acc_dtype)
+            row_bad = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+            denom = (
+                mask_w
+                if mask_w.ndim == 1
+                else mask_w.sum(dim=tuple(range(1, mask_w.ndim)))
+            )
+            return mask_w, denom, denom > 0.0, row_bad, m_exp
+
+        # Validate and prescale non-boolean masks in promote(mask, acc_dtype)
+        # (integers in float64 off MPS) while keeping the weighted reduction in
+        # acc_dtype so plain 0/1 masks stay bitwise equal to boolean masks with
+        # zero full-size float64 temporaries across CPU, CUDA, and MPS.
+        work_dtype = (
+            _promoted_float_dtype(m_exp.dtype, acc_dtype)
+            if m_exp.dtype.is_floating_point
+            else (torch.float64 if device.type != "mps" else acc_dtype)
+        )
+        m_work = m_exp.to(dtype=work_dtype)
+        bad_mask = (~torch.isfinite(m_work)) | (m_work < 0.0)
+        src_work = torch.where(bad_mask, torch.zeros_like(m_work), m_work)
+        active_mask = src_work > 0.0
+        acc_finfo = torch.finfo(acc_dtype)
+        acc_lo = float(acc_finfo.tiny) * 65536.0
+        if m_work.ndim == 1:
+            row_bad = bad_mask
+            # For 1-D per-sample scalar masks, positive weights cancel analytically
+            # (dL/dm == 0); keep a zero-gradient autograd connection so differentiable
+            # tiny masks return exact 0.0 instead of rounding noise or unused-input errors.
+            mask_w = (
+                (src_work - src_work.detach()) * 0.0 + active_mask.to(dtype=work_dtype)
+            ).to(dtype=acc_dtype)
+            return mask_w, mask_w, active_mask & (~row_bad), row_bad, active_mask
+
+        reduce_dims = tuple(range(1, m_work.ndim))
+        row_bad = bad_mask.flatten(start_dim=1).any(dim=1)
+        if m_work.numel() == 0:
+            zero_d = torch.zeros((batch_size,), device=device, dtype=acc_dtype)
+            false_b = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+            return src_work.to(dtype=acc_dtype), zero_d, false_b, row_bad, active_mask
+
+        row_max = src_work.detach().flatten(start_dim=1).amax(dim=1)
+        row_has_pos = row_max > 0.0
+        n_per_row: Any = 1
+        for dim_sz in m_work.shape[1:]:
+            n_per_row = n_per_row * dim_sz
+        n_t = torch.full((), n_per_row, device=device, dtype=work_dtype).clamp_min(1.0)
+        acc_hi = (float(acc_finfo.max) * 0.5) / n_t
+        # Large rows are divided by the smallest power of two bringing row_max
+        # under acc_hi (exact exponent shift, keeping small weights of wide rows),
+        # tiny rows by row_max; all other rows stay bitwise unscaled (scale = 1).
+        too_big = row_max > acc_hi
+        pow2 = torch.exp2(
+            torch.ceil(
+                torch.log2(
+                    torch.where(too_big, row_max / acc_hi, torch.ones_like(row_max))
+                )
+            )
+        )
+        scale = torch.where(
+            too_big,
+            pow2,
+            torch.where(
+                row_has_pos & (row_max < acc_lo), row_max, torch.ones_like(row_max)
+            ),
+        )
+        mask_w = (src_work / unsqueeze_to_match(scale, src_work)).to(dtype=acc_dtype)
+        denom = mask_w.sum(dim=reduce_dims)
+        return mask_w, denom, row_has_pos & (~row_bad), row_bad, active_mask
 
     def forward(
         self,
@@ -501,10 +692,12 @@ class ConditionalFlowMatchingLoss(_Loss):
                 ``GeodesicProbPath.sample``.
             mask (Optional[Tensor]): Optional boolean or non-negative finite
                 real mask. For Euclidean losses (``manifold=None``), broadcasts
-                to ``prediction.shape`` (1-D ``(B,)`` sample masks are expanded
-                automatically). For Riemannian losses (``manifold`` set),
+                to ``prediction.shape``; for Riemannian losses (``manifold`` set),
                 broadcasts to ``prediction.shape[:-1]`` (all axes except the
-                manifold dimension). Masked-out elements contribute zero loss
+                manifold dimension). A 1-D mask of length ``B`` is always
+                interpreted as a per-sample batch mask ``(B, 1, ...)``; pass an
+                explicitly shaped tensor such as ``(1, L)`` to broadcast along
+                trailing axes instead. Masked-out elements contribute zero loss
                 and zero gradient even if their residual, ``x_t``, or weight is
                 non-finite. Rows containing negative or non-finite mask entries
                 return ``NaN`` consistently across CPU, CUDA, and
@@ -575,6 +768,10 @@ class ConditionalFlowMatchingLoss(_Loss):
                     f"path_sample.x_t shape {getattr(x_t, 'shape', None)} must match "
                     f"prediction shape {tuple(prediction.shape)}."
                 )
+            if x_t.dtype.is_complex:
+                raise TypeError(
+                    f"path_sample.x_t must be real-valued, got {x_t.dtype}."
+                )
             if x_t.device != prediction.device:
                 raise ValueError(
                     f"path_sample.x_t must be on device {prediction.device}, "
@@ -605,6 +802,8 @@ class ConditionalFlowMatchingLoss(_Loss):
         t_1d: Optional[Tensor] = None
         if not (isinstance(self.loss_weight, str) and self.loss_weight == "uniform"):
             t_1d = self._extract_batch_times(path_sample, batch_size, prediction.device)
+            if torch.is_grad_enabled() and not _is_compiling() and t_1d.is_inference():
+                t_1d = t_1d.clone()
 
         with _autocast_disabled(prediction.device.type):
             if batch_size == 0:
@@ -628,6 +827,15 @@ class ConditionalFlowMatchingLoss(_Loss):
             if self.manifold is None and mask is None and t_1d is None:
                 pred_acc = prediction.to(dtype=acc_dtype)
                 tgt_acc = target.to(dtype=acc_dtype)
+                # F.mse_loss saves tgt_acc directly for backward; clone inference-mode
+                # targets (e.g. frozen-encoder latents) when autograd is enabled so
+                # .backward() does not fail with "Inference tensors cannot be saved".
+                if (
+                    torch.is_grad_enabled()
+                    and not _is_compiling()
+                    and tgt_acc.is_inference()
+                ):
+                    tgt_acc = tgt_acc.clone()
                 if pred_acc.numel() == 0:
                     per_empty = (pred_acc * 0.0).sum(dim=tuple(range(1, pred_acc.ndim)))
                     if self.reduction == "none":
@@ -651,31 +859,16 @@ class ConditionalFlowMatchingLoss(_Loss):
             sample_valid: Optional[Tensor] = None
             row_bad_mask: Optional[Tensor] = None
             denom: Optional[Tensor] = None
+            active_mask: Optional[Tensor] = None
             if mask is not None:
                 mask_target = (
                     prediction.shape[:-1]
                     if self.manifold is not None
                     else prediction.shape
                 )
-                mask_w = self._prepare_mask(
-                    mask, mask_target, prediction.device, acc_dtype
+                mask_w, denom, sample_valid, row_bad_mask, active_mask = (
+                    self._prepare_mask(mask, mask_target, prediction.device, acc_dtype)
                 )
-                bad_mask = (~torch.isfinite(mask_w)) | (mask_w < 0.0)
-                if mask_w.ndim == 1:
-                    row_bad_mask = bad_mask
-                    safe_mask_w = torch.where(
-                        bad_mask, torch.zeros_like(mask_w), mask_w
-                    )
-                    denom = safe_mask_w
-                else:
-                    reduce_dims = tuple(range(1, mask_w.ndim))
-                    row_bad_mask = bad_mask.flatten(start_dim=1).any(dim=1)
-                    safe_mask_w = torch.where(
-                        bad_mask, torch.zeros_like(mask_w), mask_w
-                    )
-                    denom = safe_mask_w.sum(dim=reduce_dims)
-                sample_valid = (denom > 0.0) & (~row_bad_mask)
-                mask_w = safe_mask_w
 
             weights: Optional[Tensor] = (
                 self._compute_time_weight(
@@ -685,21 +878,37 @@ class ConditionalFlowMatchingLoss(_Loss):
                 else None
             )
 
-            # Promote residual accumulation to match weights.dtype (e.g. float64 when
-            # min_snr_gamma=1e40 or float64 t) so backward through diff^2 never narrows
-            # huge finite weights to +inf and creates 0 * inf = NaN!
+            # Promote residual accumulation to match weights.dtype AND non-boolean
+            # mask_w.dtype (e.g. float64 for min_snr_gamma=1e40, float64 t, or
+            # non-boolean masks off MPS) so neither huge weights nor mask_w * diff^2
+            # overflow or underflow before reduction!
             err_dtype = (
                 _promoted_float_dtype(acc_dtype, weights.dtype)
                 if weights is not None
                 else acc_dtype
             )
+            if mask_w is not None:
+                err_dtype = _promoted_float_dtype(err_dtype, mask_w.dtype)
             if mask_w is not None and mask_w.dtype != err_dtype:
                 mask_w = mask_w.to(dtype=err_dtype)
             if denom is not None and denom.dtype != err_dtype:
                 denom = denom.to(dtype=err_dtype)
+            if (
+                torch.is_grad_enabled()
+                and not _is_compiling()
+                and weights is not None
+                and weights.is_inference()
+            ):
+                weights = weights.clone()
 
             pred_acc = prediction.to(dtype=err_dtype)
             tgt_acc = target.to(dtype=err_dtype)
+            if (
+                torch.is_grad_enabled()
+                and not _is_compiling()
+                and tgt_acc.is_inference()
+            ):
+                tgt_acc = tgt_acc.clone()
             diff = pred_acc - tgt_acc
 
             # Isolate non-finite residuals on exact zero-weight rows BEFORE squaring
@@ -711,7 +920,12 @@ class ConditionalFlowMatchingLoss(_Loss):
                 diff = torch.where(drop_nf, torch.zeros_like(diff), diff)
 
             if self.manifold is None:
-                if mask_w is None or denom is None or sample_valid is None:
+                if (
+                    mask_w is None
+                    or denom is None
+                    or sample_valid is None
+                    or active_mask is None
+                ):
                     elem_sq = diff * diff
                     if elem_sq.ndim == 1:
                         per_sample = elem_sq
@@ -722,16 +936,10 @@ class ConditionalFlowMatchingLoss(_Loss):
                     else:
                         per_sample = elem_sq.mean(dim=tuple(range(1, elem_sq.ndim)))
                 else:
-                    active = mask_w > 0.0
-                    # Isolate masked-out elements before squaring so non-finite
-                    # padded positions never inject NaN values or gradients.
-                    safe_diff = torch.where(active, diff, torch.zeros_like(diff))
-                    masked_sq = (safe_diff * safe_diff) * mask_w
-                    num = (
-                        masked_sq
-                        if masked_sq.ndim == 1
-                        else masked_sq.sum(dim=tuple(range(1, masked_sq.ndim)))
-                    )
+                    # Isolate masked-out elements using pre-scale active support so
+                    # non-finite residuals at any positive weight always propagate NaN.
+                    safe_diff = torch.where(active_mask, diff, torch.zeros_like(diff))
+                    num, denom = _masked_row_sums(safe_diff * safe_diff, mask_w, denom)
                     safe_denom = torch.where(
                         sample_valid, denom, torch.ones_like(denom)
                     )
@@ -739,8 +947,25 @@ class ConditionalFlowMatchingLoss(_Loss):
                         sample_valid, num / safe_denom, torch.zeros_like(num)
                     )
             else:
-                if mask_w is None or denom is None or sample_valid is None:
-                    riem_sq = _riemannian_norm_sq(self.manifold, path_sample.x_t, diff)
+                if (
+                    mask_w is None
+                    or denom is None
+                    or sample_valid is None
+                    or active_mask is None
+                ):
+                    riem_sq = _riemannian_norm_sq(
+                        self.manifold,
+                        (
+                            path_sample.x_t.clone()
+                            if (
+                                torch.is_grad_enabled()
+                                and not _is_compiling()
+                                and path_sample.x_t.is_inference()
+                            )
+                            else path_sample.x_t
+                        ),
+                        diff,
+                    )
                     if riem_sq.ndim == 1:
                         per_sample = riem_sq
                     elif riem_sq.numel() == 0:
@@ -750,21 +975,21 @@ class ConditionalFlowMatchingLoss(_Loss):
                     else:
                         per_sample = riem_sq.mean(dim=tuple(range(1, riem_sq.ndim)))
                 else:
-                    active = mask_w > 0.0
-                    active_exp = active.unsqueeze(-1)
+                    active_exp = active_mask.unsqueeze(-1)
                     safe_diff = torch.where(active_exp, diff, torch.zeros_like(diff))
                     # Also mask padded x_t before computing metric factors (e.g. PoincareBall)
                     # so NaN padded positions never poison the loss or x_t gradients.
                     safe_x_t = torch.where(
                         active_exp, path_sample.x_t, torch.zeros_like(path_sample.x_t)
                     )
+                    if (
+                        torch.is_grad_enabled()
+                        and not _is_compiling()
+                        and safe_x_t.is_inference()
+                    ):
+                        safe_x_t = safe_x_t.clone()
                     riem_sq = _riemannian_norm_sq(self.manifold, safe_x_t, safe_diff)
-                    masked_sq = riem_sq * mask_w
-                    num = (
-                        masked_sq
-                        if masked_sq.ndim == 1
-                        else masked_sq.sum(dim=tuple(range(1, masked_sq.ndim)))
-                    )
+                    num, denom = _masked_row_sums(riem_sq, mask_w, denom)
                     safe_denom = torch.where(
                         sample_valid, denom, torch.ones_like(denom)
                     )
