@@ -42,6 +42,11 @@ def _promote_float_dtype(d1: torch.dtype, d2: torch.dtype) -> torch.dtype:
     return torch.float32
 
 
+def _is_finite_real(val: float) -> bool:
+    """IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""
+    return val == val and abs(val) < float("inf")
+
+
 def _validate_non_neg_float(value: Any, name: str) -> float:
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Real):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}.")
@@ -49,7 +54,7 @@ def _validate_non_neg_float(value: Any, name: str) -> float:
         out = float(value)
     except OverflowError as exc:
         raise ValueError(f"{name} must be finite, got {value}.") from exc
-    if not math.isfinite(out):
+    if not _is_finite_real(out):
         raise ValueError(f"{name} must be finite, got {value}.")
     if out < 0.0:
         raise ValueError(f"{name} must be >= 0, got {value}.")
@@ -1253,13 +1258,19 @@ class SDESolver(Solver):
                 step times ``t`` passed to ``velocity_model`` / ``score_model``.
                 When ``None`` (default) or ``False``, casts ``t`` to
                 ``x_init.dtype`` (matching models that concatenate ``x`` and
-                ``t`` into a low-precision layer). Note that casting
-                near-endpoint times to ``bfloat16`` / ``float16`` can round
-                values such as ``0.999`` up to ``1.0`` (causing singularities
-                or marginal bias for endpoint-sensitive half-precision models);
-                pass ``preserve_time_dtype=True`` to keep ``t`` in the solver's
-                accumulation dtype (at least ``float32``, preserving ``float64``
-                ``time_grid``). Defaults to ``None``.
+                ``t`` into a low-precision layer). When ``True``, keeps ``t`` in
+                the solver's accumulation dtype (at least ``float32``,
+                preserving ``float64`` ``time_grid``). Pass
+                ``preserve_time_dtype=True`` to differentiate with respect to a
+                ``time_grid`` wider than ``x_init.dtype`` (for example a
+                ``float32`` grid with ``float16`` states): through the cast, the
+                model's backward pass rounds the time gradient to
+                ``x_init.dtype``, which can overflow to ``inf`` in ``float16``.
+                Note that casting near-endpoint times to ``bfloat16`` /
+                ``float16`` can round values such as ``0.999`` up to ``1.0``
+                (causing singularities or marginal bias for endpoint-sensitive
+                half-precision models); pass ``preserve_time_dtype=True`` to
+                prevent that rounding. Defaults to ``None``.
             **model_extras (Any): Additional keyword arguments forwarded to
                 ``velocity_model`` (and ``score_model`` if provided).
 
@@ -1589,12 +1600,15 @@ class SDESolver(Solver):
                         )
                         x = x + 0.5 * dt * (b0 + b1)
                 else:
-                    eps = torch.randn(
-                        x.shape,
-                        generator=generator,
-                        device=x.device,
-                        dtype=acc_dtype,
-                    )
+                    if generator is None:
+                        eps = torch.randn(x.shape, device=x.device, dtype=acc_dtype)
+                    else:
+                        eps = torch.randn(
+                            x.shape,
+                            generator=generator,
+                            device=x.device,
+                            dtype=acc_dtype,
+                        )
                     sqrt_dt = sqrt_dts[i]
                     if method == "euler_maruyama":
                         x = x + dt * b0 + g0_a * sqrt_dt * eps

@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from typing import Optional
 
 import torch
 
@@ -1339,6 +1340,295 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         step_size=None,
                         preserve_time_dtype=1,  # type: ignore[arg-type]
                     )
+
+    def test_dynamic_fullgraph_compile_default_and_literal_diffusion_coeff(
+        self,
+    ) -> None:
+        """Verify torch.compile(fullgraph=True, dynamic=True) works with omitted default diffusion_coeff=0.0."""
+        from flow_matching.path.scheduler import ScheduleTransformedModel
+        from flow_matching.utils import CFGModelWrapper, ModelWrapper
+
+        class _ScaleVel(ModelWrapper):
+            def __init__(self) -> None:
+                super().__init__(torch.nn.Identity())
+
+            def forward(self, x: Tensor, t: Tensor, **extras: object) -> Tensor:
+                return 0.25 * x
+
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            backends = ["aot_eager"] + (["inductor"] if dev == "cuda" else [])
+            for backend in backends:
+                with self.subTest(device=dev, backend=backend):
+                    s = SDESolver(lambda x, t: 0.25 * x)
+                    s_st_cfg = SDESolver(
+                        ScheduleTransformedModel(
+                            CFGModelWrapper(_ScaleVel(), uncond_kwargs={"cond": None}),
+                            original_scheduler=CondOTScheduler(),
+                            new_scheduler=PolynomialConvexScheduler(n=2.0),
+                        )
+                    )
+                    try:
+                        # 1. Omitted default diffusion_coeff=0.0 across varying & strided batch sizes
+                        c_default = torch.compile(
+                            lambda x: s.sample(x, None),
+                            fullgraph=True,
+                            dynamic=True,
+                            backend=backend,
+                        )
+                        # 2. Explicit literal diffusion_coeff=0.0
+                        c_explicit = torch.compile(
+                            lambda x: s.sample(x, None, diffusion_coeff=0.0),
+                            fullgraph=True,
+                            dynamic=True,
+                            backend=backend,
+                        )
+                        # 3. ScheduleTransformedModel x CFGModelWrapper x SDESolver with omitted default
+                        c_comp = torch.compile(
+                            lambda x: s_st_cfg.sample(
+                                x, None, guidance_scale=1.5, cond=1.0
+                            ),
+                            fullgraph=True,
+                            dynamic=True,
+                            backend=backend,
+                        )
+                        x7 = torch.ones((7, 3), device=dev)
+                        x11_strided = (
+                            torch.arange(33, dtype=torch.float32, device=dev)
+                            .reshape(3, 11)
+                            .t()
+                        )
+                        for x_in in (x7, x11_strided):
+                            ref = s.sample(x_in, None)
+                            torch.testing.assert_close(
+                                c_default(x_in), ref, rtol=1e-5, atol=1e-5
+                            )
+                            torch.testing.assert_close(
+                                c_explicit(x_in), ref, rtol=1e-5, atol=1e-5
+                            )
+                            ref_comp = s_st_cfg.sample(
+                                x_in, None, guidance_scale=1.5, cond=1.0
+                            )
+                            torch.testing.assert_close(
+                                c_comp(x_in), ref_comp, rtol=1e-5, atol=1e-5
+                            )
+
+                        # 4. Positive literal diffusion_coeff=0.1 with dynamic=True
+                        #    (must not dispatch to aten::randn.generator with SymInt shape).
+                        s_diff = SDESolver(
+                            lambda x, t: 0.25 * x, scheduler=LinearVPScheduler()
+                        )
+                        c_diff = torch.compile(
+                            lambda x: s_diff.sample(x, None, diffusion_coeff=0.1),
+                            fullgraph=True,
+                            dynamic=True,
+                            backend=backend,
+                        )
+                        with torch.random.fork_rng(
+                            devices=(
+                                [torch.cuda.current_device()] if dev == "cuda" else []
+                            )
+                        ):
+                            if dev == "cuda":
+                                torch.cuda.manual_seed(17)
+                            else:
+                                torch.default_generator.manual_seed(17)
+                            for x_in in (x7, x11_strided):
+                                out_d = c_diff(x_in)
+                                self.assertEqual(out_d.shape, x_in.shape)
+                                self.assertTrue(torch.isfinite(out_d).all())
+                    finally:
+                        torch._dynamo.reset()
+
+                    # Validation remains strict (nan/inf/-inf/negative still raise ValueError).
+                    for bad_g in (
+                        float("nan"),
+                        float("inf"),
+                        float("-inf"),
+                        -0.1,
+                        10**400,
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError, "diffusion_coeff must be (finite|>= 0)"
+                        ):
+                            s.sample(
+                                torch.ones((2, 3), device=dev),
+                                None,
+                                diffusion_coeff=bad_g,
+                            )
+
+    def test_differentiable_wider_time_grid_default_casts_and_true_preserves(
+        self,
+    ) -> None:
+        """Verify None/False cast t to x_init.dtype for a differentiable wider time_grid in every AD mode, and True gives exact time derivatives."""
+        torch_mm = tuple(int(v) for v in torch.__version__.split("+")[0].split(".")[:2])
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            with self.subTest(device=dev):
+                seen_dt: list[torch.dtype] = []
+
+                def _vel(x: Tensor, t: Tensor) -> Tensor:
+                    seen_dt.append(t.dtype)
+                    return torch.ones_like(x, dtype=torch.float32) * (
+                        4096.0 * t.float()
+                    )
+
+                solver = SDESolver(_vel)
+                x = torch.zeros((1, 32), device=dev, dtype=torch.float16)
+
+                def _grid(u: Tensor) -> Tensor:
+                    return torch.stack([u.new_zeros(()), u, u.new_ones(())])
+
+                # 1. Reverse mode at u = 0.5: z.sum() = 32 * 4096 * u * (1 - u), so
+                #    d/du = 131072 * (1 - 2u) = 0. Through a float16 t the model's own
+                #    backward rounds the time gradient to float16 and overflows to inf.
+                for ptd in (None, False, True):
+                    u = torch.tensor(0.5, device=dev, requires_grad=True)
+                    seen_dt.clear()
+                    z = solver.sample(
+                        x,
+                        None,
+                        time_grid=_grid(u),
+                        enable_grad=True,
+                        preserve_time_dtype=ptd,
+                    )
+                    want_dt = torch.float32 if ptd else torch.float16
+                    self.assertEqual(seen_dt, [want_dt, want_dt])
+                    (gu,) = torch.autograd.grad(z.sum(), (u,))
+                    if ptd:
+                        torch.testing.assert_close(
+                            gu, torch.zeros((), device=dev), rtol=0.0, atol=1e-5
+                        )
+                    else:
+                        self.assertTrue(bool(torch.isinf(gu)))
+
+                # 2. Forward mode at u = 0.5 + 2^-13: the analytic tangent is -1.0, while
+                #    a float16 t (0.5 + 2^-13 rounds to 0.5) gives -0.5. None and False
+                #    must agree in every mode, eager and compiled. Prebuild grids and
+                #    tangents outside transforms so compiled jvp(vmap) avoids torch.stack
+                #    inside functorch across PyTorch 2.4-2.16.
+                g_j = torch.tensor([0.0, 0.5 + 2.0**-13, 1.0], device=dev)
+                t_j = torch.tensor([0.0, 1.0, 0.0], device=dev)
+                gb = torch.tensor(
+                    [[0.0, 0.4, 1.0], [0.0, 0.5 + 2.0**-13, 1.0]], device=dev
+                )
+                tb = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], device=dev)
+
+                def _f_grid(g_in: Tensor, ptd: Optional[bool]) -> Tensor:
+                    return solver.sample(
+                        x,
+                        None,
+                        time_grid=g_in,
+                        enable_grad=True,
+                        preserve_time_dtype=ptd,
+                    )[0, 0].float()
+
+                def _jvp(g_in: Tensor, tang_in: Tensor, ptd: Optional[bool]) -> Tensor:
+                    return torch.func.jvp(
+                        lambda g_arg: _f_grid(g_arg, ptd), (g_in,), (tang_in,)
+                    )[1]
+
+                def _jvp_vmap(
+                    g_in: Tensor, tang_in: Tensor, ptd: Optional[bool]
+                ) -> Tensor:
+                    return torch.func.jvp(
+                        torch.func.vmap(lambda g_arg: _f_grid(g_arg, ptd)),
+                        (g_in,),
+                        (tang_in,),
+                    )[1][1]
+
+                for ptd, want_tan in ((None, -0.5), (False, -0.5), (True, -1.0)):
+                    want = torch.tensor(want_tan, device=dev)
+                    with torch.autograd.forward_ad.dual_level():
+                        g_dual = torch.autograd.forward_ad.make_dual(g_j, t_j)
+                        tan_dual = torch.autograd.forward_ad.unpack_dual(
+                            _f_grid(g_dual, ptd)
+                        ).tangent
+                    self.assertIsNotNone(tan_dual)
+                    if tan_dual is not None:
+                        torch.testing.assert_close(tan_dual, want, rtol=0.0, atol=1e-3)
+                    torch.testing.assert_close(
+                        _jvp(g_j, t_j, ptd), want, rtol=0.0, atol=1e-3
+                    )
+                    if torch_mm >= (2, 4):
+                        try:
+                            for fn, g_arg, tang_arg in (
+                                (_jvp, g_j, t_j),
+                                (_jvp_vmap, gb, tb),
+                            ):
+                                compiled = torch.compile(
+                                    lambda a, b, fn=fn, ptd=ptd: fn(a, b, ptd),
+                                    backend="aot_eager",
+                                    fullgraph=True,
+                                )
+                                torch.testing.assert_close(
+                                    compiled(g_arg, tang_arg),
+                                    want,
+                                    rtol=0.0,
+                                    atol=1e-3,
+                                )
+                        finally:
+                            torch._dynamo.reset()
+
+                # 3. A model that concatenates x and t into one low-precision layer keeps
+                #    working under the default, and its output does not depend on
+                #    whether time_grid requires grad.
+                lp = torch.float16 if dev == "cuda" else torch.bfloat16
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(0)
+                    w_lp = torch.randn(4, 5).to(device=dev, dtype=lp)
+                    x_lp = torch.randn(8, 4).to(device=dev, dtype=lp)
+                cat_solver = SDESolver(
+                    lambda x, t: torch.nn.functional.linear(
+                        torch.cat([x, t.reshape(1, 1).expand(x.shape[0], 1)], dim=-1),
+                        w_lp,
+                    )
+                )
+                tg = torch.tensor([0.0, 0.25, 0.5 + 2.0**-13, 1.0], device=dev)
+                out_rg = cat_solver.sample(
+                    x_lp,
+                    None,
+                    time_grid=tg.clone().requires_grad_(True),
+                    enable_grad=True,
+                )
+                out_det = cat_solver.sample(x_lp, None, time_grid=tg, enable_grad=True)
+                self.assertTrue(torch.equal(out_rg, out_det))
+
+                # 4. Compiled pure vmap over a detached wider time_grid must match the
+                #    stacked scalar loop (t cast to float16 -> [0, 0]).
+                if torch_mm >= (2, 4):
+                    s_vm = SDESolver(
+                        lambda x, t: x.float() + torch.relu(8192.0 * (t.float() - 0.5))
+                    )
+                    xs_vm = torch.zeros(
+                        (2, 1, 32), device=dev, dtype=torch.float16, requires_grad=True
+                    )
+                    gs_vm = torch.tensor(
+                        [[0.0, 0.5 + 2.0**-13, 1.0], [0.0, 0.5 + 2.0**-14, 1.0]],
+                        device=dev,
+                    )
+                    try:
+                        c_pure_vmap = torch.compile(
+                            torch.func.vmap(
+                                lambda xi, gi: s_vm.sample(
+                                    xi, None, time_grid=gi, enable_grad=True
+                                )
+                            ),
+                            backend="aot_eager",
+                            fullgraph=True,
+                        )
+                        vm_got = c_pure_vmap(xs_vm, gs_vm)[:, 0, 0]
+                    finally:
+                        torch._dynamo.reset()
+                    vm_ref = torch.stack(
+                        [
+                            s_vm.sample(
+                                xs_vm[i], None, time_grid=gs_vm[i], enable_grad=True
+                            )[0, 0]
+                            for i in range(2)
+                        ]
+                    )
+                    self.assertTrue(torch.equal(vm_got, vm_ref))
 
 
 if __name__ == "__main__":

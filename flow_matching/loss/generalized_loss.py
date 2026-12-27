@@ -392,10 +392,19 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
             torch.where(aligned, cur_x1, val_x1.to(dtype=p_dtype)).unsqueeze(-1),
         )
 
-        # Propagate NaN to every logit on non-finite rows in-place on private scratch p
-        # (avoids allocating two extra full-vocabulary buffers for full_like + where).
-        p.masked_fill_((an_s & (g == 0)).unsqueeze(-1), 0.0)
-        p.masked_fill_((an_s & (g != 0)).unsqueeze(-1), float("nan"))
+        # Propagate NaN to every logit on non-finite rows (0 where the row's upstream
+        # gradient is 0) in one in-place pass on private scratch p, instead of two
+        # full-vocabulary masked_fill_ passes (no extra full-vocabulary buffer).
+        # Build the row fill in p.dtype from a host-converted NaN scalar (as masked_fill_
+        # does): a device-side float32 -> bfloat16 cast turns NaN into 0x7FFF, not 0x7FC0.
+        row_fill = torch.full_like(g, float("nan"), dtype=p.dtype).masked_fill_(
+            g == 0, 0.0
+        )
+        if torch.autograd.forward_ad.unpack_dual(grad_out).tangent is not None:
+            # PyTorch forward-AD does not implement where_out when grad_out is a dual tensor.
+            p = torch.where(an_s.unsqueeze(-1), row_fill.unsqueeze(-1), p)
+        else:
+            torch.where(an_s.unsqueeze(-1), row_fill.unsqueeze(-1), p, out=p)
         return p.to(dtype=logits.dtype), None, None, None
 
 
