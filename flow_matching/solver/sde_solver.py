@@ -1447,9 +1447,17 @@ class SDESolver(Solver):
                         f"step_size={step_size} is too small for default [0.0, 1.0] time_grid."
                     )
                 n_sub = max(1, int(math.ceil(raw_ratio)))
-                t_steps = torch.arange(
-                    n_sub + 1, device=x_init.device, dtype=acc_dtype
-                ) / float(n_sub)
+                # Pin the terminal 1.0 explicitly rather than arange(n_sub + 1) / n_sub:
+                # CUDA div_scalar multiplies by 1/n_sub, which rounds n_sub * (1/n_sub)
+                # below 1.0 (e.g. n_sub = 41 -> 0.99999994) and would skip t = 1.0 checks.
+                t_steps = torch.cat(
+                    (
+                        torch.arange(n_sub, device=x_init.device, dtype=acc_dtype)
+                        / float(n_sub),
+                        torch.ones((1,), device=x_init.device, dtype=acc_dtype),
+                    ),
+                    dim=0,
+                )
                 if not compiling:
                     t_chk = t_steps.detach()
                     step_flags = _bool_flags_cpu(

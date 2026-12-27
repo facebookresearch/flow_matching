@@ -1688,13 +1688,36 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
         finally:
             torch._dynamo.reset()
 
-        # 4. Tiny step_size raises ValueError instead of OverflowError/OOM
+        # 4. Tiny step_size raises ValueError instead of OverflowError/OOM, and default
+        #    [0, 1] grid pins exact t = 1.0 (so CondOT Heun with g > 0 fails preflight
+        #    at 0 model calls even when CUDA div_scalar rounds n * (1 / n) < 1.0)
         with self.assertRaises(ValueError):
             solver_ss.sample(torch.ones((1, 2)), step_size=1e-320)
         with self.assertRaises(ValueError):
             solver_ss.sample(
                 torch.ones((1, 2)), step_size=1e-320, time_grid=torch.tensor([0.0, 1.0])
             )
+        devs_pin = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev_p in devs_pin:
+            for dt_pin, step_pin in (
+                (torch.float32, 1.0 / 40.75),
+                (torch.float64, 1.0 / 48.75),
+            ):
+                calls = [0]
+
+                def _count_vel(x: Tensor, t: Tensor) -> Tensor:
+                    calls[0] += 1
+                    return torch.ones_like(x)
+
+                s_pin = SDESolver(_count_vel, scheduler=CondOTScheduler())
+                with self.assertRaises(ValueError):
+                    s_pin.sample(
+                        torch.zeros((2, 1), device=dev_p, dtype=dt_pin),
+                        step_size=step_pin,
+                        method="heun",
+                        diffusion_coeff=0.125,
+                    )
+                self.assertEqual(calls[0], 0)
 
         # 5. VP(b_min == b_max) at t=1e38 stays finite; Poly(2) at t=-0.9 stays finite;
         #    CondOT score_to_velocity at t=1e-25 with x+s==0 has finite backward grad
