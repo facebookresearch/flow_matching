@@ -647,16 +647,21 @@ def _jump_rate_parts(
             one_minus_k = 1.0 - t_w
             d_kappa = torch.ones_like(t_w)
             return d_kappa, one_minus_k
-        t_bad = ~torch.isfinite(t_w.detach())
-        t_pos = (t_w > 0.0) & (~t_bad)
+        # Evaluate on a sanitized copy of t (non-finite rows -> 0.5), then put NaN
+        # (with a gradient path to t) back on those rows only, so unselected
+        # non-finite rows send exact zero gradients to their siblings.
+        t_det = t_w.detach()
+        t_fin = (t_det - t_det) == 0.0
         zero_w = t_w.new_zeros(())
         one_w = t_w.new_ones(())
-        safe_t = torch.where(t_pos, t_w, one_w)
+        t_c = torch.where(t_fin, t_w, t_w.new_full((), 0.5))
+        t_pos = t_c > 0.0
+        safe_t = torch.where(t_pos, t_c, one_w)
         log_k = n * torch.log(safe_t)
         near_one = t_pos & (log_k >= -0.7)
         safe_expm1_arg = torch.where(near_one, log_k, zero_w)
-        t_zero = (t_w == 0.0) & (~t_bad)
-        safe_pow_base = torch.where(near_one | t_zero | t_bad, one_w, t_w)
+        t_zero = t_c == 0.0
+        safe_pow_base = torch.where(near_one | t_zero, one_w, t_c)
         # Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0
         # from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under
         # both eager execution and Inductor, while keeping a strictly monotonic
@@ -669,21 +674,14 @@ def _jump_rate_parts(
         )
         pow_one_minus = torch.where(
             t_zero,
-            1.0 + 0.0 * t_w,
+            1.0 + 0.0 * t_c,
             1.0 - torch.pow(safe_pow_base, n),
         )
         nan_t = t_w + float("nan")
         one_minus_k = torch.where(
-            t_bad,
-            nan_t,
-            torch.where(near_one, expm1_one_minus, pow_one_minus),
+            t_fin, torch.where(near_one, expm1_one_minus, pow_one_minus), nan_t
         )
-        t_for_dk = torch.where(t_bad, one_w, t_w)
-        d_kappa = torch.where(
-            t_bad,
-            nan_t,
-            sched(t_for_dk).d_alpha_t.to(dtype=rate_dtype),
-        )
+        d_kappa = torch.where(t_fin, sched(t_c).d_alpha_t.to(dtype=rate_dtype), nan_t)
         return d_kappa, one_minus_k
 
     scheduler_output = sched(t.to(dtype=acc_dtype))
@@ -710,7 +708,10 @@ class MixturePathGeneralizedKL(_Loss):
     ``float64`` when ``t`` is ``float64``) with zero full-vocabulary buffers
     saved for backward and exact tail summation in ``float32``/``float64`` (avoiding catastrophic cancellation and
     negative KL values near :math:`p_{1|t} \to 1` and gradient underflow near
-    :math:`p_{1|t} \to 0`). Under ``torch.compile``, functorch transforms, or
+    :math:`p_{1|t} \to 0`). With ``float64`` ``t``, the softmax runs in
+    ``float64`` (about 4x the logits bytes at peak for ``float32`` logits and
+    8x for ``bfloat16`` logits); pass ``float32`` ``t`` to keep the
+    native-dtype pass. Under ``torch.compile``, functorch transforms, or
     forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor
     formulation.
 

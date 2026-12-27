@@ -655,23 +655,31 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
             kl(lg, x1, xt, torch.tensor([0.5 + 0.0j, 0.5 + 0.0j]))
 
         # 2. Non-finite t row on PolynomialConvexScheduler(n != 1) isolates valid sibling
-        #    gradient (gt_nf[0] == 0.0, all finite) and keeps NaN when the NaN row is selected
-        t_nf = torch.tensor(
-            [float("inf"), 0.5], dtype=torch.float64, requires_grad=True
-        )
-        out_nf = kl(lg, x1, xt, t_nf)
-        self.assertTrue(torch.isnan(out_nf[0]).all())
-        self.assertTrue(torch.isfinite(out_nf[1]).all())
-        (gt_nf,) = torch.autograd.grad(out_nf[1].sum(), (t_nf,))
-        self.assertTrue(torch.isfinite(gt_nf).all())
-        self.assertEqual(gt_nf[0].item(), 0.0)
-        t_nan = torch.tensor(
-            [float("nan"), 0.5], dtype=torch.float64, requires_grad=True
-        )
-        out_nan = kl(lg, x1, xt, t_nan)
-        (gt_nan,) = torch.autograd.grad(out_nan[0].sum(), (t_nan,))
-        self.assertTrue(torch.isnan(gt_nan[0]).all())
-        self.assertEqual(gt_nan[1].item(), 0.0)
+        #    gradient (gt_nf[0] == 0.0, all finite) and keeps NaN when the NaN row is selected.
+        #    n = 3.0 also covers d_kappa = 3 t^2, whose backward at t = inf is 0 * inf.
+        for n_nf in (2.0, 3.0):
+            kl_nf = MixturePathGeneralizedKL(
+                path=MixtureDiscreteProbPath(
+                    scheduler=PolynomialConvexScheduler(n=n_nf)
+                ),
+                reduction="none",
+            )
+            for bad in (float("inf"), float("nan")):
+                with self.subTest(n=n_nf, bad=bad):
+                    t_nf = torch.tensor(
+                        [bad, 0.5], dtype=torch.float64, requires_grad=True
+                    )
+                    out_nf = kl_nf(lg, x1, xt, t_nf)
+                    self.assertTrue(torch.isnan(out_nf[0]).all())
+                    self.assertTrue(torch.isfinite(out_nf[1]).all())
+                    (gt_nf,) = torch.autograd.grad(
+                        out_nf[1].sum(), (t_nf,), retain_graph=True
+                    )
+                    self.assertTrue(torch.isfinite(gt_nf).all())
+                    self.assertEqual(gt_nf[0].item(), 0.0)
+                    (gt_sel,) = torch.autograd.grad(out_nf[0].sum(), (t_nf,))
+                    self.assertTrue(torch.isnan(gt_sel[0]).all())
+                    self.assertEqual(gt_sel[1].item(), 0.0)
 
         # 3. Mixed float32 logits + float64 t preserves forward/backward float64 softmax
         #    consistency and common-logit-shift invariance (grad.sum() == 0) at extreme gaps

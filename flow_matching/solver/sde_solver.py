@@ -601,7 +601,9 @@ def velocity_to_score(
     ``VPScheduler`` with ``beta_min > 0``), remains finite at :math:`t = 1`.
     At singular terminal endpoints where the denominator vanishes (for example
     :math:`t = 1` on non-VP schedulers), returns ``NaN`` on the affected rows
-    while isolating gradients of finite sibling rows.
+    while isolating gradients of finite sibling rows. ``LinearVPScheduler``
+    also returns ``NaN`` for non-finite ``t`` and ``|t| > 1``, where
+    :math:`\sigma_t = \sqrt{1 - t^2}` is undefined.
 
     Args:
         velocity (Tensor): Marginal velocity :math:`u_t(x)`, shape ``(...,)``.
@@ -667,6 +669,8 @@ def score_to_velocity(
     At singular source points where :math:`\alpha_t = 0` (:math:`t = 0`),
     velocity is not uniquely identifiable from the source score alone; returns
     ``NaN`` on those rows while isolating gradients of finite sibling rows.
+    ``LinearVPScheduler`` also returns ``NaN`` for non-finite ``t`` and
+    ``|t| > 1``, where :math:`\sigma_t = \sqrt{1 - t^2}` is undefined.
 
     Args:
         score (Tensor): Score :math:`\nabla \log p_t(x)`, shape ``(...,)``.
@@ -794,23 +798,28 @@ def score_to_velocity(
             numer = torch.where(small_pow, (x + s) - t_pow * s, x + one_minus_t_pow * s)
             # Use (n / t) * numer whenever n / t and its derivative n / t^2 are
             # finite (so Poly(0.5) at t = 0.25, x = 3 * 2^125 returns exact 6 * 2^125
-            # without numer / t overflowing). When n / t or n / t^2 overflows,
-            # use (n * numer) / t only on rows where numer / t would overflow (e.g.
-            # Poly(0.5), x = 6, t = finfo.tiny -> 3 / tiny) and n * (numer / t)
-            # otherwise (preserving subnormal x = min_subnormal and finite backward
-            # at t = 1e-25 with x + s == 0).
+            # without numer / t overflowing). When n / t or n / t^2 overflows and
+            # n * scale >= 1 (all ordinary n >= 2^-63 / 2^-510), scale numer and t
+            # by the same power of two so (n * numer) / t stays in range with only
+            # t-shaped work (13 full-size ops). For extreme tiny n where n * scale < 1
+            # (e.g. Poly(2^-100) in fp32), avoid underflowing numer * (n * scale) by
+            # keeping n * (numer / t) except on rows where numer / t overflows.
             t_d = t_safe.detach()
             div_first = (~torch.isfinite(n / t_d)) | (~torch.isfinite(n / (t_d * t_d)))
             one_t = t_safe.new_ones(())
             zero_n = numer.new_zeros(())
             t_df = torch.where(div_first, t_safe, one_t)
             num_df = torch.where(div_first, numer, zero_n)
-            q_ovf = ~torch.isfinite(num_df.detach() / t_df.detach())
-            num_q = torch.where(q_ovf, num_df, zero_n)
-            t_q = torch.where(q_ovf, t_df, one_t)
-            num_nq = torch.where(q_ovf, zero_n, num_df)
-            t_nq = torch.where(q_ovf, one_t, t_df)
-            vel_df = torch.where(q_ovf, (n * num_q) / t_q, n * (num_nq / t_nq))
+            scale = 2.0 ** (63 if acc_dtype == torch.float32 else 510)
+            if n * scale >= 1.0:
+                vel_df = (num_df * (n * scale)) / (t_df * scale)
+            else:
+                q_ovf = ~torch.isfinite(num_df.detach() / t_df.detach())
+                num_q = torch.where(q_ovf, num_df, zero_n)
+                t_q = torch.where(q_ovf, t_df, one_t)
+                num_nq = torch.where(q_ovf, zero_n, num_df)
+                t_nq = torch.where(q_ovf, one_t, t_df)
+                vel_df = torch.where(q_ovf, (n * num_q) / t_q, n * (num_nq / t_nq))
             t_nf = torch.where(div_first, one_t, t_safe)
             num_nf = torch.where(div_first, zero_n, numer)
             vel_poly = torch.where(div_first, vel_df, (n / t_nf) * num_nf)
@@ -1254,9 +1263,10 @@ class SDESolver(Solver):
         When ``step_size=None``, the integration loop performs zero per-step
         CUDA host-device synchronizations (and zero total CUDA syncs when using
         ``torch.compile(..., fullgraph=True)`` or default ``time_grid=None``
-        with ``diffusion_coeff=0.0``). Under ``torch.compile``, runtime
-        validation of ``time_grid`` and callable ``diffusion_coeff(t)`` values
-        is skipped to avoid graph breaks.
+        with ``diffusion_coeff=0.0``). Under ``torch.compile`` or
+        ``torch.func.vmap``, runtime validation of ``time_grid`` and callable
+        ``diffusion_coeff(t)`` values is skipped (to avoid graph breaks and host
+        reads of batched values).
 
         Args:
             x_init (Tensor): Initial state :math:`X_{t_0}` with shape
@@ -1311,12 +1321,14 @@ class SDESolver(Solver):
 
         Raises:
             TypeError: If arguments have invalid types.
-            ValueError: If ``method`` is unknown, ``step_size <= 0``,
+            ValueError: If ``method`` is unknown, ``step_size <= 0`` (or needs
+                more than ``10_000_000`` substeps per ``time_grid`` segment),
                 ``diffusion_coeff < 0``, ``time_grid`` is not 1-D strictly
                 increasing finite with length ``>= 2``, non-zero diffusion
                 lacks both ``scheduler`` and ``score_model``, ``velocity_model``
                 or ``score_model`` returns a shape other than ``x_init.shape``,
-                or score inference hits a singular endpoint with ``g(t) > 0``
+                or score inference hits a singular endpoint (or a
+                ``LinearVPScheduler`` time with ``|t| > 1``) with ``g(t) > 0``
                 (or uses constant ``g > 0`` with a terminal-singular scheduler
                 under ``torch.compile``).
             RuntimeError: If ``generator`` lives on a different device than
@@ -1458,33 +1470,18 @@ class SDESolver(Solver):
                     ),
                     dim=0,
                 )
-                if not compiling:
-                    t_chk = t_steps.detach()
-                    step_flags = _bool_flags_cpu(
-                        (t_chk[1:] > t_chk[:-1]).all().unsqueeze(0)
-                    )
-                    if step_flags is not None and not step_flags[0]:
-                        raise ValueError(
-                            f"step_size={step_size} produces non-representable duplicate steps in {acc_dtype} "
-                            "on time_grid. Use a larger step_size or higher precision (e.g. float64)."
-                        )
+                # n_sub <= 10_000_000 keeps k / n_sub strictly increasing in float32
+                # and float64 (spacing 1 / n_sub > one ulp below 1.0), so no
+                # duplicate-step check (and no host read) is needed here.
                 snap_indices = [0, n_sub]
             else:
-                if compiling:
-                    raise ValueError(
-                        "Under torch.compile, step_size with a custom time_grid requires "
-                        "a pre-subdivided time_grid with step_size=None (or time_grid=None)."
-                    )
+                # Host-side subdivision of a custom time_grid: under torch.compile this
+                # graph-breaks (fullgraph=False runs it eagerly, as before).
                 grid_cpu = raw_grid.detach().to(device="cpu", dtype=acc_dtype)
-                grid_flags = _bool_flags_cpu(
-                    torch.stack(
-                        (
-                            torch.isfinite(grid_cpu).all(),
-                            (grid_cpu[1:] > grid_cpu[:-1]).all(),
-                        )
-                    )
-                )
-                if grid_flags is not None and not (grid_flags[0] and grid_flags[1]):
+                if not (
+                    bool(torch.isfinite(grid_cpu).all().item())
+                    and bool((grid_cpu[1:] > grid_cpu[:-1]).all().item())
+                ):
                     raise ValueError(
                         "time_grid must contain finite, strictly increasing values."
                     )
@@ -1552,7 +1549,8 @@ class SDESolver(Solver):
                                 if flags_cpu[1]:
                                     raise ValueError(
                                         "Score cannot be inferred from velocity at a singular schedule endpoint "
-                                        "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                                        "(denom == 0) or outside the schedule's time domain with non-zero diffusion_coeff. "
+                                        "Provide an explicit score_model, "
                                         "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                                     )
                                 skip_score_steps = [
@@ -1587,7 +1585,8 @@ class SDESolver(Solver):
                         if flags_cpu[0]:
                             raise ValueError(
                                 "Score cannot be inferred from velocity at a singular schedule endpoint "
-                                "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                                "(denom == 0) or outside the schedule's time domain with non-zero diffusion_coeff. "
+                                "Provide an explicit score_model, "
                                 "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                             )
                         t_le_half_cpu = [bool(f) for f in flags_cpu[1:]]
@@ -1753,7 +1752,8 @@ class SDESolver(Solver):
                 if hit_flags is not None and hit_flags[0]:
                     raise ValueError(
                         "Score cannot be inferred from velocity at a singular schedule endpoint "
-                        "(denom == 0) with non-zero diffusion_coeff. Provide an explicit score_model, "
+                        "(denom == 0) or outside the schedule's time domain with non-zero diffusion_coeff. "
+                        "Provide an explicit score_model, "
                         "use a vanishing diffusion_coeff at the endpoint, or end time_grid before 1.0."
                     )
 

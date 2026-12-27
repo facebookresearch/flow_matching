@@ -93,6 +93,10 @@ def _math_sdp_context():
 _AUTOCAST_DEVICE_TYPES = frozenset({"cpu", "cuda", "xpu", "mps", "hpu", "mtia"})
 
 
+# Dynamo cannot trace torch.amp.is_autocast_available on PyTorch 2.4-2.8. The
+# answer depends only on the device type string, so compiled code evaluates it
+# once at trace time and uses the result as a constant.
+@torch.compiler.assume_constant_result
 def _autocast_available(device_type: str) -> bool:
     # PyTorch 2.4+ knows every backend that supports autocast (including xla, ipu
     # and maia); older versions fall back to the static list.
