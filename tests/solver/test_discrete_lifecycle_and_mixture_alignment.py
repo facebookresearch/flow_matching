@@ -182,6 +182,21 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         }
         with self.assertRaises(RuntimeError):
             seq_s.load_state_dict(incomplete_new_sd, strict=True)
+        # Corrupt v2 checkpoint with CondOT (no neural scheduler) and missing source_distribution_p must fail strict load
+        for wrap_seq in (False, True):
+            s_v2 = MixtureDiscreteEulerSolver(
+                model=_ConstProbModel(torch.tensor([0.0, 1.0])),
+                path=MixtureDiscreteProbPath(CondOTScheduler()),
+                vocabulary_size=2,
+                source_distribution_p=torch.tensor([0.5, 0.5]),
+            )
+            mod_v2: nn.Module = nn.Sequential(s_v2) if wrap_seq else s_v2
+            sd_v2 = mod_v2.state_dict()
+            key_p = "0.source_distribution_p" if wrap_seq else "source_distribution_p"
+            sd_v2.pop(key_p)
+            s_v2.source_distribution_p = torch.tensor([0.3, 0.7])
+            with self.assertRaises(RuntimeError):
+                mod_v2.load_state_dict(sd_v2, strict=True)
 
         # Mutating solver.path.scheduler directly syncs eval()/double()/parameters()/state_dict()
         sched_new = _NeuralConvexScheduler()
@@ -430,6 +445,18 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
                 torch.testing.assert_close(
                     u_b1[..., 1].sum().item(), -3.5, rtol=0.0, atol=1e-5
                 )
+                # 4-D leading broadcast t=(K, 2, 1, 1) on (2, 4, 5) preserves (K, 2, 4, 5) while (2, 4, 1, 1) squeezes to (2, 4, 5)
+                z_245 = torch.zeros((2, 4, 5), device=dev)
+                x_24 = torch.zeros((2, 4), device=dev, dtype=torch.long)
+                for k_lead in (1, 3):
+                    u_k = p_ot.posterior_to_velocity(
+                        z_245, x_24, torch.full((k_lead, 2, 1, 1), 0.5, device=dev)
+                    )
+                    self.assertEqual(tuple(u_k.shape), (k_lead, 2, 4, 5))
+                u_2411 = p_ot.posterior_to_velocity(
+                    z_245, x_24, torch.full((2, 4, 1, 1), 0.5, device=dev)
+                )
+                self.assertEqual(tuple(u_2411.shape), (2, 4, 5))
 
                 # 2. CondOT FP32 logits + FP16 t=[255/256] requires_grad -> finite 32768 and point-mass 0
                 t16 = torch.tensor(

@@ -185,6 +185,8 @@ class MixtureDiscreteEulerSolver(Solver):
         ValueError: If ``vocabulary_size`` is not positive.
     """
 
+    _version = 2
+
     def __init__(
         self,
         model: ModelWrapper,
@@ -303,10 +305,13 @@ class MixtureDiscreteEulerSolver(Solver):
         self._sync_path_scheduler()
         p_key = f"{prefix}source_distribution_p"
         sched_prefix = f"{prefix}_path_scheduler."
-        has_new_keys = p_key in state_dict or any(
-            k.startswith(sched_prefix) for k in state_dict
-        )
-        if not has_new_keys:
+        version = local_metadata.get("version", None)
+        is_legacy = version is None or version < 2
+        if (
+            is_legacy
+            and p_key not in state_dict
+            and not any(k.startswith(sched_prefix) for k in state_dict)
+        ):
             # Preserve backward compatibility for legacy checkpoints saved before
             # source_distribution_p / _path_scheduler registration (including when
             # wrapped inside parent containers such as nn.Sequential), while still

@@ -93,10 +93,16 @@ def _is_builtin_condot_call(scheduler: ConvexScheduler) -> bool:
 
 
 def _align_time_to_batch(t: Tensor, batch_shape: torch.Size) -> Tensor:
-    """Align validated ``t`` to ``len(batch_shape) + 1`` axes, squeezing extra trailing singletons."""
+    """Align validated ``t`` to ``(*batch_shape, 1)``, preserving leading broadcast dims."""
     target_ndim = len(batch_shape) + 1
     if t.ndim > target_ndim:
-        return t.reshape(t.shape[:target_ndim])
+        if all(
+            _guard_or_false(t.shape[i] == batch_shape[i])
+            or _guard_or_false(t.shape[i] == 1)
+            for i in range(len(batch_shape))
+        ):
+            return t.reshape(t.shape[:target_ndim])
+        return t
     t_aligned = t
     for _ in range(target_ndim - t_aligned.ndim):
         t_aligned = t_aligned.unsqueeze(-1)
