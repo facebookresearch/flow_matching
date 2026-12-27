@@ -474,13 +474,21 @@ def _euclidean_interp(
     return base + (c_first * half_u) * c_post
 
 
-def _euclidean_half_vel(d_alpha: Tensor, half_u: Tensor) -> Tensor:
-    """Compute ``d_alpha * (2 * half_u)`` without overflowing ``d_alpha * 2``."""
-    da = d_alpha.to(dtype=half_u.dtype)
-    big_da = da.abs() > (0.25 * float(torch.finfo(half_u.dtype).max))
-    da_first = torch.where(big_da, da, da * 2.0)
-    post_mul = torch.where(big_da, da.new_full((), 2.0), da.new_ones(()))
-    return (da_first * half_u) * post_mul
+def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor) -> Tensor:
+    """Compute ``d_alpha * (x_1 - x_0)`` without ``d_alpha * 2`` or ``/2`` VJP overflow.
+
+    For ``|d_alpha| <= 1``, ``d_alpha * x_1 - d_alpha * x_0`` cannot overflow on
+    finite endpoints (handling ``+-0.75 * finfo.max``, subnormals, and large
+    upstream cotangents). For ``|d_alpha| > 1``, any representable velocity implies
+    ``|x_1 - x_0| < finfo.max``, so ``d_alpha * (x_1 - x_0)`` preserves exact
+    forward values, subnormal amplification, equal-endpoint cancellation, and VJPs
+    (e.g. ``d_alpha = 2^127`` or ``float16(40000)``).
+    """
+    da = d_alpha.to(dtype=x_0.dtype)
+    small_da = da.abs() <= 1.0
+    zero = x_0.new_zeros(())
+    u_hi = torch.where(small_da, zero, x_1 - x_0)
+    return torch.where(small_da, torch.add(da * x_1, da * x_0, alpha=-1.0), da * u_hi)
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
@@ -705,13 +713,13 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 x_t = _euclidean_interp(x_0_f, x_1_f, a_f, half_u_f).to(
                     dtype=out_x_dtype
                 )
-                dx_t = _euclidean_half_vel(d_alpha_t, half_u_f).to(dtype=out_dx_dtype)
+                dx_t = _euclidean_vel(x_0_f, x_1_f, d_alpha_t).to(dtype=out_dx_dtype)
             else:
                 x_0_p = x_0.to(dtype=pt_dtype)
                 x_1_p = x_1.to(dtype=pt_dtype)
                 half_u = _euclidean_half_disp(x_0_p, x_1_p)
                 x_t = _euclidean_interp(x_0_p, x_1_p, alpha_t, half_u)
-                dx_t = _euclidean_half_vel(d_alpha_t, half_u)
+                dx_t = _euclidean_vel(x_0_p, x_1_p, d_alpha_t)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t

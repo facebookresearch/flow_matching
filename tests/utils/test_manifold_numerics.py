@@ -1544,6 +1544,59 @@ class TestManifoldNumerics(unittest.TestCase):
                     rtol=1e-5,
                     atol=0.0,
                 )
+                # Finite VJPs for huge d_alpha (2^127 / 2^1023), huge upstream
+                # cotangent (0.75 * finfo.max), and subnormal Poly(0.75*fmax) dx_t!
+                for dt_vj, big_da_v in (
+                    (torch.float32, 2.0**127),
+                    (torch.float64, 2.0**1023),
+                ):
+                    x_vj = torch.zeros(
+                        1, 2, dtype=dt_vj, device=dev, requires_grad=True
+                    )
+                    y_vj = torch.tensor([[0.25, 0.0]], dtype=dt_vj, device=dev)
+                    _, v_vj = euc.geodesic_and_velocity(
+                        x_vj,
+                        y_vj,
+                        torch.tensor([[0.25]], dtype=dt_vj, device=dev),
+                        torch.tensor([[big_da_v]], dtype=dt_vj, device=dev),
+                    )
+                    (gx_vj,) = torch.autograd.grad(v_vj[0, 0], (x_vj,))
+                    self.assertEqual(float(gx_vj[0, 0].item()), -big_da_v)
+                    a_up = torch.zeros(
+                        1, 1, dtype=dt_vj, device=dev, requires_grad=True
+                    )
+                    b_up = torch.ones(1, 1, dtype=dt_vj, device=dev, requires_grad=True)
+                    g_up = 0.75 * float(torch.finfo(dt_vj).max)
+                    s_up = g_euc.sample(
+                        a_up, b_up, torch.tensor([0.5], dtype=dt_vj, device=dev)
+                    )
+                    ga_up, gb_up = torch.autograd.grad(
+                        s_up.dx_t.sum() * g_up, (a_up, b_up)
+                    )
+                    torch.testing.assert_close(
+                        ga_up,
+                        torch.tensor([[-g_up]], dtype=dt_vj, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        gb_up,
+                        torch.tensor([[g_up]], dtype=dt_vj, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    sub_b = torch.nextafter(
+                        torch.zeros(1, 1, dtype=dt_vj, device=dev),
+                        torch.ones(1, 1, dtype=dt_vj, device=dev),
+                    )
+                    s_sub_v = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=g_up), euc
+                    ).sample(
+                        torch.zeros_like(sub_b),
+                        sub_b,
+                        torch.ones(1, dtype=dt_vj, device=dev),
+                    )
+                    self.assertGreater(float(s_sub_v.dx_t.item()), 0.0)
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
