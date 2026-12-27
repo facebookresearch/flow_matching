@@ -171,13 +171,13 @@ class MixtureDiscreteEulerSolver(Solver):
 
         \check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].
 
-    The source distribution :math:`p(x^i)` is given by ``source_distribution_p``.
+    The source distribution :math:`p(x^i)` is ``source_distribution_p`` normalized to sum to 1.
 
     Args:
         model (ModelWrapper): trained with x-prediction, outputting posterior probabilities (in the range :math:`[0,1]`), output must be [..., vocabulary_size].
         path (MixtureDiscreteProbPath): Probability path used for x-prediction training.
         vocabulary_size (int): size of the discrete vocabulary.
-        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when ``div_free > 0``. Defaults to None.
+        source_distribution_p (Optional[Tensor], optional): Source distribution weights of shape [vocabulary_size]: finite, non-negative, with a positive sum. Sampling divides them by their sum when it differs from 1 by more than 2^-10; the buffer keeps the weights as given. Required only when ``div_free > 0``. Defaults to None.
 
     Raises:
         AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.
@@ -742,6 +742,13 @@ class MixtureDiscreteEulerSolver(Solver):
                 raise ValueError(
                     "source_distribution_p must be finite, non-negative, and have positive sum."
                 )
+            # The divergence-free term needs a probability vector (its rates must
+            # sum to zero), so normalize the weights once, as the entrance step does.
+            # Weights within 2^-10 of a unit sum (normalized probabilities rounded
+            # to float32 or float16) are used as given, so their samples do not change.
+            if not bool((p0_total_f64 - 1.0).abs() <= 2.0**-10):
+                p0_cpu = p0_cpu / p0_total_f64
+                p0_prefix_inc_cpu = torch.cumsum(p0_cpu, dim=0)
             p0_suffix_rev_cpu = torch.cumsum(p0_cpu.flip(0), dim=0)
             # Keep 1-D cumulative tables and within-side inverse-CDF sampling in
             # float64 (falling back to float32 only on MPS where float64 is

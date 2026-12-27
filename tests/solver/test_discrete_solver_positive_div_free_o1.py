@@ -55,7 +55,110 @@ class _OneHotCounter(TorchFunctionMode):
         return func(*args, **(kwargs or {}))
 
 
+_Q_TRUE = torch.tensor([0.05, 0.15, 0.3, 0.5], dtype=torch.float64)
+_P0_TRUE = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float64)
+
+
+class _IndependentCouplingPosterior(ModelWrapper):
+    """Exact p(x_1 | x_t) for independent x_0 ~ _P0_TRUE, x_1 ~ _Q_TRUE under CondOT."""
+
+    def __init__(self) -> None:
+        super().__init__(torch.nn.Identity())
+
+    def forward(self, x: Tensor, t: Tensor, **extras: Any) -> Tensor:
+        k = t.to(torch.float64).reshape(-1, *([1] * x.ndim))
+        same = F.one_hot(x, 4).to(torch.float64)
+        num = k * _Q_TRUE * same + (1 - k) * _P0_TRUE[x].unsqueeze(-1) * _Q_TRUE
+        return (num / num.sum(-1, keepdim=True)).to(torch.float32)
+
+
 class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
+    def test_power_of_two_rescaled_source_weights_give_identical_samples(
+        self,
+    ) -> None:
+        # The base weights sum to exactly 1 and scaling by a power of two is exact,
+        # so the normalized weights are bitwise equal and the same seed must give
+        # the same samples (from t = 0, which uses the entrance step, and from an
+        # interior start).
+        model = _IndependentCouplingPosterior()
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        base = torch.tensor([0.5, 0.25, 0.125, 0.125], dtype=torch.float32)
+        for t0 in (0.0, 0.1):
+            outs = []
+            for scale in (1.0, 2.0, 0.25):
+                solver = MixtureDiscreteEulerSolver(
+                    model=model,
+                    path=path,
+                    vocabulary_size=4,
+                    source_distribution_p=base * scale,
+                )
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(31)
+                    x0 = torch.multinomial(base, 4096, replacement=True)
+                    outs.append(
+                        solver.sample(
+                            x_init=x0,
+                            step_size=None,
+                            div_free=0.7,
+                            time_grid=torch.linspace(t0, 1.0, 17),
+                            return_intermediates=True,
+                        )
+                    )
+            for scale, out in zip((2.0, 0.25), outs[1:]):
+                with self.subTest(t0=t0, scale=scale):
+                    self.assertTrue(torch.equal(outs[0], out))
+
+    def test_source_weights_near_unit_sum_are_used_as_given(self) -> None:
+        # Weights whose sum is within 2^-10 of 1 (rounded probabilities) are used as
+        # given, so their fixed-seed draws do not change. Renormalizing them would
+        # change the divergence-free rates by about 2^-11 here and flip some draws.
+        model = _IndependentCouplingPosterior()
+        path = MixtureDiscreteProbPath(scheduler=CondOTScheduler())
+        w = _P0_TRUE * (1.0 + 2.0**-11)
+        outs = []
+        for p in (w, w / w.sum()):
+            solver = MixtureDiscreteEulerSolver(
+                model=model, path=path, vocabulary_size=4, source_distribution_p=p
+            )
+            with torch.random.fork_rng(devices=[]):
+                torch.default_generator.manual_seed(32)
+                x0 = torch.multinomial(_P0_TRUE.float(), 65536, replacement=True)
+                outs.append(
+                    solver.sample(
+                        x_init=x0,
+                        step_size=None,
+                        div_free=1.5,
+                        time_grid=torch.linspace(0.1, 1.0, 17),
+                        return_intermediates=True,
+                    )
+                )
+        self.assertFalse(torch.equal(outs[0], outs[1]))
+
+    def test_div_free_marginal_does_not_depend_on_source_weight_scale(self) -> None:
+        expected = 0.5 * _P0_TRUE + 0.5 * _Q_TRUE  # path marginal at t = 0.5
+        n = 200_000
+        for scale in (1.0, 3.0, 0.3):
+            with self.subTest(scale=scale):
+                solver = MixtureDiscreteEulerSolver(
+                    model=_IndependentCouplingPosterior(),
+                    path=MixtureDiscreteProbPath(scheduler=CondOTScheduler()),
+                    vocabulary_size=4,
+                    source_distribution_p=(scale * _P0_TRUE).to(torch.float32),
+                )
+                with torch.random.fork_rng(devices=[]):
+                    torch.default_generator.manual_seed(0)
+                    x_0 = torch.multinomial(_P0_TRUE.float(), n, replacement=True)
+                    states = solver.sample(
+                        x_init=x_0,
+                        step_size=0.01,
+                        div_free=0.7,
+                        time_grid=torch.tensor([0.0, 0.5, 1.0]),
+                        return_intermediates=True,
+                    )
+                freq = torch.bincount(states[1], minlength=4).double() / n
+                # 5 sigma (<= 0.0052) plus the Euler bias (<= 0.0026 at h = 0.01).
+                torch.testing.assert_close(freq, expected, rtol=0.0, atol=0.01)
+
     def test_exact_ctmc_distribution_for_nonuniform_and_sparse_support_source_p(
         self,
     ) -> None:
@@ -181,7 +284,7 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                     )
 
         # Unnormalized weights (and fp16-overflowing weights [40000, 40000, 0]
-        # that stay finite in float32) must match exact unnormalized CTMC rates.
+        # that stay finite in float32) are normalized once: p0 = [0.2, 0.6, 0.2].
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(905)
             unnorm_p = torch.tensor([2.0, 6.0, 2.0], dtype=torch.float32)
@@ -199,11 +302,11 @@ class TestDiscreteSolverPositiveDivFreeO1(unittest.TestCase):
                 return_intermediates=True,
             )
             out_u = states_u[1].squeeze(-1)
-            # a = 1/(1-0.5)*(1+1) = 4.0, b = 1/0.5 = 2.0; u = [0, 12, 8], lam = 20.
-            lam_u = 20.0
+            # a = 1/(1-0.5)*(1+1) = 4.0, b = 1/0.5 = 2.0; u = [0, 1.2, 4.4], lam = 5.6.
+            lam_u = 5.6
             pj_u = -math.expm1(-0.1 * lam_u)
             exp_u = torch.tensor(
-                [1.0 - pj_u, pj_u * 12.0 / 20.0, pj_u * 8.0 / 20.0], dtype=torch.float64
+                [1.0 - pj_u, pj_u * 1.2 / 5.6, pj_u * 4.4 / 5.6], dtype=torch.float64
             )
             emp_u = torch.bincount(out_u, minlength=3).double() / 32768
             torch.testing.assert_close(emp_u, exp_u, rtol=0.0, atol=0.02)
