@@ -11,6 +11,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -26,6 +27,29 @@ else:
         _scoped_sys_path,
         _TEXT_DIR,
     )
+
+
+def _call_unblocked(test: unittest.TestCase, fifo: pathlib.Path, fn: Any) -> Any:
+    """Run fn() in a thread; if it blocks on the FIFO, unblock it and fail fast."""
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:
+            box["exc"] = exc
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(timeout=20)
+    if th.is_alive():
+        fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        th.join(timeout=20)
+        test.fail(f"opening {fifo.name} blocked on a FIFO")
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("value")
 
 
 class TestTextSecurityOvernight(unittest.TestCase):
@@ -87,6 +111,12 @@ class TestTextSecurityOvernight(unittest.TestCase):
             ):
                 with self.subTest(bad_val=bad_val), self.assertRaises(ValueError):
                     cv_mod.validate_no_unsafe_resolvers({"k": bad_val})
+
+            # `\${...}` is an escaped literal in OmegaConf (accepted); `\\${...}` is an
+            # escaped backslash followed by a real resolver call (rejected).
+            cv_mod.validate_no_unsafe_resolvers({"k": "\\${oc.env:SECRET}"})
+            with self.assertRaises(ValueError):
+                cv_mod.validate_no_unsafe_resolvers({"k": "\\\\${oc.env:SECRET}"})
 
             # Safe interpolations and hydra now: remain allowed.
             cv_mod.validate_no_unsafe_resolvers(
@@ -257,6 +287,44 @@ class TestTextSecurityOvernight(unittest.TestCase):
                     log_mod.TrainLogger(log_dir=log_dir_sym, rank=0, cfg=cfg_ok)
                 self.assertFalse(outside_target.exists())
 
+                # 4b. A FIFO at wandb_run.id must fail at once (not hang or be replaced).
+                if hasattr(os, "mkfifo"):
+                    log_dir_fifo = pathlib.Path(tmpdir) / "run_fifo"
+                    log_dir_fifo.mkdir()
+                    os.mkfifo(log_dir_fifo / "wandb_run.id")
+                    with self.assertRaises(ValueError):
+                        _call_unblocked(
+                            self,
+                            log_dir_fifo / "wandb_run.id",
+                            lambda: log_mod.TrainLogger(
+                                log_dir=log_dir_fifo, rank=0, cfg=cfg_ok
+                            ),
+                        )
+
+                # 4c. A dangling symlink created after the read (race) is replaced by
+                # the atomic write, never followed to create the outside target.
+                log_dir_race = pathlib.Path(tmpdir) / "run_race"
+                log_dir_race.mkdir()
+                race_target = pathlib.Path(tmpdir) / "race_victim.txt"
+                orig_read = log_mod._read_regular_text_nofollow
+
+                def _read_then_plant(path: pathlib.Path) -> str:
+                    try:
+                        return orig_read(path)
+                    finally:
+                        os.symlink(race_target, path)
+
+                with patch.object(
+                    log_mod, "_read_regular_text_nofollow", _read_then_plant
+                ):
+                    tl_race = log_mod.TrainLogger(
+                        log_dir=log_dir_race, rank=0, cfg=cfg_ok
+                    )
+                tl_race.finish()
+                self.assertFalse(race_target.exists())
+                self.assertFalse((log_dir_race / "wandb_run.id").is_symlink())
+                wandb_uploads.clear()
+
                 # 5. Legitimate W&B run writes wandb_run.id atomically and uploads clean cfg.
                 log_dir_ok = pathlib.Path(tmpdir) / "run_ok"
                 log_dir_ok.mkdir()
@@ -266,7 +334,7 @@ class TestTextSecurityOvernight(unittest.TestCase):
                         (log_dir_ok / "wandb_run.id").read_text(encoding="utf-8"),
                         "run_overnight_42",
                     )
-                    self.assertEqual(len(wandb_uploads), 2)
+                    self.assertEqual(len(wandb_uploads), 1)
                 finally:
                     tl.finish()
 
@@ -370,9 +438,25 @@ class TestTextSecurityOvernight(unittest.TestCase):
                     "logging": {"enable_wandb": True},
                 }
             )
-            with self.assertRaises(ValueError) as fresh_ctx:
+            fresh_out = pathlib.Path(tmpdir) / "fresh_out"
+            fake_fresh_hydra = types.SimpleNamespace(
+                mode=rt_mod.RunMode.RUN,
+                run=types.SimpleNamespace(dir=str(fresh_out)),
+                runtime=types.SimpleNamespace(
+                    output_dir=str(fresh_out), cwd=str(tmpdir)
+                ),
+                overrides=types.SimpleNamespace(task=[]),
+            )
+            with (
+                patch.object(rt_mod.HydraConfig, "get", return_value=fake_fresh_hydra),
+                patch.object(rt_mod, "run_mp_training", lambda **kw: None),
+                self.assertRaisesRegex(
+                    ValueError, "Disallowed OmegaConf resolver"
+                ) as fresh_ctx,
+            ):
                 rt_mod._run_with_cfg(bad_fresh_cfg)
             self.assertNotIn("SNAP_SECRET_XYZ", str(fresh_ctx.exception))
+            self.assertFalse((fresh_out / "checkpoints").exists())
 
             # _resolve_hydra_output_dir prefers runtime.output_dir (safe under hydra.job.chdir=true).
             fake_hcfg = types.SimpleNamespace(
@@ -394,7 +478,8 @@ class TestTextSecurityOvernight(unittest.TestCase):
             frozen = rt_mod._freeze_protected_sections_for_snapshot(ok_snap_cfg)
             self.assertEqual(frozen.data.cache_dir, "/cache/SNAP_SECRET_XYZ")
 
-            # 2. FIFO / symlink at checkpoint path must fail immediately without blocking,
+            # 2. FIFO (direct or via symlink) at checkpoint path must fail immediately
+            # without blocking, while a symlink to a regular checkpoint loads cleanly,
             # and load_model_from_path defaults to wrap_ddp=False (avoiding DDP on eval/CPU).
             ckpt_dir = pathlib.Path(tmpdir) / "checkpoints"
             ckpt_dir.mkdir()
@@ -402,14 +487,26 @@ class TestTextSecurityOvernight(unittest.TestCase):
                 fifo_ckpt = ckpt_dir / "checkpoint.pth"
                 os.mkfifo(fifo_ckpt)
                 with self.assertRaises(ValueError):
-                    ckpt_mod._open_regular_checkpoint_readonly(fifo_ckpt)
+                    _call_unblocked(
+                        self,
+                        fifo_ckpt,
+                        lambda: ckpt_mod._open_regular_checkpoint_readonly(fifo_ckpt),
+                    )
+                fifo_link = ckpt_dir / "fifo_link.pth"
+                os.symlink(fifo_ckpt, fifo_link)
+                with self.assertRaises(ValueError):
+                    _call_unblocked(
+                        self,
+                        fifo_ckpt,
+                        lambda: ckpt_mod._open_regular_checkpoint_readonly(fifo_link),
+                    )
 
             real_ckpt = pathlib.Path(tmpdir) / "real.pth"
             torch.save({"model": {}}, real_ckpt)
             sym_ckpt = ckpt_dir / "sym.pth"
             os.symlink(real_ckpt, sym_ckpt)
-            with self.assertRaises(OSError):
-                ckpt_mod._open_regular_checkpoint_readonly(sym_ckpt)
+            with ckpt_mod._open_regular_checkpoint_readonly(sym_ckpt) as sym_fp:
+                self.assertEqual(sym_fp.read(), real_ckpt.read_bytes())
 
             class _TinyEvalModel(torch.nn.Module):
                 def __init__(self, config: Any, vocab_size: int, masked: bool) -> None:

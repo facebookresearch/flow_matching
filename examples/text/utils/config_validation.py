@@ -15,41 +15,6 @@ _HYDRA_NOW_RE = re.compile(r"^\$\{\s*now:[^${}]*\}$")
 _UNSET = object()
 
 
-def _extract_interpolation_spans(value: str) -> List[str]:
-    """Extract all balanced `${...}` interpolation spans in linear O(N) time."""
-    spans: List[str] = []
-    stack: List[Tuple[str, int]] = []
-    i = 0
-    n = len(value)
-    while i < n:
-        ch = value[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "$" and i + 1 < n and value[i + 1] == "{":
-            stack.append(("interp", i))
-            i += 2
-            continue
-        if ch == "{":
-            stack.append(("brace", i))
-            i += 1
-            continue
-        if ch == "}" and stack:
-            kind, start = stack.pop()
-            if kind == "interp":
-                spans.append(value[start : i + 1])
-            i += 1
-            continue
-        i += 1
-    # Unclosed `${...` spans: emit only the outermost unclosed span once so malformed
-    # inputs like `"${" * 10000` stay O(N) instead of slicing O(N^2) tails.
-    for kind, start in stack:
-        if kind == "interp":
-            spans.append(value[start:])
-            break
-    return spans
-
-
 def _check_string_for_resolvers(
     value: str, path: Tuple[str, ...], *, allow_hydra_now: bool
 ) -> None:

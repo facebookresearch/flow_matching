@@ -27,12 +27,10 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 
 def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
+    # Follow symlinks (users commonly link checkpoints into run dirs), but never block
+    # on or read from a FIFO or device: O_NONBLOCK returns immediately and fstat()
+    # rejects any non-regular file (direct or via symlink).
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(os.fspath(path), flags)
     try:
         st = os.fstat(fd)
