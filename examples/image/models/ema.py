@@ -1051,11 +1051,19 @@ class EMA(Module):
                     for (dev, dt), (shadows_grp, params_grp) in foreach_groups.items():
                         is_low_prec = dt in (torch.float16, torch.bfloat16)
                         work_dt = torch.float32 if is_low_prec else dt
+                        small_decay = self.decay < 0.5
+                        d_grp: Optional[Union[float, torch.Tensor]] = None
                         w_grp: Union[float, torch.Tensor]
                         if weight_host is not None:
+                            if small_decay:
+                                assert decay_host is not None
+                                d_grp = decay_host
                             w_grp = weight_host
                         else:
                             assert weight_t is not None
+                            if small_decay:
+                                assert decay_t is not None
+                                d_grp = decay_t.to(device=dev, dtype=work_dt)
                             w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
                         # tensor's working scratch): 3 working copies (half_s,
@@ -1069,6 +1077,8 @@ class EMA(Module):
                             pc: List[torch.Tensor],
                             _low: bool = is_low_prec,
                             _zero_decay: bool = (self.decay == 0.0),
+                            _small_decay: bool = small_decay,
+                            _d: Optional[Union[float, torch.Tensor]] = d_grp,
                             _w: Union[float, torch.Tensor] = w_grp,
                         ) -> None:
                             if _zero_decay:
@@ -1080,11 +1090,11 @@ class EMA(Module):
                                     for dst, src in zip(sc, pc):
                                         dst.copy_(src)
                                 return
-                            # Evaluate s - w * (s - p) on halved operands and
-                            # double back: scaling by 0.5 / 2 is exact for normal
-                            # values (bitwise equal to reference), while (s - p)/2
-                            # cannot overflow for finite s, p (e.g. +-0.75 * fmax).
-                            # Pure fused foreach ops on every device, zero host syncs.
+                            # Evaluate on halved operands and double back: scaling
+                            # by 0.5 / 2 is exact for normal values (bitwise equal
+                            # to reference), while (s - p)/2 cannot overflow for
+                            # finite s, p. Pure fused foreach ops on every device,
+                            # zero host syncs.
                             if _low:
                                 half_s = [t.float() for t in sc]
                                 half_p = [t.float() for t in pc]
@@ -1094,16 +1104,29 @@ class EMA(Module):
                                 half_s = torch._foreach_mul(sc, 0.5)
                                 half_p = torch._foreach_mul(pc, 0.5)
                             diffs = torch._foreach_sub(half_s, half_p)
-                            del half_p
-                            torch._foreach_mul_(diffs, _w)
-                            torch._foreach_sub_(half_s, diffs)
-                            torch._foreach_mul_(half_s, 2.0)
-                            if hasattr(torch, "_foreach_copy_"):
-                                torch._foreach_copy_(sc, half_s)
+                            if _small_decay:
+                                # When self.decay < 0.5, anchor at half_p and step
+                                # by decay * (half_s - half_p) so 1 - decay never
+                                # rounds to 1 (avoiding -inf doubling overflow at
+                                # +-fmax and cancellation on tiny positive decay).
+                                assert _d is not None
+                                del half_s
+                                torch._foreach_mul_(diffs, _d)
+                                torch._foreach_add_(half_p, diffs)
+                                torch._foreach_mul_(half_p, 2.0)
+                                out_list = half_p
                             else:
-                                for dst, src in zip(sc, half_s):
+                                del half_p
+                                torch._foreach_mul_(diffs, _w)
+                                torch._foreach_sub_(half_s, diffs)
+                                torch._foreach_mul_(half_s, 2.0)
+                                out_list = half_s
+                            if hasattr(torch, "_foreach_copy_"):
+                                torch._foreach_copy_(sc, out_list)
+                            else:
+                                for dst, src in zip(sc, out_list):
                                     dst.copy_(src)
-                            del half_s, diffs
+                            del out_list, diffs
 
                         s_chunk: List[torch.Tensor] = []
                         p_chunk: List[torch.Tensor] = []

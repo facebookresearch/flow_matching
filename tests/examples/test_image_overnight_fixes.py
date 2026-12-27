@@ -278,6 +278,34 @@ class TestImageOvernightFixes(unittest.TestCase):
                     ema_z.update_ema()
                     self.assertEqual(float(ema_z.shadow_params[0].item()), 1.0)
 
+                    # Small positive decay (1e-8) avoids finite cancellation on 0.75*fmax -> 1.0!
+                    m_sm = nn.Linear(1, 1, bias=False, dtype=dt)
+                    with torch.no_grad():
+                        m_sm.weight.fill_(0.75 * fmax)
+                    ema_sm = ema_mod.EMA(m_sm, decay=1e-8)
+                    with torch.no_grad():
+                        m_sm.weight.fill_(1.0)
+                    ema_sm.update_ema()
+                    exp_sm = 0.75 * fmax * 1e-8
+                    self.assertTrue(bool(torch.isfinite(ema_sm.shadow_params[0]).all()))
+                    self.assertLess(
+                        abs(float(ema_sm.shadow_params[0].item()) - exp_sm) / exp_sm,
+                        2e-2 if dt == torch.bfloat16 else 1e-5,
+                    )
+
+                # Sub-ULP positive decay (where 1 - decay rounds to 1) stays finite at +-fmax!
+                for dt_u, power_u, dec_u in (
+                    (torch.float32, 127, 2.0**-26),
+                    (torch.float64, 1023, 2.0**-56),
+                ):
+                    m_u = nn.ParameterList(
+                        [nn.Parameter(torch.tensor([2.0**power_u], dtype=dt_u))]
+                    )
+                    ema_u = ema_mod.EMA(m_u, decay=dec_u)
+                    m_u[0].detach().fill_(-torch.finfo(dt_u).max)
+                    ema_u.update_ema()
+                    self.assertTrue(bool(torch.isfinite(ema_u.shadow_params[0]).all()))
+
                 # 2) assign=True loading overlapping views (live=buf[1:], shadow=buf[:-1])
                 #    or overlapping model buffers isolates shadow so update_ema()
                 #    mutates 0 live parameter OR buffer entries!
