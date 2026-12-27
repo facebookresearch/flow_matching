@@ -244,8 +244,10 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
     """Memory-bounded exact generalized-KL bracket using a single softmax pass.
 
     Runs softmax in ``logits.dtype`` for ``bfloat16``/``float32``/``float64``
-    and in ``float32`` for ``float16`` (avoiding ``float16`` subnormal underflow
-    at ``6e-8`` and overflow at ``65504``), saving zero full-vocabulary buffers
+    when ``acc_dtype`` matches (or in ``acc_dtype`` for ``float16`` logits or
+    ``float64`` accumulation, avoiding ``float16`` subnormal underflow at
+    ``6e-8`` and overflow at ``65504`` while keeping mixed ``float64``-time
+    forward/backward consistent), saving zero full-vocabulary buffers
     from forward to backward while computing exact ``1 - p_max`` and
     ``p_xt + log(p_x1)`` tails via ``s_other`` and ``s_rest`` in ``acc_dtype``.
     """
@@ -258,7 +260,11 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         x_t: Tensor,
         acc_dtype: torch.dtype,
     ) -> Tensor:
-        p_dtype = acc_dtype if logits.dtype == torch.float16 else logits.dtype
+        p_dtype = (
+            acc_dtype
+            if (logits.dtype == torch.float16 or acc_dtype == torch.float64)
+            else logits.dtype
+        )
         p = F.softmax(logits, dim=-1, dtype=p_dtype)
         z_max, argmax = logits.max(dim=-1, keepdim=True)
         z_max_acc = z_max.to(dtype=acc_dtype)
@@ -361,10 +367,15 @@ class _OnePassSoftmaxKLBracketFn(torch.autograd.Function):
         xt_is_max = x_t == am_s
         x1_is_max = x_1 == am_s
         g = grad_out.to(dtype=acc_dtype)
-        # Recompute single fused softmax (float32 for float16 so exp(-20) tails
-        # do not underflow fp16's 6e-8 floor or overflow 65504; native dtype for
-        # bf16/fp32/fp64 to preserve 1x HBM and peak throughput).
-        p_dtype = acc_dtype if logits.dtype == torch.float16 else logits.dtype
+        # Recompute single fused softmax (promote to acc_dtype for float16 or
+        # float64 accumulation so exp(-20) tails do not underflow fp16's 6e-8 floor
+        # or lose precision against float64 rates; native dtype for bf16/fp32/fp64
+        # with matching accumulation to preserve 1x HBM and peak throughput).
+        p_dtype = (
+            acc_dtype
+            if (logits.dtype == torch.float16 or acc_dtype == torch.float64)
+            else logits.dtype
+        )
         p = F.softmax(logits, dim=-1, dtype=p_dtype)
         unaligned_f = (~aligned).to(dtype=acc_dtype)
         scale = -(p_xt + unaligned_f) * g
@@ -636,15 +647,16 @@ def _jump_rate_parts(
             one_minus_k = 1.0 - t_w
             d_kappa = torch.ones_like(t_w)
             return d_kappa, one_minus_k
-        t_pos = t_w > 0.0
+        t_bad = ~torch.isfinite(t_w.detach())
+        t_pos = (t_w > 0.0) & (~t_bad)
         zero_w = t_w.new_zeros(())
         one_w = t_w.new_ones(())
         safe_t = torch.where(t_pos, t_w, one_w)
         log_k = n * torch.log(safe_t)
         near_one = t_pos & (log_k >= -0.7)
         safe_expm1_arg = torch.where(near_one, log_k, zero_w)
-        t_zero = t_w == 0.0
-        safe_pow_base = torch.where(near_one | t_zero, one_w, t_w)
+        t_zero = (t_w == 0.0) & (~t_bad)
+        safe_pow_base = torch.where(near_one | t_zero | t_bad, one_w, t_w)
         # Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0
         # from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under
         # both eager execution and Inductor, while keeping a strictly monotonic
@@ -660,9 +672,19 @@ def _jump_rate_parts(
             1.0 + 0.0 * t_w,
             1.0 - torch.pow(safe_pow_base, n),
         )
-        one_minus_k = torch.where(near_one, expm1_one_minus, pow_one_minus)
-        d_kappa = sched(t_w).d_alpha_t
-        return d_kappa.to(dtype=rate_dtype), one_minus_k
+        nan_t = t_w + float("nan")
+        one_minus_k = torch.where(
+            t_bad,
+            nan_t,
+            torch.where(near_one, expm1_one_minus, pow_one_minus),
+        )
+        t_for_dk = torch.where(t_bad, one_w, t_w)
+        d_kappa = torch.where(
+            t_bad,
+            nan_t,
+            sched(t_for_dk).d_alpha_t.to(dtype=rate_dtype),
+        )
+        return d_kappa, one_minus_k
 
     scheduler_output = sched(t.to(dtype=acc_dtype))
     d_kappa = scheduler_output.d_alpha_t.to(dtype=rate_dtype)
@@ -683,8 +705,9 @@ class MixturePathGeneralizedKL(_Loss):
         \right].
 
     In eager mode, evaluates the bracket via a single ``softmax`` pass (native
-    dtype for ``bfloat16``/``float32``/``float64``, promoted to ``float32`` for
-    ``float16`` to avoid subnormal underflow) with zero full-vocabulary buffers
+    dtype for ``bfloat16``/``float32``/``float64`` with matching accumulation,
+    promoted to ``float32`` for ``float16`` to avoid subnormal underflow and to
+    ``float64`` when ``t`` is ``float64``) with zero full-vocabulary buffers
     saved for backward and exact tail summation in ``float32``/``float64`` (avoiding catastrophic cancellation and
     negative KL values near :math:`p_{1|t} \to 1` and gradient underflow near
     :math:`p_{1|t} \to 0`). Under ``torch.compile``, functorch transforms, or
@@ -726,8 +749,8 @@ class MixturePathGeneralizedKL(_Loss):
             ``bfloat16``; gradients retain the input dtypes.
 
         Raises:
-            TypeError: If ``logits`` is not a floating-point tensor, or if ``x_1`` or
-                ``x_t`` is boolean or non-integer.
+            TypeError: If ``logits`` is not a floating-point tensor, if ``x_1`` or
+                ``x_t`` is boolean or non-integer, or if ``t`` is boolean or complex.
             ValueError: If ``reduction`` is invalid, ``logits`` has fewer than 2
                 dimensions or an empty vocabulary, ``x_1`` / ``x_t`` shapes do not
                 match ``logits.shape[:-1]``, or ``t`` does not have shape ``(batch,)``,
@@ -763,6 +786,10 @@ class MixturePathGeneralizedKL(_Loss):
             raise ValueError(
                 f"x_1 shape {tuple(x_1.shape)} and x_t shape {tuple(x_t.shape)} must match "
                 f"logits.shape[:-1] {tuple(expected_shape)}."
+            )
+        if t.dtype == torch.bool or t.dtype.is_complex:
+            raise TypeError(
+                f"t must be a real floating-point or integer tensor, got dtype {t.dtype}."
             )
         if not (t.ndim == 0 or (t.ndim == 1 and t.shape[0] in (1, logits.shape[0]))):
             raise ValueError(

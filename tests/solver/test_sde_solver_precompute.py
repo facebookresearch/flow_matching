@@ -1015,19 +1015,19 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                 ),
                 randomness="same",
             )(g_scales)
-            with self.assertRaisesRegex(RuntimeError, "vmap"):
-                torch.vmap(
-                    lambda gs: sol_cot.sample(
-                        x0,
-                        step_size=None,
-                        method="euler_maruyama",
-                        diffusion_coeff=lambda tt: gs * (tt * 0.0 + 1.0),
-                        time_grid=tg_s,
-                        enable_grad=False,
-                    ),
-                    randomness="same",
-                )(g_scales)
+            vm_cot = torch.vmap(
+                lambda gs: sol_cot.sample(
+                    x0,
+                    step_size=None,
+                    method="euler_maruyama",
+                    diffusion_coeff=lambda tt: gs * (tt * 0.0 + 1.0),
+                    time_grid=tg_s,
+                    enable_grad=False,
+                ),
+                randomness="same",
+            )(g_scales)
         self.assertTrue(torch.isfinite(vm_exp).all())
+        self.assertTrue(torch.isfinite(vm_cot).all())
 
         # Forward-AD dual tensor on time_grid (both outside and inside torch.func.jvp):
         # analytical sensitivity is -0.005 per entry (-0.02 sum for 2x2 state).
@@ -1629,6 +1629,119 @@ class TestSDESolverPrecomputeAndNumerics(unittest.TestCase):
                         ]
                     )
                     self.assertTrue(torch.equal(vm_got, vm_ref))
+
+    def test_linear_vp_domain_vmap_time_grid_compiled_step_size_and_scan_hardening(
+        self,
+    ) -> None:
+        """Verify LinearVP domain NaN, vmap time_grid, fullgraph step_size compile, and VP/Poly edge fixes."""
+        lvp = LinearVPScheduler()
+        x = torch.tensor([[1.0], [2.0], [3.0]], dtype=torch.float64, requires_grad=True)
+        s = torch.tensor([[0.5], [0.5], [0.5]], dtype=torch.float64, requires_grad=True)
+        t_out = torch.tensor(
+            [float("inf"), 2.0, 0.5], dtype=torch.float64, requires_grad=True
+        )
+        # 1. LinearVP score_to_velocity & velocity_to_score return NaN for +-inf and |t| > 1 with finite valid grad
+        v_lvp = score_to_velocity(s, x, t_out, lvp)
+        self.assertTrue(torch.isnan(v_lvp[0]).all() and torch.isnan(v_lvp[1]).all())
+        torch.testing.assert_close(v_lvp[2], torch.tensor([7.0], dtype=torch.float64))
+        (gt_v,) = torch.autograd.grad(v_lvp[2].sum(), (t_out,), retain_graph=True)
+        self.assertTrue(torch.isfinite(gt_v).all())
+        torch.testing.assert_close(
+            gt_v[:2], torch.zeros(2, dtype=torch.float64), rtol=0.0, atol=0.0
+        )
+        sc_lvp = velocity_to_score(s, x, t_out, lvp)
+        self.assertTrue(torch.isnan(sc_lvp[0]).all() and torch.isnan(sc_lvp[1]).all())
+        self.assertTrue(torch.isfinite(sc_lvp[2]).all())
+
+        # 2. Uncompiled vmap over time_grid (both step_size=None and singular_hit path) has no .item() crash
+        solver_vm = SDESolver(lambda x, t: x * (1.0 + t), scheduler=CondOTScheduler())
+        xs_vm = torch.ones((2, 1, 2))
+        gs_vm = torch.tensor([[0.0, 0.5, 0.9], [0.0, 0.25, 0.8]])
+        out_vm = torch.func.vmap(
+            lambda xi, gi: solver_vm.sample(xi, None, time_grid=gi, diffusion_coeff=0.0)
+        )(xs_vm, gs_vm)
+        self.assertEqual(tuple(out_vm.shape), (2, 1, 2))
+        self.assertTrue(torch.isfinite(out_vm).all())
+
+        # 3. torch.compile(fullgraph=True) with step_size=0.25 and default time_grid=None
+        solver_ss = SDESolver(lambda x, t: 0.5 * x, scheduler=LinearVPScheduler())
+        try:
+            c_ss = torch.compile(
+                lambda xi: solver_ss.sample(xi, step_size=0.25, diffusion_coeff=0.0),
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            x_ss = torch.ones((2, 3))
+            torch.testing.assert_close(
+                c_ss(x_ss),
+                solver_ss.sample(x_ss, step_size=0.25, diffusion_coeff=0.0),
+                rtol=0.0,
+                atol=0.0,
+            )
+            # Compiled step_size with custom time_grid raises cleanly (no Dynamo .item() crash)
+            with self.assertRaises((ValueError, torch._dynamo.exc.Unsupported)):
+                torch.compile(
+                    lambda xi, g: solver_ss.sample(xi, step_size=0.25, time_grid=g),
+                    backend="aot_eager",
+                    fullgraph=True,
+                )(x_ss, torch.tensor([0.0, 0.5, 1.0]))
+        finally:
+            torch._dynamo.reset()
+
+        # 4. Tiny step_size raises ValueError instead of OverflowError/OOM
+        with self.assertRaises(ValueError):
+            solver_ss.sample(torch.ones((1, 2)), step_size=1e-320)
+        with self.assertRaises(ValueError):
+            solver_ss.sample(
+                torch.ones((1, 2)), step_size=1e-320, time_grid=torch.tensor([0.0, 1.0])
+            )
+
+        # 5. VP(b_min == b_max) at t=1e38 stays finite; Poly(2) at t=-0.9 stays finite;
+        #    CondOT score_to_velocity at t=1e-25 with x+s==0 has finite backward grad
+        vp_eq = VPScheduler(beta_min=2.0, beta_max=2.0)
+        sc_eq = velocity_to_score(
+            torch.ones(1, 2), torch.ones(1, 2), torch.tensor([1e38]), vp_eq
+        )
+        self.assertTrue(torch.isfinite(sc_eq).all())
+        for conv_fn in (velocity_to_score, score_to_velocity):
+            t_eq = torch.tensor([0.25, 0.75], requires_grad=True)
+            out_eq = conv_fn(
+                torch.tensor([[0.5], [1.0]]), torch.ones(2, 1), t_eq, vp_eq
+            )
+            (gt_eq,) = torch.autograd.grad(out_eq.sum(), (t_eq,))
+            torch.testing.assert_close(
+                gt_eq, torch.zeros_like(t_eq), rtol=0.0, atol=0.0
+            )
+        sc_neg = velocity_to_score(
+            torch.ones(1, 2),
+            torch.ones(1, 2),
+            torch.tensor([-0.9]),
+            PolynomialConvexScheduler(n=2.0),
+        )
+        self.assertTrue(torch.isfinite(sc_neg).all())
+        t_tiny = torch.tensor([1e-25], dtype=torch.float32, requires_grad=True)
+        x_z = torch.tensor([[1.0]], dtype=torch.float32, requires_grad=True)
+        s_z = torch.tensor([[-1.0]], dtype=torch.float32, requires_grad=True)
+        v_z = score_to_velocity(s_z, x_z, t_tiny, CondOTScheduler())
+        (gt_z,) = torch.autograd.grad(v_z.sum(), (t_tiny,))
+        self.assertTrue(torch.isfinite(gt_z).all())
+        # Poly(0.5) at t=finfo.tiny: x=6 keeps 3/t finite AND x=min_subnormal avoids n*x underflow!
+        for dt_p, exp_sub in ((torch.float32, 2.0**-24), (torch.float64, 2.0**-53)):
+            finfo_p = torch.finfo(dt_p)
+            t_min = float(finfo_p.tiny)
+            x_sub = float(finfo_p.tiny) * float(finfo_p.eps)
+            v_p5 = score_to_velocity(
+                torch.zeros((2, 1), dtype=dt_p),
+                torch.tensor([[6.0], [x_sub]], dtype=dt_p),
+                torch.tensor([t_min, t_min], dtype=dt_p),
+                PolynomialConvexScheduler(n=0.5),
+            )
+            torch.testing.assert_close(
+                v_p5,
+                torch.tensor([[3.0 / t_min], [exp_sub]], dtype=dt_p),
+                rtol=1e-5,
+                atol=0.0,
+            )
 
 
 if __name__ == "__main__":
