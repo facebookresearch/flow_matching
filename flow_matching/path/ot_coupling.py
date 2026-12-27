@@ -6,7 +6,7 @@
 
 import math
 import numbers
-from typing import Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -95,6 +95,38 @@ def _validate_ot_inputs(
     return reg_f, iters_i, out_dtype
 
 
+class _SqEuclideanCdistFn(torch.autograd.Function):
+    """Exact squared Euclidean distance via non-MM cdist with O(B*D) zero-safe backward."""
+
+    @staticmethod
+    def forward(ctx: Any, a: Tensor, b: Tensor) -> Tensor:
+        ctx.save_for_backward(a, b)
+        return torch.cdist(
+            a, b, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+        ).square()
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad_out: Tensor
+    ) -> Tuple[Optional[Tensor], Optional[Tensor]]:
+        a, b = ctx.saved_tensors
+        grad_a = (
+            2.0 * (grad_out.sum(dim=1, keepdim=True) * a - torch.matmul(grad_out, b))
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        grad_b = (
+            2.0
+            * (
+                grad_out.sum(dim=0).unsqueeze(1) * b
+                - torch.matmul(grad_out.transpose(0, 1), a)
+            )
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return grad_a, grad_b
+
+
 def _pairwise_cost_matrix(
     x_0: Tensor,
     x_1: Tensor,
@@ -124,24 +156,21 @@ def _pairwise_cost_matrix(
             )
         if not normalize_cost:
             if cost == "manifold_sq":
-                # Pre-scale d before squaring and defer (log_ds, log_ds) so large
-                # distances (e.g. 2e19 in float32) never overflow d.square() to +inf
-                # before dividing by reg (e.g. reg=1e38) or clamping to min_log_k.
-                one_a = d.new_ones(())
-                d_scale = d.detach().abs().amax()
+                # Pre-scale d in float64 (off MPS) before squaring and defer
+                # (log_ds, log_ds) so large distances (e.g. 2e19 in float32) never
+                # overflow d.square() and small normalized ratios (e.g. 1 / 1e19)
+                # retain full precision without hitting the float32 exp(84) cap.
+                scale_dt = torch.float32 if d.device.type == "mps" else torch.float64
+                d_w = d if d.dtype == scale_dt else d.to(dtype=scale_dt)
+                one_w = d_w.new_ones(())
+                d_scale = d_w.detach().abs().amax()
                 has_ds = (d_scale > 0.0) & torch.isfinite(d_scale)
-                safe_ds = torch.where(has_ds, d_scale, one_a)
-                d_n = d / safe_ds
+                safe_ds = torch.where(has_ds, d_scale, one_w)
+                d_n = d_w / safe_ds
                 unit_m = d_n.square()
                 unit_m = unit_m - unit_m.amin(dim=1, keepdim=True)
                 unit_m = unit_m - unit_m.amin(dim=0, keepdim=True)
-                log_ds = torch.log(
-                    safe_ds.to(
-                        dtype=(
-                            torch.float32 if d.device.type == "mps" else torch.float64
-                        )
-                    )
-                )
+                log_ds = torch.log(safe_ds)
                 return unit_m, (log_ds, log_ds)
             return d, None
         # Pre-scale d before squaring when normalize_cost=True so 1e-23 / 2e19 never underflow/overflow!
@@ -174,15 +203,17 @@ def _pairwise_cost_matrix(
     )
     if cost == "sq_euclidean" and not normalize_cost:
         # For unnormalized sq_euclidean, every row-only or col-only shift leaves
-        # the exact entropic OT plan invariant. Evaluate in float64 off MPS for
-        # compact inputs (<= 256k elements) and in acc_dtype on very large batches
-        # to bound peak HBM. Combine a differentiable per-coordinate gate (for
-        # axis-aligned orthogonal/asymmetric coordinates at any dimension D) with
-        # a differentiable global orthogonality gate (for rotated equal-scale
-        # orthogonal subspaces), blending direct squared differences and the pure
-        # cross-term -2 (w*a_u) @ (w*b_u)^T without cancellation near metric == 6.
+        # the exact entropic OT plan invariant. Match main's float64 precision
+        # envelope off MPS (B * B * D <= 16M, e.g. D <= 4M at B = 2 and D <= 4096
+        # at B = 64) and use acc_dtype above 16M pairwise feature ops to keep
+        # large-batch CUDA throughput fast. Combine a differentiable per-coordinate
+        # gate with a differentiable global orthogonality gate, blending direct
+        # squared differences with the pure cross-term -2 (w*a_u) @ (w*b_u)^T.
+        feat_all = x0_flat.shape[1]
         use_f64_work = x_0.device.type != "mps" and (
-            acc_dtype == torch.float64 or x0_flat.numel() <= 256_000
+            acc_dtype == torch.float64
+            or sym_batch
+            or batch_size * batch_size * feat_all <= 16_000_000
         )
         work_dtype = torch.float64 if use_f64_work else acc_dtype
         x0_w = x0_flat if work_dtype == acc_dtype else x0_flat.to(dtype=work_dtype)
@@ -248,14 +279,20 @@ def _pairwise_cost_matrix(
         )
         # Global orthogonality check catches rotated equal-scale orthogonal subspaces
         # where axis-aligned rd == sd on every coordinate (e.g. 45-degree rotation).
+        # Normalize by live sa_live/sb_live (inv_sa_rel == 1 in value, degree 0 in
+        # a and b) so log_orth_l is strictly scale-invariant in both FD and AD.
+        inv_sa_rel = sa_safe / torch.where(sa_live.detach() > eps_d, sa_live, one_w)
+        inv_sb_rel = sb_safe / torch.where(sb_live.detach() > eps_d, sb_live, one_w)
         c_cross_all = -2.0 * torch.matmul(a_u, b_u.transpose(0, 1))
         c_cross_all = (
             c_cross_all
             - 0.5 * c_cross_all.amin(dim=1, keepdim=True)
             - 0.5 * c_cross_all.amin(dim=0, keepdim=True)
         )
-        self_raw = (a_u * a_u).sum(dim=-1).amax() + (b_u * b_u).sum(dim=-1).amax()
-        cross_raw = c_cross_all.abs().amax()
+        self_raw = (a_u * a_u).sum(dim=-1).amax() * (inv_sa_rel * inv_sa_rel) + (
+            b_u * b_u
+        ).sum(dim=-1).amax() * (inv_sb_rel * inv_sb_rel)
+        cross_raw = c_cross_all.abs().amax() * (inv_sa_rel * inv_sb_rel)
         self_l = torch.where(self_raw.detach() > eps_d, self_raw, one_w * eps_d)
         cross_l = torch.where(cross_raw.detach() > eps_d, cross_raw, one_w * eps_d)
         log_orth_l = torch.log(self_l) - torch.log(cross_l)
@@ -281,7 +318,8 @@ def _pairwise_cost_matrix(
         a_w = (a_u * m_d) * torch.exp(half_d)
         b_w = (b_u * m_d) * torch.exp(-half_d)
         feat_w = x0_w.shape[1]
-        elem_w = batch_size * batch_size * feat_w
+        d_chunk_all = max(1, 2_000_000 // max(1, batch_size * batch_size))
+        small_work = (not sym_batch) and (-(-feat_w // d_chunk_all) <= 8)
         in_ft_w = not _is_compiling() and torch._C._are_functorch_transforms_active()
         has_fwd_w = (
             not _is_compiling()
@@ -291,16 +329,32 @@ def _pairwise_cost_matrix(
                 or torch.autograd.forward_ad.unpack_dual(b_w).tangent is not None
             )
         )
-        if sym_batch or elem_w <= 4_000_000:
-            c_diff = (a_w.unsqueeze(1) - b_w.unsqueeze(0)).square().sum(dim=-1)
-        elif (
-            not (a_w.requires_grad or b_w.requires_grad or has_fwd_w)
-            and not _is_compiling()
-            and not in_ft_w
-        ):
-            c_diff = torch.cdist(
-                a_w, b_w, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
-            ).square()
+        if sym_batch:
+            r_sym = (a_w.unsqueeze(1) - b_w.unsqueeze(0)).square()
+            r_sym = r_sym - r_sym.amin(dim=1, keepdim=True)
+            r_sym = r_sym - r_sym.amin(dim=0, keepdim=True)
+            c_diff = r_sym.sum(dim=-1)
+        elif small_work:
+            # Subtract row & column minima per coordinate BEFORE summing across
+            # features so constant-offset large coordinates (e.g. a[:,0]=+-1e9,
+            # b[:,0]=+-2e9) cancel to exact 0 inside blocks instead of swamping
+            # smaller features.
+            c_diff = x0_w.new_zeros((batch_size, batch_size))
+            for d0 in range(0, feat_w, d_chunk_all):
+                d1 = min(feat_w, d0 + d_chunk_all)
+                r_ch = (
+                    a_w[:, d0:d1].unsqueeze(1) - b_w[:, d0:d1].unsqueeze(0)
+                ).square()
+                r_ch = r_ch - r_ch.amin(dim=1, keepdim=True)
+                r_ch = r_ch - r_ch.amin(dim=0, keepdim=True)
+                c_diff = c_diff + r_ch.sum(dim=-1)
+        elif not (has_fwd_w or _is_compiling() or in_ft_w):
+            if a_w.requires_grad or b_w.requires_grad:
+                c_diff = _SqEuclideanCdistFn.apply(a_w, b_w)
+            else:
+                c_diff = torch.cdist(
+                    a_w, b_w, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                ).square()
         else:
             r_rows = max(1, 4_000_000 // max(1, batch_size * feat_w))
             c_diff = torch.cat(

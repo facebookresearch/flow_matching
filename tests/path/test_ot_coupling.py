@@ -1504,6 +1504,106 @@ class TestMinibatchOTCoupling(unittest.TestCase):
             rtol=1e-5,
             atol=1e-5,
         )
+        # High-D (D=128000 & D=128001) moderate & extreme scale-invariant accuracy + grad
+        exp_sig = 0.5 / (1.0 + math.exp(-1.0))
+        for vals, reg_v, exp_g in (
+            (([512.0, 0.125, 512.0], [512.0, 0.125, -512.0]), 0.0625, 0.39322391),
+            (([2.0**62, 1.0, 0.0], [0.0, 1.0, 2.0**62]), 4.0, 0.049152985),
+            (([2.0**80, 1.0, 0.0], [0.0, 1.0, 2.0**80]), 4.0, 0.049152985),
+        ):
+            for d_hi in (128000, 128001):
+                p_hi = torch.zeros(d_hi, dtype=torch.float32)
+                q_hi = torch.zeros(d_hi, dtype=torch.float32)
+                p_hi[:3] = torch.tensor(vals[0])
+                q_hi[:3] = torch.tensor(vals[1])
+                a_hi = torch.stack([p_hi, -p_hi]).requires_grad_(True)
+                b_hi = torch.stack([q_hi, -q_hi])
+                P_hi = sinkhorn_plan(
+                    a_hi, b_hi, reg=reg_v, normalize_cost=False, num_iters=100
+                )
+                (ga_hi,) = torch.autograd.grad(P_hi[0, 0], (a_hi,))
+                torch.testing.assert_close(
+                    P_hi[0, 0].item(), exp_sig, rtol=1e-5, atol=1e-5
+                )
+                torch.testing.assert_close(
+                    ga_hi[0, 1].item(), exp_g, rtol=1e-4, atol=1e-4
+                )
+        # Large elem_w (> 4M) eager differentiable cdist backward path (O(B*D) memory, coincident-safe)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(7)
+            a_cd = torch.randn(100, 420, dtype=torch.float32, requires_grad=True)
+            b_cd = torch.cat(
+                [a_cd[:8].detach(), torch.randn(92, 420, dtype=torch.float32)], dim=0
+            ).requires_grad_(True)
+        P_cd = sinkhorn_plan(a_cd, b_cd, reg=1.0, normalize_cost=False, num_iters=5)
+        ga_cd, gb_cd = torch.autograd.grad(P_cd.sum(), (a_cd, b_cd))
+        self.assertTrue(torch.isfinite(ga_cd).all())
+        self.assertTrue(torch.isfinite(gb_cd).all())
+
+        # Scale-invariant log_orth_l AD == central FD parity, per-coord shift (D=64000/64001 & D=2 1e9),
+        # and high-range float32 manifold_sq Euclidean accuracy
+        a_sc = torch.tensor(
+            [[40.0] * 3, [-40.0] * 3, [60.0] * 3, [0.0] * 3], dtype=torch.float64
+        )
+        b_sc = torch.tensor(
+            [
+                [30.0, 30.0, -59.4],
+                [-40.0, -40.0, 79.2],
+                [-50.0, -50.0, 100.8],
+                [-40.0, -40.0, 79.0],
+            ],
+            dtype=torch.float64,
+        )
+        z_sc = torch.tensor(1.0, dtype=torch.float64, requires_grad=True)
+        y_sc = sinkhorn_plan(
+            a_sc * z_sc, b_sc, reg=0.05, num_iters=100, normalize_cost=False
+        )[0, 1]
+        (ad_sc,) = torch.autograd.grad(y_sc, (z_sc,))
+        h_sc = 1e-6
+        fd_sc = (
+            sinkhorn_plan(
+                a_sc * (1.0 + h_sc),
+                b_sc,
+                reg=0.05,
+                num_iters=100,
+                normalize_cost=False,
+            )[0, 1]
+            - sinkhorn_plan(
+                a_sc * (1.0 - h_sc),
+                b_sc,
+                reg=0.05,
+                num_iters=100,
+                normalize_cost=False,
+            )[0, 1]
+        ) / (2.0 * h_sc)
+        torch.testing.assert_close(ad_sc, fd_sc, rtol=1e-4, atol=1e-7)
+
+        for dt_b, d_b, mag_b in (
+            (torch.float32, 64000, 4096.0),
+            (torch.float32, 64001, 4096.0),
+            (torch.float64, 2, 1e9),
+        ):
+            a_b = torch.zeros(4, d_b, dtype=dt_b)
+            a_b[:, 0] = torch.tensor([mag_b, mag_b, -mag_b, -mag_b], dtype=dt_b)
+            a_b[:, 1] = torch.tensor([0.125, -0.125, 0.125, -0.125], dtype=dt_b)
+            b_b = a_b.clone()
+            b_b[:, 0] *= 2.0
+            p_b = sinkhorn_plan(a_b, b_b, reg=0.05, num_iters=100, normalize_cost=False)
+            torch.testing.assert_close(
+                4.0 * p_b[0, 0].item(), 0.77729988, rtol=1e-5, atol=1e-5
+            )
+
+        a_m19 = torch.tensor([[0.0], [1.0], [1e19]], dtype=torch.float32)
+        p_m19 = sinkhorn_plan(
+            a_m19,
+            a_m19,
+            reg=0.05,
+            num_iters=100,
+            normalize_cost=False,
+            cost="manifold_sq",
+            manifold=Euclidean(),
+        )
+        torch.testing.assert_close(p_m19[0, 0].item(), 1.0 / 3.0, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
