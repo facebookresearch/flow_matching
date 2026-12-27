@@ -302,9 +302,11 @@ class ScheduleTransformedModel(ModelWrapper):
         transform has a ``1/r`` singularity at ``r = 0`` (returning ``NaN`` at
         ``r = 0``). Start sampling at ``r > 0`` (for example ``time_grid[0] > 0``)
         when transforming from a positive-initial-SNR schedule to a zero-initial-SNR
-        schedule. At an exact endpoint where a custom scheduler has zero slope (for
-        example ``alpha_t = t**2`` at ``r = 0``), the output is also ``NaN``, so start
-        the solver at a small ``t > 0`` or use a built-in scheduler.
+        schedule. At an exact endpoint where both schedulers have zero slope, the
+        time change can be an indeterminate ``0 / 0``, and the output is then ``NaN``
+        (for example ``PolynomialConvexScheduler(2.0)`` to a custom scheduler with
+        ``alpha_t = t**2`` at ``r = 0``). Start the solver at a small ``t > 0``, or
+        stop it just before such a final endpoint.
 
     Args:
         velocity_model (ModelWrapper): The original velocity model to be transformed.
