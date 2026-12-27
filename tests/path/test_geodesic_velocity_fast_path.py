@@ -491,6 +491,13 @@ class TestGeodesicVelocityFastPath(unittest.TestCase):
             rtol=0.0,
             atol=1e-12,
         )
+        # The same rule for multi-dimensional x_1: x_0 = (B, 1, D) only adds a
+        # singleton axis to x_1 = (B, D), so x_t keeps x_1's shape (B, D).
+        x0_col = torch.tensor([[[0.0, 1.0]], [[1.0, 2.0]]], dtype=torch.float64)
+        x1_2d = torch.tensor([[10.0, 11.0], [12.0, 13.0]], dtype=torch.float64)
+        s_2d = euc_path.sample(x_0=x0_col, x_1=x1_2d, t=t)
+        self.assertEqual(s_2d.x_t.shape, x1_2d.shape)
+        self.assertEqual(s_2d.dx_t.shape, x1_2d.shape)
 
         # 2. sample.t and original t must both receive exact gradients from sample.x_t.
         t_req = torch.tensor([0.25, 0.75], dtype=torch.float64, requires_grad=True)

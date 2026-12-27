@@ -35,6 +35,8 @@ def _torch_major_minor() -> tuple[int, int]:
 
 
 _CAN_QUERY_COMPILED_FUNCTORCH = _torch_major_minor() >= (2, 5)
+# TorchDynamo compares tensor identity (``a is b``) from PyTorch 2.2 on.
+_CAN_COMPARE_COMPILED_IDENTITY = _torch_major_minor() >= (2, 2)
 _COMPILER_IS_COMPILING = getattr(getattr(torch, "compiler", None), "is_compiling", None)
 
 
@@ -1789,7 +1791,7 @@ class AffineProbPath(ProbPath[PathSample]):
                 x_w = x_t if x_t.dtype == x64_dt else x_t.to(dtype=x64_dt)
                 e_w = (
                     x_w
-                    if (_CAN_QUERY_COMPILED_FUNCTORCH or not _is_compiling())
+                    if (_CAN_COMPARE_COMPILED_IDENTITY or not _is_compiling())
                     and epsilon is x_t
                     else (
                         epsilon if epsilon.dtype == e64_dt else epsilon.to(dtype=e64_dt)
@@ -1803,10 +1805,13 @@ class AffineProbPath(ProbPath[PathSample]):
                     )
                     hb_al = _align_coef_to_rank(half_beta, res_64.shape)
                     s1_al = _align_coef_to_rank(sigma_one, res_64.shape)
-                    safe_hb = torch.where(s1_al, hb_al, torch.zeros_like(hb_al))
                     diff_xe = x_al - e_al
-                    safe_diff = torch.where(s1_al, diff_xe, torch.zeros_like(diff_xe))
-                    res_64 = torch.where(s1_al, safe_hb * safe_diff, res_64)
+                    use_fact = s1_al & torch.isfinite(diff_xe.detach())
+                    safe_hb = torch.where(use_fact, hb_al, torch.zeros_like(hb_al))
+                    safe_diff = torch.where(
+                        use_fact, diff_xe, torch.zeros_like(diff_xe)
+                    )
+                    res_64 = torch.where(use_fact, safe_hb * safe_diff, res_64)
                 return res_64.to(dtype=out_dt) if out_dt is not None else res_64
             return _combine(
                 half_beta,

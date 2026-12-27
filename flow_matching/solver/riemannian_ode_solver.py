@@ -292,7 +292,11 @@ class RiemannianODESolver(Solver):
             # (promoting half-precision grids to float32 when preserve_time_dtype=True
             # so midpoint/RK4 stage times t0 + c*dt do not round to endpoints).
             with torch.set_grad_enabled(enable_grad):
-                if state_dtype == torch.float64 and time_grid.dtype != torch.float64:
+                if (
+                    state_dtype == torch.float64
+                    and time_grid.dtype.is_floating_point
+                    and time_grid.dtype != torch.float64
+                ):
                     t_discretization = time_grid.to(dtype=torch.float64)
                 elif preserve_time_dtype is True and time_grid.dtype in (
                     torch.float16,

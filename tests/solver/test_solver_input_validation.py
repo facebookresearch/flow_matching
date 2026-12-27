@@ -1158,11 +1158,11 @@ class TestODESolverInputValidation(unittest.TestCase):
             )
             self.assertTrue(torch.isfinite(ll_pt).all())
 
-            # Plain sample normalizes tuple of 1-element ndarrays to 1-D (2,) consistently with tensors/floats
+            # Plain sample preserves (2, 1) shape of tuple of 1-element ndarrays
             w_u = torch.tensor(
-                [[0.0, 0.0], [4.0, 0.0]], device=dev, dtype=torch.float64
+                [[0.0, 4.0], [0.0, 0.0]], device=dev, dtype=torch.float64
             )
-            out_2 = ODESolver(lambda x, t: x * w_u).sample(
+            out_21 = ODESolver(lambda x, t: x * w_u).sample(
                 torch.ones((2, 2), device=dev, dtype=torch.float64),
                 step_size=None,
                 method="dopri5",
@@ -1170,7 +1170,7 @@ class TestODESolverInputValidation(unittest.TestCase):
                 rtol=0.0,
             )
             torch.testing.assert_close(
-                out_2[1, 0].item(), math.exp(4.0), rtol=1e-3, atol=1e-3
+                out_21[0, 1].item(), math.exp(4.0), rtol=1e-3, atol=1e-3
             )
 
             # Stateful half-Conv1d never replays a step, and flattened (6,) zero scale raises ValueError

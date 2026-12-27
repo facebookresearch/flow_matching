@@ -158,7 +158,7 @@ class GeodesicProbPath(ProbPath[PathSample]):
                     da_det * dx_det,
                 )
             dx_t = torch.where(bad_da_dx, sing_dx, dx_t)
-        if x_1.ndim == 1 and x_t.shape == x_1_aligned.shape:
+        if x_t.shape == x_1_aligned.shape:
             x_t = x_t.reshape_as(x_1)
             dx_t = dx_t.reshape_as(x_1)
         return PathSample(x_t=x_t, dx_t=dx_t, x_1=x_1, x_0=x_0, t=t_sample)
