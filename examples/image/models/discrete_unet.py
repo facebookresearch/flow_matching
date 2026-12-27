@@ -21,9 +21,9 @@ class PixelEmbedding(nn.Module):
         self.embedding_table = nn.Embedding(n_tokens, hidden_size)
 
     def forward(self, x: torch.Tensor):
-        B, _, *spatial = x.shape
         emb = self.embedding_table(x)
-        result = emb.movedim(-1, 2).reshape(B, -1, *spatial)
+        # flatten(1, 2) (not reshape(B, -1, ...)) also handles an empty batch.
+        result = emb.movedim(-1, 2).flatten(1, 2)
         return result
 
 

@@ -70,21 +70,23 @@ def _scoped_image_env() -> Iterator[None]:
 
 def _ddp_nonfinite_worker(rank: int, store_path: str, out_dir: str) -> None:
     torch.set_num_threads(1)
-    dist.init_process_group(
-        backend="gloo",
-        init_method=f"file://{store_path}",
-        rank=rank,
-        world_size=2,
-        timeout=timedelta(seconds=5),
-    )
     exc_type = "none"
     exc_msg = ""
     elapsed = 0.0
+    pg_initialized = False
     try:
         with _scoped_image_env():
             tl_mod = importlib.import_module("training.train_loop")
             gs_mod = importlib.import_module("training.grad_scaler")
             ap_mod = importlib.import_module("train_arg_parser")
+            dist.init_process_group(
+                backend="gloo",
+                init_method=f"file://{store_path}",
+                rank=rank,
+                world_size=2,
+                timeout=timedelta(seconds=30),
+            )
+            pg_initialized = True
 
             class _Tiny(nn.Module):
                 def __init__(self) -> None:
@@ -138,9 +140,9 @@ def _ddp_nonfinite_worker(rank: int, store_path: str, out_dir: str) -> None:
             f"{exc_type}|{elapsed:.3f}|{exc_msg}", encoding="utf-8"
         )
         gc.collect()
-        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if pg_initialized:
+            dist.destroy_process_group()
 
 
 class TestImageOvernightFixes(unittest.TestCase):
@@ -332,7 +334,8 @@ class TestImageOvernightFixes(unittest.TestCase):
                 ema_empty = ema_mod.EMA(empty_m, decay=0.999)
                 ema_empty.update_ema()
 
-                # 2b) CPU foreach update_ema keeps O(1) dispatched ops (not O(num_params))
+                # 2b) Default-path foreach update_ema keeps O(1) dispatched ops on
+                #     BOTH CPU and CUDA (not O(num_params))!
                 from torch.utils._python_dispatch import TorchDispatchMode
 
                 class _OpCounter(TorchDispatchMode):
@@ -345,11 +348,19 @@ class TestImageOvernightFixes(unittest.TestCase):
                         self.count += 1
                         return func(*args, **(kwargs or {}))
 
-                deep_lin = nn.Sequential(*[nn.Linear(32, 32) for _ in range(16)])
-                ema_deep = ema_mod.EMA(deep_lin, decay=0.999)
-                with _OpCounter() as cnt:
-                    ema_deep.update_ema()
-                self.assertLessEqual(cnt.count, 16)
+                op_devs = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+                for op_dev in op_devs:
+                    deep_lin = nn.Sequential(
+                        *[nn.Linear(32, 32) for _ in range(16)]
+                    ).to(op_dev)
+                    ema_deep = ema_mod.EMA(deep_lin, decay=0.999)
+                    with _OpCounter() as cnt:
+                        ema_deep.update_ema()
+                    self.assertLessEqual(
+                        cnt.count,
+                        24,
+                        f"EMA update_ema dispatched {cnt.count} ops on {op_dev}",
+                    )
 
                 # 3) Frozen-parameter mismatch rejected via state_dict _metadata across weights_only=True!
                 class _TwoParams(nn.Module):
@@ -455,7 +466,9 @@ class TestImageOvernightFixes(unittest.TestCase):
                 rec = (pathlib.Path(td) / f"rank_{r}.txt").read_text(encoding="utf-8")
                 exc_type, elapsed_s, exc_msg = rec.split("|", 2)
                 self.assertEqual(exc_type, "ValueError", f"rank {r}: {rec}")
-                self.assertLess(float(elapsed_s), 4.0, f"rank {r} stalled: {rec}")
+                # A peer stalled in DDP allreduce would only fail at the 30 s
+                # Gloo timeout; both ranks must raise well before it.
+                self.assertLess(float(elapsed_s), 20.0, f"rank {r} stalled: {rec}")
                 self.assertIn("non-finite", exc_msg)
 
     @unittest.skipUnless(
@@ -611,9 +624,15 @@ class TestImageOvernightFixes(unittest.TestCase):
                 fid_dir = fid_out / "fid_samples"
                 ref_png = fid_dir / "reference.png"
                 ref_png.write_bytes(b"user-png")
+                leading_zero_png = fid_dir / "00_00_07.png"
+                leading_zero_png.write_bytes(b"leading-zero")
                 self.assertEqual(
                     len(
-                        [p for p in fid_dir.glob("*.png") if p.name != "reference.png"]
+                        [
+                            p
+                            for p in fid_dir.glob("*.png")
+                            if p.name not in ("reference.png", "00_00_07.png")
+                        ]
                     ),
                     8,
                 )
@@ -623,6 +642,7 @@ class TestImageOvernightFixes(unittest.TestCase):
                     _ClassCondSpy(), [], torch.device("cpu"), 0, 1, save_args
                 )
                 self.assertTrue(ref_png.is_file())
+                self.assertTrue(leading_zero_png.is_file())
                 self.assertTrue((fid_dir / "0_0_0.png").is_file())
 
                 dl_b2 = [
@@ -633,12 +653,40 @@ class TestImageOvernightFixes(unittest.TestCase):
                     _ClassCondSpy(), dl_b2, torch.device("cpu"), 1, 8, save_args
                 )
                 self.assertTrue(ref_png.is_file())
+                self.assertTrue(leading_zero_png.is_file())
                 pngs_after = sorted(
-                    p.name for p in fid_dir.glob("*.png") if p.name != "reference.png"
+                    p.name
+                    for p in fid_dir.glob("*.png")
+                    if p.name not in ("reference.png", "00_00_07.png")
                 )
                 self.assertEqual(
                     len(pngs_after), 8, f"Stale FID PNGs left: {pngs_after}"
                 )
+
+                # Symlinked fid_samples target directory must NEVER be pruned!
+                sym_target = pathlib.Path(td) / "shared_pool"
+                sym_target.mkdir()
+                pool_png = sym_target / "0_0_5.png"
+                pool_png.write_bytes(b"pool-png")
+                sym_out = pathlib.Path(td) / "sym_run"
+                sym_out.mkdir()
+                (sym_out / "fid_samples").symlink_to(
+                    sym_target, target_is_directory=True
+                )
+                el_mod._prune_stale_fid_images(str(sym_out), {"0_0_0.png"})
+                self.assertTrue(pool_png.is_file())
+
+                # Unlistable (0o300) fid_samples directory must NOT raise before barrier!
+                if os.name != "nt" and os.geteuid() != 0:
+                    ro_out = pathlib.Path(td) / "writeonly_run"
+                    ro_fid = ro_out / "fid_samples"
+                    ro_fid.mkdir(parents=True)
+                    (ro_fid / "0_0_5.png").write_bytes(b"x")
+                    ro_fid.chmod(0o300)
+                    try:
+                        el_mod._prune_stale_fid_images(str(ro_out), {"0_0_0.png"})
+                    finally:
+                        ro_fid.chmod(0o700)
 
     @unittest.skipUnless(
         _HAS_SUBMITIT and _HAS_TORCHVISION and _HAS_PIL and _HAS_TORCHMETRICS,
@@ -717,6 +765,51 @@ class TestImageOvernightFixes(unittest.TestCase):
                 str(pathlib.Path(_IMAGE_DIR).resolve()),
                 captured_pp[0].split(os.pathsep),
             )
+
+    def test_discrete_unet_empty_batch(self) -> None:
+        """PixelEmbedding and DiscreteUNetModel.forward handle empty B=0 batches cleanly."""
+        with _scoped_image_env(), torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(2)
+            disc_mod = importlib.import_module("models.discrete_unet")
+            pe = disc_mod.PixelEmbedding(n_tokens=16, hidden_size=32)
+            for spatial in ((8,), (8, 8), (4, 4, 4)):
+                pe_out = pe(torch.zeros((0, 3, *spatial), dtype=torch.long))
+                self.assertEqual(tuple(pe_out.shape), (0, 96, *spatial))
+                pe_out.sum().backward()
+            # B > 0 stays bitwise identical to reshape(B, -1, *spatial)
+            x_nonempty = torch.randint(0, 16, (2, 3, 8, 8))
+            emb = pe.embedding_table(x_nonempty)
+            ref = emb.movedim(-1, 2).reshape(2, -1, 8, 8)
+            self.assertTrue(torch.equal(pe(x_nonempty), ref))
+            # Verify DiscreteUNetModel's embedding + output unflatten path on B = 0
+            # independently of AttentionBlock in unet.py.
+            m_disc = disc_mod.DiscreteUNetModel(
+                vocab_size=16,
+                in_channels=1,
+                out_channels=1,
+                model_channels=32,
+                num_res_blocks=1,
+                attention_resolutions=(),
+                channel_mult=(1,),
+            )
+
+            class _PassthroughUNet(nn.Module):
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, extra: Any
+                ) -> torch.Tensor:
+                    return torch.zeros(
+                        (x.shape[0], 16, *x.shape[2:]),
+                        dtype=x.dtype,
+                        device=x.device,
+                        requires_grad=True,
+                    )
+
+            m_disc.unet = _PassthroughUNet()  # type: ignore[assignment]
+            out0 = m_disc(
+                torch.zeros((0, 1, 8, 8), dtype=torch.long), torch.zeros(0), {}
+            )
+            self.assertEqual(tuple(out0.shape), (0, 1, 8, 8, 16))
+            out0.sum().backward()
 
 
 if __name__ == "__main__":

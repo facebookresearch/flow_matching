@@ -249,7 +249,9 @@ def _sample_batch(
     return torch.floor(samples * 255.0) / 255.0
 
 
-_FID_SAMPLE_NAME_RE = re.compile(r"^\d+_\d+_\d+\.png$")
+_FID_SAMPLE_NAME_RE = re.compile(
+    r"(?:0|[1-9][0-9]*)_(?:0|[1-9][0-9]*)_(?:0|[1-9][0-9]*)\.png"
+)
 
 
 def _save_fid_images(
@@ -289,17 +291,22 @@ def _prune_stale_fid_images(output_dir: str, local_written: Set[str]) -> None:
         return
     if distributed_mode.is_main_process():
         fid_dir = Path(output_dir) / "fid_samples"
-        if fid_dir.is_dir():
-            for entry in fid_dir.iterdir():
-                if (
-                    _FID_SAMPLE_NAME_RE.fullmatch(entry.name)
-                    and entry.name not in all_written
-                ):
-                    try:
-                        if entry.is_file():
-                            entry.unlink()
-                    except OSError:
-                        pass
+        # Never prune through a symlinked fid_samples directory: its target may
+        # hold samples from other runs with the same <rank>_<step>_<idx> names.
+        try:
+            if fid_dir.is_dir() and not fid_dir.is_symlink():
+                for entry in fid_dir.iterdir():
+                    if (
+                        _FID_SAMPLE_NAME_RE.fullmatch(entry.name)
+                        and entry.name not in all_written
+                    ):
+                        try:
+                            if entry.is_file():
+                                entry.unlink()
+                        except OSError:
+                            pass
+        except OSError:
+            pass
     if distributed_mode.is_dist_avail_and_initialized():
         dist.barrier()
 
