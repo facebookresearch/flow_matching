@@ -101,9 +101,12 @@ def _ddp_rank0_toctou_worker(
             ):
                 try:
                     ls_mod._load_checkpoint(pinned_url)
-                    out_q.put((rank, "LOADED_TAMPERED"))
+                    out_q.put((rank, "LOADED_TAMPERED", False))
                 except RuntimeError as exc:
-                    out_q.put((rank, f"REJECTED:{type(exc).__name__}"))
+                    # Verify process group remains healthy after synchronized rejection.
+                    probe = torch.tensor([1])
+                    dist.all_reduce(probe)
+                    out_q.put((rank, str(exc), int(probe.item()) == world_size))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -183,10 +186,11 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                         p.join(timeout=60)
                         self.assertEqual(p.exitcode, 0)
                     results = sorted([q.get(timeout=10), q.get(timeout=10)])
-                    self.assertEqual(
-                        results,
-                        [(0, "REJECTED:RuntimeError"), (1, "REJECTED:RuntimeError")],
-                    )
+                    self.assertEqual([r[0] for r in results], [0, 1])
+                    for rank_id, err_msg, pg_healthy in results:
+                        with self.subTest(rank=rank_id):
+                            self.assertIn("failed SHA256 check on rank 0 load", err_msg)
+                            self.assertTrue(pg_healthy)
                 finally:
                     for p in procs:
                         if p.is_alive():

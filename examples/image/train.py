@@ -250,7 +250,7 @@ def _append_log(output_dir: str, log_stats: Dict) -> None:
             | getattr(os, "O_NONBLOCK", 0)
         )
         try:
-            fd = os.open(log_path, flags, 0o666)
+            fd = os.open(log_path, flags, 0o600)
         except OSError as exc:
             if exc.errno == errno.ENXIO:
                 raise ValueError(
