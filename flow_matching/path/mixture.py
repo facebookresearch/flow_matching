@@ -93,32 +93,14 @@ def _is_builtin_condot_call(scheduler: ConvexScheduler) -> bool:
 
 
 def _align_time_to_batch(t: Tensor, batch_shape: torch.Size) -> Tensor:
-    """Align validated ``t`` to ``(*batch_shape, 1)``, preserving explicit leading broadcasts."""
-    target_ndim = len(batch_shape) + 1
-    if t.ndim > target_ndim:
-        n_b = len(batch_shape)
-        # Squeeze pure column time (B, 1, ..., 1) -> (B, 1, ..., 1) of rank target_ndim.
-        is_col_t = (
-            n_b > 0
-            and _guard_or_false(t.shape[0] == batch_shape[0])
-            and all(_guard_or_false(sz == 1) for sz in t.shape[1:])
-        )
-        # Also squeeze exact (*batch_shape, 1, ..., 1) when it is NOT already a valid
-        # right-aligned full-rank leading broadcast (e.g. (2, 4, 1, 1) on (2, 4, 5)),
-        # so explicit leading-axis broadcasts like (K, B, 1, 1) stay untouched even when B == L.
-        valid_right_bcast = all(
-            _guard_or_false(t.shape[t.ndim - 1 - n_b + i] == batch_shape[i])
-            or _guard_or_false(t.shape[t.ndim - 1 - n_b + i] == 1)
-            for i in range(n_b)
-        )
-        exact_prefix = n_b > 0 and all(
-            _guard_or_false(t.shape[i] == batch_shape[i]) for i in range(n_b)
-        )
-        if is_col_t or (exact_prefix and not valid_right_bcast):
-            return t.reshape(t.shape[:target_ndim])
-        return t
+    """Right-align ``t`` with ``(*batch_shape, 1)`` by standard broadcasting.
+
+    Extra leading ``t`` axes broadcast as for any tensor (``(K, 1, 1)`` with batch
+    shape ``(B,)`` gives ``(K, B, V)`` for every ``K``), so the result never depends
+    on whether a leading size happens to equal a batch size.
+    """
     t_aligned = t
-    for _ in range(target_ndim - t_aligned.ndim):
+    for _ in range(len(batch_shape) + 1 - t_aligned.ndim):
         t_aligned = t_aligned.unsqueeze(-1)
     return t_aligned
 
@@ -495,11 +477,11 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         Args:
             posterior_logits (Tensor): logits of the x_1 posterior conditional on x_t, shape (..., vocab size).
             x_t (Tensor): path sample at time t, shape (...).
-            t (Tensor): time in [0,1].
+            t (Tensor): time in [0,1]: a scalar, shape ``(B,)`` for batch axis 0, or a shape that broadcasts with ``(*batch_shape, 1)`` (extra leading axes broadcast, e.g. ``(K, 1, 1)`` with batch shape ``(B,)`` gives ``(K, B, vocab size)``).
 
         Raises:
             TypeError: If ``x_t`` is not an integer tensor.
-            ValueError: If operand shapes are ambiguous or ``t.ndim`` exceeds the batch rank with a non-singleton trailing axis.
+            ValueError: If operand shapes are ambiguous or ``t.ndim`` exceeds the batch rank with a non-singleton last axis.
 
         Note:
             For batched calls (``t.ndim >= 1``) with mixed-rank ``posterior_logits``
@@ -548,12 +530,10 @@ class MixtureDiscreteProbPath(ProbPath[DiscretePathSample]):
         vocabulary_size = posterior.shape[-1]
         posterior, x_t = _align_logits_and_tokens(posterior, x_t, t)
         batch_shape = torch.broadcast_shapes(posterior.shape[:-1], x_t.shape)
-        if t.ndim > len(batch_shape) and any(
-            not _guard_or_false(sz == 1) for sz in t.shape[len(batch_shape) :]
-        ):
+        if t.ndim > len(batch_shape) and not _guard_or_false(t.shape[-1] == 1):
             raise ValueError(
                 f"t has shape {tuple(t.shape)} with {t.ndim} dimension(s) and non-singleton "
-                f"trailing axis, exceeding the batch rank {len(batch_shape)} of "
+                f"last axis, exceeding the batch rank {len(batch_shape)} of "
                 f"posterior_logits {tuple(posterior_logits.shape)} and x_t {tuple(x_t.shape)}."
             )
         t_aligned = _align_time_to_batch(t, batch_shape)

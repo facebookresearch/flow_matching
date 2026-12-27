@@ -207,10 +207,13 @@ class MixtureDiscreteEulerSolver(Solver):
         self.path = path
         self.vocabulary_size = vocabulary_size
 
+        if isinstance(source_distribution_p, torch.nn.Parameter):
+            # Store a Parameter's data as the buffer (main registered it as a
+            # parameter; sampling never differentiates through it).
+            source_distribution_p = source_distribution_p.detach()
         if source_distribution_p is not None:
             if (
                 not isinstance(source_distribution_p, Tensor)
-                or isinstance(source_distribution_p, torch.nn.Parameter)
                 or source_distribution_p.dtype == torch.bool
                 or source_distribution_p.dtype.is_complex
             ):
@@ -245,20 +248,17 @@ class MixtureDiscreteEulerSolver(Solver):
         if name == "source_distribution_p":
             buffers = self.__dict__.get("_buffers")
             if buffers is not None and name in buffers:
+                if isinstance(value, torch.nn.Parameter):
+                    value = value.detach()
                 if value is not None and (
                     not isinstance(value, Tensor)
-                    or isinstance(value, torch.nn.Parameter)
                     or value.dtype == torch.bool
                     or value.dtype.is_complex
                 ):
                     dtype_desc = (
-                        "Parameter"
-                        if isinstance(value, torch.nn.Parameter)
-                        else (
-                            value.dtype
-                            if isinstance(value, Tensor)
-                            else type(value).__name__
-                        )
+                        value.dtype
+                        if isinstance(value, Tensor)
+                        else type(value).__name__
                     )
                     raise TypeError(
                         f"source_distribution_p must be a real numeric Tensor or None, got {dtype_desc}."

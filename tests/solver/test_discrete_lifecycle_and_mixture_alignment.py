@@ -134,9 +134,11 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         self.assertIsNotNone(solver.source_distribution_p)
         assert solver.source_distribution_p is not None
         self.assertEqual(solver.source_distribution_p.dtype, torch.float64)
+        torch.testing.assert_close(solver.source_distribution_p, p0, rtol=0.0, atol=0.0)
         solver.bfloat16()
         assert solver.source_distribution_p is not None
         self.assertEqual(solver.source_distribution_p.dtype, torch.float64)
+        torch.testing.assert_close(solver.source_distribution_p, p0, rtol=0.0, atol=0.0)
         solver.float()
 
         # Reassigning path to non-nn.Module scheduler deregisters _path_scheduler
@@ -212,16 +214,29 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         self.assertEqual(sched_new.scale.dtype, torch.float64)
         self.assertIn("_path_scheduler.scale", s_dyn.state_dict())
 
-        # Reject nn.Parameter on source_distribution_p
-        with self.assertRaises(TypeError):
-            MixtureDiscreteEulerSolver(
-                model=model,
-                path=MixtureDiscreteProbPath(CondOTScheduler()),
-                vocabulary_size=3,
-                source_distribution_p=nn.Parameter(torch.tensor([0.5, 0.3, 0.2])),
-            )
-        with self.assertRaises(TypeError):
-            solver.source_distribution_p = nn.Parameter(torch.tensor([0.5, 0.3, 0.2]))
+        # nn.Parameter source_distribution_p stores its detached data as the buffer
+        s_par = MixtureDiscreteEulerSolver(
+            model=model,
+            path=MixtureDiscreteProbPath(CondOTScheduler()),
+            vocabulary_size=3,
+            source_distribution_p=nn.Parameter(torch.tensor([0.5, 0.3, 0.2])),
+        )
+        self.assertIn("source_distribution_p", s_par._buffers)
+        self.assertNotIn("source_distribution_p", s_par._parameters)
+        s_par.load_state_dict(
+            {
+                **s_par.state_dict(),
+                "source_distribution_p": torch.tensor([0.2, 0.3, 0.5]),
+            },
+            strict=True,
+        )
+        assert s_par.source_distribution_p is not None
+        torch.testing.assert_close(
+            s_par.source_distribution_p, torch.tensor([0.2, 0.3, 0.5])
+        )
+        solver.source_distribution_p = nn.Parameter(torch.tensor([0.5, 0.3, 0.2]))
+        self.assertIn("source_distribution_p", solver._buffers)
+        self.assertNotIn("source_distribution_p", solver._parameters)
 
         # Reject bool and complex source_distribution_p
         for bad_p in (
@@ -420,17 +435,31 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         for dev in devices:
             with self.subTest(device=dev):
-                # 1. Higher-rank trailing-singleton t=(4, 1, 1) with logits=(4, 10), x_t=(4,) -> (4, 10)
+                # 1. Size-independent right-aligned broadcasting for higher-rank t
                 p_ot = MixtureDiscreteProbPath(CondOTScheduler())
                 lg4 = torch.zeros((4, 10), device=dev)
                 x4 = torch.zeros((4,), device=dev, dtype=torch.long)
                 t_flat = torch.tensor([0.2, 0.4, 0.6, 0.8], device=dev)
                 u_flat = p_ot.posterior_to_velocity(lg4, x4, t_flat)
-                u_col2 = p_ot.posterior_to_velocity(lg4, x4, t_flat[:, None, None])
-                self.assertEqual(tuple(u_col2.shape), (4, 10))
-                self.assertTrue(torch.equal(u_flat, u_col2))
-                # Non-singleton trailing axis raises ValueError
+                self.assertTrue(
+                    torch.equal(
+                        u_flat, p_ot.posterior_to_velocity(lg4, x4, t_flat[:, None])
+                    )
+                )
+                for k_t in (1, 3, 4, 5):
+                    t_k = torch.linspace(0.1, 0.9, k_t, device=dev)
+                    u_k3 = p_ot.posterior_to_velocity(lg4, x4, t_k[:, None, None])
+                    self.assertEqual(tuple(u_k3.shape), (k_t, 4, 10))
+                    for j in range(k_t):
+                        torch.testing.assert_close(
+                            u_k3[j],
+                            p_ot.posterior_to_velocity(lg4, x4, t_k[j].expand(4)),
+                        )
                 with self.assertRaises(ValueError):
+                    p_ot.posterior_to_velocity(
+                        lg4, x4, torch.full((4, 1, 2), 0.5, device=dev)
+                    )
+                with self.assertRaises(RuntimeError):
                     p_ot.posterior_to_velocity(
                         lg4, x4, torch.full((4, 2, 1), 0.5, device=dev)
                     )
@@ -453,10 +482,10 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
                         z_245, x_24, torch.full((k_lead, 2, 1, 1), 0.5, device=dev)
                     )
                     self.assertEqual(tuple(u_k.shape), (k_lead, 2, 4, 5))
-                u_2411 = p_ot.posterior_to_velocity(
-                    z_245, x_24, torch.full((2, 4, 1, 1), 0.5, device=dev)
-                )
-                self.assertEqual(tuple(u_2411.shape), (2, 4, 5))
+                with self.assertRaises(RuntimeError):
+                    p_ot.posterior_to_velocity(
+                        z_245, x_24, torch.full((2, 4, 1, 1), 0.5, device=dev)
+                    )
                 # When B == L == 2, explicit leading broadcast t=(K, 2, 1, 1) for K=1, 2, 3 preserves (K, 2, 2, 5) and per-batch grads
                 z_225 = torch.zeros((2, 2, 5), device=dev)
                 x_22 = torch.zeros((2, 2), device=dev, dtype=torch.long)
