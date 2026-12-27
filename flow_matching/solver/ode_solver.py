@@ -263,6 +263,61 @@ _TOLERANCE_FREE_METHODS = frozenset(
 )
 
 
+_ADAPTIVE_RK_METHODS = frozenset(
+    {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun"}
+)
+
+
+class _AdaptiveProgressGuard(torch.nn.Module):
+    """Enforce ``torchdiffeq`` RK adaptive underflow/finiteness checks under ``python -O``.
+
+    ``torchdiffeq``'s ``RKAdaptiveStepsizeODESolver`` checks ``t0 + dt > t0`` and
+    ``torch.isfinite(y0).all()`` with ``assert`` immediately after invoking
+    ``callback_step(t0, y0, dt)`` in internal ``float64`` step coordinates.
+    Wrapping concrete eager adaptive RK calls under ``not __debug__`` raises
+    ``FloatingPointError`` on step-size underflow or non-finite states without
+    false positives on valid small-step float32-grid integrations or
+    ``scipy_solver``, and with zero overhead or host syncs in normal Python.
+    """
+
+    def __init__(self, func: Callable[..., Any], *, descending: bool = False) -> None:
+        super().__init__()
+        self.func = func
+        self.descending = descending
+
+    def callback_step(self, t0: Tensor, y0: Any, dt: Tensor) -> None:
+        if _is_in_transform(t0) or (
+            t0.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        # For descending grids, torchdiffeq._ReverseFunc negates internal t0 back to
+        # user coordinates before callback_step while keeping dt positive; undo the
+        # sign flip so the progress test matches torchdiffeq's internal float64 check
+        # even at power-of-2 boundaries where ULP(t+) != ULP(t-).
+        t_check = -t0 if self.descending else t0
+        if not bool((t_check + dt > t_check).item()):
+            raise FloatingPointError(
+                f"Adaptive ODE solver step size underflowed at t={float(t0.detach())}, "
+                f"dt={float(dt.detach())}; the velocity is likely non-finite (NaN/inf)."
+            )
+        if isinstance(y0, Tensor):
+            if not bool(torch.isfinite(y0).all().item()):
+                raise FloatingPointError(
+                    f"Adaptive ODE solver encountered non-finite state at t={float(t0.detach())}."
+                )
+        elif isinstance(y0, (tuple, list)):
+            for item in y0:
+                if isinstance(item, Tensor) and not bool(
+                    torch.isfinite(item).all().item()
+                ):
+                    raise FloatingPointError(
+                        f"Adaptive ODE solver encountered non-finite state at t={float(t0.detach())}."
+                    )
+
+    def forward(self, t: Tensor, y: Any) -> Any:
+        return self.func(t, y)
+
+
 def _check_initial_adaptive_scale(
     atol_v: Any, rtol_v: Any, y_init: Tuple[Tensor, ...], method: str
 ) -> None:
@@ -533,8 +588,21 @@ class ODESolver(Solver):
                 ),
             )
             _check_initial_adaptive_scale(atol, rtol, y_init, method)
+            use_progress_guard = (
+                not __debug__
+                and method in _ADAPTIVE_RK_METHODS
+                and not _is_in_transform(x_start)
+                and not _is_in_transform(time_grid)
+            )
             sol, log_det = odeint(
-                dynamics_func,
+                (
+                    _AdaptiveProgressGuard(
+                        dynamics_func,
+                        descending=bool((time_grid[0] > time_grid[-1]).item()),
+                    )
+                    if use_progress_guard
+                    else dynamics_func
+                ),
                 y_init,
                 _promote_ode_time_grid(time_grid, x_start.device),
                 method=method,
@@ -692,9 +760,16 @@ class ODESolver(Solver):
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, widening with ``x_model`` if ``widen_model_input=True`` and the velocity returns a wider dtype); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, keeping the integration ``t`` dtype once ``widen_model_input=True`` widens ``x_model``); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` / ``step_size`` are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.
             widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.
             **model_extras: Additional input for the model.
+
+        Note:
+            If ``velocity_model`` uses CUDA graphs (for example
+            ``torch.compile(..., mode="reduce-overhead")``), return a fresh
+            tensor from each call (such as ``out.clone()``) when using
+            multi-stage methods that hold earlier stage outputs across calls
+            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` if the step size underflows or the state becomes non-finite.
 
         Raises:
             TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),
@@ -845,9 +920,12 @@ class ODESolver(Solver):
                 if preserve_time_dtype is True:
                     t_model = t
                 elif preserve_time_dtype is False:
-                    t_model = t.to(dtype=state_dtype)
+                    t_model = t if t.dtype == state_dtype else t.to(dtype=state_dtype)
                 else:
-                    t_model = t.to(dtype=x_model.dtype)
+                    t_dt = (
+                        compute_dtype if x_model.dtype != state_dtype else state_dtype
+                    )
+                    t_model = t if t.dtype == t_dt else t.to(dtype=t_dt)
                 ut = self.velocity_model(
                     x=x_model,
                     t=t_model,
@@ -875,8 +953,20 @@ class ODESolver(Solver):
             )
             _check_initial_adaptive_scale(atol, rtol, (x_start,), effective_method)
             # Approximate ODE solution with numerical ODE solver
+            use_progress_guard = (
+                not __debug__
+                and effective_method in _ADAPTIVE_RK_METHODS
+                and not _is_in_transform(x_start)
+                and not _is_in_transform(time_grid)
+            )
             sol = odeint(
-                ode_func,
+                (
+                    _AdaptiveProgressGuard(
+                        ode_func, descending=bool((time_grid[0] > time_grid[-1]).item())
+                    )
+                    if use_progress_guard
+                    else ode_func
+                ),
                 x_start,
                 _promote_ode_time_grid(time_grid, x_init.device),
                 method=effective_method,
@@ -925,7 +1015,7 @@ class ODESolver(Solver):
             enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.
             allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.
             batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.
-            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default) or ``False``, casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``). Pass ``True`` to keep ``t`` in the ``float32``/``float64`` integration dtype. Defaults to None.
+            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box; ``False`` always casts ``t`` to ``x_1.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``) or overflow gradients with respect to ``time_grid`` / ``step_size``, so pass ``preserve_time_dtype=True`` when high-precision stage times or time gradients are required. Defaults to None.
             **model_extras: Additional input for the model.
 
         Raises:

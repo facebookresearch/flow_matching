@@ -293,6 +293,16 @@ class ScheduleTransformedModel(ModelWrapper):
             step_size=0.1,
         )
 
+    Note:
+        When ``original_scheduler`` has positive initial SNR (``snr(0) > 0``,
+        for example :class:`VPScheduler`) and ``new_scheduler`` starts at
+        ``snr(0) == 0`` (for example :class:`PolynomialConvexScheduler`,
+        :class:`CondOTScheduler`, or :class:`CosineScheduler`), the scale-time
+        transform has a ``1/r`` singularity at ``r = 0`` (returning ``NaN`` at
+        ``r = 0``). Start sampling at ``r > 0`` (for example ``time_grid[0] > 0``)
+        when transforming from a positive-initial-SNR schedule to a zero-initial-SNR
+        schedule.
+
     Args:
         velocity_model (ModelWrapper): The original velocity model to be transformed.
         original_scheduler (Scheduler): The scheduler used by the original model. Must implement the snr_inverse function.
