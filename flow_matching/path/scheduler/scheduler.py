@@ -857,22 +857,7 @@ class VPScheduler(Scheduler):
             is_inf_T = torch.isinf(T) | is_zero_snr
             is_zero_T = ((T == 0) | t_over_b_zero | is_pos_inf_snr) & (~is_inf_T)
             safe_T = torch.where(is_zero_T | is_inf_T, torch.ones_like(T), T)
-            sqrt_2_over_B = math.sqrt(2.0) / math.sqrt(B)
-            if sqrt_2_over_B > float(finfo_c.max):
-                # MPS float32 fallback where float64 is unavailable.
-                log_q = 0.5 * (math.log(2.0) - math.log(B) + torch.log(safe_T))
-                q_ov = (
-                    (~is_zero_T)
-                    & (~is_inf_T)
-                    & (~torch.isfinite(torch.exp(log_q.detach())))
-                )
-                is_inf_T = is_inf_T | q_ov
-                safe_log_q = torch.where(
-                    is_zero_T | is_inf_T, torch.zeros_like(log_q), log_q
-                )
-                q_fin = torch.exp(safe_log_q)
-            else:
-                q_fin = sqrt_2_over_B * torch.sqrt(safe_T)
+            q_fin = (math.sqrt(2.0) / math.sqrt(B)) * torch.sqrt(safe_T)
             q = torch.where(
                 is_zero_T,
                 torch.zeros_like(T),

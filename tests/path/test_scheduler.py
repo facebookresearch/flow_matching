@@ -965,6 +965,40 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(float(tang_m1[1].item()), 0.0)
         self.assertTrue(torch.isfinite(tang_m1[0]))
 
+        # 7. Subnormal VP(b, b) & VP(0, 1e-50) round-trips + finite grads and large complex LinearVP
+        devs = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devs:
+            for dt_s, b_s, B_s in (
+                (torch.float32, 1e-38, 1e-38),
+                (torch.float64, 1e-310, 1e-310),
+                (torch.float32, 0.0, 1e-50),
+            ):
+                vp_s = VPScheduler(b_s, B_s)
+                y_s = vp_s(torch.tensor([0.75], dtype=dt_s, device=dev))
+                snr_s = torch.cat(
+                    [
+                        (y_s.alpha_t / y_s.sigma_t).detach(),
+                        torch.tensor([float("inf")], dtype=dt_s, device=dev),
+                    ]
+                ).requires_grad_(True)
+                t_s = vp_s.snr_inverse(snr_s)
+                torch.testing.assert_close(t_s[0].item(), 0.75, rtol=1e-4, atol=1e-4)
+                (g_s0,) = torch.autograd.grad(t_s[0], (snr_s,), retain_graph=True)
+                self.assertTrue(torch.isfinite(g_s0).all())
+                self.assertGreater(g_s0[0].item(), 0.0)
+                (g_s1,) = torch.autograd.grad(t_s[1], (snr_s,))
+                torch.testing.assert_close(
+                    g_s1, torch.zeros_like(g_s1), rtol=0.0, atol=0.0
+                )
+            for c_dt, mag in ((torch.complex64, 1e21), (torch.complex128, 1e160)):
+                z_big = torch.tensor(
+                    [complex(mag, 0.0), complex(mag, mag)], dtype=c_dt, device=dev
+                )
+                z_out = LinearVPScheduler().snr_inverse(z_big)
+                torch.testing.assert_close(
+                    z_out, torch.ones_like(z_out), rtol=1e-5, atol=1e-5
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
