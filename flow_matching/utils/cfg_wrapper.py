@@ -179,6 +179,16 @@ def _contains_tensor(obj: Any) -> bool:
     return False
 
 
+def _contains_grad_tensor(obj: Any) -> bool:
+    if isinstance(obj, Tensor):
+        return obj.requires_grad
+    if isinstance(obj, dict):
+        return any(_contains_grad_tensor(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_grad_tensor(v) for v in obj)
+    return False
+
+
 def _materialize_nested(obj: Any, buffers: Mapping[str, Optional[Tensor]]) -> Any:
     if isinstance(obj, _BufferRef):
         return buffers[obj.name]
@@ -402,14 +412,16 @@ class CFGModelWrapper(ModelWrapper):
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
         # Objects pickled before nested ``uncond_kwargs`` templates existed (#261)
-        # have no template table; migrate any legacy nested tensors into
-        # non-persistent buffers so subsequent ``.to()``/``.double()`` moves them.
+        # have no template table; migrate legacy nested tensors into non-persistent
+        # buffers so subsequent ``.to()``/``.double()`` moves them. Values holding
+        # tensors that require grad (e.g. a model's learned null embedding) stay
+        # plain kwargs: they were stored by reference and must keep tracking it.
         had_templates = "_uncond_nested_templates" in state
         state.setdefault("_uncond_nested_templates", {})
         super().__setstate__(state)  # type: ignore[no-untyped-call]
         if not had_templates:
             for key, val in list(self._uncond_non_tensor_kwargs.items()):
-                if _contains_tensor(val):
+                if _contains_tensor(val) and not _contains_grad_tensor(val):
                     del self._uncond_non_tensor_kwargs[key]
                     self._uncond_nested_templates[key] = self._register_nested_uncond(
                         key, val

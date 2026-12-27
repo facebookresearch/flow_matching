@@ -198,8 +198,8 @@ class ConditionalFlowMatchingLoss(_Loss):
       whereas ``prediction_type="velocity"`` uses weight 1 throughout); with
       low-precision training (e.g. ``float16``), the clamped weight can still
       overflow gradients near that endpoint, so sample :math:`t` away from it
-      (for example in ``[0.02, 0.98]``) or use ``"min_snr"`` / ``"uniform"``
-      weighting.
+      (for example in ``[0.02, 1]`` for ``"x_0"`` or ``[0, 0.98]`` for
+      ``"x_1"``) or use ``"min_snr"`` / ``"uniform"`` weighting.
     - ``"min_snr"``: Min-SNR-:math:`\gamma` weighting using
       :math:`\operatorname{SNR}(t) = (\alpha_t / \sigma_t)^2` from ``path``:
       :math:`\min(\operatorname{SNR}(t), \gamma)` for ``"x_1"``,
