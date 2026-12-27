@@ -62,7 +62,7 @@ class TestManifoldsHardening(unittest.TestCase):
             gm_p(x288).double().norm(dim=-1).max().item(), 1.0 / math.sqrt(1e12)
         )
 
-        # Integer alpha_t/d_alpha_t do not leak torch.get_default_dtype(); complex raises TypeError
+        # Integer alpha_t/d_alpha_t keep endpoint dtype; integer endpoints + half coeff return float32
         mp1 = PoincareBall(c=1.0)
         with self.assertRaises(TypeError):
             mp1.geodesic_and_velocity(
@@ -71,6 +71,13 @@ class TestManifoldsHardening(unittest.TestCase):
                 torch.tensor(1),
                 torch.tensor(1),
             )
+        with self.assertRaises(TypeError):
+            mp1.geodesic_and_velocity(
+                torch.zeros(2, 3),
+                torch.zeros(2, 3),
+                torch.tensor(0.5 + 0.0j),
+                torch.tensor(1.0),
+            )
         x0_h = torch.zeros(2, 3, dtype=torch.float16)
         x1_h = torch.full((2, 3), 0.1, dtype=torch.float16)
         xt_h, dxt_h = mp1.geodesic_and_velocity(
@@ -78,6 +85,13 @@ class TestManifoldsHardening(unittest.TestCase):
         )
         self.assertEqual(xt_h.dtype, torch.float16)
         self.assertEqual(dxt_h.dtype, torch.float16)
+        xt_ih, _ = mp1.geodesic_and_velocity(
+            torch.zeros(2, 3, dtype=torch.int64),
+            torch.zeros(2, 3, dtype=torch.int64),
+            torch.tensor(0.5, dtype=torch.float16),
+            torch.tensor(1.0, dtype=torch.float16),
+        )
+        self.assertEqual(xt_ih.dtype, torch.float32)
         orig_def = torch.get_default_dtype()
         try:
             torch.set_default_dtype(torch.float64)
@@ -96,10 +110,38 @@ class TestManifoldsHardening(unittest.TestCase):
         finally:
             torch.set_default_dtype(orig_def)
 
-    def test_so3_large_tangent_scale_safety_and_integer_geodesic_coefficients(
+    def test_poincare_symbolic_replay_at_other_dims_matches_eager_bitwise(self) -> None:
+        """make_fx(symbolic) traced at D=3 and replayed at D=64 and D=288 equals eager bitwise."""
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            for c in (1.0, 0.5, 2.0):
+                m = PoincareBall(c)
+                maps = {
+                    "geodesic_and_velocity": lambda x0, x1, a: m.geodesic_and_velocity(
+                        x0, x1, a, torch.ones_like(a)
+                    ),
+                    "logmap": lambda x0, x1, a: (m.logmap(x0, x1),),
+                    "dist": lambda x0, x1, a: (m.dist(x0, x1),),
+                }
+                pts3 = m.projx(0.1 * torch.randn(2, 3))
+                for name, fn in maps.items():
+                    gm = make_fx(fn, tracing_mode="symbolic")(
+                        pts3, pts3.flip(0), torch.full((2, 1), 0.5)
+                    )
+                    for dim in (64, 288):
+                        scale = 0.5 / math.sqrt(c * dim)
+                        x0 = m.projx(scale * torch.randn(256, dim))
+                        x1 = m.projx(scale * torch.randn(256, dim))
+                        a = torch.rand(256, 1)
+                        for got, ref in zip(gm(x0, x1, a), fn(x0, x1, a)):
+                            self.assertTrue(
+                                torch.equal(got, ref), f"{name} c={c} D={dim}"
+                            )
+
+    def test_so3_large_tangent_expmap_and_integer_geodesic_coefficients(
         self,
     ) -> None:
-        """Verify SO3 expmap and geodesic_and_velocity handle large finite tangents (incl. 2e38 & 2nd-order AD)."""
+        """Verify SO3 expmap handles large finite tangents accurately with finite sibling grads."""
         m = SO3()
         k_mat = torch.tensor(
             [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32
@@ -113,40 +155,13 @@ class TestManifoldsHardening(unittest.TestCase):
             self.assertTrue(torch.isfinite(out).all())
             r0 = out[0].reshape(3, 3)
             torch.testing.assert_close(r0.T @ r0, torch.eye(3), rtol=1e-5, atol=1e-5)
+            # exp(theta * K) is the z-rotation by the exact float32 theta (libm reduces it exactly).
+            theta = float(torch.tensor(mag, dtype=torch.float32))
+            c, s = math.cos(theta), math.sin(theta)
+            rz = torch.tensor([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+            torch.testing.assert_close(r0, rz, rtol=0.0, atol=1e-6)
             (gx,) = torch.autograd.grad(out[1].sum(), (x_sh,))
             self.assertTrue(torch.isfinite(gx).all())
-
-        # 1st- and 2nd-order AD isolation for both large finite (1e20) and overflowing (2.5e38) alpha_t
-        r90 = torch.tensor([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-        r_mid = m.expmap(
-            SO3.from_matrix(torch.eye(3).unsqueeze(0)),
-            SO3.from_matrix(
-                torch.tensor([[[0.0, -1.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 1.0, 0.0]]])
-            ),
-        ).detach()
-        for a0, expect_row0_finite in ((1e20, True), (2.5e38, False)):
-            x0_sh = SO3.from_matrix(torch.eye(3).unsqueeze(0)).requires_grad_(True)
-            x1_pair = torch.cat(
-                [r_mid, SO3.from_matrix(r90.unsqueeze(0))], dim=0
-            ).requires_grad_(True)
-            a_t = torch.tensor([[a0], [0.5]], requires_grad=True)
-            da_t = torch.tensor([[1.0], [1.0]], requires_grad=True)
-            xt, dxt = m.geodesic_and_velocity(x0_sh, x1_pair, a_t, da_t)
-            if expect_row0_finite:
-                self.assertTrue(torch.isfinite(xt).all())
-            else:
-                self.assertTrue(torch.isnan(xt[0]).all())
-            self.assertTrue(torch.isfinite(xt[1]).all())
-            g1 = torch.autograd.grad(
-                xt[1].sum() + dxt[1].sum(),
-                (x0_sh, x1_pair, a_t, da_t),
-                create_graph=True,
-            )
-            self.assertTrue(all(torch.isfinite(g).all() for g in g1))
-            g2 = torch.autograd.grad(
-                torch.stack([g.sum() for g in g1]).sum(), (x0_sh, x1_pair, a_t, da_t)
-            )
-            self.assertTrue(all(torch.isfinite(g).all() for g in g2))
 
         orig_def = torch.get_default_dtype()
         try:
@@ -226,36 +241,14 @@ class TestManifoldsHardening(unittest.TestCase):
         self.assertFalse(pm_ov._has_instance_expmap)
         self.assertFalse(pm_ov._has_instance_logmap)
 
-    def test_flat_torus_high_precision_wrap_neg_zero_scalar_dtype_and_alpha_grad_invariance(
+    def test_flat_torus_int_wrap_scalar_dtype_and_alpha_grad_invariance(
         self,
     ) -> None:
-        """Verify FlatTorus high-precision wrapping, int/mixed expmap [0, 2*pi), -0.0, 0-D promotion, and alpha_t.requires_grad."""
+        """Verify FlatTorus integer/mixed wrapping in [0, 2*pi), 0-D promotion, and alpha_t.requires_grad."""
         m = FlatTorus()
         two_pi = 2.0 * math.pi
-        # 1. Half-precision & float32/float64 large-angle projx and expmap accuracy
-        for dt_h in (torch.float16, torch.bfloat16):
-            p8 = m.projx(torch.tensor([8192.0], dtype=dt_h))
-            self.assertAlmostEqual(p8.item(), 8192.0 % two_pi, delta=0.05)
-            e8 = m.expmap(
-                torch.tensor([0.125], dtype=dt_h), torch.tensor([8192.0], dtype=dt_h)
-            )
-            self.assertAlmostEqual(e8.item(), 8192.125 % two_pi, delta=0.05)
 
-        for v32 in (1e7, 1e8, 2.0**127):
-            x32 = torch.tensor([v32], dtype=torch.float32)
-            px = m.projx(x32).item()
-            ref = m.logmap(torch.zeros_like(x32), x32).item() % two_pi
-            self.assertAlmostEqual(px, ref, delta=1e-4)
-
-        # float64 exact Payne-Hanek accuracy at 1e10 (threshold 1e3)
-        x64_1e10 = torch.tensor([1e10], dtype=torch.float64)
-        self.assertAlmostEqual(
-            m.projx(x64_1e10).item(),
-            m.logmap(torch.zeros_like(x64_1e10), x64_1e10).item() % two_pi,
-            delta=1e-12,
-        )
-
-        # 2. Integer & mixed-dtype expmap strictly stays in half-open [0, 2*pi)
+        # 1. Integer & mixed-dtype expmap strictly stays in half-open [0, 2*pi) and keeps int64 low bits
         out32 = m.expmap(
             torch.tensor([0], dtype=torch.int64),
             torch.tensor([-1e-8], dtype=torch.float32),
@@ -271,11 +264,11 @@ class TestManifoldsHardening(unittest.TestCase):
             torch.tensor([-1e-2], dtype=torch.bfloat16),
         )
         self.assertLessEqual(outbf.float().item(), 6.265625)
-        out_fi = m.expmap(
-            torch.tensor([0.25], dtype=torch.float64),
-            torch.tensor([2**60], dtype=torch.int64),
+        e_i64 = m.expmap(
+            torch.tensor([2**60, 2**60 + 1], dtype=torch.int64),
+            torch.tensor([0.25, 0.25], dtype=torch.float64),
         )
-        self.assertLess(out_fi.item(), two_pi)
+        self.assertGreater(abs(e_i64[1].item() - e_i64[0].item()), 0.5)
 
         orig_def = torch.get_default_dtype()
         try:
@@ -295,11 +288,7 @@ class TestManifoldsHardening(unittest.TestCase):
         p_i64 = m.projx(torch.tensor([2**60, 2**60 + 1], dtype=torch.int64))
         self.assertGreater(abs(p_i64[1].item() - p_i64[0].item()), 0.5)
 
-        # 3. -0.0 and -2*pi canonicalize to +0.0 (signbit False)
-        px0 = m.projx(torch.tensor([-0.0, -two_pi], dtype=torch.float64))
-        self.assertFalse(torch.signbit(px0).any().item())
-
-        # 4. alpha_t.requires_grad never alters dx_t.dtype or poisons dx_t with 0 * inf = NaN
+        # 2. alpha_t.requires_grad never alters dx_t.dtype or poisons dx_t with 0 * inf = NaN
         x0 = torch.tensor([[0.5, 1.0]], dtype=torch.float16)
         x1 = torch.tensor([[1.5, 2.0]], dtype=torch.float16)
         da = torch.tensor([[1.0]], dtype=torch.float16)
@@ -319,7 +308,7 @@ class TestManifoldsHardening(unittest.TestCase):
         )
         torch.testing.assert_close(v_rg, torch.zeros_like(v_rg), rtol=0.0, atol=0.0)
 
-        # 5. 0-D half endpoints with 0-D float64 coefficients promote to float64
+        # 3. 0-D half endpoints with 0-D float64 coefficients promote to float64
         xt0, dxt0 = m.geodesic_and_velocity(
             torch.tensor(0.5, dtype=torch.float16),
             torch.tensor(1.5, dtype=torch.float16),

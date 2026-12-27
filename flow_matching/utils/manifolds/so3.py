@@ -351,19 +351,17 @@ def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Ten
 def _promoted_geodesic_float_dtype(
     x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
 ) -> torch.dtype:
-    """Promote floating dtypes across endpoints and geodesic coefficients without leaking default_dtype."""
-    for t in (x_0, x_1, alpha_t, d_alpha_t):
+    """Promote endpoint and coefficient dtypes; integer coefficients do not widen the endpoint dtype."""
+    point_dtype = _promoted_float_dtype(x_0, x_1)
+    for t in (alpha_t, d_alpha_t):
         if t.dtype.is_complex:
             raise TypeError("Manifold operations do not support complex tensors.")
-    float_dtypes = [
-        t.dtype for t in (x_0, x_1, alpha_t, d_alpha_t) if t.dtype.is_floating_point
+    dtypes = [point_dtype] + [
+        t.dtype for t in (alpha_t, d_alpha_t) if t.dtype.is_floating_point
     ]
-    if not float_dtypes:
-        return torch.get_default_dtype()
-    if torch.float64 in float_dtypes:
+    if torch.float64 in dtypes:
         return torch.float64
-    first = float_dtypes[0]
-    return first if all(dt == first for dt in float_dtypes) else torch.float32
+    return point_dtype if all(dt == point_dtype for dt in dtypes) else torch.float32
 
 
 def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
@@ -889,34 +887,9 @@ class SO3(_TrackedOverrideMixin, Manifold):
 
         with _autocast_disabled(r0.device.type):
             skew = _hat(omega)
-            # Detect alpha_t * ||omega||_2 overflow BEFORE multiplying safe_a * omega
-            # so even 2nd-order AD never computes 0 * inf on unselected huge-alpha rows.
-            fmax = float(torch.finfo(acc_dtype).max)
-            omega_norm_d = torch.linalg.vector_norm(
-                omega.detach(), dim=-1, keepdim=True
-            )
-            a_abs_d = safe_a.detach().abs()
-            ov_s = (
-                (omega_norm_d > 0.0)
-                & (a_abs_d > (fmax / omega_norm_d.clamp_min(1e-30)))
-            ).squeeze(-1)
-            big_a_thresh = 1e150 if acc_dtype == torch.float64 else 1e15
-            a_pre_scale = torch.where(
-                (~ov_s.unsqueeze(-1)) & (a_abs_d > big_a_thresh),
-                a_abs_d,
-                safe_a.new_ones(()),
-            )
-            safe_a_ok = torch.where(
-                ov_s.unsqueeze(-1), torch.zeros_like(safe_a), safe_a / a_pre_scale
-            )
-            scaled_omega = safe_a_ok * omega
-            scaled_skew = safe_a_ok.unsqueeze(-1) * skew
-            exp_skew, theta_ov = _rodrigues_exp_scale_safe(
-                scaled_skew, scaled_omega, pre_scale=a_pre_scale
-            )
-            nf_pos = nf_pos | ov_s | theta_ov
-            nf_vel = nf_vel | ov_s | theta_ov
-            r_t = _matmul3x3(safe_r0, exp_skew)
+            scaled_skew = safe_a.unsqueeze(-1) * skew
+            theta_sq = (safe_a * omega).square().sum(dim=-1, keepdim=True)
+            r_t = _matmul3x3(safe_r0, _rodrigues_exp(scaled_skew, theta_sq))
             dr_t = safe_da.unsqueeze(-1) * _matmul3x3(r_t, skew)
 
             r_t = torch.where(

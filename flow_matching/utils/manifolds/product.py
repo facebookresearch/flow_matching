@@ -19,7 +19,11 @@ from flow_matching.utils.manifolds.manifold import (
     Manifold,
 )
 from flow_matching.utils.manifolds.poincare import PoincareBall
-from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant, SO3
+from flow_matching.utils.manifolds.so3 import (
+    _mark_dynamo_constant,
+    _TORCH_MAJOR_MINOR,
+    SO3,
+)
 from flow_matching.utils.manifolds.sphere import Sphere
 from flow_matching.utils.manifolds.torus import FlatTorus
 
@@ -320,10 +324,13 @@ class ProductManifold(Manifold):
             return True
         if isinstance(manifold, ProductManifold) and manifold._has_instance_dist:
             return True
-        # Dynamo-guardable check that works under torch.compile(fullgraph=True)
-        # for plain function/lambda and MethodType instance overrides on any Manifold.
-        if (not isinstance(manifold.dist, types.MethodType)) or (
-            manifold.dist.__func__ is not type(manifold).dist
+        # A plain function or lambda assigned on the instance (traceable on PyTorch 2.1+).
+        if not isinstance(manifold.dist, types.MethodType):
+            return True
+        # Any other instance override (e.g. types.MethodType(fn, manifold)). TorchDynamo
+        # before 2.4 cannot read ``__dict__``, so there it is only checked in eager mode.
+        if (_TORCH_MAJOR_MINOR >= (2, 4) or not _is_compiling()) and (
+            "dist" in manifold.__dict__
         ):
             return True
         return ProductManifold._class_uses_custom_dist(type(manifold))
