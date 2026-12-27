@@ -255,8 +255,11 @@ def _append_log(output_dir: str, log_stats: Dict) -> None:
         try:
             fd = os.open(log_path, flags)
         except FileNotFoundError:
+            create_target = (
+                os.path.realpath(log_path) if os.path.islink(log_path) else log_path
+            )
             try:
-                with open(log_path, "x", encoding="utf-8"):
+                with open(create_target, "x", encoding="utf-8"):
                     pass
             except FileExistsError:
                 pass

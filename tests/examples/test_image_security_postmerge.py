@@ -430,6 +430,46 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 )
                 log_path.unlink()
 
+                # 1b. First append through a pre-created symlink (relative or absolute)
+                # whose target file does not yet exist must create the target with umask
+                # permissions while preserving the symlink.
+                for link_kind in ("relative", "absolute"):
+                    for umask, expected in (
+                        (0o022, 0o644),
+                        (0o002, 0o664),
+                        (0o077, 0o600),
+                    ):
+                        with self.subTest(first_link=link_kind, umask=oct(umask)):
+                            link_run = (
+                                pathlib.Path(tmpdir) / f"link_{link_kind}_{umask:o}"
+                            )
+                            (link_run / "logs").mkdir(parents=True)
+                            target_abs = link_run / "logs" / "epoch.jsonl"
+                            link_src = (
+                                pathlib.Path("logs") / "epoch.jsonl"
+                                if link_kind == "relative"
+                                else target_abs
+                            )
+                            pre_link = link_run / "log.txt"
+                            os.symlink(link_src, pre_link)
+                            old_umask = os.umask(umask)
+                            try:
+                                train_mod._append_log(str(link_run), {"epoch": 1})
+                                train_mod._append_log(str(link_run), {"epoch": 2})
+                            finally:
+                                os.umask(old_umask)
+                            self.assertTrue(pre_link.is_symlink())
+                            self.assertEqual(
+                                target_abs.stat().st_mode & 0o777, expected
+                            )
+                            lines = [
+                                json.loads(ln)["epoch"]
+                                for ln in target_abs.read_text(
+                                    encoding="utf-8"
+                                ).splitlines()
+                            ]
+                            self.assertEqual(lines, [1, 2])
+
                 if hasattr(os, "mkfifo"):
                     os.mkfifo(log_path)
                     # FIFO with no reader attached fails fast via ENXIO -> ValueError.
