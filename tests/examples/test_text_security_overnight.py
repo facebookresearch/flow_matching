@@ -582,6 +582,127 @@ class TestTextSecurityOvernight(unittest.TestCase):
             self.assertEqual(ckpt_mod._quote_hydra_single_override("a\\\n"), "'a\\\n'")
             self.assertEqual(ckpt_mod._quote_hydra_single_override("a\\"), "'a\\\\'")
 
+    @unittest.skipIf(
+        importlib.util.find_spec("omegaconf") is None,
+        "Requires optional omegaconf dependency",
+    )
+    def test_same_dir_relaunch_validates_resolvers_when_saved_run_enables_wandb(
+        self,
+    ) -> None:
+        from omegaconf import OmegaConf  # type: ignore[import-not-found]
+
+        einops_stub = types.SimpleNamespace(
+            rearrange=lambda x, *a, **k: x,
+            repeat=lambda x, *a, **k: x,
+        )
+        train_stub = types.ModuleType("train")
+        setattr(train_stub, "run_mp_training", lambda **kw: None)
+        stub_mods: dict[str, Any] = {"einops": einops_stub, "train": train_stub}
+        if importlib.util.find_spec("hydra") is None:
+            hydra_stub = types.ModuleType("hydra")
+            setattr(hydra_stub, "main", lambda *a, **k: (lambda fn: fn))
+            hc_pkg = types.ModuleType("hydra.core")
+            hhc_mod = types.ModuleType("hydra.core.hydra_config")
+            setattr(hhc_mod, "HydraConfig", types.SimpleNamespace(get=lambda: None))
+            hop_pkg = types.ModuleType("hydra.core.override_parser")
+            hop_mod = types.ModuleType("hydra.core.override_parser.overrides_parser")
+
+            class _MiniOverride:
+                def __init__(self, raw: str) -> None:
+                    k, _, v = raw.lstrip("+").partition("=")
+                    self.key_or_group = k
+                    self._v = v
+
+                def is_delete(self) -> bool:
+                    return False
+
+                def value(self) -> str:
+                    return self._v
+
+            class _MiniParser:
+                @staticmethod
+                def create() -> "_MiniParser":
+                    return _MiniParser()
+
+                def parse_overrides(self, items: Any) -> list[Any]:
+                    return [_MiniOverride(str(x)) for x in items]
+
+            setattr(hop_mod, "OverridesParser", _MiniParser)
+            htypes_mod = types.ModuleType("hydra.types")
+            setattr(htypes_mod, "RunMode", types.SimpleNamespace(RUN=1, MULTIRUN=2))
+            stub_mods.update(
+                {
+                    "hydra": hydra_stub,
+                    "hydra.core": hc_pkg,
+                    "hydra.core.hydra_config": hhc_mod,
+                    "hydra.core.override_parser": hop_pkg,
+                    "hydra.core.override_parser.overrides_parser": hop_mod,
+                    "hydra.types": htypes_mod,
+                }
+            )
+
+        with (
+            patch.dict(os.environ, {"AUDIT_RELAUNCH_SECRET": "RELAUNCH_SECRET_XYZ"}),
+            patch.dict(sys.modules, stub_mods),
+            _scoped_sys_path(_TEXT_DIR, ("utils", "logic", "model", "run_train")),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            rt_mod = importlib.import_module("run_train")
+            # The run was started with W&B on (saved run config) and is relaunched
+            # with the shipped defaults (W&B off) plus an override that reads an
+            # environment variable. Check both saved-config layouts.
+            saved = {
+                "compute": {"ngpus": 1, "nodes": 1},
+                "logging": {"enable_wandb": True, "group": None},
+                "optim": {"lr": 3e-4, "eps": 1e-8},
+            }
+            override = "logging.group=${oc.env:AUDIT_RELAUNCH_SECRET}"
+            for layout in ("checkpoints/run_config.yaml", ".hydra/config.yaml"):
+                with self.subTest(layout=layout):
+                    run_dir = pathlib.Path(tmpdir) / layout.split("/")[0].strip(".")
+                    (run_dir / "checkpoints").mkdir(parents=True)
+                    (run_dir / "checkpoints" / "checkpoint.pth").write_bytes(b"ckpt")
+                    (run_dir / layout).parent.mkdir(parents=True, exist_ok=True)
+                    (run_dir / layout).write_text(
+                        OmegaConf.to_yaml(OmegaConf.create(saved)), encoding="utf-8"
+                    )
+                    composed = OmegaConf.create(
+                        {
+                            "compute": {"ngpus": 1, "nodes": 1},
+                            "logging": {
+                                "enable_wandb": False,
+                                "group": "${oc.env:AUDIT_RELAUNCH_SECRET}",
+                            },
+                            "optim": {"lr": 3e-4, "eps": 1e-8},
+                        }
+                    )
+                    fake_hydra = types.SimpleNamespace(
+                        mode=rt_mod.RunMode.RUN,
+                        run=types.SimpleNamespace(dir=str(run_dir)),
+                        runtime=types.SimpleNamespace(
+                            output_dir=str(run_dir), cwd=tmpdir
+                        ),
+                        # Hydra stores the task overrides in a ListConfig.
+                        overrides=OmegaConf.create({"task": [override]}),
+                    )
+                    launched: list[Any] = []
+                    with (
+                        patch.object(
+                            rt_mod.HydraConfig, "get", return_value=fake_hydra
+                        ),
+                        patch.object(
+                            rt_mod,
+                            "run_mp_training",
+                            lambda launched=launched, **kw: launched.append(kw),
+                        ),
+                        self.assertRaisesRegex(
+                            ValueError, "Disallowed OmegaConf resolver"
+                        ) as exc_ctx,
+                    ):
+                        rt_mod._run_with_cfg(composed, cli_mode=True)
+                    self.assertNotIn("RELAUNCH_SECRET_XYZ", str(exc_ctx.exception))
+                    self.assertEqual(launched, [])
+
 
 if __name__ == "__main__":
     unittest.main()
