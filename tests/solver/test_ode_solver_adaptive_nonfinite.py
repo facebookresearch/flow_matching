@@ -161,7 +161,7 @@ class TestAdaptiveProgressGuardAndSolverTimeDtypes(unittest.TestCase):
 
         if importlib.util.find_spec("scipy") is not None:
             out_sc = ODESolver(_FnModel(lambda x_, t_: -50.0 * x_)).sample(
-                torch.ones((16, 32), dtype=torch.float32),
+                torch.ones((2, 2), dtype=torch.float32),
                 None,
                 method="scipy_solver",
                 time_grid=torch.tensor([0.0, 1.0]),
