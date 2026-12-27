@@ -85,18 +85,16 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     return x, y
 
 
-def _scalar_time_on_device(t: Tensor, ref: Tensor, other: Tensor) -> Tensor:
-    """Move a 0-D CPU ``t`` next to non-CPU operands (PyTorch's CPU-scalar rule).
+def _scalar_time_on_device(t: Tensor, ref: Tensor) -> Tensor:
+    """Move a 0-D CPU ``t`` next to a non-CPU ``ref`` (PyTorch's CPU-scalar rule).
 
     Coefficients derived from ``t`` get explicit rank-alignment axes, which would
     turn a CPU scalar into a non-scalar CPU tensor that cannot mix with CUDA/MPS
-    operands.
+    operands. The conversions also apply this to a 0-D CPU ``x_t``. The copy is
+    non-blocking, so it adds no host sync (a CPU scalar never needed one).
     """
-    if t.ndim == 0 and t.device.type == "cpu":
-        if ref.device.type != "cpu":
-            return t.to(device=ref.device)
-        if ref.ndim == 0 and other.device.type != "cpu":
-            return t.to(device=other.device)
+    if t.ndim == 0 and t.device.type == "cpu" and ref.device.type != "cpu":
+        return t.to(device=ref.device, non_blocking=True)
     return t
 
 
@@ -1058,7 +1056,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: velocity.
         """
-        t = _scalar_time_on_device(t, x_t, x_1)
+        x_t = _scalar_time_on_device(x_t, x_1)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_sigma_t = -d_alpha_t:
@@ -1141,7 +1140,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: velocity.
         """
-        t = _scalar_time_on_device(t, x_t, epsilon)
+        x_t = _scalar_time_on_device(x_t, epsilon)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = -d_sigma_t = n*t^(n-1):
@@ -1185,6 +1185,14 @@ class AffineProbPath(ProbPath[PathSample]):
             t_w = t_f.to(dtype=torch.float32) if half_t_vp else t_f
             beta_min = float(sched.beta_min)  # type: ignore[attr-defined]
             beta_max = float(sched.beta_max)  # type: ignore[attr-defined]
+            max_beta = max(abs(beta_min), abs(beta_max))
+            widen_vp_f64 = (
+                t_w.dtype == torch.float32
+                and t_w.device.type != "mps"
+                and (max_beta > 1e30 or (0.0 < max_beta < 1e-30))
+            )
+            if widen_vp_f64:
+                t_w = t_w.to(dtype=torch.float64)
             one_minus_t = 1.0 - t_w
             if beta_min == 0.0 and not t_w.dtype.is_complex:
                 # For beta_min == 0, avoid 0.0 * t_w (NaN for t = +-inf) and mask
@@ -1224,8 +1232,19 @@ class AffineProbPath(ProbPath[PathSample]):
                 half_beta = 0.5 * beta_t
                 small = (~nonfin_t) & (at_one | (T_t.abs() < 1e-2))
                 T_s = torch.where(small, T_t, torch.zeros_like(T_t))
+                # (1 - exp(-T)) / T to T^6: the truncation error T^7 / 8! stays
+                # below float64 eps / 2 for T < 1e-2 (T^5 / 6! does not).
                 ratio_s = 1.0 + T_s * (
-                    -0.5 + T_s * (1.0 / 6.0 + T_s * (-1.0 / 24.0 + T_s / 120.0))
+                    -0.5
+                    + T_s
+                    * (
+                        1.0 / 6.0
+                        + T_s
+                        * (
+                            -1.0 / 24.0
+                            + T_s * (1.0 / 120.0 + T_s * (-1.0 / 720.0 + T_s / 5040.0))
+                        )
+                    )
                 )
                 b_small = sqrt_half_B / torch.sqrt(ratio_s)
                 b_small = torch.where(t_w > 1.0, b_small, -b_small)
@@ -1304,6 +1323,9 @@ class AffineProbPath(ProbPath[PathSample]):
                 half_beta = 0.5 * beta_t
                 sigma_w = torch.sqrt(-torch.expm1(-T_t))
                 b_vp = -half_beta / sigma_w
+            if widen_vp_f64:
+                half_beta = half_beta.to(dtype=torch.float32)
+                b_vp = b_vp.to(dtype=torch.float32)
             return _combine(
                 half_beta,
                 x_t,
@@ -1379,7 +1401,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: target data point.
         """
-        t = _scalar_time_on_device(t, x_t, velocity)
+        x_t = _scalar_time_on_device(x_t, velocity)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind == "linear_vp":
             # alpha_t = t, d_alpha_t = 1, sigma_t^2 = 1 - t^2 -> exact smooth
@@ -1622,7 +1645,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: target data point.
         """
-        t = _scalar_time_on_device(t, x_t, epsilon)
+        x_t = _scalar_time_on_device(x_t, epsilon)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # CondOT uses the short classical fast path (with float32 promotion for half
@@ -1683,7 +1707,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: noise in the path sample.
         """
-        t = _scalar_time_on_device(t, x_t, velocity)
+        x_t = _scalar_time_on_device(x_t, velocity)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, the factor -n * t^(n - 1)
@@ -1884,7 +1909,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: noise in the path sample.
         """
-        t = _scalar_time_on_device(t, x_t, x_1)
+        x_t = _scalar_time_on_device(x_t, x_1)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # CondOT uses the short classical fast path (with float32 promotion for half

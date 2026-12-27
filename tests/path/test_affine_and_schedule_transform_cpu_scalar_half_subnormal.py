@@ -144,6 +144,18 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
                 self.assertTrue(torch.equal(out_cpu_t, out_gpu_t))
                 with self.assertRaises(RuntimeError):
                     fn(a, xt, t_cpu_1d)
+                # A CPU scalar needs no host sync (1.0.10 used it without a copy).
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    fn(a, xt, t_cpu)
+                finally:
+                    torch.cuda.set_sync_debug_mode(0)
+                # A 0-D CPU x_t follows the same rule.
+                xt0 = torch.tensor(0.25)
+                self.assertTrue(
+                    torch.equal(fn(a, xt0, t_cpu), fn(a, xt0.to("cuda"), t_gpu))
+                )
 
         # Symmetric case: 0-D CPU x_t + CUDA first operand + 0-D CPU t
         out_sym = AffineProbPath(CondOTScheduler()).target_to_velocity(
@@ -164,6 +176,12 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
             self.assertTrue(torch.equal(out_cpu_t, out_gpu_t))
             with self.assertRaises(RuntimeError):
                 stm(xt, t_cpu_1d)
+            torch.cuda.synchronize()
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                stm(xt, t_cpu)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
 
     def test_half_precision_generic_conversions_and_vp_epsilon_to_velocity(
         self,
@@ -345,6 +363,28 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
                 v_hi_g = vp_hi.epsilon_to_velocity(e_hi, x_hi, t_hi)
                 self.assertTrue(torch.equal(v_hi_ng.isnan(), v_hi_g.detach().isnan()))
                 self.assertTrue(torch.equal(v_hi_ng.isinf(), v_hi_g.detach().isinf()))
+                # Extreme VP parameters whose final coefficients fit in FP32 match analytic closed forms
+                x_e1 = torch.tensor([[1.0, 0.0]], device=dev)
+                e_e1 = torch.tensor([[0.0, 1.0]], device=dev)
+                for b_ex in (0.1, 0.0):
+                    v_ex = AffineProbPath(VPScheduler(b_ex, 1e40)).epsilon_to_velocity(
+                        e_e1, x_e1, torch.tensor([1.0 - 2.0**-10], device=dev)
+                    )
+                    torch.testing.assert_close(
+                        v_ex,
+                        torch.tensor([[4.8828125e36, -4.8828125e36]], device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                v_sm = AffineProbPath(VPScheduler(1e-40, 1e-40)).epsilon_to_velocity(
+                    e_e1, x_e1, torch.tensor([1.0 - 2.0**-24], device=dev)
+                )
+                torch.testing.assert_close(
+                    v_sm,
+                    torch.tensor([[5.0e-41, -2.048e-17]], device=dev),
+                    rtol=1e-3,
+                    atol=0.0,
+                )
 
     def test_affine_subclass_custom_scheduler_pickle_and_copy(self) -> None:
         """AffineProbPath subclasses overriding scheduler (property or plain attribute) support pickle, copy, and deepcopy."""
@@ -352,16 +392,20 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
             _PropOverrideAffinePath(CondOTScheduler()),
             _PlainAttrAffinePath(CosineScheduler()),
         ):
-            for cloned in (
-                pickle.loads(pickle.dumps(sub)),  # noqa: S301
-                copy.copy(sub),
-                copy.deepcopy(sub),
+            for rt_name, clone_fn in (
+                ("pickle", lambda o: pickle.loads(pickle.dumps(o))),  # noqa: S301
+                ("copy", copy.copy),
+                ("deepcopy", copy.deepcopy),
             ):
-                self.assertIsNotNone(cloned.scheduler)
-                out = cloned.target_to_velocity(
-                    torch.tensor([[2.0]]), torch.tensor([[1.0]]), torch.tensor([0.5])
-                )
-                self.assertTrue(torch.isfinite(out).all())
+                with self.subTest(subclass=type(sub).__name__, round_trip=rt_name):
+                    cloned = clone_fn(sub)
+                    self.assertIsNotNone(cloned.scheduler)
+                    out = cloned.target_to_velocity(
+                        torch.tensor([[2.0]]),
+                        torch.tensor([[1.0]]),
+                        torch.tensor([0.5]),
+                    )
+                    self.assertTrue(torch.isfinite(out).all())
 
     def test_schedule_transform_poly_subnormal_float64_r_and_grad(self) -> None:
         """ScheduleTransformedModel(Poly(n > 1) -> Cosine / LinearVP / custom) stays finite for float64-subnormal r without regressing r.grad or leaking unselected NaN."""
@@ -419,6 +463,72 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
         r_inc = torch.tensor([0.0], dtype=torch.float64, requires_grad=True)
         (gr_inc,) = torch.autograd.grad(stm_inc(x, r_inc).sum(), (r_inc,))
         self.assertEqual(gr_inc.item(), 0.0)
+
+    def test_vp_beta_min_zero_epsilon_to_velocity_float64_near_t1(self) -> None:
+        """VP(0, B) epsilon_to_velocity stays within a few float64 eps inside the small-T series."""
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for B, T in ((20.0, 0.0099), (1e4, 0.0099)):
+                with self.subTest(device=dev, beta_max=B, T=T):
+                    path = AffineProbPath(VPScheduler(0.0, B))
+                    t_val = 1.0 - math.sqrt(2.0 * T / B)
+                    beta = B * (1.0 - t_val)
+                    sigma = math.sqrt(-math.expm1(-0.5 * (1.0 - t_val) * beta))
+                    t = torch.tensor([t_val], dtype=torch.float64, device=dev)
+                    x_t = torch.tensor([[0.7]], dtype=torch.float64, device=dev)
+                    eps = torch.tensor([[-1.3]], dtype=torch.float64, device=dev)
+                    got = path.epsilon_to_velocity(eps, x_t, t)
+                    ref = 0.5 * beta * 0.7 + 0.5 * beta / sigma * 1.3
+                    torch.testing.assert_close(
+                        got, torch.full_like(got, ref), rtol=1e-14, atol=0.0
+                    )
+
+    def test_half_precision_generic_target_and_epsilon_conversions(self) -> None:
+        """Generic epsilon_to_target, target_to_epsilon and velocity_to_target evaluate the schedule in float32 for half t."""
+
+        def cosine(t: float) -> tuple[float, float, float, float]:
+            a, s = math.sin(0.5 * math.pi * t), math.cos(0.5 * math.pi * t)
+            return a, s, 0.5 * math.pi * s, -0.5 * math.pi * a
+
+        def linear_vp(t: float) -> tuple[float, float, float, float]:
+            s = math.sqrt(1.0 - t * t)
+            return t, s, 1.0, -t / s
+
+        cases = (
+            ("epsilon_to_target", CosineScheduler(), cosine, 0.0089263916015625),
+            ("epsilon_to_target", LinearVPScheduler(), linear_vp, 0.014129638671875),
+            ("target_to_epsilon", CosineScheduler(), cosine, 0.98779296875),
+            ("velocity_to_target", CosineScheduler(), cosine, 0.400634765625),
+        )
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devices:
+            for name, sched, fns, t_val in cases:
+                with self.subTest(
+                    device=dev, method=name, scheduler=type(sched).__name__
+                ):
+                    path = AffineProbPath(sched)
+                    t16 = torch.tensor([t_val], device=dev, dtype=torch.float16)
+                    x_0 = torch.tensor([[0.8, -1.2]], device=dev, dtype=torch.float16)
+                    x_1 = torch.tensor([[0.3, 0.5]], device=dev, dtype=torch.float16)
+                    smp = path.sample(x_0=x_0, x_1=x_1, t=t16)
+                    y = {
+                        "epsilon_to_target": x_0,
+                        "target_to_epsilon": x_1,
+                        "velocity_to_target": smp.dx_t,
+                    }[name]
+                    got = getattr(path, name)(y, smp.x_t, t16)
+                    self.assertEqual(got.dtype, torch.float16)
+                    a, s, da, ds = fns(float(t16))
+                    xt64, y64 = smp.x_t.double().cpu(), y.double().cpu()
+                    if name == "epsilon_to_target":
+                        ref = (xt64 - s * y64) / a
+                    elif name == "target_to_epsilon":
+                        ref = (xt64 - a * y64) / s
+                    else:
+                        ref = (s * y64 - ds * xt64) / (da * s - ds * a)
+                    torch.testing.assert_close(
+                        got.double().cpu(), ref, rtol=2.0**-10, atol=0.0
+                    )
 
 
 if __name__ == "__main__":

@@ -457,7 +457,7 @@ class ScheduleTransformedModel(ModelWrapper):
             # A 0-D CPU time (e.g. from iterating over a CPU time grid) acts as a scalar
             # in PyTorch ops with device tensors; the coefficient reshapes below would
             # turn it into a (1, ..., 1) CPU tensor, so move it to x.device first.
-            t = t.to(device=x.device)
+            t = t.to(device=x.device, non_blocking=True)
         r_orig = t
         # Compute scale/time coefficients in >= float32 for reduced-precision inputs
         # so large spatial reductions do not overflow intermediate backward terms
@@ -1079,40 +1079,55 @@ class ScheduleTransformedModel(ModelWrapper):
                             # is finite. Mask safe_k per branch so unselected branches
                             # never divide by subnormal kappa in backward, and detach
                             # k^(1/n - 1) when its derivative k^(1/n - 2) overflows.
-                            dk_over_k_det = d_kappa_p.detach() / safe_k.detach()
-                            use_alt = (~k_mask) & torch.isinf(dk_over_k_det)
-                            k_main = torch.where(
-                                use_alt, torch.ones_like(safe_k), safe_k
-                            )
-                            dt_main = inv_n * t_p * (d_kappa_p / k_main)
-                            k_alt = torch.where(
-                                use_alt, safe_k, torch.ones_like(safe_k)
-                            )
-                            alt_grad_ok = torch.isfinite(
-                                torch.pow(k_alt.detach(), dt_exp - 1.0)
-                            )
-                            k_alt_live = torch.where(
-                                alt_grad_ok, k_alt, torch.ones_like(k_alt)
-                            )
-                            dk_alt_live = torch.where(
-                                alt_grad_ok, d_kappa_p, torch.zeros_like(d_kappa_p)
-                            )
-                            dt_alt_live = (
-                                inv_n * torch.pow(k_alt_live, dt_exp) * dk_alt_live
-                            )
-                            dt_alt_det = (
-                                inv_n
-                                * torch.pow(k_alt.detach(), dt_exp)
-                                * d_kappa_p.detach()
-                            )
-                            dt_alt = torch.where(alt_grad_ok, dt_alt_live, dt_alt_det)
-                            dt_k = torch.where(use_alt, dt_alt, dt_main)
-                            r_grad_bad = use_alt & (~alt_grad_ok)
-                            s_p = torch.where(r_grad_bad, s_p.detach(), s_p)
-                            d_log_s_p = torch.where(
-                                r_grad_bad, d_log_s_p.detach(), d_log_s_p
-                            )
-                            t_p = torch.where(r_grad_bad, t_p.detach(), t_p)
+                            if not torch.is_grad_enabled():
+                                # Without autograd only the values matter: fall back to
+                                # k^(1/n - 1) * d_kappa / n where d_kappa / kappa overflows.
+                                dk_over_k = d_kappa_p / safe_k
+                                use_alt = (~k_mask) & torch.isinf(dk_over_k)
+                                dt_k = torch.where(
+                                    use_alt,
+                                    inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
+                                    inv_n * t_p * dk_over_k,
+                                )
+                            else:
+                                dk_over_k_det = d_kappa_p.detach() / safe_k.detach()
+                                use_alt = (~k_mask) & torch.isinf(dk_over_k_det)
+                                k_main = torch.where(
+                                    use_alt, torch.ones_like(safe_k), safe_k
+                                )
+                                dt_main = inv_n * t_p * (d_kappa_p / k_main)
+                                k_alt = torch.where(
+                                    use_alt, safe_k, torch.ones_like(safe_k)
+                                )
+                                alt_grad_ok = torch.isfinite(
+                                    torch.pow(k_alt.detach(), dt_exp - 1.0)
+                                )
+                                k_alt_live = torch.where(
+                                    alt_grad_ok, k_alt, torch.ones_like(k_alt)
+                                )
+                                dk_alt_live = torch.where(
+                                    alt_grad_ok,
+                                    d_kappa_p,
+                                    torch.zeros_like(d_kappa_p),
+                                )
+                                dt_alt_live = (
+                                    inv_n * torch.pow(k_alt_live, dt_exp) * dk_alt_live
+                                )
+                                dt_alt_det = (
+                                    inv_n
+                                    * torch.pow(k_alt.detach(), dt_exp)
+                                    * d_kappa_p.detach()
+                                )
+                                dt_alt = torch.where(
+                                    alt_grad_ok, dt_alt_live, dt_alt_det
+                                )
+                                dt_k = torch.where(use_alt, dt_alt, dt_main)
+                                r_grad_bad = use_alt & (~alt_grad_ok)
+                                s_p = torch.where(r_grad_bad, s_p.detach(), s_p)
+                                d_log_s_p = torch.where(
+                                    r_grad_bad, d_log_s_p.detach(), d_log_s_p
+                                )
+                                t_p = torch.where(r_grad_bad, t_p.detach(), t_p)
                             dt_p = torch.where(
                                 k_mask,
                                 torch.where(
