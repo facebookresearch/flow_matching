@@ -1259,6 +1259,87 @@ class TestTimeSamplersAndGrids(unittest.TestCase):
                     sigma_first = (1.0 - t_first) / t_first
                     self.assertAlmostEqual(float(sigma_first.item()), 80.0, delta=1e-10)
 
+    def test_logit_normal_default_path_runs_no_subnormal_branch_ops(self) -> None:
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class _OpNames(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.names: list[str] = []
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                self.names.append(func.overloadpacket.__name__)
+                return func(*args, **(kwargs or {}))
+
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for dt in (torch.float32, torch.float64, torch.float16):
+                with self.subTest(device=dev, dtype=dt):
+                    gen = torch.Generator(device=dev).manual_seed(5)
+                    with _OpNames() as rec:
+                        sample_logit_normal(
+                            (1024,), device=dev, dtype=dt, generator=gen
+                        )
+                    for name in ("exp", "where", "lt"):
+                        self.assertNotIn(name, rec.names)
+                    sub_mean = -720.0 if dt == torch.float64 else -95.0
+                    gen_sub = torch.Generator(device=dev).manual_seed(5)
+                    with _OpNames() as rec_sub:
+                        sample_logit_normal(
+                            (1024,),
+                            mean=sub_mean,
+                            std=0.125,
+                            eps=0.0,
+                            device=dev,
+                            dtype=dt,
+                            generator=gen_sub,
+                        )
+                    self.assertIn("exp", rec_sub.names)
+
+    def test_vp_subnormal_betas_log_space(self) -> None:
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for dev in devices:
+            for beta in (5e-324, 1e-322, 1e-320, 1e-315, 1e-310, 1e-290):
+                with self.subTest(device=dev, beta=beta):
+                    lams = [-(math.log(c) + math.log(beta)) for c in (0.75, 0.25)]
+                    expected = torch.tensor(
+                        [0.25, 1.0 - math.sqrt(0.75 * 0.25), 0.75],
+                        device=dev,
+                        dtype=torch.float64,
+                    )
+
+                    def _grid() -> torch.Tensor:
+                        return logsnr_time_grid(
+                            2,
+                            scheduler=VPScheduler(beta_min=beta, beta_max=beta),
+                            logsnr_min=lams[0],
+                            logsnr_max=lams[1],
+                            include_endpoints=False,
+                            device=dev,
+                            dtype=torch.float64,
+                        )
+
+                    torch.testing.assert_close(_grid(), expected, rtol=0.0, atol=1e-12)
+                    if dev == "cuda":
+                        try:
+                            torch._dynamo.reset()
+                            compiled = torch.compile(
+                                _grid, backend="inductor", fullgraph=True
+                            )()
+                            torch.testing.assert_close(
+                                compiled, expected, rtol=0.0, atol=1e-12
+                            )
+                        finally:
+                            torch._dynamo.reset()
+
+    def test_byte_like_shapes_rejected(self) -> None:
+        for bad_shape in (bytearray(b"\x02\x03"), memoryview(b"\x02\x03")):
+            with self.subTest(shape=type(bad_shape).__name__):
+                with self.assertRaises(TypeError):
+                    sample_logit_normal(bad_shape)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    sample_u_shaped(bad_shape)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

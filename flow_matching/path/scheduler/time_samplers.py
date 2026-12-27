@@ -35,7 +35,9 @@ def _normalize_shape(shape: ShapeLike) -> Tuple[int, ...]:
         if shape < 0:
             raise ValueError(f"shape dimensions must be non-negative, got {shape}.")
         return (shape,)
-    if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
+    if isinstance(shape, Sequence) and not isinstance(
+        shape, (str, bytes, bytearray, memoryview)
+    ):
         dims = []
         for dim in shape:
             if isinstance(dim, bool) or not isinstance(dim, int):
@@ -322,6 +324,11 @@ def _has_instance_inverse_override(sched: Scheduler) -> bool:
     return False
 
 
+# Below this max(beta_min, beta_max) (the smallest normal float64), VP log-SNR
+# inverses form T / s in log space so subnormal T and CUDA Inductor 1/s never fail.
+_VP_LOG_SPACE_MAX_BETA = 2.0**-1022
+
+
 def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[float]:
     """Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""
     if _has_instance_inverse_override(sched):
@@ -344,17 +351,24 @@ def _builtin_logsnr_inverse_py(sched: Scheduler, logsnr: float) -> Optional[floa
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
         b = sched.beta_min
         B = sched.beta_max
-        T = _py_softplus(-logsnr)
-        if T == 0.0:
-            return 1.0
         # Scale by s = max(b, B) so b^2 never overflows (e.g. b = B = 1e155) or
         # underflows (e.g. b = B = 1e-200) in float64!
         s = max(b, B)
         if s == 0.0:
             return math.nan
+        if s < _VP_LOG_SPACE_MAX_BETA:
+            # T = softplus(-logsnr) <= s is subnormal or underflows here, so form
+            # T / s = exp(-logsnr - log(s)) directly (softplus(-x) == exp(-x) to
+            # < 1e-260 relative error for x >= 600, and t(0) needs logsnr > 708).
+            if logsnr < 600.0:
+                return math.nan
+            T_s = math.exp(-logsnr - math.log(s))
+        else:
+            T_s = _py_softplus(-logsnr) / s
+        if T_s == 0.0:
+            return 1.0
         b_s = b / s
         d_s = (B - b) / s
-        T_s = T / s
         disc = b_s * b_s + 2.0 * d_s * T_s
         if disc < 0.0:
             return math.nan
@@ -390,16 +404,18 @@ def _eval_logsnr_tensor(sched: Scheduler, logsnrs: Tensor) -> Tensor:
     if cls is LinearVPScheduler:
         return torch.exp(-0.5 * torch.logaddexp(zeros, -logsnrs))
     if isinstance(sched, VPScheduler) and cls is VPScheduler:
-        T = torch.logaddexp(zeros, -logsnrs)
         b = sched.beta_min
         B = sched.beta_max
         s = max(b, B)
         b_s = b / s
         d_s = (B - b) / s
-        # Divide by a tensor scalar rather than a Python float so CUDA float64
-        # does not rewrite T / s into T * (1.0 / s), which overflows to inf*T=NaN
-        # for subnormal s (e.g. beta = 1e-310)!
-        T_s = T / T.new_full((), s)
+        if s < _VP_LOG_SPACE_MAX_BETA:
+            # Log-space T / s (see _builtin_logsnr_inverse_py): never divides by a
+            # subnormal s, which CUDA eager and Inductor compute as T * (1 / s) = inf.
+            T_s = torch.exp(-logsnrs - math.log(s))
+        else:
+            T = torch.logaddexp(zeros, -logsnrs)
+            T_s = T / T.new_full((), s)
         denom = b_s + torch.sqrt(b_s * b_s + 2.0 * d_s * T_s)
         is_zero = T_s == 0.0
         safe_denom = torch.where(is_zero, torch.ones_like(denom), denom)
@@ -495,17 +511,23 @@ def sample_logit_normal(
     )
 
     z = _randn(norm_shape, generator, device, work_dtype)
-    logits = z * std_f + mean_f
-    # torch.sigmoid(x) overflows exp(-x) for large negative x (e.g. x < -88.72 in
-    # float32), flushing representable subnormal probabilities down to 2^-149 to
-    # exact 0.0. Below neg_thresh, exp(x) matches sigmoid(x) to < 0.05 ULP while
-    # preserving every representable subnormal draw!
-    neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
-    t = torch.where(
-        logits < neg_thresh,
-        torch.exp(logits.clamp(max=neg_thresh)),
-        torch.sigmoid(logits),
-    )
+    # torch.sigmoid(x) overflows exp(-x) for large negative x (x < -88.72 in
+    # float32, x < -709.78 in float64), flushing representable subnormal
+    # probabilities to exact 0.0. Below neg_thresh, exp(x) matches sigmoid(x) to
+    # < 0.05 ULP while preserving every representable subnormal draw. A draw more
+    # than 64 standard deviations below the mean never occurs, so the default path
+    # skips this branch and runs no extra full-size ops or peak memory.
+    flush_logit = -700.0 if work_dtype == torch.float64 else -80.0
+    if mean_f - 64.0 * std_f < flush_logit:
+        logits = z * std_f + mean_f
+        neg_thresh = -40.0 if work_dtype == torch.float64 else -20.0
+        t = torch.where(
+            logits < neg_thresh,
+            torch.exp(logits.clamp(max=neg_thresh)),
+            torch.sigmoid(logits),
+        )
+    else:
+        t = torch.sigmoid(z * std_f + mean_f)
     return _clamp_open_unit_interval(t, eps_f, out_dtype)
 
 
@@ -729,7 +751,10 @@ def edm_time_grid(
     ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
     older PyTorch versions). Custom ``Scheduler`` subclasses are validated
     eagerly on the target device (1 device sync on CUDA) and rejected under
-    ``torch.compile``.
+    ``torch.compile``. A built-in scheduler instance with an instance-level
+    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom
+    scheduler; on PyTorch < 2.7, ``torch.compile`` cannot detect the override
+    and uses the built-in inverse.
 
     Args:
         num_steps (int): Number of solver intervals :math:`N` (must be
@@ -924,7 +949,10 @@ def logsnr_time_grid(
     ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on
     older PyTorch versions). Custom ``Scheduler`` subclasses are validated
     eagerly on the target device (1 device sync on CUDA) and rejected under
-    ``torch.compile``.
+    ``torch.compile``. A built-in scheduler instance with an instance-level
+    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom
+    scheduler; on PyTorch < 2.7, ``torch.compile`` cannot detect the override
+    and uses the built-in inverse.
 
     Args:
         num_steps (int): Number of solver intervals (must be ``>= 1``). Output
