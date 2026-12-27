@@ -154,6 +154,16 @@ class TestOdeExplicitAdamsF64TolAndRiemannianVmap(unittest.TestCase):
             )
             promoted = c_fn(torch.tensor([0.0, 1.0], dtype=torch.float32))
             self.assertEqual(promoted.dtype, torch.float64)
+            # Non-float64 states take the float32 branch (no torch.promote_types).
+            c_fn32 = torch.compile(
+                lambda tg: _promote_ode_time_grid(
+                    tg, torch.device("cpu"), torch.float32
+                ),
+                fullgraph=True,
+                backend="aot_eager",
+            )
+            promoted32 = c_fn32(torch.tensor([0.0, 1.0], dtype=torch.float16))
+            self.assertEqual(promoted32.dtype, torch.float32)
         finally:
             torch._dynamo.reset()
 
@@ -402,6 +412,33 @@ class TestOdeExplicitAdamsF64TolAndRiemannianVmap(unittest.TestCase):
                     time_grid=torch.tensor([0.0, 1.0]),
                 )
             self.assertEqual(events, ["open", "close"])
+
+    def test_likelihood_time_grid_checks_still_raise_under_compile(self) -> None:
+        """Non-empty likelihoods keep the time_grid endpoint check under torch.compile."""
+        solver = ODESolver(_NegIdentityVel())
+        x = torch.ones((2, 2))
+
+        def lp0(z: torch.Tensor) -> torch.Tensor:
+            return -0.5 * z.square().sum(dim=1)
+
+        try:
+            with self.assertRaises(AssertionError):
+                torch.compile(
+                    lambda x_, t_: solver.compute_likelihood(
+                        x_, log_p0=lp0, step_size=None, method="euler", time_grid=t_
+                    )[1],
+                    backend="aot_eager",
+                )(x, torch.tensor([0.9, 0.0]))
+            torch._dynamo.reset()
+            with self.assertRaises(AssertionError):
+                torch.compile(
+                    lambda x_, t_: solver.sample(
+                        x_, step_size=None, method="euler", time_grid=t_, log_p0=lp0
+                    )[1],
+                    backend="aot_eager",
+                )(x, torch.tensor([0.0, 0.5]))
+        finally:
+            torch._dynamo.reset()
 
 
 if __name__ == "__main__":

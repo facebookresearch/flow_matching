@@ -413,7 +413,10 @@ class ODESolver(Solver):
             raise ValueError(
                 f"Likelihood computation requires batched states with at least 2 dimensions (B, D, ...), got shape {tuple(x_start.shape)}."
             )
-        if not _is_compiling() and torch.is_inference_mode_enabled():
+        if (
+            not (_is_compiling() and x_start.numel() == 0)
+            and torch.is_inference_mode_enabled()
+        ):
             raise RuntimeError(
                 "Likelihood computation requires autograd for divergence; "
                 "use torch.no_grad() instead of torch.inference_mode()."
@@ -715,8 +718,8 @@ class ODESolver(Solver):
             x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
-            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
-            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
+            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.
             enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.
@@ -802,7 +805,9 @@ class ODESolver(Solver):
             )
         _validate_time_grid_values(time_grid)
         if log_p0 is not None:
-            if not _is_in_transform(time_grid) and not (
+            # Skip the data-dependent endpoint check only for empty states under
+            # transforms (no integration runs); keep it under torch.compile otherwise.
+            if not (_is_in_transform(time_grid) and x_init.numel() == 0) and not (
                 time_grid[0] == 0.0 and time_grid[-1] == 1.0
             ):
                 raise AssertionError(
@@ -951,8 +956,8 @@ class ODESolver(Solver):
             log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.
             step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.
             method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.
-            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
-            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.
+            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
+            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).
             time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).
             return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.
             exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.
@@ -1017,7 +1022,7 @@ class ODESolver(Solver):
                 f"time_grid must be a non-empty 1-D tensor, got shape {tuple(time_grid.shape)}."
             )
         _validate_time_grid_values(time_grid)
-        if not _is_in_transform(time_grid) and not (
+        if not (_is_in_transform(time_grid) and x_1.numel() == 0) and not (
             time_grid[0] == 1.0 and time_grid[-1] == 0.0
         ):
             raise AssertionError(
