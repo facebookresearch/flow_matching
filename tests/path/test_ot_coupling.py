@@ -1335,6 +1335,34 @@ class TestMinibatchOTCoupling(unittest.TestCase):
                 gm_m(x110, y110), fn_m(x110, y110), rtol=1e-4, atol=1e-5
             )
 
+        # 2b. make_fx real/fake traces have static shapes, so they must take the
+        # eager branch: B=300, D=200 is not small_work, and the traced plan and
+        # gradient must equal eager.
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(41)
+            x300 = torch.randn(300, 200)
+            y300 = torch.randn(300, 200)
+            w300 = torch.randn(300, 300)
+
+        def _plan_unnorm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return sinkhorn_plan(x, y, reg=0.5, num_iters=3, normalize_cost=False)
+
+        def _grad_unnorm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            x = x.detach().requires_grad_(True)
+            with torch.enable_grad():
+                return torch.autograd.grad((_plan_unnorm(x, y) * w300).sum(), (x,))[0]
+
+        gm_real = make_fx(_plan_unnorm, tracing_mode="real")(x300, y300)
+        gm_fake = make_fx(_plan_unnorm, tracing_mode="fake")(x300, y300)
+        for gm_u in (gm_real, gm_fake):
+            torch.testing.assert_close(
+                gm_u(x300, y300), _plan_unnorm(x300, y300), rtol=0.0, atol=0.0
+            )
+        gm_g = make_fx(_grad_unnorm, tracing_mode="real")(x300, y300)
+        torch.testing.assert_close(
+            gm_g(x300, y300), _grad_unnorm(x300, y300), rtol=0.0, atol=0.0
+        )
+
         # 3. Annealing cap at tiny reg (f64 uniform collapse + f32 NaN grad)
         with torch.random.fork_rng(devices=[]):
             torch.default_generator.manual_seed(7)

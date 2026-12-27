@@ -198,15 +198,13 @@ def _pairwise_cost_matrix(
         return zero_c, None
 
     one_a = x0_flat.new_ones(())
-    sym_batch = isinstance(batch_size, torch.SymInt) or (
-        not _is_compiling() and _is_proxy_or_fake(x_0)
-    )
+    sym_batch = isinstance(batch_size, torch.SymInt)
     if cost == "sq_euclidean" and not normalize_cost:
         # For unnormalized sq_euclidean, every row-only or col-only shift leaves
-        # the exact entropic OT plan invariant. Match main's float64 precision
-        # envelope off MPS (B * B * D <= 16M, e.g. D <= 4M at B = 2 and D <= 4096
-        # at B = 64) and use acc_dtype above 16M pairwise feature ops to keep
-        # large-batch CUDA throughput fast. Combine a differentiable per-coordinate
+        # the exact entropic OT plan invariant. Work in float64 off MPS for
+        # float64 inputs, a symbolic batch size, inputs with at most 1M elements
+        # or B * B * D <= 16M; otherwise use acc_dtype to keep large-batch CUDA
+        # throughput fast. Combine a differentiable per-coordinate
         # gate with a differentiable global orthogonality gate, blending direct
         # squared differences with the pure cross-term -2 (w*a_u) @ (w*b_u)^T.
         feat_all = x0_flat.shape[1]
@@ -590,7 +588,12 @@ def sinkhorn_plan(
             ``-2 a @ b^T``; they are computed in float64 (float32 on MPS) when
             ``x_0`` has at most 1M elements or ``B * B * D <= 16M``, and in the
             input precision otherwise (float32 for half or float32 inputs).
-            Defaults to ``True``.
+            A ``make_fx(..., tracing_mode="symbolic")`` trace has a symbolic
+            batch size, so it always uses the per-coordinate path: it
+            materializes a ``(B, B, D)`` float64 tensor, and after a finite
+            ``num_iters`` its plan can differ from eager when eager uses the
+            whole-matrix path (more than 8 chunks of ``2_000_000 // B**2``
+            features). Defaults to ``True``.
 
     Raises:
         TypeError: If arguments have invalid types.
