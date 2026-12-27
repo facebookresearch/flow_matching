@@ -6,9 +6,10 @@
 import gc
 import logging
 import math
+import re
 from argparse import Namespace
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Union
 
 import PIL.Image
 import torch
@@ -103,7 +104,11 @@ class CFGScaledModel(ModelWrapper):
         return getattr(self._unwrap_inner_model(), "num_classes", None) is not None
 
     def forward(
-        self, x: torch.Tensor, t: torch.Tensor, cfg_scale: float, label: torch.Tensor
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        cfg_scale: float,
+        label: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         is_discrete = self._is_discrete()
         if cfg_scale != 0.0 and is_discrete:
@@ -117,11 +122,14 @@ class CFGScaledModel(ModelWrapper):
             t_batch = t.to(device=x.device)
 
         use_autocast = x.device.type == "cuda"
-        apply_cfg = cfg_scale != 0.0 and self._is_class_conditional()
+        cond_extra: Dict[str, torch.Tensor] = {} if label is None else {"label": label}
+        apply_cfg = (
+            cfg_scale != 0.0 and label is not None and self._is_class_conditional()
+        )
         with torch.amp.autocast(
             device_type=x.device.type, enabled=use_autocast
         ), torch.no_grad():
-            conditional = self.model(x, t_batch, extra={"label": label})
+            conditional = self.model(x, t_batch, extra=cond_extra)
             unconditional = self.model(x, t_batch, extra={}) if apply_cfg else None
 
         self.nfe_counter += 1
@@ -171,6 +179,16 @@ def _sample_batch(
     device: torch.device,
     args: Namespace,
 ) -> torch.Tensor:
+    # When a model was trained unconditionally (--class_drop_prob 1.0), class
+    # embeddings never receive gradients: reject non-zero CFG scale and pass
+    # label=None so CFGScaledModel evaluates the trained unconditional branch.
+    is_uncond = float(getattr(args, "class_drop_prob", 0.0)) >= 1.0
+    if is_uncond and args.cfg_scale != 0.0:
+        raise ValueError(
+            "--cfg_scale must be 0.0 when class_drop_prob >= 1.0 "
+            f"(got cfg_scale={args.cfg_scale})."
+        )
+    effective_labels: Optional[torch.Tensor] = None if is_uncond else labels
     if args.discrete_flow_matching:
         if not isinstance(solver, MixtureDiscreteEulerSolver):
             raise TypeError(
@@ -186,7 +204,7 @@ def _sample_batch(
             verbose=False,
             div_free=div_free,
             dtype_categorical=dtype,
-            label=labels,
+            label=effective_labels,
             cfg_scale=args.cfg_scale,
         )
         return samples.clamp(0, 255).to(torch.float32) / 255.0
@@ -196,6 +214,12 @@ def _sample_batch(
     ode_opts = args.ode_options
     x_0 = torch.randn(sample_shape, dtype=torch.float32, device=device)
     if args.edm_schedule:
+        if args.ode_method in _ADAPTIVE_ODE_METHODS:
+            raise ValueError(
+                f"--edm_schedule specifies fixed step times and cannot be used with "
+                f"adaptive ODE solver {args.ode_method!r}; use a fixed-step solver "
+                "such as 'heun2', 'midpoint', or 'euler'."
+            )
         nfe = validate_edm_options(ode_opts)
         time_grid = get_time_discretization(nfes=nfe).to(device=device)
         step_size = None
@@ -217,7 +241,7 @@ def _sample_batch(
         atol=ode_opts.get("atol", 1e-5),
         rtol=ode_opts.get("rtol", 1e-5),
         step_size=step_size,
-        label=labels,
+        label=effective_labels,
         cfg_scale=args.cfg_scale,
     )
     # Map [-1, 1] -> quantized [0, 1].
@@ -225,9 +249,14 @@ def _sample_batch(
     return torch.floor(samples * 255.0) / 255.0
 
 
+_FID_SAMPLE_NAME_RE = re.compile(
+    r"(?:0|[1-9][0-9]*)_(?:0|[1-9][0-9]*)_(?:0|[1-9][0-9]*)\.png"
+)
+
+
 def _save_fid_images(
     synthetic_samples: torch.Tensor, output_dir: str, data_iter_step: int
-) -> None:
+) -> List[str]:
     image_dir = Path(output_dir) / "fid_samples"
     image_dir.mkdir(parents=True, exist_ok=True)
     images_np = (
@@ -239,9 +268,47 @@ def _save_fid_images(
         .numpy()
     )
     rank = distributed_mode.get_rank()
+    written: List[str] = []
     for batch_index, image_np in enumerate(images_np):
-        image_path = image_dir / f"{rank}_{data_iter_step}_{batch_index}.png"
-        PIL.Image.fromarray(image_np, "RGB").save(image_path)
+        name = f"{rank}_{data_iter_step}_{batch_index}.png"
+        PIL.Image.fromarray(image_np, "RGB").save(image_dir / name)
+        written.append(name)
+    return written
+
+
+def _prune_stale_fid_images(output_dir: str, local_written: Set[str]) -> None:
+    """Remove only prior generated `<rank>_<step>_<idx>.png` files after new samples exist."""
+    if distributed_mode.is_dist_avail_and_initialized():
+        gathered: List[Optional[List[str]]] = [None] * distributed_mode.get_world_size()
+        dist.all_gather_object(gathered, sorted(local_written))
+        all_written: Set[str] = set()
+        for names in gathered:
+            if names:
+                all_written.update(names)
+    else:
+        all_written = set(local_written)
+    if not all_written:
+        return
+    if distributed_mode.is_main_process():
+        fid_dir = Path(output_dir) / "fid_samples"
+        # Never prune through a symlinked fid_samples directory: its target may
+        # hold samples from other runs with the same <rank>_<step>_<idx> names.
+        try:
+            if fid_dir.is_dir() and not fid_dir.is_symlink():
+                for entry in fid_dir.iterdir():
+                    if (
+                        _FID_SAMPLE_NAME_RE.fullmatch(entry.name)
+                        and entry.name not in all_written
+                    ):
+                        try:
+                            if entry.is_file():
+                                entry.unlink()
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    if distributed_mode.is_dist_avail_and_initialized():
+        dist.barrier()
 
 
 def eval_model(
@@ -286,6 +353,7 @@ def eval_model(
         num_batches = None
     if args.output_dir and distributed_mode.is_main_process():
         (Path(args.output_dir) / "snapshots").mkdir(parents=True, exist_ok=True)
+    written_fid_names: Set[str] = set()
 
     for data_iter_step, (samples, labels) in enumerate(data_loader):
         last_step = data_iter_step
@@ -331,7 +399,9 @@ def eval_model(
                 snapshots_saved = True
 
             if should_save_fid:
-                _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
+                written_fid_names.update(
+                    _save_fid_images(synthetic_samples, args.output_dir, data_iter_step)
+                )
 
         if fid_metric is None:
             if not should_save_fid or num_synthetic >= fid_samples or args.test_run:
@@ -456,7 +526,9 @@ def eval_model(
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
             if should_save_fid:
-                _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+                written_fid_names.update(
+                    _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+                )
             extra_step += 1
         if not yielded_any:
             cur_batch = min(last_sample_shape[0], fid_samples - num_synthetic)
@@ -487,8 +559,13 @@ def eval_model(
                 fid_metric.update(synthetic_samples, real=False)
             num_synthetic += synthetic_samples.shape[0]
             if should_save_fid:
-                _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+                written_fid_names.update(
+                    _save_fid_images(synthetic_samples, args.output_dir, extra_step)
+                )
             extra_step += 1
+
+    if should_save_fid:
+        _prune_stale_fid_images(args.output_dir, written_fid_names)
 
     if fid_metric is None:
         return {}

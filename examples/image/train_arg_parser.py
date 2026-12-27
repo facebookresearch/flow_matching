@@ -93,6 +93,11 @@ def _unit_interval_float(raw: str) -> float:
     return val
 
 
+_ADAPTIVE_ODE_METHODS = frozenset(
+    {"dopri8", "dopri5", "bosh3", "fehlberg2", "adaptive_heun", "scipy_solver"}
+)
+
+
 class _ValidatedArgumentParser(argparse.ArgumentParser):
     """ArgumentParser enforcing cross-flag constraints for discrete vs continuous runs."""
 
@@ -100,7 +105,12 @@ class _ValidatedArgumentParser(argparse.ArgumentParser):
         parsed, extras = super().parse_known_args(args=args, namespace=namespace)
         if getattr(parsed, "cfg_scale", None) is None:
             parsed.cfg_scale = (
-                0.0 if getattr(parsed, "discrete_flow_matching", False) else 0.2
+                0.0
+                if (
+                    getattr(parsed, "discrete_flow_matching", False)
+                    or getattr(parsed, "class_drop_prob", 0.0) >= 1.0
+                )
+                else 0.2
             )
         elif (
             getattr(parsed, "discrete_flow_matching", False) and parsed.cfg_scale != 0.0
@@ -108,6 +118,21 @@ class _ValidatedArgumentParser(argparse.ArgumentParser):
             self.error(
                 "--cfg_scale must be 0.0 when --discrete_flow_matching is enabled "
                 f"(got {parsed.cfg_scale})."
+            )
+        elif getattr(parsed, "class_drop_prob", 0.0) >= 1.0 and parsed.cfg_scale != 0.0:
+            self.error(
+                "--cfg_scale must be 0.0 when --class_drop_prob == 1.0 "
+                f"(unconditional training has no trained class embeddings; got {parsed.cfg_scale})."
+            )
+        if (
+            getattr(parsed, "edm_schedule", False)
+            and not getattr(parsed, "discrete_flow_matching", False)
+            and getattr(parsed, "ode_method", None) in _ADAPTIVE_ODE_METHODS
+        ):
+            self.error(
+                "--edm_schedule specifies fixed step times and cannot be used with "
+                f"adaptive ODE solver {parsed.ode_method!r}; use a fixed-step solver "
+                "such as 'heun2', 'midpoint', or 'euler'."
             )
         return parsed, extras
 

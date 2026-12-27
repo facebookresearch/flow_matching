@@ -16,6 +16,7 @@ from flow_matching.path.scheduler import PolynomialConvexScheduler
 from models.ema import EMA
 from torch.nn.parallel import DistributedDataParallel
 from torchmetrics.aggregation import MeanMetric
+from training import distributed_mode
 from training.grad_scaler import NativeScalerWithGradNormCount
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ def _compute_discrete_loss(
     path_sample = path.sample(t=t, x_0=x_0, x_1=targets)
 
     logits = model(path_sample.x_t, t=t, extra=conditioning)
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
     return F.cross_entropy(logits.reshape(-1, VOCAB_SIZE), targets.reshape(-1))
 
 
@@ -139,9 +142,26 @@ def train_one_epoch(
                 model, path, samples, conditioning, device, args.skewed_timesteps
             )
 
-        loss_value = loss.item()
-        if not math.isfinite(loss_value):
-            raise ValueError(f"Loss is {loss_value}, stopping training")
+        if distributed_mode.is_dist_avail_and_initialized():
+            # Synchronize loss finiteness across ranks before backward() so a
+            # non-finite loss on one rank does not leave peer ranks deadlocked
+            # in DDP gradient allreduce. Read local loss and global flag in one
+            # device-to-host transfer, matching loss.item() without DDP.
+            loss_d = loss.detach().reshape(1)
+            nonfinite_flag = (~torch.isfinite(loss_d)).to(loss_d.dtype)
+            torch.distributed.all_reduce(
+                nonfinite_flag, op=torch.distributed.ReduceOp.SUM
+            )
+            loss_value, num_nonfinite = torch.cat([loss_d, nonfinite_flag]).tolist()
+            if num_nonfinite > 0:
+                raise ValueError(
+                    f"Loss is {loss_value} on rank {distributed_mode.get_rank()} "
+                    "(non-finite loss detected on at least one DDP rank), stopping training"
+                )
+        else:
+            loss_value = loss.item()
+            if not math.isfinite(loss_value):
+                raise ValueError(f"Loss is {loss_value}, stopping training")
 
         batch_loss.update(loss.detach())
         epoch_loss.update(loss.detach())
