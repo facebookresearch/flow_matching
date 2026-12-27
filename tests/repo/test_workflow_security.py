@@ -456,6 +456,117 @@ def _find_untrusted_expressions(text: str) -> List[str]:
     return bad
 
 
+_DISALLOWED_TRIGGERS = frozenset({"pull_request_target", "workflow_run"})
+_MAIN_PUSH_EVENT_RE = re.compile(r"^github\.event_name\s*==\s*'push'$")
+_MAIN_PUSH_REF_RE = re.compile(r"^github\.ref\s*==\s*'refs/heads/main'$")
+
+
+def _split_top_level_and(expr: str) -> Optional[List[str]]:
+    """Split a GitHub Actions expression on top-level `&&` outside `'...'` and `(...)`."""
+    parts: List[str] = []
+    depth = 0
+    in_quote = False
+    start = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and expr[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and expr[i + 1] == "&" and depth == 0:
+            parts.append(expr[start:i].strip())
+            i += 2
+            start = i
+            continue
+        if ch == "|" and i + 1 < n and expr[i + 1] == "|":
+            return None
+        if ch == "!":
+            return None
+        i += 1
+    if in_quote or depth != 0:
+        return None
+    parts.append(expr[start:].strip())
+    return parts
+
+
+def _strip_outer_parens(expr: str) -> str:
+    cur = expr.strip()
+    while cur.startswith("(") and cur.endswith(")"):
+        depth = 0
+        in_q = False
+        closes_at_end = True
+        i = 0
+        while i < len(cur):
+            ch = cur[i]
+            if in_q:
+                if ch == "'":
+                    if i + 1 < len(cur) and cur[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_q = False
+                i += 1
+                continue
+            if ch == "'":
+                in_q = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i != len(cur) - 1:
+                    closes_at_end = False
+                    break
+            i += 1
+        if closes_at_end and depth == 0:
+            cur = cur[1:-1].strip()
+        else:
+            break
+    return cur
+
+
+def _has_main_push_guard(job_if: str) -> bool:
+    """Require strict conjunction of github.event_name == 'push' && github.ref == 'refs/heads/main'."""
+    expr = job_if.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    # Mixed template `${{ ... }} && ...` evaluates as a truthy non-empty string in GHA.
+    if not expr or "${{" in expr or "}}" in expr:
+        return False
+    parts = _split_top_level_and(_strip_outer_parens(expr))
+    if not parts:
+        return False
+    has_event = False
+    has_ref = False
+    for part in parts:
+        clause = _strip_outer_parens(part)
+        if not clause:
+            return False
+        if _MAIN_PUSH_EVENT_RE.fullmatch(clause):
+            has_event = True
+        elif _MAIN_PUSH_REF_RE.fullmatch(clause):
+            has_ref = True
+    return has_event and has_ref
+
+
 def _validate_workflow_yaml(text: str, name: str) -> List[str]:
     """Validate workflow security invariants using PyYAML's yaml.safe_load."""
     yaml_mod = importlib.import_module("yaml")
@@ -466,12 +577,16 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
 
     # Check triggers (YAML 1.1 loads bare `on:` as boolean True).
     triggers = data[True] if True in data else data.get("on")
-    if isinstance(triggers, dict) and "pull_request_target" in triggers:
-        errors.append(f"{name}: pull_request_target trigger is disallowed")
-    elif isinstance(triggers, list) and "pull_request_target" in triggers:
-        errors.append(f"{name}: pull_request_target trigger is disallowed")
-    elif triggers == "pull_request_target":
-        errors.append(f"{name}: pull_request_target trigger is disallowed")
+    if isinstance(triggers, dict):
+        for trig in _DISALLOWED_TRIGGERS:
+            if trig in triggers:
+                errors.append(f"{name}: {trig} trigger is disallowed")
+    elif isinstance(triggers, list):
+        for trig in _DISALLOWED_TRIGGERS:
+            if trig in triggers:
+                errors.append(f"{name}: {trig} trigger is disallowed")
+    elif triggers in _DISALLOWED_TRIGGERS:
+        errors.append(f"{name}: {triggers} trigger is disallowed")
 
     # Top-level least-privilege permissions: exactly {"contents": "read"}.
     top_perms = data.get("permissions")
@@ -491,6 +606,15 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
     for job_name, job in jobs.items():
         if not isinstance(job, dict):
             continue
+        job_uses = job.get("uses")
+        if job_uses is not None:
+            uses_count += 1
+            if not isinstance(job_uses, str) or (
+                not job_uses.startswith("./") and not _PINNED_SHA_RE.fullmatch(job_uses)
+            ):
+                errors.append(
+                    f"{name}: job {job_name!r} calls unpinned reusable workflow {job_uses!r}"
+                )
         job_perms = job.get("permissions")
         if job_perms is not None:
             has_write = job_perms == "write-all" or (
@@ -499,10 +623,7 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
             )
             if has_write:
                 job_if = str(job.get("if", ""))
-                if (
-                    "github.event_name == 'push'" not in job_if
-                    or "refs/heads/main" not in job_if
-                ):
+                if not _has_main_push_guard(job_if):
                     errors.append(
                         f"{name}: job {job_name!r} grants write permissions without "
                         "a main-branch push guard"
@@ -561,6 +682,56 @@ def _validate_workflow_yaml(text: str, name: str) -> List[str]:
     return errors
 
 
+def _split_flow_sequence_items(flow_body: str) -> List[str]:
+    """Split top-level items inside `[...]` while handling YAML quotes, `''`, and plain apostrophes."""
+    if not (flow_body.startswith("[") and flow_body.endswith("]")):
+        return []
+    inner = flow_body[1:-1].strip()
+    items: List[str] = []
+    depth = 0
+    in_q = ""
+    esc = False
+    start = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and in_q == '"':
+            esc = True
+            i += 1
+            continue
+        if in_q:
+            if ch == in_q:
+                if in_q == "'" and i + 1 < n and inner[i + 1] == "'":
+                    i += 2
+                    continue
+                in_q = ""
+            i += 1
+            continue
+        if ch in ("'", '"') and _at_yaml_scalar_start(inner, i, boundaries=",:{[ "):
+            in_q = ch
+            i += 1
+            continue
+        if ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            item_str = inner[start:i].strip()
+            if item_str:
+                items.append(item_str)
+            start = i + 1
+        i += 1
+    tail_item = inner[start:].strip()
+    if tail_item:
+        items.append(tail_item)
+    return items
+
+
 def _split_step_blocks(lines: List[str]) -> List[Tuple[int, int, List[str]]]:
     """Extract each YAML list item under `steps:` as (start_line, item_indent, lines)."""
     blocks: List[Tuple[int, int, List[str]]] = []
@@ -569,8 +740,24 @@ def _split_step_blocks(lines: List[str]) -> List[Tuple[int, int, List[str]]]:
         cleaned = _strip_yaml_comment(lines[i])
         stripped = cleaned.lstrip()
         indent = len(cleaned) - len(stripped)
-        if re.match(r"^steps:\s*$", stripped):
+        if re.match(r"^(?:['\"])?steps(?:['\"])?:\s*(?:\[.*)?$", stripped):
             steps_indent = indent
+            rhs = stripped.split(":", 1)[1].strip()
+            if rhs.startswith("["):
+                start_ln = i + 1
+                flow_parts = [rhs]
+                while not "".join(flow_parts).rstrip().endswith("]") and i + 1 < len(
+                    lines
+                ):
+                    i += 1
+                    flow_parts.append(_strip_yaml_comment(lines[i]).strip())
+                flow_body = " ".join(flow_parts).strip()
+                for item_str in _split_flow_sequence_items(flow_body):
+                    blocks.append(
+                        (start_ln, indent + 2, [f"{' ' * (indent + 2)}- {item_str}"])
+                    )
+                i += 1
+                continue
             i += 1
             while i < len(lines):
                 cur_clean = _strip_yaml_comment(lines[i])
@@ -722,47 +909,209 @@ def _parse_step_fields(
     return uses_val, persist_val, run_texts
 
 
+def _extract_job_metadata_fallback(
+    lines: List[str],
+) -> List[Tuple[str, str, bool, Optional[str], List[Tuple[int, int, List[str]]]]]:
+    """Extract (job_name, job_if, job_has_write, job_uses, extra_flow_steps) without PyYAML."""
+    jobs_start = next(
+        (
+            idx
+            for idx, ln in enumerate(lines)
+            if re.fullmatch(
+                r"(?:['\"])?jobs(?:['\"])?:", _strip_yaml_comment(ln).rstrip()
+            )
+        ),
+        None,
+    )
+    if jobs_start is None:
+        return []
+
+    job_indent: Optional[int] = None
+    cur_job: Optional[str] = None
+    cur_rhs: str = ""
+    cur_start_ln: int = 0
+    cur_lines: List[str] = []
+    raw_jobs: List[Tuple[str, int, str, List[str]]] = []
+
+    for offset, raw_ln in enumerate(lines[jobs_start + 1 :], start=jobs_start + 2):
+        cln = _strip_yaml_comment(raw_ln).rstrip()
+        stp = cln.lstrip()
+        if not stp:
+            continue
+        ind = len(cln) - len(stp)
+        if ind == 0:
+            break
+        if job_indent is None:
+            job_indent = ind
+        if ind == job_indent and ":" in stp:
+            if cur_job is not None:
+                raw_jobs.append((cur_job, cur_start_ln, cur_rhs, cur_lines))
+            k_part, _, v_part = stp.partition(":")
+            cur_job = k_part.strip().strip("'\"")
+            cur_start_ln = offset
+            cur_rhs = v_part.strip()
+            cur_lines = []
+        elif cur_job is not None and ind > job_indent:
+            cur_lines.append(cln)
+    if cur_job is not None:
+        raw_jobs.append((cur_job, cur_start_ln, cur_rhs, cur_lines))
+
+    results: List[
+        Tuple[str, str, bool, Optional[str], List[Tuple[int, int, List[str]]]]
+    ] = []
+    for jname, jstart, jrhs, jlines in raw_jobs:
+        job_if = ""
+        job_has_write = False
+        job_uses: Optional[str] = None
+        extra_steps: List[Tuple[int, int, List[str]]] = []
+
+        # A job body that is a YAML alias (`pwn: *base`) cannot be read without PyYAML:
+        # fail closed and require the main-branch push guard.
+        if jrhs.startswith("*"):
+            results.append((jname, job_if, True, job_uses, extra_steps))
+            continue
+
+        # Flow-mapping job: `pwn: { runs-on: ..., permissions: write-all, steps: [...] }`
+        if jrhs.startswith("{"):
+            flow_job = " ".join([jrhs] + [ln.strip() for ln in jlines]).strip()
+            parsed_flow = _parse_flow_mapping(flow_job)
+            if "if" in parsed_flow:
+                job_if = _unquote_yaml_scalar(parsed_flow["if"])
+            if "uses" in parsed_flow:
+                job_uses = _unquote_yaml_scalar(parsed_flow["uses"])
+            if "<<" in parsed_flow:
+                job_has_write = True
+            if "permissions" in parsed_flow:
+                p_val = parsed_flow["permissions"]
+                if (
+                    p_val.lstrip().startswith("*")
+                    or "write-all" in p_val
+                    or re.search(
+                        r"\bwrite\b", p_val.replace("'", " ").replace('"', " ")
+                    )
+                ):
+                    job_has_write = True
+            if "steps" in parsed_flow and parsed_flow["steps"].startswith("["):
+                for item_str in _split_flow_sequence_items(parsed_flow["steps"]):
+                    extra_steps.append((jstart, 4, [f"    - {item_str}"]))
+            results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+            continue
+
+        # Block-mapping job: determine prop_indent from the FIRST mapping key line
+        # (not min() across all lines, which a dedented multiline string could shrink).
+        prop_indent: Optional[int] = None
+        for x in jlines:
+            xs = x.lstrip()
+            if xs and not xs.startswith("-") and ":" in xs:
+                prop_indent = len(x) - len(xs)
+                break
+        if prop_indent is None:
+            results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+            continue
+
+        j_idx = 0
+        while j_idx < len(jlines):
+            jln = jlines[j_idx]
+            jind = len(jln) - len(jln.lstrip())
+            jstp = jln.lstrip()
+            if jind == prop_indent:
+                if re.match(r"^(?:['\"])?if(?:['\"])?:", jstp):
+                    job_if = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
+                elif re.match(r"^(?:['\"])?uses(?:['\"])?:", jstp):
+                    job_uses = _unquote_yaml_scalar(jstp.split(":", 1)[1].strip())
+                elif re.match(r"^<<\s*:", jstp):
+                    # A merge key can bring in `permissions` that the fallback cannot see.
+                    job_has_write = True
+                elif re.match(r"^(?:['\"])?permissions(?:['\"])?:", jstp):
+                    p_rhs = jstp.split(":", 1)[1].strip()
+                    if p_rhs.startswith("*"):
+                        job_has_write = True
+                    perm_parts = [p_rhs] if p_rhs else []
+                    j_idx += 1
+                    while j_idx < len(jlines):
+                        sub = jlines[j_idx]
+                        sub_ind = len(sub) - len(sub.lstrip())
+                        if sub_ind <= prop_indent:
+                            j_idx -= 1
+                            break
+                        perm_parts.append(sub.strip())
+                        j_idx += 1
+                    perm_blob = " ".join(perm_parts)
+                    if "write-all" in perm_blob or re.search(
+                        r"(?:^|[:\s{,'\"])write(?=$|[\s},'\"])", perm_blob
+                    ):
+                        job_has_write = True
+            j_idx += 1
+        results.append((jname, job_if, job_has_write, job_uses, extra_steps))
+    return results
+
+
 def _validate_workflow_text_fallback(text: str, name: str) -> List[str]:
     """Zero-dependency workflow validator used when PyYAML is not installed."""
     errors: List[str] = []
     lines = text.splitlines()
 
-    if any(
-        re.search(r"\bpull_request_target\b", _strip_yaml_comment(line))
-        for line in lines
-    ):
-        errors.append(f"{name}: pull_request_target trigger is disallowed")
+    for trig in _DISALLOWED_TRIGGERS:
+        if any(re.search(rf"\b{trig}\b", _strip_yaml_comment(line)) for line in lines):
+            errors.append(f"{name}: {trig} trigger is disallowed")
 
-    # Verify top-level permissions block contains ONLY `contents: read`.
-    top_perms: List[str] = []
+    # Verify EVERY top-level permissions block (quoted or bare) contains ONLY `contents: read`
+    # (no early `break` so duplicate overriding `permissions: write-all` is caught).
+    top_perm_blocks: List[List[str]] = []
     i = 0
     while i < len(lines):
         cleaned = _strip_yaml_comment(lines[i])
-        if cleaned == "permissions:":
-            i += 1
-            while i < len(lines):
-                nxt = _strip_yaml_comment(lines[i])
-                if nxt.strip() == "":
-                    i += 1
-                    continue
-                if not nxt.startswith((" ", "\t")):
-                    break
-                top_perms.append(nxt.strip())
+        m_top = re.match(r"^(?:['\"])?permissions(?:['\"])?:(.*)$", cleaned)
+        if m_top and not cleaned.startswith((" ", "\t")):
+            rhs = m_top.group(1).strip()
+            if not rhs:
+                block: List[str] = []
                 i += 1
-            break
-        elif cleaned.startswith("permissions:"):
-            top_perms.append(cleaned.split(":", 1)[1].strip())
-            break
+                while i < len(lines):
+                    nxt = _strip_yaml_comment(lines[i])
+                    if nxt.strip() == "":
+                        i += 1
+                        continue
+                    if not nxt.startswith((" ", "\t")):
+                        break
+                    block.append(nxt.strip())
+                    i += 1
+                top_perm_blocks.append(block)
+                continue
+            top_perm_blocks.append([rhs])
         i += 1
-    if top_perms != ["contents: read"]:
+    if not top_perm_blocks or any(b != ["contents: read"] for b in top_perm_blocks):
         errors.append(
             f"{name}: top-level permissions must be exactly ['contents: read'], "
-            f"got {top_perms!r}"
+            f"got {top_perm_blocks!r}"
         )
 
     uses_count = 0
+    extra_flow_steps: List[Tuple[int, int, List[str]]] = []
+    for (
+        jname,
+        job_if,
+        job_has_write,
+        job_uses,
+        flow_steps,
+    ) in _extract_job_metadata_fallback(lines):
+        extra_flow_steps.extend(flow_steps)
+        if job_uses is not None:
+            uses_count += 1
+            if not job_uses.startswith("./") and not _PINNED_SHA_RE.fullmatch(job_uses):
+                errors.append(
+                    f"{name}: job {jname!r} calls unpinned reusable workflow {job_uses!r}"
+                )
+        if job_has_write and not _has_main_push_guard(job_if):
+            errors.append(
+                f"{name}: job {jname!r} grants write permissions without "
+                "a main-branch push guard"
+            )
+
     checkout_count = 0
-    for start_line, item_indent, item_lines in _split_step_blocks(lines):
+    for start_line, item_indent, item_lines in (
+        _split_step_blocks(lines) + extra_flow_steps
+    ):
         uses_val, persist_val, run_texts = _parse_step_fields(item_lines, item_indent)
         if uses_val is not None:
             uses_count += 1
@@ -814,6 +1163,12 @@ def _collect_action_shas_yaml(
         for job in jobs.values():
             if not isinstance(job, dict):
                 continue
+            job_uses = job.get("uses")
+            if isinstance(job_uses, str) and "@" in job_uses:
+                action_name, sha = job_uses.rsplit("@", 1)
+                seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                    sha, []
+                ).append(wf_name)
             for step in job.get("steps") or []:
                 if not isinstance(step, dict):
                     continue
@@ -831,7 +1186,18 @@ def _collect_action_shas_fallback(
 ) -> dict[str, dict[str, list[str]]]:
     seen_shas: dict[str, dict[str, list[str]]] = {}
     for wf_name, text in workflows:
-        for _, item_indent, item_lines in _split_step_blocks(text.splitlines()):
+        wf_lines = text.splitlines()
+        extra_flow_steps: List[Tuple[int, int, List[str]]] = []
+        for _, _, _, job_uses, flow_steps in _extract_job_metadata_fallback(wf_lines):
+            extra_flow_steps.extend(flow_steps)
+            if job_uses and "@" in job_uses:
+                action_name, sha = job_uses.rsplit("@", 1)
+                seen_shas.setdefault(action_name.lower(), {}).setdefault(
+                    sha, []
+                ).append(wf_name)
+        for _, item_indent, item_lines in (
+            _split_step_blocks(wf_lines) + extra_flow_steps
+        ):
             uses_val, _, _ = _parse_step_fields(item_lines, item_indent)
             if uses_val and "@" in uses_val:
                 action_name, sha = uses_val.rsplit("@", 1)
@@ -980,12 +1346,19 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f'jobs:\n  j:\n    steps:\n      - "uses": actions/setup-python@{sha_old}\n',
             ),
         ]
+        # Job-level reusable workflow calls must be part of the same consistency check.
+        reusable = "org/repo/.github/workflows/reusable.yml"
+        drift_workflows += [
+            ("c.yaml", f"jobs:\n  call:\n    uses: {reusable}@{sha_new}\n"),
+            ("d.yaml", f"jobs:\n  call:\n    uses: {reusable}@{sha_old}\n"),
+        ]
         for cname, collector in collectors:
             with self.subTest(drift_collector=cname):
                 drift_map = collector(drift_workflows)
                 self.assertEqual(
                     set(drift_map["actions/setup-python"].keys()), {sha_new, sha_old}
                 )
+                self.assertEqual(set(drift_map[reusable].keys()), {sha_new, sha_old})
 
         # Require one consistent non-empty `# vX.Y.Z` version comment per pinned SHA step.
         pin_versions = _collect_pin_version_comments(workflows)
@@ -1769,7 +2142,157 @@ class TestWorkflowSecurity(unittest.TestCase):
                 f"        with:\n"
                 f"          persist-credentials: false\n"
             ),
+            "job_level_write_all_without_guard": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: write-all\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_contents_write_flow_without_guard": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: {{ contents: write }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_write_guard_bypassed_by_or": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    if: always() || (github.event_name == 'push' && github.ref == 'refs/heads/main')\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_write_guard_bypassed_by_not": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    if: \"!(github.event_name == 'push' && github.ref == 'refs/heads/main')\"\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "unpinned_reusable_workflow_job_uses": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  call:\n"
+                f"    uses: org/repo/.github/workflows/reusable.yml@main\n"
+                f"  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "duplicate_top_level_permissions_write_all": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"permissions: write-all\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "quoted_steps_unpinned_action": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f'jobs:\n  b:\n    runs-on: ubuntu-24.04\n    "steps":\n'
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+                f"      - uses: actions/setup-python@v6\n"
+            ),
+            "flow_steps_unpinned_action": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n"
+                f"    steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}, {{ uses: actions/setup-python@v6 }}]\n"
+            ),
+            "workflow_run_trigger": (
+                f"name: Ex\non:\n  workflow_run:\n    workflows: [CI]\n    types: [completed]\n"
+                f"permissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_write_guard_bypassed_by_mixed_template": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    if: ${{{{ false }}}} && github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_write_guard_bypassed_by_nested_parens": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    if: false == (false && github.event_name == 'push' && github.ref == 'refs/heads/main' && false)\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "job_level_multiline_flow_permissions_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: {{\n      contents: write\n    }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n"
+                f"          persist-credentials: false\n"
+            ),
+            "flow_job_write_all": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  pwn: {{ runs-on: ubuntu-24.04, permissions: write-all, steps: [{{ uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}] }}\n"
+            ),
+            "flow_steps_apostrophe_unpinned": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n  b:\n    runs-on: ubuntu-24.04\n"
+                f"    steps: [{{ name: Runner's checkout, uses: actions/checkout@{sha}, with: {{ persist-credentials: false }} }}, {{ uses: actions/setup-python@v6 }}]\n"
+            ),
+            "alias_job_permissions_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a:\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions: &w {{ contents: write }}\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b:\n    runs-on: ubuntu-24.04\n"
+                f"    permissions: *w\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+            ),
+            "merge_key_job_permissions_write": (
+                f"name: Ex\non:\n  pull_request:\npermissions:\n  contents: read\n"
+                f"jobs:\n"
+                f"  a: &base\n    runs-on: ubuntu-24.04\n"
+                f"    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n"
+                f"    permissions:\n      contents: write\n"
+                f"    steps:\n"
+                f"      - uses: actions/checkout@{sha}\n"
+                f"        with:\n          persist-credentials: false\n"
+                f"  b:\n"
+                f"    <<: *base\n"
+                f"    if: always()\n"
+            ),
         }
+
+        cases_needing_unpinned_error = frozenset(
+            {
+                "quoted_steps_unpinned_action",
+                "flow_steps_unpinned_action",
+                "flow_steps_apostrophe_unpinned",
+            }
+        )
 
         for vname, validator in validators:
             for case_name, content in valid_cases.items():
@@ -1777,11 +2300,19 @@ class TestWorkflowSecurity(unittest.TestCase):
                     self.assertEqual(validator(content, f"{case_name}.yaml"), [])
             for case_name, content in invalid_cases.items():
                 with self.subTest(validator=vname, invalid_case=case_name):
+                    errs = validator(content, f"{case_name}.yaml")
                     self.assertGreater(
-                        len(validator(content, f"{case_name}.yaml")),
+                        len(errs),
                         0,
                         f"{vname} failed to reject {case_name}",
                     )
+                    # These cases must fail for the parsed step, not because no step
+                    # was found at all ("expected at least one ..." errors).
+                    if case_name in cases_needing_unpinned_error:
+                        self.assertTrue(
+                            any("uses unpinned action" in e for e in errs),
+                            f"{vname} rejected {case_name} for another reason: {errs}",
+                        )
 
 
 if __name__ == "__main__":

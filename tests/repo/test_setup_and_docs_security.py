@@ -5,11 +5,14 @@
 # LICENSE file in the root directory of this source tree.
 
 import ast
+import errno
 import importlib
 import importlib.util
 import io
+import os
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -273,19 +276,175 @@ class TestSetupAndDocsSecurity(unittest.TestCase):
                 mod._download("https://img.shields.io/static/v1?label=html", dest)
             self.assertFalse(dest.exists())
 
-            script_svg_resp = MagicMock()
-            script_svg_resp.__enter__.return_value = script_svg_resp
-            script_svg_resp.status_code = 200
-            script_svg_resp.headers = {"Content-Type": "image/svg+xml"}
-            script_svg_resp.iter_content.return_value = [
-                b"<svg><script>alert(1)</script></svg>"
-            ]
-            with (
-                patch.object(mod.requests, "get", return_value=script_svg_resp),
-                self.assertRaises(ValueError),
+            # Active SVG XSS/XXE payloads must all be rejected by XML allowlist validation.
+            for label, bad_svg in (
+                ("script_tag", b"<svg><script>alert(1)</script></svg>"),
+                (
+                    "onload_attr",
+                    b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+                ),
+                (
+                    "namespaced_script",
+                    b'<svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></svg>',
+                ),
+                (
+                    "foreignObject",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><iframe src="javascript:alert(1)"/></foreignObject></svg>',
+                ),
+                (
+                    "javascript_href",
+                    b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+                    b'<a xlink:href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>',
+                ),
+                (
+                    "xxe_entity",
+                    b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>',
+                ),
+                (
+                    "animate_onbegin",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><animate onbegin="alert(1)"/></svg>',
+                ),
+                (
+                    "external_url_fill",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" fill="url(https://evil.example/x.svg#g)"/></svg>',
+                ),
+                (
+                    "foreign_child_ns",
+                    b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml"><h:title>x</h:title></svg>',
+                ),
+                (
+                    "xml_base",
+                    b'<svg xmlns="http://www.w3.org/2000/svg" xml:base="https://evil.example/"/>',
+                ),
+                (
+                    "utf16_xslt",
+                    '<?xml-stylesheet type="text/xsl" href="https://evil.example/x.xsl"?><svg xmlns="http://www.w3.org/2000/svg"/>'.encode(
+                        "utf-16"
+                    ),
+                ),
+                (
+                    "utf16_cdata",
+                    '<svg xmlns="http://www.w3.org/2000/svg"><text><![CDATA[x]]></text></svg>'.encode(
+                        "utf-16"
+                    ),
+                ),
+                (
+                    "utf8_xml_stylesheet_pi",
+                    b'<?xml-stylesheet type="text/css" href="https://evil.example/x.css"?>'
+                    b'<svg xmlns="http://www.w3.org/2000/svg"/>',
+                ),
+                (
+                    "utf8_cdata",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><text><![CDATA[x]]></text></svg>',
+                ),
+                ("root_not_svg", b'<g xmlns="http://www.w3.org/2000/svg"/>'),
+                (
+                    "javascript_value_on_rect",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect fill="javascript:alert(1)"/></svg>',
+                ),
+                (
+                    "href_on_rect",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect href="https://evil.example/"/></svg>',
+                ),
+                (
+                    "style_attr",
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:red"/></svg>',
+                ),
+                (
+                    "css_escaped_url",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b'<rect fill="u\\72 l(https://evil.example/x.svg#g)"/></svg>',
+                ),
+                (
+                    "image_set",
+                    b'<svg xmlns="http://www.w3.org/2000/svg">'
+                    b"<g cursor=\"image-set('https://evil.example/c.png' 1x), auto\"/></svg>",
+                ),
             ):
-                mod._download("https://img.shields.io/static/v1?label=xss", dest)
-            self.assertFalse(dest.exists())
+                script_svg_resp = MagicMock()
+                script_svg_resp.__enter__.return_value = script_svg_resp
+                script_svg_resp.status_code = 200
+                script_svg_resp.headers = {"Content-Type": "image/svg+xml"}
+                script_svg_resp.iter_content.return_value = [bad_svg]
+                with (
+                    self.subTest(svg_xss=label),
+                    patch.object(mod.requests, "get", return_value=script_svg_resp),
+                    self.assertRaises(ValueError),
+                ):
+                    mod._download("https://img.shields.io/static/v1?label=xss", dest)
+                self.assertFalse(dest.exists())
+
+            # _fetch_image must validate cached files via O_NOFOLLOW (rejecting pre-existing
+            # XSS payloads and symlinks) and write under Sphinx SOURCEDIR (`docs/source/gen_images`).
+            fake_docs = pathlib.Path(tmpdir) / "docs"
+            fake_source = fake_docs / "source"
+            fake_source.mkdir(parents=True)
+            with patch.object(mod, "_THIS_DIR", fake_docs):
+                badge_url = "https://img.shields.io/static/v1?label=cached"
+                cache_path = mod._get_cache_path(badge_url.encode("utf-8"), ext=".svg")
+                self.assertEqual(cache_path.parent, fake_source / "gen_images")
+
+                # Pre-existing XSS SVG at cache path must be rejected by _fetch_image.
+                cache_path.write_bytes(
+                    b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>'
+                )
+                with self.assertRaises(ValueError):
+                    mod._fetch_image(badge_url)
+
+                # Symlink at cache path must be rejected by O_NOFOLLOW without re-downloading.
+                cache_path.unlink()
+                real_svg = pathlib.Path(tmpdir) / "real.svg"
+                real_svg.write_bytes(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+                os.symlink(real_svg, cache_path)
+                with (
+                    patch.object(
+                        mod.requests,
+                        "get",
+                        side_effect=AssertionError("a cache hit must not download"),
+                    ),
+                    self.assertRaises(OSError) as symlink_ctx,
+                ):
+                    mod._fetch_image(badge_url)
+                self.assertIn(symlink_ctx.exception.errno, (errno.ELOOP, errno.EMLINK))
+
+                # A FIFO or a directory at the cache path must fail fast (no blocking open).
+                cache_path.unlink()
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(cache_path)
+                    fifo_result: dict = {}
+
+                    def _fetch_fifo() -> None:
+                        try:
+                            mod._fetch_image(badge_url)
+                        except Exception as exc:
+                            fifo_result["exc"] = exc
+
+                    fifo_thread = threading.Thread(target=_fetch_fifo, daemon=True)
+                    fifo_thread.start()
+                    fifo_thread.join(10)
+                    if fifo_thread.is_alive():
+                        os.close(os.open(cache_path, os.O_WRONLY | os.O_NONBLOCK))
+                        fifo_thread.join(10)
+                        self.fail("_fetch_image blocked on a FIFO at the cache path")
+                    self.assertIsInstance(fifo_result.get("exc"), ValueError)
+                    cache_path.unlink()
+                cache_path.mkdir()
+                with self.assertRaises(ValueError):
+                    mod._fetch_image(badge_url)
+                cache_path.rmdir()
+
+                # Clean regular cached shields.io-style SVG with local `#id` fragments
+                # returns /gen_images/<sha>.svg under SOURCEDIR.
+                cache_path.write_bytes(
+                    b'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">'
+                    b'<defs><linearGradient id="s"><stop offset="0" stop-color="#bbb"/></linearGradient>'
+                    b'<clipPath id="r"><rect width="80" height="20"/></clipPath></defs>'
+                    b'<g clip-path="url(#r)"><rect width="80" height="20" fill="url(#s)"/>'
+                    b'<text x="10" y="14">CPU</text></g></svg>'
+                )
+                uri = mod._fetch_image(badge_url)
+                self.assertEqual(uri, f"/gen_images/{cache_path.name}")
 
             # Non-SVG or HTML payloads with an SVG Content-Type must fail.
             for bad_body in (

@@ -59,6 +59,7 @@ docs/source/notebooks
 docs/source/images
 docs/source/_images/teaser.png
 docs/gen_images/
+docs/source/gen_images/
 **/*.ipynb_checkpoints/
 .mypy_cache/
 .pytest_cache/

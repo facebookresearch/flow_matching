@@ -10,10 +10,18 @@
 import hashlib
 import html
 import os
+import re
+import stat
 import tempfile
+import xml.parsers.expat as expat
 from pathlib import Path
 from typing import List
 from urllib.parse import quote, urlencode, urlparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import requests
 from docutils import nodes
@@ -25,6 +33,162 @@ _THIS_DIR = Path(__file__).parent
 _ALLOWED_SHIELD_HOSTS = frozenset({"img.shields.io"})
 _DOWNLOAD_TIMEOUT_SECONDS = 15
 _MAX_SHIELD_BYTES = 1024 * 1024
+_SVG_NS = "http://www.w3.org/2000/svg"
+_ALLOWED_SVG_TAGS = frozenset(
+    {
+        "svg",
+        "title",
+        "desc",
+        "defs",
+        "lineargradient",
+        "radialgradient",
+        "stop",
+        "clippath",
+        "mask",
+        "g",
+        "rect",
+        "path",
+        "circle",
+        "ellipse",
+        "line",
+        "polyline",
+        "polygon",
+        "text",
+        "tspan",
+    }
+)
+_DISALLOWED_SVG_ATTRS = frozenset(
+    {"href", "src", "style", "action", "formaction", "base"}
+)
+_CSS_URL_RE = re.compile(r"url\s*\(([^)]*)\)", re.IGNORECASE)
+_LOCAL_FRAGMENT_RE = re.compile(r"^#[A-Za-z_][A-Za-z0-9_.:-]*$")
+
+
+def _validate_safe_svg(payload: bytes) -> None:
+    """Validate that payload is a UTF-8, static, script-free SVG XML document."""
+    if not payload or len(payload) > _MAX_SHIELD_BYTES:
+        raise ValueError("Shield download payload size is invalid.")
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Shield download payload must be valid UTF-8 SVG.") from exc
+    if "\x00" in text:
+        raise ValueError("Shield download payload must not contain NUL bytes.")
+
+    parser = expat.ParserCreate(namespace_separator="}")
+    seen_root = False
+
+    def _reject_xml_construct(*_args):
+        raise ValueError(
+            "Shield download payload contains disallowed XML declarations."
+        )
+
+    def _start_elem(name: str, attrs: dict) -> None:
+        nonlocal seen_root
+        if "}" in name:
+            ns, _, local_tag = name.rpartition("}")
+        else:
+            ns, local_tag = "", name
+        local_lower = local_tag.lower()
+        if ns not in ("", _SVG_NS):
+            raise ValueError(
+                f"Shield download payload contains disallowed XML namespace {ns!r}."
+            )
+        if not seen_root:
+            seen_root = True
+            if local_lower != "svg":
+                raise ValueError("Shield download root element must be SVG.")
+        if local_lower not in _ALLOWED_SVG_TAGS:
+            raise ValueError(
+                f"Shield download payload contains disallowed SVG element {local_lower!r}."
+            )
+        for attr_name, attr_val in attrs.items():
+            local_attr = attr_name.rpartition("}")[2].lower()
+            if local_attr.startswith("on") or local_attr in _DISALLOWED_SVG_ATTRS:
+                raise ValueError(
+                    f"Shield download payload contains disallowed SVG attribute {local_attr!r}."
+                )
+            val_str = str(attr_val)
+            if "\\" in val_str:
+                # CSS escapes (e.g. `u\72 l(...)`) would hide url() from the checks below.
+                raise ValueError(
+                    f"Shield download payload contains a CSS escape in {local_attr!r}."
+                )
+            val_compact = "".join(val_str.lower().split())
+            if any(
+                bad in val_compact
+                for bad in (
+                    "javascript:",
+                    "vbscript:",
+                    "data:",
+                    "expression(",
+                    "image-set(",
+                )
+            ):
+                raise ValueError(
+                    f"Shield download payload contains unsafe SVG attribute value in {local_attr!r}."
+                )
+            if "url(" in val_compact:
+                # Require every url(...) in any attribute to be strictly a local `#id` fragment.
+                matches = list(_CSS_URL_RE.finditer(val_str))
+                if not matches:
+                    raise ValueError(
+                        f"Shield download payload contains malformed url() in {local_attr!r}."
+                    )
+                for m in matches:
+                    inner = m.group(1).strip().strip("'\"")
+                    if not _LOCAL_FRAGMENT_RE.fullmatch(inner):
+                        raise ValueError(
+                            f"Shield download payload contains external url() in {local_attr!r}."
+                        )
+
+    parser.StartDoctypeDeclHandler = _reject_xml_construct
+    parser.EntityDeclHandler = _reject_xml_construct
+    parser.ProcessingInstructionHandler = _reject_xml_construct
+    parser.StartCdataSectionHandler = _reject_xml_construct
+    parser.StartElementHandler = _start_elem
+
+    try:
+        parser.Parse(text.encode("utf-8"), True)
+    except expat.ExpatError as exc:
+        raise ValueError("Shield download payload is not valid SVG XML.") from exc
+    if not seen_root:
+        raise ValueError("Shield download payload is empty.")
+
+
+def _read_regular_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Cached shield at {path} must be a regular file.")
+        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_flags & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            data = fp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(
+                    f"Cached shield at {path} exceeded maximum allowed size ({max_bytes} bytes)."
+                )
+            return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _docs_source_dir() -> Path:
+    source_dir = _THIS_DIR / "source"
+    return source_dir if source_dir.is_dir() else _THIS_DIR
+
 
 # Color palette from PyTorch Developer Day 2021 Presentation Template
 YELLOW = "F9DB78"
@@ -74,7 +238,7 @@ def _validate_safe_url(url: str, *, field_name: str, allow_relative: bool) -> st
 
 def _get_cache_path(key, ext):
     filename = f"{hashlib.sha256(key).hexdigest()}{ext}"
-    cache_dir = _THIS_DIR / "gen_images"
+    cache_dir = _docs_source_dir() / "gen_images"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / filename
 
@@ -118,14 +282,7 @@ def _download(url, path):
             chunks.append(chunk)
 
     payload = b"".join(chunks)
-    payload_lower = payload.lower()
-    if (
-        b"<svg" not in payload_lower
-        or b"<script" in payload_lower
-        or b"<!doctype html" in payload_lower
-        or b"<html" in payload_lower
-    ):
-        raise ValueError("Shield download payload is not a safe SVG document.")
+    _validate_safe_svg(payload)
 
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -141,10 +298,15 @@ def _download(url, path):
 
 
 def _fetch_image(url):
+    base_dir = _docs_source_dir()
     path = _get_cache_path(url.encode("utf-8"), ext=".svg")
-    if not path.exists():
+    try:
+        cached_bytes = _read_regular_bytes_nofollow(path, max_bytes=_MAX_SHIELD_BYTES)
+    except FileNotFoundError:
         _download(url, path)
-    return os.sep + str(path.relative_to(_THIS_DIR))
+    else:
+        _validate_safe_svg(cached_bytes)
+    return os.sep + str(path.relative_to(base_dir))
 
 
 def _get_relpath(target, base):
