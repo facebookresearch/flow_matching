@@ -1312,6 +1312,566 @@ class TestTextReliabilityAndModels(unittest.TestCase):
             for stage, name, val in logged_metrics:
                 self.assertIs(type(val), float, f"{stage}/{name} got {type(val)}")
 
+    def test_ddp_per_rank_rng_checkpoint_restore_and_fallbacks(self) -> None:
+        """TrainState saves/restores per-rank RNG bitwise and falls back safely on legacy/mismatched checkpoints."""
+        state_stubs: Dict[str, Any] = {**_dummy_hf_stubs()}
+        if not _HAS_OMEGACONF:
+            state_stubs["omegaconf"] = SimpleNamespace(
+                DictConfig=dict, OmegaConf=SimpleNamespace()
+            )
+        with _scoped_text_env(state_stubs), tempfile.TemporaryDirectory() as td:
+            st_mod = importlib.import_module("logic.state")
+            cuda_devs = (
+                list(range(torch.cuda.device_count()))
+                if torch.cuda.is_available()
+                else []
+            )
+
+            class _Sampler:
+                def __init__(self, world_size: int) -> None:
+                    self.num_replicas = world_size
+
+                def state_dict(self) -> Dict[str, Any]:
+                    return {"epoch": 0, "step": 0}
+
+                def load_state_dict(self, state: Dict[str, Any]) -> None:
+                    pass
+
+            def _make_state(world_size: int) -> Any:
+                lin = nn.Linear(4, 4)
+                opt = torch.optim.SGD(lin.parameters(), lr=0.1)
+                ds = SimpleNamespace(
+                    train=SimpleNamespace(sampler=_Sampler(world_size)),
+                    test=SimpleNamespace(sampler=_Sampler(world_size)),
+                )
+                return st_mod.TrainState(
+                    model=lin, optimizer=opt, step=4, data_state=ds
+                )
+
+            with torch.random.fork_rng(devices=cuda_devs):
+                # Create distinct CPU (and CUDA when available) RNG snapshots for rank 0 and rank 1.
+                torch.default_generator.manual_seed(1111)
+                _ = torch.randn(7)
+                r0_cpu = torch.get_rng_state().clone()
+                r0_cuda = (
+                    torch.cuda.get_rng_state(device=torch.device("cuda:0")).clone()
+                    if cuda_devs
+                    else None
+                )
+
+                torch.default_generator.manual_seed(2222)
+                _ = torch.randn(13)
+                r1_cpu = torch.get_rng_state().clone()
+                r1_cuda = None
+                if cuda_devs:
+                    torch.cuda.manual_seed(2222)
+                    _ = torch.randn(5, device="cuda:0")
+                    r1_cuda = torch.cuda.get_rng_state(
+                        device=torch.device("cuda:0")
+                    ).clone()
+
+                # Reject malformed rank_rng_states at save time before writing to disk.
+                ts_save = _make_state(world_size=2)
+                ckpt_per_rank = pathlib.Path(td) / "per_rank.pth"
+                bad_payloads: List[Any] = [
+                    "bad",
+                    [{"cpu": r0_cpu, "cuda": r0_cuda}],
+                    [
+                        {"cpu": torch.zeros(4, dtype=torch.uint8), "cuda": r0_cuda},
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                    [
+                        {"cpu": torch.zeros_like(r0_cpu), "cuda": r0_cuda},
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                    [
+                        {
+                            "cpu": torch.empty(
+                                r0_cpu.numel(), dtype=torch.uint8, device="meta"
+                            ),
+                            "cuda": r0_cuda,
+                        },
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                    [
+                        {
+                            "cpu": torch.sparse_coo_tensor(
+                                torch.zeros((1, 1), dtype=torch.long),
+                                torch.ones(1, dtype=torch.uint8),
+                                (r0_cpu.numel(),),
+                            ),
+                            "cuda": r0_cuda,
+                        },
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                    [
+                        {
+                            "cpu": torch.zeros(r0_cpu.numel(), dtype=torch.float32),
+                            "cuda": r0_cuda,
+                        },
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                    [
+                        {"cpu": r0_cpu, "cuda": "corrupt"},
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                ]
+                if cuda_devs:
+                    bad_payloads.append(
+                        [
+                            {"cpu": r0_cpu, "cuda": r0_cuda},
+                            {
+                                "cpu": r1_cpu,
+                                "cuda": torch.zeros(4, dtype=torch.uint8),
+                            },
+                        ]
+                    )
+                for bad_p in bad_payloads:
+                    with self.assertRaisesRegex(ValueError, "rank_rng_states"):
+                        ts_save.save_checkpoint(
+                            ckpt_dir=ckpt_per_rank,
+                            rank=0,
+                            rank_rng_states=bad_p,
+                        )
+                    self.assertFalse(ckpt_per_rank.exists())
+
+                ts_save.save_checkpoint(
+                    ckpt_dir=ckpt_per_rank,
+                    rank=0,
+                    rank_rng_states=[
+                        {"cpu": r0_cpu, "cuda": r0_cuda},
+                        {"cpu": r1_cpu, "cuda": r1_cuda},
+                    ],
+                )
+
+                # 1) Exact bitwise restore of rank 1 CPU (+ CUDA when available) RNG state!
+                torch.default_generator.manual_seed(9999)
+                if cuda_devs:
+                    torch.cuda.manual_seed(9999)
+                ts_r1 = _make_state(world_size=2)
+                dev = torch.device("cuda:0") if cuda_devs else torch.device("cpu")
+                ts_r1.restore_checkpoint(ckpt_dir=ckpt_per_rank, device=dev, rank=1)
+                self.assertTrue(torch.equal(torch.get_rng_state(), r1_cpu))
+                if cuda_devs and r1_cuda is not None:
+                    self.assertTrue(
+                        torch.equal(
+                            torch.cuda.get_rng_state(device=dev),
+                            r1_cuda,
+                        )
+                    )
+
+                # 2) Fallback when len(rng_state_per_rank) != current_world_size (while
+                # saved world_size mismatch still raises ValueError as before).
+                ts_ws_err = _make_state(world_size=3)
+                with self.assertRaisesRegex(ValueError, "world_size"):
+                    ts_ws_err.restore_checkpoint(
+                        ckpt_dir=ckpt_per_rank, device=torch.device("cpu"), rank=1
+                    )
+                raw_short = torch.load(
+                    ckpt_per_rank, map_location="cpu", weights_only=True
+                )
+                raw_short["rng_state_per_rank"] = raw_short["rng_state_per_rank"][:1]
+                ckpt_short = pathlib.Path(td) / "short_per_rank.pth"
+                torch.save(raw_short, ckpt_short)
+                ts_mismatch = _make_state(world_size=2)
+                ts_mismatch.restore_checkpoint(
+                    ckpt_dir=ckpt_short, device=torch.device("cpu"), rank=1
+                )
+                self.assertFalse(torch.equal(torch.get_rng_state(), r1_cpu))
+
+                # 3) Fallback on legacy checkpoint without rng_state_per_rank key:
+                # rank 0 restores saved rank-0 CPU RNG; rank 1 derives deterministic seed cleanly.
+                ts_legacy_save = _make_state(world_size=2)
+                torch.default_generator.manual_seed(3333)
+                legacy_r0_cpu = torch.get_rng_state().clone()
+                ckpt_legacy = pathlib.Path(td) / "legacy.pth"
+                ts_legacy_save.save_checkpoint(ckpt_dir=ckpt_legacy, rank=0)
+                torch.default_generator.manual_seed(8888)
+                ts_legacy_r0 = _make_state(world_size=2)
+                ts_legacy_r0.restore_checkpoint(
+                    ckpt_dir=ckpt_legacy, device=torch.device("cpu"), rank=0
+                )
+                self.assertTrue(torch.equal(torch.get_rng_state(), legacy_r0_cpu))
+                ts_legacy_r1 = _make_state(world_size=2)
+                ts_legacy_r1.restore_checkpoint(
+                    ckpt_dir=ckpt_legacy, device=torch.device("cpu"), rank=1
+                )
+                self.assertFalse(torch.equal(torch.get_rng_state(), legacy_r0_cpu))
+
+                # 4) Out-of-bounds rank or malformed per-rank CPU/CUDA entries preflight
+                # cleanly without crashing or partial CPU mutation, falling back
+                # deterministically to legacy rng_state (independent of ambient seed).
+                corrupt_entries: List[Dict[str, Any]] = [
+                    {"cpu": "corrupt", "cuda": None},
+                    {"cpu": torch.zeros(4, dtype=torch.uint8), "cuda": r1_cuda},
+                    {"cpu": torch.zeros_like(r1_cpu), "cuda": r1_cuda},
+                    {
+                        "cpu": torch.empty(
+                            r1_cpu.numel(), dtype=torch.uint8, device="meta"
+                        ),
+                        "cuda": r1_cuda,
+                    },
+                    {
+                        "cpu": torch.sparse_coo_tensor(
+                            torch.zeros((1, 1), dtype=torch.long),
+                            torch.ones(1, dtype=torch.uint8),
+                            (r1_cpu.numel(),),
+                        ),
+                        "cuda": r1_cuda,
+                    },
+                    {
+                        "cpu": r1_cpu,
+                        "cuda": torch.empty(16, dtype=torch.uint8, device="meta"),
+                    },
+                    {
+                        "cpu": torch.zeros(r1_cpu.numel(), dtype=torch.float32),
+                        "cuda": r1_cuda,
+                    },
+                    {"cpu": r1_cpu, "cuda": "corrupt_cuda"},
+                ]
+                if cuda_devs:
+                    corrupt_entries.append(
+                        {"cpu": r1_cpu, "cuda": torch.zeros(4, dtype=torch.uint8)}
+                    )
+                for idx_c, bad_entry in enumerate(corrupt_entries):
+                    raw_ckpt = torch.load(
+                        ckpt_per_rank, map_location="cpu", weights_only=True
+                    )
+                    raw_ckpt["rng_state_per_rank"][1] = bad_entry
+                    ckpt_corrupt = pathlib.Path(td) / f"corrupt_entry_{idx_c}.pth"
+                    torch.save(raw_ckpt, ckpt_corrupt)
+                    seen_cpu: List[torch.Tensor] = []
+                    seen_cuda: List[torch.Tensor] = []
+                    for ambient in (44, 77):
+                        torch.default_generator.manual_seed(ambient)
+                        if cuda_devs:
+                            torch.cuda.manual_seed(ambient)
+                        ts_corrupt = _make_state(world_size=2)
+                        ts_corrupt.restore_checkpoint(
+                            ckpt_dir=ckpt_corrupt, device=dev, rank=1
+                        )
+                        self.assertFalse(torch.equal(torch.get_rng_state(), r1_cpu))
+                        seen_cpu.append(torch.get_rng_state().clone())
+                        if cuda_devs:
+                            seen_cuda.append(
+                                torch.cuda.get_rng_state(device=dev).clone()
+                            )
+                    self.assertTrue(torch.equal(seen_cpu[0], seen_cpu[1]))
+                    if cuda_devs:
+                        self.assertTrue(torch.equal(seen_cuda[0], seen_cuda[1]))
+
+                ts_oob = _make_state(world_size=2)
+                ts_oob.restore_checkpoint(
+                    ckpt_dir=ckpt_per_rank, device=torch.device("cpu"), rank=5
+                )
+
+                # 4b) Non-contiguous valid 1-D uint8 RNG tensors restore cleanly!
+                raw_nc = torch.load(
+                    ckpt_per_rank, map_location="cpu", weights_only=True
+                )
+                raw_nc["rng_state_per_rank"][1]["cpu"] = torch.stack(
+                    (r1_cpu, r1_cpu), dim=-1
+                )[:, 0]
+                if cuda_devs and r1_cuda is not None:
+                    raw_nc["rng_state_per_rank"][1]["cuda"] = torch.stack(
+                        (r1_cuda, r1_cuda), dim=-1
+                    )[:, 0]
+                ckpt_nc = pathlib.Path(td) / "noncontig.pth"
+                torch.save(raw_nc, ckpt_nc)
+                torch.default_generator.manual_seed(9999)
+                if cuda_devs:
+                    torch.cuda.manual_seed(9999)
+                ts_nc = _make_state(world_size=2)
+                ts_nc.restore_checkpoint(ckpt_dir=ckpt_nc, device=dev, rank=1)
+                self.assertTrue(torch.equal(torch.get_rng_state(), r1_cpu))
+                if cuda_devs and r1_cuda is not None:
+                    self.assertTrue(
+                        torch.equal(torch.cuda.get_rng_state(device=dev), r1_cuda)
+                    )
+
+            # 5) Real 2-rank CPU Gloo DDP periodic save -> reload -> resume bitwise parity!
+            if _HAS_OMEGACONF and _HAS_EINOPS:
+                import torch.multiprocessing as mp
+
+                unint_out = pathlib.Path(td) / "ddp_unint"
+                part_out = pathlib.Path(td) / "ddp_part"
+                unint_out.mkdir()
+                part_out.mkdir()
+                mp.spawn(
+                    _text_ddp_rng_worker,
+                    args=(
+                        2,
+                        str(pathlib.Path(td) / "store_1"),
+                        str(unint_out),
+                        4,
+                        2,
+                        False,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                mp.spawn(
+                    _text_ddp_rng_worker,
+                    args=(
+                        2,
+                        str(pathlib.Path(td) / "store_2"),
+                        str(part_out),
+                        4,
+                        2,
+                        True,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                mp.spawn(
+                    _text_ddp_rng_worker,
+                    args=(
+                        2,
+                        str(pathlib.Path(td) / "store_3"),
+                        str(part_out),
+                        4,
+                        2,
+                        False,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                s_full = torch.load(
+                    unint_out / "checkpoints" / "checkpoint.pth",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                s_res = torch.load(
+                    part_out / "checkpoints" / "checkpoint.pth",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                self.assertIn("rng_state_per_rank", s_full)
+                self.assertEqual(len(s_full["rng_state_per_rank"]), 2)
+                for k, v in s_full["model"].items():
+                    self.assertTrue(
+                        torch.equal(v, s_res["model"][k]),
+                        f"2-rank DDP resumed model param {k} diverged!",
+                    )
+                for r in range(2):
+                    self.assertTrue(
+                        torch.equal(
+                            s_full["rng_state_per_rank"][r]["cpu"],
+                            s_res["rng_state_per_rank"][r]["cpu"],
+                        ),
+                        f"2-rank DDP resumed rank-{r} CPU RNG diverged!",
+                    )
+
+                # Non-periodic final save (n_iters=3, snapshot=10) also gathers per-rank RNG!
+                final_out = pathlib.Path(td) / "ddp_nonperiodic_final"
+                final_out.mkdir()
+                mp.spawn(
+                    _text_ddp_rng_worker,
+                    args=(
+                        2,
+                        str(pathlib.Path(td) / "store_4"),
+                        str(final_out),
+                        3,
+                        10,
+                        False,
+                    ),
+                    nprocs=2,
+                    join=True,
+                )
+                s_fin = torch.load(
+                    final_out / "checkpoints" / "checkpoint.pth",
+                    map_location="cpu",
+                    weights_only=True,
+                )
+                self.assertEqual(s_fin["step"], 4)
+                self.assertIn("rng_state_per_rank", s_fin)
+                self.assertEqual(len(s_fin["rng_state_per_rank"]), 2)
+
+
+def _text_ddp_rng_worker(
+    rank: int,
+    world_size: int,
+    store_path: str,
+    work_dir: str,
+    n_iters: int,
+    snapshot: int,
+    stop_after_first_save: bool,
+) -> None:
+    import gc
+
+    import torch.distributed as dist
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        worker_stubs: Dict[str, Any] = {
+            **_dummy_hf_stubs(),
+            "wandb": SimpleNamespace(
+                init=lambda **kw: None, finish=lambda exit_code=None: None
+            ),
+        }
+        with _scoped_text_env(worker_stubs):
+            OmegaConf = importlib.import_module("omegaconf").OmegaConf
+
+            data_mod = importlib.import_module("data.data")
+            du_mod = importlib.import_module("data.utils")
+            tr_mod = importlib.import_module("train")
+
+            vocab = 32
+            seq_len = 8
+            cfg = OmegaConf.create(
+                {
+                    "work_dir": work_dir,
+                    "compute": {"ngpus": world_size, "nodes": 1},
+                    "logging": {
+                        "log_freq": 100,
+                        "log_lr_every": 100,
+                        "log_file_name": "stdout.log",
+                        "enable_wandb": False,
+                        "entity": None,
+                        "project": "test",
+                        "group": None,
+                    },
+                    "data": {
+                        "train": "wikitext103",
+                        "valid": "wikitext103",
+                        "cache_dir": work_dir,
+                        "num_workers": 0,
+                    },
+                    "training": {
+                        "batch_size": 4,
+                        "snapshot": snapshot,
+                        "eval_freq": 100,
+                        "perplexity_freq": 100,
+                        "seed": 42,
+                    },
+                    "eval": {
+                        "batch_size": 4,
+                        "sample_batch_size": 2,
+                        "perplexity": False,
+                        "perplexity_batch_size": 2,
+                    },
+                    "optim": {
+                        "lr": 1e-3,
+                        "beta1": 0.9,
+                        "beta2": 0.95,
+                        "eps": 1e-8,
+                        "weight_decay": 0.0,
+                        "fused": False,
+                        "warmup": 0,
+                        "grad_clip": 1.0,
+                        "eta_min_ratio": 0.1,
+                        "n_iters": n_iters,
+                        "log_lr_every": 100,
+                    },
+                    "flow": {
+                        "source_distribution": "mask",
+                        "loss_function": "generalized_kl",
+                        "exponent": 1.0,
+                        "scheduler_type": "polynomial",
+                        "sampling_steps": 4,
+                    },
+                    "model": {
+                        "hidden_size": 32,
+                        "cond_dim": 16,
+                        "length": seq_len,
+                        "n_blocks": 1,
+                        "n_heads": 2,
+                        "dropout": 0.0,
+                        "compile": False,
+                        "time_factor": 1000.0,
+                    },
+                }
+            )
+            data_gen = torch.Generator().manual_seed(777)
+            items = [
+                {"input_ids": torch.randint(0, vocab, (seq_len,), generator=data_gen)}
+                for _ in range(16)
+            ]
+
+            class _DS(torch.utils.data.Dataset):
+                def __len__(self) -> int:
+                    return len(items)
+
+                def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+                    return items[idx]
+
+            ds_obj = _DS()
+            tr_sampler = du_mod.StatefulDistributedSampler(
+                dataset=ds_obj, num_replicas=world_size, rank=rank, seed=42
+            )
+            te_sampler = du_mod.StatefulDistributedSampler(
+                dataset=ds_obj, num_replicas=world_size, rank=rank, seed=42
+            )
+            data_state = data_mod.DataState(
+                train=data_mod.Dataset(dataset=ds_obj, sampler=tr_sampler),
+                test=data_mod.Dataset(dataset=ds_obj, sampler=te_sampler),
+            )
+
+            class _Tok:
+                vocab_size = vocab
+
+            class _QuietLogger:
+                def __init__(self, **_kw: Any) -> None:
+                    pass
+
+                def info(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def warning(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def log_devices(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def log_lr(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def log_metric(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def finish(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+            class _StopAfterSnapshot(RuntimeError):
+                pass
+
+            orig_save = tr_mod.TrainState.save_checkpoint
+
+            def _save_and_maybe_stop(self_ts: Any, *a: Any, **kw: Any) -> Any:
+                out = orig_save(self_ts, *a, **kw)
+                if stop_after_first_save:
+                    dist.barrier()
+                    raise _StopAfterSnapshot("simulated kill after step-2 snapshot")
+                return out
+
+            with (
+                patch.object(tr_mod.torch.cuda, "is_available", return_value=False),
+                patch.object(tr_mod.logging, "TrainLogger", _QuietLogger),
+                patch.object(
+                    tr_mod,
+                    "GPT2TokenizerFast",
+                    SimpleNamespace(from_pretrained=lambda *_a, **_kw: _Tok()),
+                ),
+                patch.object(tr_mod.data, "get_data_state", return_value=data_state),
+                patch.object(
+                    tr_mod.TrainState, "save_checkpoint", _save_and_maybe_stop
+                ),
+            ):
+                try:
+                    tr_mod.run_train(rank=rank, cfg=cfg)
+                except _StopAfterSnapshot:
+                    pass
+            gc.collect()
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -543,7 +543,7 @@ class TestImageR3Fixes(unittest.TestCase):
                     patch.object(
                         train_mod, "instantiate_model", side_effect=_instantiate_seeded
                     ),
-                    patch.object(train_mod, "load_model"),
+                    patch.object(train_mod, "load_model", return_value=None),
                 ):
                     train_mod._run(ns_red)
                 saved_args = json.loads(
