@@ -457,6 +457,32 @@ class TestDiscreteLifecycleAndMixtureAlignment(unittest.TestCase):
                     z_245, x_24, torch.full((2, 4, 1, 1), 0.5, device=dev)
                 )
                 self.assertEqual(tuple(u_2411.shape), (2, 4, 5))
+                # When B == L == 2, explicit leading broadcast t=(K, 2, 1, 1) for K=1, 2, 3 preserves (K, 2, 2, 5) and per-batch grads
+                z_225 = torch.zeros((2, 2, 5), device=dev)
+                x_22 = torch.zeros((2, 2), device=dev, dtype=torch.long)
+                for k_eq in (1, 2, 3):
+                    t_eq = (
+                        torch.tensor([0.25, 0.75], device=dev)
+                        .view(1, 2, 1, 1)
+                        .expand(k_eq, 2, 1, 1)
+                        .clone()
+                        .requires_grad_(True)
+                    )
+                    u_eq = p_ot.posterior_to_velocity(z_225, x_22, t_eq)
+                    self.assertEqual(tuple(u_eq.shape), (k_eq, 2, 2, 5))
+                    torch.testing.assert_close(
+                        u_eq[0, :, 0, 1],
+                        torch.tensor([0.2 / 0.75, 0.2 / 0.25], device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    (gt_eq,) = torch.autograd.grad(u_eq[0, :, 0, 1].sum(), (t_eq,))
+                    torch.testing.assert_close(
+                        gt_eq[0].flatten(),
+                        torch.tensor([0.2 / (0.75**2), 0.2 / (0.25**2)], device=dev),
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
 
                 # 2. CondOT FP32 logits + FP16 t=[255/256] requires_grad -> finite 32768 and point-mass 0
                 t16 = torch.tensor(

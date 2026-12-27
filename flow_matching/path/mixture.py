@@ -93,14 +93,28 @@ def _is_builtin_condot_call(scheduler: ConvexScheduler) -> bool:
 
 
 def _align_time_to_batch(t: Tensor, batch_shape: torch.Size) -> Tensor:
-    """Align validated ``t`` to ``(*batch_shape, 1)``, preserving leading broadcast dims."""
+    """Align validated ``t`` to ``(*batch_shape, 1)``, preserving explicit leading broadcasts."""
     target_ndim = len(batch_shape) + 1
     if t.ndim > target_ndim:
-        if all(
-            _guard_or_false(t.shape[i] == batch_shape[i])
-            or _guard_or_false(t.shape[i] == 1)
-            for i in range(len(batch_shape))
-        ):
+        n_b = len(batch_shape)
+        # Squeeze pure column time (B, 1, ..., 1) -> (B, 1, ..., 1) of rank target_ndim.
+        is_col_t = (
+            n_b > 0
+            and _guard_or_false(t.shape[0] == batch_shape[0])
+            and all(_guard_or_false(sz == 1) for sz in t.shape[1:])
+        )
+        # Also squeeze exact (*batch_shape, 1, ..., 1) when it is NOT already a valid
+        # right-aligned full-rank leading broadcast (e.g. (2, 4, 1, 1) on (2, 4, 5)),
+        # so explicit leading-axis broadcasts like (K, B, 1, 1) stay untouched even when B == L.
+        valid_right_bcast = all(
+            _guard_or_false(t.shape[t.ndim - 1 - n_b + i] == batch_shape[i])
+            or _guard_or_false(t.shape[t.ndim - 1 - n_b + i] == 1)
+            for i in range(n_b)
+        )
+        exact_prefix = n_b > 0 and all(
+            _guard_or_false(t.shape[i] == batch_shape[i]) for i in range(n_b)
+        )
+        if is_col_t or (exact_prefix and not valid_right_bcast):
             return t.reshape(t.shape[:target_ndim])
         return t
     t_aligned = t
