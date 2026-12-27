@@ -1597,6 +1597,25 @@ class TestManifoldNumerics(unittest.TestCase):
                         torch.ones(1, dtype=dt_vj, device=dev),
                     )
                     self.assertGreater(float(s_sub_v.dx_t.item()), 0.0)
+                # Translation invariance on offset adjacent floats (1e8->1e8+8 FP32,
+                # 1e16->1e16+2 FP64 under Poly(2) at t=0.35 -> 5.6 and 1.4, NOT 8 / 1)!
+                for dt_ti, base_ti, delta_ti in (
+                    (torch.float32, 1e8, 8.0),
+                    (torch.float64, 1e16, 2.0),
+                ):
+                    s_ti = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=2.0), euc
+                    ).sample(
+                        torch.tensor([[base_ti]], dtype=dt_ti, device=dev),
+                        torch.tensor([[base_ti + delta_ti]], dtype=dt_ti, device=dev),
+                        torch.tensor([0.35], dtype=dt_ti, device=dev),
+                    )
+                    torch.testing.assert_close(
+                        s_ti.dx_t,
+                        torch.tensor([[0.7 * delta_ti]], dtype=dt_ti, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
 
                 for man_ct in (euc, FlatTorus(), sp, ball):
                     p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))

@@ -475,20 +475,19 @@ def _euclidean_interp(
 
 
 def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor) -> Tensor:
-    """Compute ``d_alpha * (x_1 - x_0)`` without ``d_alpha * 2`` or ``/2`` VJP overflow.
+    """Compute ``d_alpha * (x_1 - x_0)`` with overflow-safe fallback and exact VJP.
 
-    For ``|d_alpha| <= 1``, ``d_alpha * x_1 - d_alpha * x_0`` cannot overflow on
-    finite endpoints (handling ``+-0.75 * finfo.max``, subnormals, and large
-    upstream cotangents). For ``|d_alpha| > 1``, any representable velocity implies
-    ``|x_1 - x_0| < finfo.max``, so ``d_alpha * (x_1 - x_0)`` preserves exact
-    forward values, subnormal amplification, equal-endpoint cancellation, and VJPs
-    (e.g. ``d_alpha = 2^127`` or ``float16(40000)``).
+    Uses ``d_alpha * (x_1 - x_0)`` whenever ``x_1 - x_0`` is finite (preserving
+    translation invariance such as ``1e8 -> 1e8 + 8``, subnormal amplification,
+    and exact large-cotangent / large-``d_alpha`` VJPs without ``*2 / *0.5``
+    overflow), falling back to ``d_alpha * x_1 - d_alpha * x_0`` only where
+    ``x_1 - x_0`` overflows finite opposite-sign spans (e.g. ``+-0.75 * finfo.max``).
     """
     da = d_alpha.to(dtype=x_0.dtype)
-    small_da = da.abs() <= 1.0
-    zero = x_0.new_zeros(())
-    u_hi = torch.where(small_da, zero, x_1 - x_0)
-    return torch.where(small_da, torch.add(da * x_1, da * x_0, alpha=-1.0), da * u_hi)
+    u = x_1 - x_0
+    u_fin = torch.isfinite(u)
+    safe_u = torch.where(u_fin, u, x_0.new_zeros(()))
+    return torch.where(u_fin, da * safe_u, torch.add(da * x_1, da * x_0, alpha=-1.0))
 
 
 class Euclidean(_TrackedOverrideMixin, Manifold):
