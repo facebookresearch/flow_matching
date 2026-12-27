@@ -15,6 +15,7 @@ from flow_matching.utils.manifolds.manifold import (
     _exact_diff_to_float64,
     _is_compiling,
     _promoted_float_dtype,
+    _split_int_exact,
 )
 from flow_matching.utils.manifolds.so3 import _mark_dynamo_constant
 
@@ -58,17 +59,52 @@ class FlatTorus(Manifold):
     @staticmethod
     def _wrap_to_half_open(val: Tensor) -> Tensor:
         two_pi = 2.0 * math.pi
-        wrapped = val % two_pi
+        out_dtype = _promoted_float_dtype(val, val)
+        if not val.is_floating_point():
+            if val.device.type == "mps":
+                wrapped_w = val.to(dtype=torch.float32) % two_pi
+            else:
+                hi, lo = _split_int_exact(val)
+                is_big = hi.abs() > 1e3
+                safe_hi_big = torch.where(is_big, hi, hi.new_zeros(()))
+                ang_big = torch.atan2(torch.sin(safe_hi_big), torch.cos(safe_hi_big))
+                rem_big = (ang_big + lo) % two_pi
+                rem_small = ((hi % two_pi) + (lo % two_pi)) % two_pi
+                wrapped_w = torch.where(is_big, rem_big, rem_small)
+            wrapped = wrapped_w.to(dtype=out_dtype)
+        else:
+            work_dt = torch.float32 if val.device.type == "mps" else torch.float64
+            v_w = val.to(dtype=work_dt) if val.dtype != work_dt else val
+            v_det = v_w.detach()
+            is_fin = torch.isfinite(v_det)
+            is_big = is_fin & (v_det.abs() > 1e3)
+            # For |val| > 1e3 (up to 2**127), libm sin/cos uses exact Payne-Hanek
+            # range reduction with unit derivative d/dv atan2(sin(v), cos(v)) == 1.
+            safe_small = torch.where(is_fin & (~is_big), v_w, v_w.new_zeros(()))
+            safe_big = torch.where(is_big, v_w, v_w.new_zeros(()))
+            rem_small = safe_small % two_pi
+            ang_big = torch.atan2(torch.sin(safe_big), torch.cos(safe_big))
+            rem_big = torch.where(ang_big < 0.0, ang_big + two_pi, ang_big)
+            wrapped_w = torch.where(
+                ~is_fin,
+                v_w.new_full((), float("nan")),
+                torch.where(is_big, rem_big, rem_small),
+            )
+            wrapped = (
+                wrapped_w.to(dtype=out_dtype) if work_dt != out_dtype else wrapped_w
+            )
         # Match IEEE-754 tie-to-even thresholds for fp16/bf16 so TorchInductor
         # fp32-fused comparisons also wrap values that round up to dtype(2*pi),
-        # and subtract wrapped.detach() to yield exact 0.0 with unit derivative.
+        # subtract wrapped.detach() to yield exact +0.0 with unit derivative,
+        # and canonicalize -0.0 to +0.0.
         if wrapped.dtype == torch.float16:
             at_limit = wrapped.float() >= 6.279296875
         elif wrapped.dtype == torch.bfloat16:
             at_limit = wrapped.float() > 6.265625
         else:
             at_limit = wrapped >= wrapped.new_full((), two_pi)
-        return torch.where(at_limit, wrapped - wrapped.detach(), wrapped)
+        out = torch.where(at_limit, wrapped - wrapped.detach(), wrapped)
+        return out + 0.0
 
     def expmap(self, x: Tensor, u: Tensor) -> Tensor:
         r"""Compute the exponential map :math:`(x + u) \bmod 2\pi` in :math:`[0, 2\pi)^D`.
@@ -80,6 +116,38 @@ class FlatTorus(Manifold):
         Returns:
             Tensor: Resulting point wrapped into half-open :math:`[0, 2\pi)^D`.
         """
+        out_dtype = _promoted_float_dtype(x, u)
+        if not x.is_floating_point() or not u.is_floating_point():
+            if x.device.type == "mps":
+                wrapped = self._wrap_to_half_open(
+                    x.to(dtype=torch.float32) + u.to(dtype=torch.float32)
+                )
+                return self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
+            # Split integer operands into exact (hi, lo) float64 parts before
+            # adding so 64-bit integer low bits are preserved across expmap, then
+            # re-wrap after narrowing so out_dtype stays strictly in [0, 2*pi).
+            x_hi, x_lo = (
+                _split_int_exact(x)
+                if not x.is_floating_point()
+                else (x.to(dtype=torch.float64), x.new_zeros((), dtype=torch.float64))
+            )
+            u_hi, u_lo = (
+                _split_int_exact(u)
+                if not u.is_floating_point()
+                else (u.to(dtype=torch.float64), u.new_zeros((), dtype=torch.float64))
+            )
+            two_pi = 2.0 * math.pi
+            hi_r = self._wrap_to_half_open(x_hi) + self._wrap_to_half_open(u_hi)
+            wrapped = self._wrap_to_half_open((hi_r + x_lo + u_lo) % two_pi)
+            return (
+                wrapped
+                if out_dtype == torch.float64
+                else self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
+            )
+        if out_dtype in (torch.float16, torch.bfloat16):
+            work_dt = torch.float32 if x.device.type == "mps" else torch.float64
+            wrapped = self._wrap_to_half_open(x.to(dtype=work_dt) + u.to(dtype=work_dt))
+            return self._wrap_to_half_open(wrapped.to(dtype=out_dtype))
         return self._wrap_to_half_open(x + u)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
@@ -248,15 +316,17 @@ class FlatTorus(Manifold):
             and _promoted_float_dtype(x_0, x_1) in (torch.float16, torch.bfloat16)
         ):
             # Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and
-            # ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).
+            # ``d_alpha_t * u`` (0-D scalar coefficients promote 0-D half points
+            # but do not promote >= 1-D half points).
+            both_scalar = x_0.ndim == 0 and x_1.ndim == 0
             xt_dtype = (
                 _promoted_float_dtype(alpha_t, x_0)
-                if alpha_t.ndim > 0 and alpha_t.is_floating_point()
+                if (alpha_t.ndim > 0 or both_scalar) and alpha_t.is_floating_point()
                 else x_0.dtype
             )
             out_dtype = (
                 _promoted_float_dtype(d_alpha_t, x_0)
-                if d_alpha_t.ndim > 0 and d_alpha_t.is_floating_point()
+                if (d_alpha_t.ndim > 0 or both_scalar) and d_alpha_t.is_floating_point()
                 else x_0.dtype
             )
             acc_dtype = (
@@ -282,11 +352,17 @@ class FlatTorus(Manifold):
             )
             dx_t = (da_w * u_w).to(dtype=out_dtype)
             if alpha_t.requires_grad and not d_alpha_t.requires_grad:
-                dx_t = dx_t + 0.0 * alpha_t
+                safe_a = torch.where(
+                    torch.isfinite(alpha_t.detach()), alpha_t, alpha_t.new_zeros(())
+                )
+                dx_t = dx_t + (0.0 * safe_a).to(dtype=dx_t.dtype)
             return x_t, dx_t
         u = self.logmap(x_0, x_1)
         x_t = self.expmap(x_0, alpha_t * u)
         dx_t = d_alpha_t * u
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
-            dx_t = dx_t + 0.0 * alpha_t
+            safe_a = torch.where(
+                torch.isfinite(alpha_t.detach()), alpha_t, alpha_t.new_zeros(())
+            )
+            dx_t = dx_t + (0.0 * safe_a).to(dtype=dx_t.dtype)
         return x_t, dx_t

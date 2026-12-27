@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
+import platform
 from typing import Any, Callable, ContextManager, Optional, Tuple, Type, TypeVar
 
 import torch
@@ -36,6 +37,11 @@ def _parse_torch_major_minor() -> Tuple[int, int]:
 
 
 _TORCH_MAJOR_MINOR: Tuple[int, int] = _parse_torch_major_minor()
+# Upstream PyTorch 2.3.x aarch64 CPU MKLDNN batched 3x3 matmul introduces ~1e-3
+# error on FP32 rotations; fall back to exact multiply-sum there.
+_USE_CPU_MATMUL_3X3: bool = not (
+    platform.machine().lower() in ("aarch64", "arm64") and _TORCH_MAJOR_MINOR == (2, 3)
+)
 
 
 def _mark_dynamo_constant(fn: _FnT) -> _FnT:
@@ -73,9 +79,10 @@ def _broadcast_pair(a: Tensor, b: Tensor) -> Tuple[Tensor, Tensor]:
 
 
 def _matmul3x3(a: Tensor, b: Tensor) -> Tensor:
-    """Multiply 3x3 matrices (eager CPU uses ``torch.matmul``; CUDA/compile/functorch use broadcast multiply-sum to avoid PyTorch 2.4-2.16 vmap(jvp) matmul crashes)."""
+    """Multiply 3x3 matrices (eager CPU uses ``torch.matmul`` except PyTorch 2.3 aarch64 MKLDNN; CUDA/compile/functorch use broadcast multiply-sum)."""
     if (
         a.device.type == "cpu"
+        and _USE_CPU_MATMUL_3X3
         and not _is_compiling()
         and not torch._C._are_functorch_transforms_active()
     ):
@@ -341,6 +348,24 @@ def _davenport_jacobi_so3_r0(m: Tensor, *, keep_work_dtype: bool = False) -> Ten
     return out if keep_work_dtype else out.to(dtype=orig_dtype)
 
 
+def _promoted_geodesic_float_dtype(
+    x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
+) -> torch.dtype:
+    """Promote floating dtypes across endpoints and geodesic coefficients without leaking default_dtype."""
+    for t in (x_0, x_1, alpha_t, d_alpha_t):
+        if t.dtype.is_complex:
+            raise TypeError("Manifold operations do not support complex tensors.")
+    float_dtypes = [
+        t.dtype for t in (x_0, x_1, alpha_t, d_alpha_t) if t.dtype.is_floating_point
+    ]
+    if not float_dtypes:
+        return torch.get_default_dtype()
+    if torch.float64 in float_dtypes:
+        return torch.float64
+    first = float_dtypes[0]
+    return first if all(dt == first for dt in float_dtypes) else torch.float32
+
+
 def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
     """Compute ``exp(skew)`` via Rodrigues' formula with smooth small-angle series."""
     small = theta_sq < 1e-4
@@ -354,6 +379,70 @@ def _rodrigues_exp(skew: Tensor, theta_sq: Tensor) -> Tensor:
     b = torch.where(small, b_small, (1.0 - torch.cos(theta)) / safe_sq)
     eye = torch.eye(3, device=skew.device, dtype=skew.dtype).expand_as(skew)
     return eye + a.unsqueeze(-1) * skew + b.unsqueeze(-1) * _matmul3x3(skew, skew)
+
+
+def _rodrigues_exp_scale_safe(
+    skew: Tensor, omega: Tensor, pre_scale: Optional[Tensor] = None
+) -> Tuple[Tensor, Tensor]:
+    """Scale-safe ``exp(skew)`` handling large finite tangents without square overflow.
+
+    When ``pre_scale`` (shape ``(*batch, 1)``, detached, ``>= 1.0``) is provided,
+    ``skew`` and ``omega`` are already divided by ``pre_scale`` so even tangents
+    near ``finfo.max`` never overflow before skew-symmetrization.
+
+    Returns ``(rot_matrix, overflow_mask)`` where ``overflow_mask`` has shape
+    ``omega.shape[:-1]`` and flags rows where even the L-inf rescaled angle
+    ``theta`` overflows ``finfo.max`` or inputs are non-finite.
+    """
+    zero_s = skew.new_zeros(())
+    one_s = skew.new_ones(())
+    max_abs = omega.detach().abs().amax(dim=-1, keepdim=True)
+    bad_in = ~torch.isfinite(max_abs)
+    big_thresh = 1e150 if skew.dtype == torch.float64 else 1e15
+    if pre_scale is not None:
+        is_big = ((pre_scale > 1.0) | (max_abs > big_thresh)) & (~bad_in)
+    else:
+        is_big = (max_abs > big_thresh) & (~bad_in)
+    mask_norm = is_big | bad_in
+    mask_norm_mat = mask_norm.unsqueeze(-1)
+    is_big_mat = is_big.unsqueeze(-1)
+
+    # Normal rows: keep exact _rodrigues_exp with big/non-finite rows zeroed before squaring.
+    skew_norm = torch.where(mask_norm_mat, zero_s, skew)
+    omega_norm = torch.where(mask_norm, zero_s, omega)
+    theta_sq_norm = (omega_norm * omega_norm).sum(dim=-1, keepdim=True)
+    rot_norm = _rodrigues_exp(skew_norm, theta_sq_norm)
+
+    # Huge finite rows: rescale by L-inf norm before squaring so ||omega||^2
+    # never overflows to +inf and 1st/2nd-order sibling gradients stay finite.
+    inner_scale = torch.where(is_big & (max_abs > 0.0), max_abs, one_s)
+    omega_big = torch.where(is_big, omega / inner_scale, zero_s)
+    skew_big = torch.where(is_big_mat, skew / inner_scale.unsqueeze(-1), zero_s)
+    norm_u_sq = (omega_big * omega_big).sum(dim=-1, keepdim=True)
+    has_norm = is_big & (norm_u_sq.detach() > 0.0)
+    norm_u = torch.sqrt(torch.where(has_norm, norm_u_sq, one_s))
+    total_scale = pre_scale * inner_scale if pre_scale is not None else inner_scale
+    fmax = float(torch.finfo(skew.dtype).max)
+    # Detect theta = total_scale * norm_u overflow BEFORE multiplying so even
+    # 2nd-order AD never computes 0 * inf on unselected overflowing rows.
+    theta_ov = (
+        bad_in
+        | (has_norm & (total_scale > (fmax / norm_u.detach().clamp_min(1.0))))
+        | (is_big & (~torch.isfinite(total_scale)))
+    )
+    safe_scale_t = torch.where(has_norm & (~theta_ov), total_scale, zero_s)
+    safe_theta = safe_scale_t * torch.where(has_norm & (~theta_ov), norm_u, zero_s)
+    unit_skew = torch.where(
+        (has_norm & (~theta_ov)).unsqueeze(-1), skew_big / norm_u.unsqueeze(-1), zero_s
+    )
+    eye = torch.eye(3, device=skew.device, dtype=skew.dtype).expand_as(skew)
+    rot_big = (
+        eye
+        + torch.sin(safe_theta).unsqueeze(-1) * unit_skew
+        + (1.0 - torch.cos(safe_theta)).unsqueeze(-1) * _matmul3x3(unit_skew, unit_skew)
+    )
+    rot = torch.where(is_big_mat, rot_big, rot_norm)
+    return rot, theta_ov.squeeze(-1)
 
 
 def _rot_rel_log_vec(r0: Tensor, r1: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
@@ -653,12 +742,20 @@ class SO3(_TrackedOverrideMixin, Manifold):
         safe_u = torch.where(nf_mat, torch.zeros_like(u_mat), u_mat)
 
         with _autocast_disabled(r_mat.device.type):
-            body = _matmul3x3(safe_r.transpose(-2, -1), safe_u)
+            # Pre-scale huge finite tangents (e.g. 2e38 * K in float32) before
+            # R^T u and 0.5 * (body - body^T) so neither overflows finfo.max.
+            u_max = safe_u.detach().abs().amax(dim=(-2, -1), keepdim=True)
+            big_u_thresh = 1e150 if acc_dtype == torch.float64 else 1e15
+            u_pre_scale = torch.where(u_max > big_u_thresh, u_max, safe_u.new_ones(()))
+            body = _matmul3x3(safe_r.transpose(-2, -1), safe_u / u_pre_scale)
             skew = 0.5 * (body - body.transpose(-2, -1))
             omega = _vee(skew)
-            theta_sq = (omega * omega).sum(dim=-1, keepdim=True)
-            out = _matmul3x3(safe_r, _rodrigues_exp(skew, theta_sq))
-            out = torch.where(nf_mat, torch.full_like(out, float("nan")), out)
+            exp_skew, theta_ov = _rodrigues_exp_scale_safe(
+                skew, omega, pre_scale=u_pre_scale.squeeze(-1)
+            )
+            out = _matmul3x3(safe_r, exp_skew)
+            bad_mat = (non_finite | theta_ov).unsqueeze(-1).unsqueeze(-1)
+            out = torch.where(bad_mat, torch.full_like(out, float("nan")), out)
         return out.reshape(*out.shape[:-2], 9).to(dtype=out_dtype)
 
     def logmap(self, x: Tensor, y: Tensor) -> Tensor:
@@ -773,11 +870,7 @@ class SO3(_TrackedOverrideMixin, Manifold):
         r0_raw = _as_flat_so3(x_0, "x_0")
         r1_raw = _as_flat_so3(x_1, "x_1")
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
-        base_dtype = _promoted_float_dtype(x_0, x_1)
-        coeff_dtype = _promoted_float_dtype(alpha_t, d_alpha_t)
-        out_dtype = _promoted_float_dtype(
-            torch.empty((), dtype=base_dtype), torch.empty((), dtype=coeff_dtype)
-        )
+        out_dtype = _promoted_geodesic_float_dtype(x_0, x_1, alpha_t, d_alpha_t)
         acc_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
 
         r0, r1 = _broadcast_pair(r0_raw.to(dtype=acc_dtype), r1_raw.to(dtype=acc_dtype))
@@ -796,9 +889,34 @@ class SO3(_TrackedOverrideMixin, Manifold):
 
         with _autocast_disabled(r0.device.type):
             skew = _hat(omega)
-            scaled_skew = safe_a.unsqueeze(-1) * skew
-            theta_sq = (safe_a * omega).square().sum(dim=-1, keepdim=True)
-            r_t = _matmul3x3(safe_r0, _rodrigues_exp(scaled_skew, theta_sq))
+            # Detect alpha_t * ||omega||_2 overflow BEFORE multiplying safe_a * omega
+            # so even 2nd-order AD never computes 0 * inf on unselected huge-alpha rows.
+            fmax = float(torch.finfo(acc_dtype).max)
+            omega_norm_d = torch.linalg.vector_norm(
+                omega.detach(), dim=-1, keepdim=True
+            )
+            a_abs_d = safe_a.detach().abs()
+            ov_s = (
+                (omega_norm_d > 0.0)
+                & (a_abs_d > (fmax / omega_norm_d.clamp_min(1e-30)))
+            ).squeeze(-1)
+            big_a_thresh = 1e150 if acc_dtype == torch.float64 else 1e15
+            a_pre_scale = torch.where(
+                (~ov_s.unsqueeze(-1)) & (a_abs_d > big_a_thresh),
+                a_abs_d,
+                safe_a.new_ones(()),
+            )
+            safe_a_ok = torch.where(
+                ov_s.unsqueeze(-1), torch.zeros_like(safe_a), safe_a / a_pre_scale
+            )
+            scaled_omega = safe_a_ok * omega
+            scaled_skew = safe_a_ok.unsqueeze(-1) * skew
+            exp_skew, theta_ov = _rodrigues_exp_scale_safe(
+                scaled_skew, scaled_omega, pre_scale=a_pre_scale
+            )
+            nf_pos = nf_pos | ov_s | theta_ov
+            nf_vel = nf_vel | ov_s | theta_ov
+            r_t = _matmul3x3(safe_r0, exp_skew)
             dr_t = safe_da.unsqueeze(-1) * _matmul3x3(r_t, skew)
 
             r_t = torch.where(
