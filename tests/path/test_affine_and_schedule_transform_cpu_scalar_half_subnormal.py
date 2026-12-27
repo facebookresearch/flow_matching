@@ -436,6 +436,22 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
             r_sel = torch.tensor([1e-312], dtype=torch.float64, requires_grad=True)
             (gr_sel,) = torch.autograd.grad(stm(x, r_sel).sum(), (r_sel,))
             self.assertEqual(gr_sel.item(), 0.0)
+            # Under torch.no_grad(), forward-mode AD (torch.func.jvp and native dual_level)
+            # must also keep 0.0 tangent on subnormal row (never NaN).
+            x2_j = torch.ones((2, 1), dtype=torch.float64)
+            r_j = torch.tensor([1e-312, 0.5], dtype=torch.float64)
+            dr_j = torch.tensor([0.0, 1.0], dtype=torch.float64)
+            with torch.no_grad():
+                jvp_ng = torch.func.jvp(lambda rr: stm(x2_j, rr), (r_j,), (dr_j,))
+                self.assertTrue(torch.isfinite(jvp_ng[1]).all())
+                self.assertEqual(jvp_ng[1][0, 0].item(), 0.0)
+                with torch.autograd.forward_ad.dual_level():
+                    r_dual = torch.autograd.forward_ad.make_dual(r_j, dr_j)
+                    out_dual = stm(x2_j, r_dual)
+                    tan_dual = torch.autograd.forward_ad.unpack_dual(out_dual).tangent
+                    assert tan_dual is not None
+                    self.assertTrue(torch.isfinite(tan_dual).all())
+                    self.assertEqual(tan_dual[0, 0].item(), 0.0)
 
         # FlatSubnormalSched at r=0.0 preserves exact finite gradient 2e156 (no regression vs parent!)
         stm_flat = ScheduleTransformedModel(

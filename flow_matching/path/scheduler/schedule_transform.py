@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import sys
 from fractions import Fraction
 from typing import Any, cast, Optional
 
@@ -1079,7 +1080,19 @@ class ScheduleTransformedModel(ModelWrapper):
                             # is finite. Mask safe_k per branch so unselected branches
                             # never divide by subnormal kappa in backward, and detach
                             # k^(1/n - 1) when its derivative k^(1/n - 2) overflows.
-                            if not torch.is_grad_enabled():
+                            if not torch.is_grad_enabled() and (
+                                safe_k.dtype != torch.float64
+                                or (
+                                    torch.autograd.forward_ad._current_level < 0
+                                    and not (
+                                        "torch._dynamo" in sys.modules
+                                        and torch._dynamo.is_compiling()
+                                    )
+                                    and not torch._C._functorch.is_functorch_wrapped_tensor(
+                                        safe_k
+                                    )
+                                )
+                            ):
                                 # Without autograd only the values matter: fall back to
                                 # k^(1/n - 1) * d_kappa / n where d_kappa / kappa overflows.
                                 dk_over_k = d_kappa_p / safe_k
