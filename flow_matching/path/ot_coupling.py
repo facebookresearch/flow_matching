@@ -213,6 +213,7 @@ def _pairwise_cost_matrix(
         use_f64_work = x_0.device.type != "mps" and (
             acc_dtype == torch.float64
             or sym_batch
+            or x0_flat.numel() <= 1_000_000
             or batch_size * batch_size * feat_all <= 16_000_000
         )
         work_dtype = torch.float64 if use_f64_work else acc_dtype
