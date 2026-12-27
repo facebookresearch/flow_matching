@@ -379,8 +379,11 @@
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds</span><span class="w"> </span><span class="kn">import</span> <span class="n">Manifold</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_euclidean_half_disp</span><span class="p">,</span>
+    <span class="n">_euclidean_interp</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
     <span class="n">_promoted_geodesic_dtype</span><span class="p">,</span>
+    <span class="n">Euclidean</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.poincare</span><span class="w"> </span><span class="kn">import</span> <span class="n">PoincareBall</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.product</span><span class="w"> </span><span class="kn">import</span> <span class="n">ProductManifold</span>
@@ -432,13 +435,12 @@
 <span class="sd">    Returns:</span>
 <span class="sd">        Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.</span>
 <span class="sd">    """</span>
-
+    <span class="n">is_plain_euclidean</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="nb">type</span><span class="p">(</span><span class="n">manifold</span><span class="p">)</span> <span class="ow">is</span> <span class="n">Euclidean</span> <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_default_expmap_logmap</span><span class="p">()</span>
+    <span class="p">)</span>
     <span class="n">deferred_disp</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_build_geodesic_endpoints</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
     <span class="n">both_int</span> <span class="o">=</span> <span class="ow">not</span> <span class="n">start_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">end_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
-    <span class="c1"># Promote half-precision endpoints to float32 before logmap so large boundary</span>
-    <span class="c1"># tangents (e.g. near-boundary PoincareBall antipodes or large fp16 Euclidean</span>
-    <span class="c1"># spans) are not quantized or overflowed before evaluating at time t.</span>
-    <span class="n">promote_half</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="n">has_half_endpoint</span> <span class="o">=</span> <span class="p">(</span>
         <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="kc">None</span>
         <span class="ow">and</span> <span class="n">start_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
         <span class="ow">and</span> <span class="n">end_point</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
@@ -447,7 +449,15 @@
             <span class="ow">or</span> <span class="n">end_point</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
         <span class="p">)</span>
     <span class="p">)</span>
-    <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">promote_half</span> <span class="o">=</span> <span class="ow">not</span> <span class="n">is_plain_euclidean</span> <span class="ow">and</span> <span class="n">has_half_endpoint</span>
+    <span class="k">if</span> <span class="n">is_plain_euclidean</span><span class="p">:</span>
+        <span class="c1"># Reject complex endpoints eagerly; defer subtraction until t's dtype is</span>
+        <span class="c1"># known so float64 t promotes float32 endpoints before computing y - x.</span>
+        <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+        <span class="n">shooting_tangent_vec</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">deferred_disp</span> <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">start_point</span>
+        <span class="p">)</span>
+    <span class="k">elif</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">shooting_tangent_vec</span> <span class="o">=</span> <span class="n">deferred_disp</span>
     <span class="k">elif</span> <span class="n">promote_half</span><span class="p">:</span>
         <span class="n">pt_work_dtype</span> <span class="o">=</span> <span class="p">(</span>
@@ -468,13 +478,84 @@
 <span class="sd">            t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.</span>
 
 <span class="sd">        Raises:</span>
+<span class="sd">            TypeError: If ``t`` has a complex dtype.</span>
 <span class="sd">            ValueError: If ``t`` has more than 1 dimension.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: geodesic path evaluated at time t.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Manifold operations do not support complex tensors, got t with dtype </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"t must be a 0-D scalar or 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="n">is_plain_euclidean</span>
+            <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">Euclidean</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_default_expmap_logmap</span><span class="p">()</span>
+        <span class="p">):</span>
+            <span class="n">out_euc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">both_int</span>
+                <span class="k">else</span> <span class="n">_promoted_geodesic_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="n">acc_euc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">out_euc_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+            <span class="p">)</span>
+            <span class="n">x0_e</span> <span class="o">=</span> <span class="n">start_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+            <span class="n">x1_e</span> <span class="o">=</span> <span class="n">end_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+            <span class="n">half_e</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">deferred_disp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span> <span class="o">*</span> <span class="mf">0.5</span>
+                <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                <span class="k">else</span> <span class="n">_euclidean_half_disp</span><span class="p">(</span><span class="n">x0_e</span><span class="p">,</span> <span class="n">x1_e</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="n">t_e</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_euc_dtype</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="n">out_e</span> <span class="o">=</span> <span class="n">_euclidean_interp</span><span class="p">(</span><span class="n">x0_e</span><span class="p">,</span> <span class="n">x1_e</span><span class="p">,</span> <span class="n">t_e</span><span class="p">,</span> <span class="n">half_e</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">out_e</span> <span class="o">=</span> <span class="n">_euclidean_interp</span><span class="p">(</span>
+                    <span class="n">x0_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span>
+                    <span class="n">x1_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span>
+                    <span class="n">t_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">),</span>
+                    <span class="n">half_e</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span>
+                <span class="p">)</span>
+            <span class="k">return</span> <span class="p">(</span>
+                <span class="n">out_e</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_euc_dtype</span><span class="p">)</span> <span class="k">if</span> <span class="n">out_e</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">out_euc_dtype</span> <span class="k">else</span> <span class="n">out_e</span>
+            <span class="p">)</span>
+
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">is_plain_euclidean</span><span class="p">:</span>
+            <span class="c1"># An instance override (e.g. manifold.expmap/logmap = ...) was attached</span>
+            <span class="c1"># AFTER geodesic() created this closure; fall back to manifold.logmap /</span>
+            <span class="c1"># expmap, preserving half-precision promotion when endpoints are fp16/bf16.</span>
+            <span class="n">has_default_log</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">Euclidean</span><span class="p">)</span> <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_default_logmap</span><span class="p">()</span>
+            <span class="p">)</span>
+            <span class="k">if</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">has_default_log</span><span class="p">:</span>
+                <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">both_int</span>
+                    <span class="k">else</span> <span class="n">_promoted_geodesic_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="p">)</span>
+                <span class="n">base_pt</span> <span class="o">=</span> <span class="n">start_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                <span class="n">tangent</span> <span class="o">=</span> <span class="n">deferred_disp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                <span class="n">t_eval</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="k">elif</span> <span class="n">has_half_endpoint</span><span class="p">:</span>
+                <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_geodesic_dtype</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+                <span class="p">)</span>
+                <span class="n">base_pt</span> <span class="o">=</span> <span class="n">start_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                <span class="n">tangent</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">base_pt</span><span class="p">,</span> <span class="n">end_point</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">))</span>
+                <span class="n">t_eval</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">base_pt</span> <span class="o">=</span> <span class="n">start_point</span>
+                <span class="n">tangent</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">start_point</span><span class="p">,</span> <span class="n">end_point</span><span class="p">)</span>
+                <span class="n">t_eval</span> <span class="o">=</span> <span class="n">t</span>
+        <span class="k">elif</span> <span class="n">deferred_disp</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
                 <span class="k">if</span> <span class="n">both_int</span>
@@ -501,10 +582,6 @@
                 <span class="k">if</span> <span class="n">out_dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">):</span>
                     <span class="n">out</span> <span class="o">=</span> <span class="n">_reproj_half_output</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">out</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">out</span>
-        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"t must be a 0-D scalar or 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
-            <span class="p">)</span>
         <span class="n">tangent_vecs</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">"i,...k-&gt;...ik"</span><span class="p">,</span> <span class="n">t_eval</span><span class="p">,</span> <span class="n">tangent</span><span class="p">)</span>
         <span class="n">points_at_time_t</span> <span class="o">=</span> <span class="n">manifold</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">base_pt</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">),</span> <span class="n">tangent_vecs</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">out_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>

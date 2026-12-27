@@ -410,6 +410,11 @@
     <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_finite_real</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""IEEE finiteness check that traces cleanly under torch.compile(..., dynamic=True)."""</span>
+    <span class="k">return</span> <span class="n">val</span> <span class="o">==</span> <span class="n">val</span> <span class="ow">and</span> <span class="nb">abs</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="o">&lt;</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"inf"</span><span class="p">)</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_validate_non_neg_float</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="p">(</span><span class="nb">bool</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">bool_</span><span class="p">))</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">numbers</span><span class="o">.</span><span class="n">Real</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be a real number, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
@@ -417,7 +422,7 @@
         <span class="n">out</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
     <span class="k">except</span> <span class="ne">OverflowError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
-    <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">out</span><span class="p">):</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_finite_real</span><span class="p">(</span><span class="n">out</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">out</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be &gt;= 0, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
@@ -1631,13 +1636,19 @@
 <span class="sd">                step times ``t`` passed to ``velocity_model`` / ``score_model``.</span>
 <span class="sd">                When ``None`` (default) or ``False``, casts ``t`` to</span>
 <span class="sd">                ``x_init.dtype`` (matching models that concatenate ``x`` and</span>
-<span class="sd">                ``t`` into a low-precision layer). Note that casting</span>
-<span class="sd">                near-endpoint times to ``bfloat16`` / ``float16`` can round</span>
-<span class="sd">                values such as ``0.999`` up to ``1.0`` (causing singularities</span>
-<span class="sd">                or marginal bias for endpoint-sensitive half-precision models);</span>
-<span class="sd">                pass ``preserve_time_dtype=True`` to keep ``t`` in the solver's</span>
-<span class="sd">                accumulation dtype (at least ``float32``, preserving ``float64``</span>
-<span class="sd">                ``time_grid``). Defaults to ``None``.</span>
+<span class="sd">                ``t`` into a low-precision layer). When ``True``, keeps ``t`` in</span>
+<span class="sd">                the solver's accumulation dtype (at least ``float32``,</span>
+<span class="sd">                preserving ``float64`` ``time_grid``). Pass</span>
+<span class="sd">                ``preserve_time_dtype=True`` to differentiate with respect to a</span>
+<span class="sd">                ``time_grid`` wider than ``x_init.dtype`` (for example a</span>
+<span class="sd">                ``float32`` grid with ``float16`` states): through the cast, the</span>
+<span class="sd">                model's backward pass rounds the time gradient to</span>
+<span class="sd">                ``x_init.dtype``, which can overflow to ``inf`` in ``float16``.</span>
+<span class="sd">                Note that casting near-endpoint times to ``bfloat16`` /</span>
+<span class="sd">                ``float16`` can round values such as ``0.999`` up to ``1.0``</span>
+<span class="sd">                (causing singularities or marginal bias for endpoint-sensitive</span>
+<span class="sd">                half-precision models); pass ``preserve_time_dtype=True`` to</span>
+<span class="sd">                prevent that rounding. Defaults to ``None``.</span>
 <span class="sd">            **model_extras (Any): Additional keyword arguments forwarded to</span>
 <span class="sd">                ``velocity_model`` (and ``score_model`` if provided).</span>
 
@@ -1967,12 +1978,15 @@
                         <span class="p">)</span>
                         <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">dt</span> <span class="o">*</span> <span class="p">(</span><span class="n">b0</span> <span class="o">+</span> <span class="n">b1</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
-                    <span class="n">eps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span>
-                        <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span>
-                        <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span>
-                        <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
-                        <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">,</span>
-                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">generator</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">eps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                    <span class="k">else</span><span class="p">:</span>
+                        <span class="n">eps</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randn</span><span class="p">(</span>
+                            <span class="n">x</span><span class="o">.</span><span class="n">shape</span><span class="p">,</span>
+                            <span class="n">generator</span><span class="o">=</span><span class="n">generator</span><span class="p">,</span>
+                            <span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                            <span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">,</span>
+                        <span class="p">)</span>
                     <span class="n">sqrt_dt</span> <span class="o">=</span> <span class="n">sqrt_dts</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
                     <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"euler_maruyama"</span><span class="p">:</span>
                         <span class="n">x</span> <span class="o">=</span> <span class="n">x</span> <span class="o">+</span> <span class="n">dt</span> <span class="o">*</span> <span class="n">b0</span> <span class="o">+</span> <span class="n">g0_a</span> <span class="o">*</span> <span class="n">sqrt_dt</span> <span class="o">*</span> <span class="n">eps</span>

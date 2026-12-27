@@ -478,7 +478,10 @@ and is <code class="docutils literal notranslate"><span class="pre">torch.compil
 <code class="docutils literal notranslate"><span class="pre">NotImplementedError</span></code> exceptions in <code class="docutils literal notranslate"><span class="pre">torch._dynamo.exc.Unsupported</span></code> on
 older PyTorch versions). Custom <code class="docutils literal notranslate"><span class="pre">Scheduler</span></code> subclasses are validated
 eagerly on the target device (1 device sync on CUDA) and rejected under
-<code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>.</p>
+<code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>. A built-in scheduler instance with an instance-level
+<code class="docutils literal notranslate"><span class="pre">snr_inverse</span></code> or <code class="docutils literal notranslate"><span class="pre">kappa_inverse</span></code> override is handled as a custom
+scheduler; on PyTorch &lt; 2.7, <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> cannot detect the override
+and uses the built-in inverse.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

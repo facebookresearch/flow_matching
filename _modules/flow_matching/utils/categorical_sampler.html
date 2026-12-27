@@ -375,31 +375,67 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 
-<span class="n">_TORCH_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.manifold</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_compiling</span>
+
 <span class="n">_TORCH_CHECK</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"_check"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_rescale_extreme_rows</span><span class="p">(</span><span class="n">probs_2d</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Rescale non-negative rows whose weights risk Exp(1) tie overflow or subnormal bias."""</span>
+    <span class="n">probs_det</span> <span class="o">=</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+    <span class="n">row_max</span> <span class="o">=</span> <span class="n">probs_det</span><span class="o">.</span><span class="n">amax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">row_min</span> <span class="o">=</span> <span class="n">probs_det</span><span class="o">.</span><span class="n">amin</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+    <span class="n">scale_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">if</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="n">finfo</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">scale_dtype</span><span class="p">)</span>
+    <span class="n">dim_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">(</span>
+        <span class="p">(),</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">probs_2d</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">scale_dtype</span>
+    <span class="p">)</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mf">1.0</span><span class="p">)</span>
+    <span class="c1"># torch.multinomial(p, 1) draws argmax(p / Exp(1)); keeping K * row_max below</span>
+    <span class="c1"># fmax * 2^-24 eliminates +inf tie bias toward index 0 while leaving ordinary</span>
+    <span class="c1"># probability simplexes and invalid (negative / NaN / inf) rows untouched.</span>
+    <span class="n">hi</span> <span class="o">=</span> <span class="p">(</span><span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">max</span><span class="p">)</span> <span class="o">*</span> <span class="mf">2.0</span><span class="o">**-</span><span class="mi">24</span><span class="p">)</span> <span class="o">/</span> <span class="n">dim_t</span>
+    <span class="n">lo</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">finfo</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span>
+    <span class="n">row_max_s</span> <span class="o">=</span> <span class="n">row_max</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">scale_dtype</span><span class="p">)</span>
+    <span class="n">need_scale</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="p">((</span><span class="n">row_max_s</span> <span class="o">&gt;</span> <span class="n">hi</span><span class="p">)</span> <span class="o">|</span> <span class="p">((</span><span class="n">row_max_s</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">row_max_s</span> <span class="o">&lt;</span> <span class="n">lo</span><span class="p">)))</span>
+        <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">row_max_s</span><span class="p">)</span>
+        <span class="o">&amp;</span> <span class="p">(</span><span class="n">row_min</span> <span class="o">&gt;=</span> <span class="mf">0.0</span><span class="p">)</span>
+    <span class="p">)</span>
+    <span class="n">safe_scale</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">need_scale</span><span class="p">,</span> <span class="n">row_max</span><span class="p">,</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">new_ones</span><span class="p">(()))</span>
+    <span class="k">return</span> <span class="n">probs_2d</span> <span class="o">/</span> <span class="n">safe_scale</span>
 
 
 <div class="viewcode-block" id="categorical">
 <a class="viewcode-back" href="../../../generated/flow_matching.utils.categorical.html#flow_matching.utils.categorical">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">categorical</span><span class="p">(</span><span class="n">probs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">rescale</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sa">r</span><span class="sd">"""Categorical sampler according to weights in the last dimension of ``probs`` using ``torch.multinomial``.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        probs (Tensor): Floating-point probabilities of shape</span>
 <span class="sd">            ``(..., num_categories)`` with at least one dimension.</span>
+<span class="sd">        rescale (bool): If ``True``, rescales non-negative rows whose maximum</span>
+<span class="sd">            weight is subnormal (``&lt; finfo.tiny``) or large enough to risk</span>
+<span class="sd">            ``argmax(p / Exp(1))`` overflow ties (``&gt; fmax * 2^-24 / K``) before</span>
+<span class="sd">            calling ``torch.multinomial``. Leave ``False`` (default) for</span>
+<span class="sd">            normalized probability simplexes to run a single zero-overhead</span>
+<span class="sd">            ``torch.multinomial`` call with draw-for-draw RNG parity. Defaults</span>
+<span class="sd">            to ``False``.</span>
 
 <span class="sd">    Raises:</span>
+<span class="sd">        TypeError: If ``rescale`` is not a ``bool``.</span>
 <span class="sd">        ValueError: If ``probs`` is 0-D or its last dimension has size 0.</span>
 <span class="sd">        RuntimeError: If ``probs`` does not have a floating-point dtype.</span>
 
 <span class="sd">    Returns:</span>
 <span class="sd">        Tensor: Sampled category indices of shape ``probs.shape[:-1]``.</span>
 <span class="sd">    """</span>
+    <span class="k">if</span> <span class="nb">type</span><span class="p">(</span><span class="n">rescale</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"rescale must be a bool, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">rescale</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">probs</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"probs must have at least 1 dimension, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
-    <span class="n">is_compiling</span> <span class="o">=</span> <span class="n">_TORCH_IS_COMPILING</span><span class="p">()</span> <span class="k">if</span> <span class="n">_TORCH_IS_COMPILING</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">False</span>
+    <span class="n">is_compiling</span> <span class="o">=</span> <span class="n">_is_compiling</span><span class="p">()</span>
     <span class="k">if</span> <span class="n">is_compiling</span> <span class="ow">and</span> <span class="n">_TORCH_CHECK</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">_TORCH_CHECK</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span>
     <span class="k">elif</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
@@ -411,9 +447,14 @@
             <span class="sa">f</span><span class="s2">"probs must have a floating-point dtype, got </span><span class="si">{</span><span class="n">probs</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
 
-    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span>
-        <span class="n">probs</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="mi">1</span><span class="p">,</span> <span class="n">replacement</span><span class="o">=</span><span class="kc">True</span>
-    <span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span></div>
+    <span class="n">probs_2d</span> <span class="o">=</span> <span class="n">probs</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span>
+    <span class="c1"># PyTorch CPU float16 multinomial raises on 2.1.x and draws exact zero-prob</span>
+    <span class="c1"># classes on 2.2-2.14 (float16 Exp(1) underflow); promote CPU float16 to float32.</span>
+    <span class="k">if</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span> <span class="ow">and</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
+        <span class="n">probs_2d</span> <span class="o">=</span> <span class="n">probs_2d</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
+    <span class="k">if</span> <span class="n">rescale</span><span class="p">:</span>
+        <span class="n">probs_2d</span> <span class="o">=</span> <span class="n">_rescale_extreme_rows</span><span class="p">(</span><span class="n">probs_2d</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">multinomial</span><span class="p">(</span><span class="n">probs_2d</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">replacement</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">probs</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span></div>
 
 </pre></div>
 

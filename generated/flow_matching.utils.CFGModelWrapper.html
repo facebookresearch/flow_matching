@@ -492,9 +492,12 @@ non-negative probability distributions summing to 1 along the last axis:</p>
 <li><p><strong>uncond_kwargs</strong> (<em>Mapping</em><em>[</em><em>str</em><em>, </em><em>Any</em><em>]</em>) – Required non-empty mapping of
 keyword arguments that replace conditional entries in <code class="docutils literal notranslate"><span class="pre">**extras</span></code>
 when evaluating the unconditional branch (for example
-<code class="docutils literal notranslate"><span class="pre">{&quot;y&quot;:</span> <span class="pre">null_labels}</span></code> or <code class="docutils literal notranslate"><span class="pre">{&quot;y&quot;:</span> <span class="pre">None}</span></code>). Tensor values are
-registered as persistent buffers so <code class="docutils literal notranslate"><span class="pre">.to(device)</span></code> and
-<code class="docutils literal notranslate"><span class="pre">state_dict()</span></code> transfer them cleanly.</p></li>
+<code class="docutils literal notranslate"><span class="pre">{&quot;y&quot;:</span> <span class="pre">null_labels}</span></code> or <code class="docutils literal notranslate"><span class="pre">{&quot;y&quot;:</span> <span class="pre">None}</span></code>). Top-level tensor values
+are registered as persistent buffers so <code class="docutils literal notranslate"><span class="pre">.to(device)</span></code> and
+<code class="docutils literal notranslate"><span class="pre">state_dict()</span></code> transfer them cleanly; tensor leaves nested inside
+<code class="docutils literal notranslate"><span class="pre">dict</span></code>/<code class="docutils literal notranslate"><span class="pre">list</span></code>/<code class="docutils literal notranslate"><span class="pre">tuple</span></code> values are registered as non-persistent
+buffers so <code class="docutils literal notranslate"><span class="pre">.to(device)</span></code> moves them without altering checkpoint
+<code class="docutils literal notranslate"><span class="pre">state_dict()</span></code> keys.</p></li>
 <li><p><strong>guidance_scale</strong> (<em>float</em>) – Default CFG scale <span class="math">\(w\)</span>. Can be overridden
 per call via <code class="docutils literal notranslate"><span class="pre">guidance_scale=...</span></code> in <code class="docutils literal notranslate"><span class="pre">forward</span></code>. Defaults to
 <code class="docutils literal notranslate"><span class="pre">1.0</span></code>.</p></li>
@@ -519,7 +522,12 @@ replacement values are not batch-concatenable (for example <code class="docutils
 Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 <li><p><strong>mode</strong> (<em>str</em>) – Guidance combination mode: <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code> (for continuous
 velocities or logits) or <code class="docutils literal notranslate"><span class="pre">&quot;log_prob&quot;</span></code> (for discrete probability
-posteriors on the simplex). Defaults to <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code>.</p></li>
+posteriors on the simplex). For <code class="docutils literal notranslate"><span class="pre">&quot;log_prob&quot;</span></code> on subnormal
+<code class="docutils literal notranslate"><span class="pre">float32</span></code> probabilities (e.g. <code class="docutils literal notranslate"><span class="pre">softmax(-100)</span></code>), intermediate
+probability derivatives <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">/</span> <span class="pre">p</span></code> exceed <code class="docutils literal notranslate"><span class="pre">float32</span></code> range; callers
+needing gradients in that regime should return <code class="docutils literal notranslate"><span class="pre">float64</span></code>
+probabilities from the model or apply <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code> guidance directly
+to logits. Defaults to <code class="docutils literal notranslate"><span class="pre">&quot;linear&quot;</span></code>.</p></li>
 <li><p><strong>batched_extras</strong> (<em>Optional</em><em>[</em><em>Sequence</em><em>[</em><em>str</em><em>]</em><em>]</em>) – Optional names of unreplaced
 non-scalar tensor extras whose leading dimension <code class="docutils literal notranslate"><span class="pre">0</span></code> is batch-aligned
 and safe to concatenate along dimension <code class="docutils literal notranslate"><span class="pre">0</span></code> when <code class="docutils literal notranslate"><span class="pre">batched=True</span></code>.

@@ -374,6 +374,7 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">numbers</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">types</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">List</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">,</span> <span class="n">Tuple</span><span class="p">,</span> <span class="n">Union</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -402,7 +403,9 @@
         <span class="k">if</span> <span class="n">shape</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"shape dimensions must be non-negative, got </span><span class="si">{</span><span class="n">shape</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span><span class="n">shape</span><span class="p">,)</span>
-    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="p">(</span><span class="nb">tuple</span><span class="p">,</span> <span class="nb">list</span><span class="p">)):</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">shape</span><span class="p">,</span> <span class="n">Sequence</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span>
+        <span class="n">shape</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">,</span> <span class="nb">bytearray</span><span class="p">,</span> <span class="nb">memoryview</span><span class="p">)</span>
+    <span class="p">):</span>
         <span class="n">dims</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="k">for</span> <span class="n">dim</span> <span class="ow">in</span> <span class="n">shape</span><span class="p">:</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dim</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dim</span><span class="p">,</span> <span class="nb">int</span><span class="p">):</span>
@@ -657,8 +660,47 @@
     <span class="k">return</span> <span class="n">ex</span> <span class="o">/</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="n">ex</span><span class="p">)</span>
 
 
+<span class="n">_TORCH_MAJOR_MINOR</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
+    <span class="nb">int</span><span class="p">(</span><span class="n">part</span><span class="p">)</span> <span class="k">for</span> <span class="n">part</span> <span class="ow">in</span> <span class="n">torch</span><span class="o">.</span><span class="n">__version__</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"+"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"."</span><span class="p">)[:</span><span class="mi">2</span><span class="p">]</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_bound_class_method</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="nb">object</span><span class="p">,</span> <span class="n">attr</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">cls_fn</span><span class="p">:</span> <span class="nb">object</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Check whether ``getattr(obj, attr)`` is the unmodified bound class method.</span>
+
+<span class="sd">    Uses ``type(fn) is types.MethodType`` instead of ``__dict__`` or ``hasattr``</span>
+<span class="sd">    so TorchDynamo traces cleanly on PyTorch 2.7+.</span>
+<span class="sd">    """</span>
+    <span class="n">fn</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">attr</span><span class="p">)</span>
+    <span class="k">return</span> <span class="nb">type</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span> <span class="ow">is</span> <span class="n">types</span><span class="o">.</span><span class="n">MethodType</span> <span class="ow">and</span> <span class="n">fn</span><span class="o">.</span><span class="vm">__func__</span> <span class="ow">is</span> <span class="n">cls_fn</span> <span class="ow">and</span> <span class="n">fn</span><span class="o">.</span><span class="vm">__self__</span> <span class="ow">is</span> <span class="n">obj</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_has_instance_inverse_override</span><span class="p">(</span><span class="n">sched</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Return True if a built-in scheduler instance overrides ``snr_inverse`` or ``kappa_inverse``."""</span>
+    <span class="c1"># PyTorch 2.1-2.6 TorchDynamo cannot reflect on bound methods; detect</span>
+    <span class="c1"># instance overrides eagerly on all versions and under compile on 2.7+.</span>
+    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">and</span> <span class="n">_TORCH_MAJOR_MINOR</span> <span class="o">&lt;</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">7</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">False</span>
+    <span class="bp">cls</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="vm">__class__</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">_is_bound_class_method</span><span class="p">(</span><span class="n">sched</span><span class="p">,</span> <span class="s2">"snr_inverse"</span><span class="p">,</span> <span class="bp">cls</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="n">cls_kappa</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="s2">"kappa_inverse"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">cls_kappa</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_bound_class_method</span><span class="p">(</span>
+        <span class="n">sched</span><span class="p">,</span> <span class="s2">"kappa_inverse"</span><span class="p">,</span> <span class="n">cls_kappa</span>
+    <span class="p">):</span>
+        <span class="k">return</span> <span class="kc">True</span>
+    <span class="k">return</span> <span class="kc">False</span>
+
+
+<span class="c1"># Below this max(beta_min, beta_max) (the smallest normal float64), VP log-SNR</span>
+<span class="c1"># inverses form T / s in log space so subnormal T and CUDA Inductor 1/s never fail.</span>
+<span class="n">_VP_LOG_SPACE_MAX_BETA</span> <span class="o">=</span> <span class="mf">2.0</span><span class="o">**-</span><span class="mi">1022</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_builtin_logsnr_inverse_py</span><span class="p">(</span><span class="n">sched</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">logsnr</span><span class="p">:</span> <span class="nb">float</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""Pure-Python overflow/underflow-free log-SNR inverse for built-in schedulers."""</span>
+    <span class="k">if</span> <span class="n">_has_instance_inverse_override</span><span class="p">(</span><span class="n">sched</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
     <span class="bp">cls</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="vm">__class__</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">_py_sigmoid</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnr</span><span class="p">)</span>
@@ -677,21 +719,40 @@
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">sched</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
         <span class="n">b</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="n">beta_min</span>
         <span class="n">B</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="n">beta_max</span>
-        <span class="n">T</span> <span class="o">=</span> <span class="n">_py_softplus</span><span class="p">(</span><span class="o">-</span><span class="n">logsnr</span><span class="p">)</span>
-        <span class="n">disc</span> <span class="o">=</span> <span class="n">b</span> <span class="o">*</span> <span class="n">b</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">*</span> <span class="n">T</span>
+        <span class="c1"># Scale by s = max(b, B) so b^2 never overflows (e.g. b = B = 1e155) or</span>
+        <span class="c1"># underflows (e.g. b = B = 1e-200) in float64!</span>
+        <span class="n">s</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">B</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">s</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">nan</span>
+        <span class="k">if</span> <span class="n">s</span> <span class="o">&lt;</span> <span class="n">_VP_LOG_SPACE_MAX_BETA</span><span class="p">:</span>
+            <span class="c1"># T = softplus(-logsnr) &lt;= s is subnormal or underflows here, so form</span>
+            <span class="c1"># T / s = exp(-logsnr - log(s)) directly (softplus(-x) == exp(-x) to</span>
+            <span class="c1"># &lt; 1e-260 relative error for x &gt;= 600, and t(0) needs logsnr &gt; 708).</span>
+            <span class="k">if</span> <span class="n">logsnr</span> <span class="o">&lt;</span> <span class="mf">600.0</span><span class="p">:</span>
+                <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">nan</span>
+            <span class="n">T_s</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">logsnr</span> <span class="o">-</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">s</span><span class="p">))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">T_s</span> <span class="o">=</span> <span class="n">_py_softplus</span><span class="p">(</span><span class="o">-</span><span class="n">logsnr</span><span class="p">)</span> <span class="o">/</span> <span class="n">s</span>
+        <span class="k">if</span> <span class="n">T_s</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
+            <span class="k">return</span> <span class="mf">1.0</span>
+        <span class="n">b_s</span> <span class="o">=</span> <span class="n">b</span> <span class="o">/</span> <span class="n">s</span>
+        <span class="n">d_s</span> <span class="o">=</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">/</span> <span class="n">s</span>
+        <span class="n">disc</span> <span class="o">=</span> <span class="n">b_s</span> <span class="o">*</span> <span class="n">b_s</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">d_s</span> <span class="o">*</span> <span class="n">T_s</span>
         <span class="k">if</span> <span class="n">disc</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">nan</span>
         <span class="c1"># Cancellation-free rationalized quadratic root (works identically as B -&gt; b):</span>
-        <span class="c1"># q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2T / (b + sqrt(b^2 + 2(B-b)T)).</span>
-        <span class="n">denom</span> <span class="o">=</span> <span class="n">b</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">disc</span><span class="p">)</span>
+        <span class="c1"># q = (-b + sqrt(b^2 + 2(B-b)T)) / (B-b) == 2(T/s) / (b/s + sqrt((b/s)^2 + 2((B-b)/s)(T/s))).</span>
+        <span class="n">denom</span> <span class="o">=</span> <span class="n">b_s</span> <span class="o">+</span> <span class="n">math</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">disc</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">denom</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">math</span><span class="o">.</span><span class="n">nan</span>
-        <span class="k">return</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
+        <span class="k">return</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_s</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
     <span class="k">return</span> <span class="kc">None</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_eval_logsnr_tensor</span><span class="p">(</span><span class="n">sched</span><span class="p">:</span> <span class="n">Scheduler</span><span class="p">,</span> <span class="n">logsnrs</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Evaluate ``scheduler.snr_inverse(exp(0.5 * logsnrs))`` stably in log-SNR space."""</span>
+    <span class="k">if</span> <span class="n">_has_instance_inverse_override</span><span class="p">(</span><span class="n">sched</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">sched</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">))</span>
     <span class="bp">cls</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="vm">__class__</span>
     <span class="n">zeros</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">logsnrs</span><span class="p">)</span>
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">CondOTScheduler</span><span class="p">:</span>
@@ -711,11 +772,24 @@
     <span class="k">if</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">LinearVPScheduler</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">(</span><span class="n">zeros</span><span class="p">,</span> <span class="o">-</span><span class="n">logsnrs</span><span class="p">))</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">sched</span><span class="p">,</span> <span class="n">VPScheduler</span><span class="p">)</span> <span class="ow">and</span> <span class="bp">cls</span> <span class="ow">is</span> <span class="n">VPScheduler</span><span class="p">:</span>
-        <span class="n">T</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">(</span><span class="n">zeros</span><span class="p">,</span> <span class="o">-</span><span class="n">logsnrs</span><span class="p">)</span>
         <span class="n">b</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="n">beta_min</span>
         <span class="n">B</span> <span class="o">=</span> <span class="n">sched</span><span class="o">.</span><span class="n">beta_max</span>
-        <span class="n">denom</span> <span class="o">=</span> <span class="n">b</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">b</span> <span class="o">*</span> <span class="n">b</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">*</span> <span class="n">T</span><span class="p">)</span>
-        <span class="k">return</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">T</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
+        <span class="n">s</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">B</span><span class="p">)</span>
+        <span class="n">b_s</span> <span class="o">=</span> <span class="n">b</span> <span class="o">/</span> <span class="n">s</span>
+        <span class="n">d_s</span> <span class="o">=</span> <span class="p">(</span><span class="n">B</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span> <span class="o">/</span> <span class="n">s</span>
+        <span class="k">if</span> <span class="n">s</span> <span class="o">&lt;</span> <span class="n">_VP_LOG_SPACE_MAX_BETA</span><span class="p">:</span>
+            <span class="c1"># Log-space T / s (see _builtin_logsnr_inverse_py): never divides by a</span>
+            <span class="c1"># subnormal s, which CUDA eager and Inductor compute as T * (1 / s) = inf.</span>
+            <span class="n">T_s</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">logsnrs</span> <span class="o">-</span> <span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">s</span><span class="p">))</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">T</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">(</span><span class="n">zeros</span><span class="p">,</span> <span class="o">-</span><span class="n">logsnrs</span><span class="p">)</span>
+            <span class="n">T_s</span> <span class="o">=</span> <span class="n">T</span> <span class="o">/</span> <span class="n">T</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="n">s</span><span class="p">)</span>
+        <span class="n">denom</span> <span class="o">=</span> <span class="n">b_s</span> <span class="o">+</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="n">b_s</span> <span class="o">*</span> <span class="n">b_s</span> <span class="o">+</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">d_s</span> <span class="o">*</span> <span class="n">T_s</span><span class="p">)</span>
+        <span class="n">is_zero</span> <span class="o">=</span> <span class="n">T_s</span> <span class="o">==</span> <span class="mf">0.0</span>
+        <span class="n">safe_denom</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">denom</span><span class="p">),</span> <span class="n">denom</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">is_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">T_s</span><span class="p">),</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="p">(</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">T_s</span><span class="p">)</span> <span class="o">/</span> <span class="n">safe_denom</span>
+        <span class="p">)</span>
     <span class="k">return</span> <span class="n">sched</span><span class="o">.</span><span class="n">snr_inverse</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">logsnrs</span><span class="p">))</span>
 
 
@@ -807,7 +881,23 @@
     <span class="p">)</span>
 
     <span class="n">z</span> <span class="o">=</span> <span class="n">_randn</span><span class="p">(</span><span class="n">norm_shape</span><span class="p">,</span> <span class="n">generator</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">work_dtype</span><span class="p">)</span>
-    <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">z</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">+</span> <span class="n">mean_f</span><span class="p">)</span>
+    <span class="c1"># torch.sigmoid(x) overflows exp(-x) for large negative x (x &lt; -88.72 in</span>
+    <span class="c1"># float32, x &lt; -709.78 in float64), flushing representable subnormal</span>
+    <span class="c1"># probabilities to exact 0.0. Below neg_thresh, exp(x) matches sigmoid(x) to</span>
+    <span class="c1"># &lt; 0.05 ULP while preserving every representable subnormal draw. A draw more</span>
+    <span class="c1"># than 64 standard deviations below the mean never occurs, so the default path</span>
+    <span class="c1"># skips this branch and runs no extra full-size ops or peak memory.</span>
+    <span class="n">flush_logit</span> <span class="o">=</span> <span class="o">-</span><span class="mf">700.0</span> <span class="k">if</span> <span class="n">work_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="o">-</span><span class="mf">80.0</span>
+    <span class="k">if</span> <span class="n">mean_f</span> <span class="o">-</span> <span class="mf">64.0</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">&lt;</span> <span class="n">flush_logit</span><span class="p">:</span>
+        <span class="n">logits</span> <span class="o">=</span> <span class="n">z</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">+</span> <span class="n">mean_f</span>
+        <span class="n">neg_thresh</span> <span class="o">=</span> <span class="o">-</span><span class="mf">40.0</span> <span class="k">if</span> <span class="n">work_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="k">else</span> <span class="o">-</span><span class="mf">20.0</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">logits</span> <span class="o">&lt;</span> <span class="n">neg_thresh</span><span class="p">,</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">max</span><span class="o">=</span><span class="n">neg_thresh</span><span class="p">)),</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">logits</span><span class="p">),</span>
+        <span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sigmoid</span><span class="p">(</span><span class="n">z</span> <span class="o">*</span> <span class="n">std_f</span> <span class="o">+</span> <span class="n">mean_f</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">_clamp_open_unit_interval</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">eps_f</span><span class="p">,</span> <span class="n">out_dtype</span><span class="p">)</span></div>
 
 
@@ -958,10 +1048,12 @@
     <span class="n">denom</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
     <span class="n">logsnrs</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
     <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_steps</span><span class="p">):</span>
-        <span class="n">frac</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">i</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
-        <span class="c1"># Convex combination (1 - frac) * s_max_inv + frac * s_min_inv avoids cancelling</span>
-        <span class="c1"># s_min_inv against s_max_inv at low rho (e.g. rho = 0.25, 0.3).</span>
-        <span class="n">base</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">frac</span><span class="p">)</span> <span class="o">*</span> <span class="n">s_max_inv</span> <span class="o">+</span> <span class="n">frac</span> <span class="o">*</span> <span class="n">s_min_inv</span>
+        <span class="n">w_max</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="k">if</span> <span class="n">i</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span> <span class="o">-</span> <span class="n">i</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
+        <span class="n">w_min</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="k">if</span> <span class="n">i</span> <span class="o">==</span> <span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">i</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span>
+        <span class="c1"># Exact complementary weights w_max = (N - 1 - i) / (N - 1), w_min = i / (N - 1)</span>
+        <span class="c1"># guarantee w_max == 0.0 at i = N - 1 and w_min == 0.0 at i = 0 without</span>
+        <span class="c1"># cancelling s_min_inv against s_max_inv at low rho (e.g. rho = 0.15, 0.25).</span>
+        <span class="n">base</span> <span class="o">=</span> <span class="n">w_max</span> <span class="o">*</span> <span class="n">s_max_inv</span> <span class="o">+</span> <span class="n">w_min</span> <span class="o">*</span> <span class="n">s_min_inv</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_finite_real</span><span class="p">(</span><span class="n">base</span><span class="p">)</span> <span class="ow">and</span> <span class="n">base</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"edm_time_grid produced invalid noise scale at step </span><span class="si">{</span><span class="n">i</span><span class="si">}</span><span class="s2"> (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">)."</span>
@@ -995,10 +1087,15 @@
             <span class="sa">f</span><span class="s2">"EDM schedule parameters (sigma_min=</span><span class="si">{</span><span class="n">s_min</span><span class="si">}</span><span class="s2">, sigma_max=</span><span class="si">{</span><span class="n">s_max</span><span class="si">}</span><span class="s2">, rho=</span><span class="si">{</span><span class="n">rho_f</span><span class="si">}</span><span class="s2">) "</span>
             <span class="s2">"overflow float64 during sigma^(1/rho); increase rho or narrow the sigma range."</span>
         <span class="p">)</span>
-    <span class="n">ramp</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">n_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span> <span class="o">/</span> <span class="nb">float</span><span class="p">(</span>
-        <span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span>
-    <span class="p">)</span>
-    <span class="n">base</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">ramp</span><span class="p">)</span> <span class="o">*</span> <span class="n">s_max_inv</span> <span class="o">+</span> <span class="n">ramp</span> <span class="o">*</span> <span class="n">s_min_inv</span>
+    <span class="n">steps_i</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">n_steps</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+    <span class="n">denom</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">n_steps</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="n">one</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones</span><span class="p">((),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+    <span class="c1"># Compute complementary weights directly from (N - 1 - i) / (N - 1) and</span>
+    <span class="c1"># i / (N - 1) with exact endpoint 1.0 so CUDA float64 division (e.g. 49/49 =</span>
+    <span class="c1"># 1 - 1.11e-16) never leaks huge s_max^(1/rho) into sigma_min at low rho!</span>
+    <span class="n">w_max</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">steps_i</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">one</span><span class="p">,</span> <span class="p">(</span><span class="n">denom</span> <span class="o">-</span> <span class="n">steps_i</span><span class="p">)</span> <span class="o">/</span> <span class="n">denom</span><span class="p">)</span>
+    <span class="n">w_min</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">steps_i</span> <span class="o">==</span> <span class="n">denom</span><span class="p">,</span> <span class="n">one</span><span class="p">,</span> <span class="n">steps_i</span> <span class="o">/</span> <span class="n">denom</span><span class="p">)</span>
+    <span class="n">base</span> <span class="o">=</span> <span class="n">w_max</span> <span class="o">*</span> <span class="n">s_max_inv</span> <span class="o">+</span> <span class="n">w_min</span> <span class="o">*</span> <span class="n">s_min_inv</span>
     <span class="k">return</span> <span class="o">-</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">rho_f</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">base</span><span class="p">)</span>
 
 
@@ -1030,7 +1127,10 @@
 <span class="sd">    ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on</span>
 <span class="sd">    older PyTorch versions). Custom ``Scheduler`` subclasses are validated</span>
 <span class="sd">    eagerly on the target device (1 device sync on CUDA) and rejected under</span>
-<span class="sd">    ``torch.compile``.</span>
+<span class="sd">    ``torch.compile``. A built-in scheduler instance with an instance-level</span>
+<span class="sd">    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom</span>
+<span class="sd">    scheduler; on PyTorch &lt; 2.7, ``torch.compile`` cannot detect the override</span>
+<span class="sd">    and uses the built-in inverse.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        num_steps (int): Number of solver intervals :math:`N` (must be</span>
@@ -1228,7 +1328,10 @@
 <span class="sd">    ``NotImplementedError`` exceptions in ``torch._dynamo.exc.Unsupported`` on</span>
 <span class="sd">    older PyTorch versions). Custom ``Scheduler`` subclasses are validated</span>
 <span class="sd">    eagerly on the target device (1 device sync on CUDA) and rejected under</span>
-<span class="sd">    ``torch.compile``.</span>
+<span class="sd">    ``torch.compile``. A built-in scheduler instance with an instance-level</span>
+<span class="sd">    ``snr_inverse`` or ``kappa_inverse`` override is handled as a custom</span>
+<span class="sd">    scheduler; on PyTorch &lt; 2.7, ``torch.compile`` cannot detect the override</span>
+<span class="sd">    and uses the built-in inverse.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        num_steps (int): Number of solver intervals (must be ``&gt;= 1``). Output</span>

@@ -463,15 +463,25 @@
 <h1>categorical<a class="headerlink" href="#categorical" title="Link to this heading">#</a></h1>
 <dl class="py function">
 <dt class="sig sig-object py" id="flow_matching.utils.categorical">
-<span class="sig-prename descclassname"><span class="pre">flow_matching.utils.</span></span><span class="sig-name descname"><span class="pre">categorical</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">probs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/categorical_sampler.html#categorical"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.categorical" title="Link to this definition">#</a></dt>
+<span class="sig-prename descclassname"><span class="pre">flow_matching.utils.</span></span><span class="sig-name descname"><span class="pre">categorical</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">probs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rescale</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="reference internal" href="../_modules/flow_matching/utils/categorical_sampler.html#categorical"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#flow_matching.utils.categorical" title="Link to this definition">#</a></dt>
 <dd><p>Categorical sampler according to weights in the last dimension of <code class="docutils literal notranslate"><span class="pre">probs</span></code> using <code class="docutils literal notranslate"><span class="pre">torch.multinomial</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>probs</strong> (<em>Tensor</em>) – Floating-point probabilities of shape
-<code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">num_categories)</span></code> with at least one dimension.</p>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>probs</strong> (<em>Tensor</em>) – Floating-point probabilities of shape
+<code class="docutils literal notranslate"><span class="pre">(...,</span> <span class="pre">num_categories)</span></code> with at least one dimension.</p></li>
+<li><p><strong>rescale</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, rescales non-negative rows whose maximum
+weight is subnormal (<code class="docutils literal notranslate"><span class="pre">&lt;</span> <span class="pre">finfo.tiny</span></code>) or large enough to risk
+<code class="docutils literal notranslate"><span class="pre">argmax(p</span> <span class="pre">/</span> <span class="pre">Exp(1))</span></code> overflow ties (<code class="docutils literal notranslate"><span class="pre">&gt;</span> <span class="pre">fmax</span> <span class="pre">*</span> <span class="pre">2^-24</span> <span class="pre">/</span> <span class="pre">K</span></code>) before
+calling <code class="docutils literal notranslate"><span class="pre">torch.multinomial</span></code>. Leave <code class="docutils literal notranslate"><span class="pre">False</span></code> (default) for
+normalized probability simplexes to run a single zero-overhead
+<code class="docutils literal notranslate"><span class="pre">torch.multinomial</span></code> call with draw-for-draw RNG parity. Defaults
+to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
+</ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><ul class="simple">
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">rescale</span></code> is not a <code class="docutils literal notranslate"><span class="pre">bool</span></code>.</p></li>
 <li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">probs</span></code> is 0-D or its last dimension has size 0.</p></li>
 <li><p><strong>RuntimeError</strong> – If <code class="docutils literal notranslate"><span class="pre">probs</span></code> does not have a floating-point dtype.</p></li>
 </ul>

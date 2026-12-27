@@ -373,6 +373,7 @@
 <span class="c1"># LICENSE file in the root directory of this source tree.</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">fractions</span><span class="w"> </span><span class="kn">import</span> <span class="n">Fraction</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">cast</span><span class="p">,</span> <span class="n">Optional</span>
 
@@ -663,6 +664,16 @@
 <span class="sd">            step_size=0.1,</span>
 <span class="sd">        )</span>
 
+<span class="sd">    Note:</span>
+<span class="sd">        When ``original_scheduler`` has positive initial SNR (``snr(0) &gt; 0``,</span>
+<span class="sd">        for example :class:`VPScheduler`) and ``new_scheduler`` starts at</span>
+<span class="sd">        ``snr(0) == 0`` (for example :class:`PolynomialConvexScheduler`,</span>
+<span class="sd">        :class:`CondOTScheduler`, or :class:`CosineScheduler`), the scale-time</span>
+<span class="sd">        transform has a ``1/r`` singularity at ``r = 0`` (returning ``NaN`` at</span>
+<span class="sd">        ``r = 0``). Start sampling at ``r &gt; 0`` (for example ``time_grid[0] &gt; 0``)</span>
+<span class="sd">        when transforming from a positive-initial-SNR schedule to a zero-initial-SNR</span>
+<span class="sd">        schedule.</span>
+
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (ModelWrapper): The original velocity model to be transformed.</span>
 <span class="sd">        original_scheduler (Scheduler): The scheduler used by the original model. Must implement the snr_inverse function.</span>
@@ -825,6 +836,11 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: The transformed velocity.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span> <span class="ow">and</span> <span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">!=</span> <span class="s2">"cpu"</span><span class="p">:</span>
+            <span class="c1"># A 0-D CPU time (e.g. from iterating over a CPU time grid) acts as a scalar</span>
+            <span class="c1"># in PyTorch ops with device tensors; the coefficient reshapes below would</span>
+            <span class="c1"># turn it into a (1, ..., 1) CPU tensor, so move it to x.device first.</span>
+            <span class="n">t</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">non_blocking</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">r_orig</span> <span class="o">=</span> <span class="n">t</span>
         <span class="c1"># Compute scale/time coefficients in &gt;= float32 for reduced-precision inputs</span>
         <span class="c1"># so large spatial reductions do not overflow intermediate backward terms</span>
@@ -1441,6 +1457,78 @@
                                 <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">kappa_p</span><span class="p">),</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_k</span><span class="p">,</span> <span class="n">inv_n</span><span class="p">),</span>
                             <span class="p">)</span>
+                            <span class="c1"># d_kappa / kappa overflows for float64-subnormal kappa</span>
+                            <span class="c1"># even where t_p * d_kappa / kappa = k^(1/n - 1) * d_kappa</span>
+                            <span class="c1"># is finite. Mask safe_k per branch so unselected branches</span>
+                            <span class="c1"># never divide by subnormal kappa in backward, and detach</span>
+                            <span class="c1"># k^(1/n - 1) when its derivative k^(1/n - 2) overflows.</span>
+                            <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_grad_enabled</span><span class="p">()</span> <span class="ow">and</span> <span class="p">(</span>
+                                <span class="n">safe_k</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                                <span class="ow">or</span> <span class="p">(</span>
+                                    <span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">forward_ad</span><span class="o">.</span><span class="n">_current_level</span> <span class="o">&lt;</span> <span class="mi">0</span>
+                                    <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
+                                        <span class="s2">"torch._dynamo"</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">modules</span>
+                                        <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">_dynamo</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">()</span>
+                                    <span class="p">)</span>
+                                    <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">_C</span><span class="o">.</span><span class="n">_functorch</span><span class="o">.</span><span class="n">is_functorch_wrapped_tensor</span><span class="p">(</span>
+                                        <span class="n">safe_k</span>
+                                    <span class="p">)</span>
+                                <span class="p">)</span>
+                            <span class="p">):</span>
+                                <span class="c1"># Without autograd only the values matter: fall back to</span>
+                                <span class="c1"># k^(1/n - 1) * d_kappa / n where d_kappa / kappa overflows.</span>
+                                <span class="n">dk_over_k</span> <span class="o">=</span> <span class="n">d_kappa_p</span> <span class="o">/</span> <span class="n">safe_k</span>
+                                <span class="n">use_alt</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">k_mask</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">dk_over_k</span><span class="p">)</span>
+                                <span class="n">dt_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">use_alt</span><span class="p">,</span>
+                                    <span class="n">inv_n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_k</span><span class="p">,</span> <span class="n">dt_exp</span><span class="p">)</span> <span class="o">*</span> <span class="n">d_kappa_p</span><span class="p">,</span>
+                                    <span class="n">inv_n</span> <span class="o">*</span> <span class="n">t_p</span> <span class="o">*</span> <span class="n">dk_over_k</span><span class="p">,</span>
+                                <span class="p">)</span>
+                            <span class="k">else</span><span class="p">:</span>
+                                <span class="n">dk_over_k_det</span> <span class="o">=</span> <span class="n">d_kappa_p</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">/</span> <span class="n">safe_k</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                                <span class="c1"># Route to k^(1/n - 1) * d_kappa whenever either d_kappa/k</span>
+                                <span class="c1"># or its quotient derivative d_kappa/k^2 overflows (e.g.</span>
+                                <span class="c1"># FP64 r = 1e-308 or 1e-200), avoiding 0/0 NaN in backward.</span>
+                                <span class="n">use_alt</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">k_mask</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span>
+                                    <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">dk_over_k_det</span><span class="p">)</span>
+                                    <span class="o">|</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">dk_over_k_det</span> <span class="o">/</span> <span class="n">safe_k</span><span class="o">.</span><span class="n">detach</span><span class="p">()))</span>
+                                <span class="p">)</span>
+                                <span class="n">k_main</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">use_alt</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">safe_k</span><span class="p">),</span> <span class="n">safe_k</span>
+                                <span class="p">)</span>
+                                <span class="n">dt_main</span> <span class="o">=</span> <span class="n">inv_n</span> <span class="o">*</span> <span class="n">t_p</span> <span class="o">*</span> <span class="p">(</span><span class="n">d_kappa_p</span> <span class="o">/</span> <span class="n">k_main</span><span class="p">)</span>
+                                <span class="n">k_alt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">use_alt</span><span class="p">,</span> <span class="n">safe_k</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">safe_k</span><span class="p">)</span>
+                                <span class="p">)</span>
+                                <span class="n">alt_grad_ok</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span>
+                                    <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">k_alt</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">dt_exp</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span>
+                                <span class="p">)</span>
+                                <span class="n">k_alt_live</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">alt_grad_ok</span><span class="p">,</span> <span class="n">k_alt</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">k_alt</span><span class="p">)</span>
+                                <span class="p">)</span>
+                                <span class="n">dk_alt_live</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">alt_grad_ok</span><span class="p">,</span>
+                                    <span class="n">d_kappa_p</span><span class="p">,</span>
+                                    <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">d_kappa_p</span><span class="p">),</span>
+                                <span class="p">)</span>
+                                <span class="n">dt_alt_live</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">inv_n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">k_alt_live</span><span class="p">,</span> <span class="n">dt_exp</span><span class="p">)</span> <span class="o">*</span> <span class="n">dk_alt_live</span>
+                                <span class="p">)</span>
+                                <span class="n">dt_alt_det</span> <span class="o">=</span> <span class="p">(</span>
+                                    <span class="n">inv_n</span>
+                                    <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">k_alt</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">dt_exp</span><span class="p">)</span>
+                                    <span class="o">*</span> <span class="n">d_kappa_p</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+                                <span class="p">)</span>
+                                <span class="n">dt_alt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">alt_grad_ok</span><span class="p">,</span> <span class="n">dt_alt_live</span><span class="p">,</span> <span class="n">dt_alt_det</span>
+                                <span class="p">)</span>
+                                <span class="n">dt_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_alt</span><span class="p">,</span> <span class="n">dt_alt</span><span class="p">,</span> <span class="n">dt_main</span><span class="p">)</span>
+                                <span class="n">r_grad_bad</span> <span class="o">=</span> <span class="n">use_alt</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">alt_grad_ok</span><span class="p">)</span>
+                                <span class="n">s_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">r_grad_bad</span><span class="p">,</span> <span class="n">s_p</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">s_p</span><span class="p">)</span>
+                                <span class="n">d_log_s_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                                    <span class="n">r_grad_bad</span><span class="p">,</span> <span class="n">d_log_s_p</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">d_log_s_p</span>
+                                <span class="p">)</span>
+                                <span class="n">t_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">r_grad_bad</span><span class="p">,</span> <span class="n">t_p</span><span class="o">.</span><span class="n">detach</span><span class="p">(),</span> <span class="n">t_p</span><span class="p">)</span>
                             <span class="n">dt_p</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                                 <span class="n">k_mask</span><span class="p">,</span>
                                 <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
@@ -1453,7 +1541,7 @@
                                         <span class="n">d_kappa_p</span><span class="p">,</span>
                                     <span class="p">),</span>
                                 <span class="p">),</span>
-                                <span class="n">inv_n</span> <span class="o">*</span> <span class="n">t_p</span> <span class="o">*</span> <span class="p">(</span><span class="n">d_kappa_p</span> <span class="o">/</span> <span class="n">safe_k</span><span class="p">),</span>
+                                <span class="n">dt_k</span><span class="p">,</span>
                             <span class="p">)</span>
                         <span class="k">elif</span> <span class="mf">0.0</span> <span class="o">&lt;</span> <span class="n">dt_exp</span> <span class="o">&lt;</span> <span class="mf">1.0</span><span class="p">:</span>
                             <span class="n">k_zero</span> <span class="o">=</span> <span class="n">kappa_p</span> <span class="o">==</span> <span class="mi">0</span>

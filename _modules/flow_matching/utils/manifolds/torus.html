@@ -383,6 +383,7 @@
     <span class="n">_exact_diff_to_float64</span><span class="p">,</span>
     <span class="n">_is_compiling</span><span class="p">,</span>
     <span class="n">_promoted_float_dtype</span><span class="p">,</span>
+    <span class="n">_split_int_exact</span><span class="p">,</span>
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils.manifolds.so3</span><span class="w"> </span><span class="kn">import</span> <span class="n">_mark_dynamo_constant</span>
 
@@ -426,9 +427,39 @@
         <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">expmap</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">expmap</span> <span class="ow">and</span> <span class="bp">cls</span><span class="o">.</span><span class="n">logmap</span> <span class="ow">is</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">logmap</span>
 
     <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_wrap_f64_exact</span><span class="p">(</span><span class="n">v</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">two_pi</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span>
+        <span class="n">v_det</span> <span class="o">=</span> <span class="n">v</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+        <span class="n">is_fin</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">v_det</span><span class="p">)</span>
+        <span class="n">is_big</span> <span class="o">=</span> <span class="n">is_fin</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">v_det</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">&gt;</span> <span class="mf">1e3</span><span class="p">)</span>
+        <span class="n">safe_big</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">v</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(()))</span>
+        <span class="n">ang</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">atan2</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">sin</span><span class="p">(</span><span class="n">safe_big</span><span class="p">),</span> <span class="n">torch</span><span class="o">.</span><span class="n">cos</span><span class="p">(</span><span class="n">safe_big</span><span class="p">))</span>
+        <span class="n">rem_big</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">ang</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">ang</span> <span class="o">+</span> <span class="n">two_pi</span><span class="p">,</span> <span class="n">ang</span><span class="p">)</span>
+        <span class="n">safe_small</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_fin</span> <span class="o">&amp;</span> <span class="p">(</span><span class="o">~</span><span class="n">is_big</span><span class="p">),</span> <span class="n">v</span><span class="p">,</span> <span class="n">v</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(()))</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="o">~</span><span class="n">is_fin</span><span class="p">,</span>
+            <span class="n">v</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)),</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">is_big</span><span class="p">,</span> <span class="n">rem_big</span><span class="p">,</span> <span class="n">safe_small</span> <span class="o">%</span> <span class="n">two_pi</span><span class="p">),</span>
+        <span class="p">)</span>
+
+    <span class="nd">@staticmethod</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_wrap_int_exact_f64</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+        <span class="n">two_pi</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span>
+        <span class="n">hi</span><span class="p">,</span> <span class="n">lo</span> <span class="o">=</span> <span class="n">_split_int_exact</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">(</span><span class="n">FlatTorus</span><span class="o">.</span><span class="n">_wrap_f64_exact</span><span class="p">(</span><span class="n">hi</span><span class="p">)</span> <span class="o">+</span> <span class="p">(</span><span class="n">lo</span> <span class="o">%</span> <span class="n">two_pi</span><span class="p">))</span> <span class="o">%</span> <span class="n">two_pi</span>
+
+    <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">_wrap_to_half_open</span><span class="p">(</span><span class="n">val</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
         <span class="n">two_pi</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span>
-        <span class="n">wrapped</span> <span class="o">=</span> <span class="n">val</span> <span class="o">%</span> <span class="n">two_pi</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">val</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+            <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">val</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">val</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span><span class="p">:</span>
+                <span class="n">wrapped_w</span> <span class="o">=</span> <span class="n">val</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="o">%</span> <span class="n">two_pi</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">wrapped_w</span> <span class="o">=</span> <span class="n">FlatTorus</span><span class="o">.</span><span class="n">_wrap_int_exact_f64</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
+            <span class="n">wrapped</span> <span class="o">=</span> <span class="n">wrapped_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">wrapped</span> <span class="o">=</span> <span class="n">val</span> <span class="o">%</span> <span class="n">two_pi</span>
         <span class="c1"># Match IEEE-754 tie-to-even thresholds for fp16/bf16 so TorchInductor</span>
         <span class="c1"># fp32-fused comparisons also wrap values that round up to dtype(2*pi),</span>
         <span class="c1"># and subtract wrapped.detach() to yield exact 0.0 with unit derivative.</span>
@@ -452,6 +483,46 @@
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: Resulting point wrapped into half-open :math:`[0, 2\pi)^D`.</span>
 <span class="sd">        """</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">u</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">():</span>
+            <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">u</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"mps"</span><span class="p">:</span>
+                <span class="n">wrapped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span>
+                    <span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="o">+</span> <span class="n">u</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+                <span class="p">)</span>
+                <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">wrapped</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">))</span>
+            <span class="c1"># Split integer operands into exact (hi, lo) float64 parts before</span>
+            <span class="c1"># adding so 64-bit integer low bits are preserved across expmap.</span>
+            <span class="c1"># When hi parts cancel (Sterbenz-exact, e.g. int64(2**50) + (-2**50)),</span>
+            <span class="c1"># add hi first before wrapping; otherwise reduce both sides with the</span>
+            <span class="c1"># same exact Payne-Hanek helper so large angles never mismatch on 2*pi.</span>
+            <span class="n">two_pi</span> <span class="o">=</span> <span class="mf">2.0</span> <span class="o">*</span> <span class="n">math</span><span class="o">.</span><span class="n">pi</span>
+            <span class="n">x_hi</span><span class="p">,</span> <span class="n">x_lo</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_split_int_exact</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">else</span> <span class="p">(</span><span class="n">x</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span> <span class="n">x</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">((),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
+            <span class="p">)</span>
+            <span class="n">u_hi</span><span class="p">,</span> <span class="n">u_lo</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="n">_split_int_exact</span><span class="p">(</span><span class="n">u</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">u</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">else</span> <span class="p">(</span><span class="n">u</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">),</span> <span class="n">u</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">((),</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">))</span>
+            <span class="p">)</span>
+            <span class="n">hi_sum</span> <span class="o">=</span> <span class="n">x_hi</span> <span class="o">+</span> <span class="n">u_hi</span>
+            <span class="n">can_cancel</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">hi_sum</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span> <span class="o">&amp;</span> <span class="p">(</span>
+                <span class="n">hi_sum</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span>
+                <span class="o">&lt;=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">maximum</span><span class="p">(</span><span class="n">x_hi</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">abs</span><span class="p">(),</span> <span class="n">u_hi</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">abs</span><span class="p">())</span>
+            <span class="p">)</span>
+            <span class="n">r_cancel</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_f64_exact</span><span class="p">(</span><span class="n">hi_sum</span><span class="p">)</span> <span class="o">+</span> <span class="n">x_lo</span> <span class="o">+</span> <span class="n">u_lo</span>
+            <span class="n">r_sep</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_f64_exact</span><span class="p">(</span><span class="n">x_hi</span><span class="p">)</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_f64_exact</span><span class="p">(</span><span class="n">u_hi</span><span class="p">)</span> <span class="o">+</span> <span class="n">x_lo</span> <span class="o">+</span> <span class="n">u_lo</span>
+            <span class="p">)</span>
+            <span class="n">wrapped</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">can_cancel</span><span class="p">,</span> <span class="n">r_cancel</span><span class="p">,</span> <span class="n">r_sep</span><span class="p">)</span> <span class="o">%</span> <span class="n">two_pi</span>
+            <span class="p">)</span>
+            <span class="k">return</span> <span class="p">(</span>
+                <span class="n">wrapped</span>
+                <span class="k">if</span> <span class="n">out_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">wrapped</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">))</span>
+            <span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wrap_to_half_open</span><span class="p">(</span><span class="n">x</span> <span class="o">+</span> <span class="n">u</span><span class="p">)</span></div>
 
 
@@ -632,15 +703,17 @@
             <span class="ow">and</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="c1"># Keep the exact eager PyTorch result dtypes of ``alpha_t * u`` and</span>
-            <span class="c1"># ``d_alpha_t * u`` (0-D scalar coefficients do not promote half points).</span>
+            <span class="c1"># ``d_alpha_t * u`` (0-D scalar coefficients promote 0-D half points</span>
+            <span class="c1"># but do not promote &gt;= 1-D half points).</span>
+            <span class="n">both_scalar</span> <span class="o">=</span> <span class="n">x_0</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">x_1</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span>
             <span class="n">xt_dtype</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">alpha_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">both_scalar</span><span class="p">)</span> <span class="ow">and</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
                 <span class="k">else</span> <span class="n">x_0</span><span class="o">.</span><span class="n">dtype</span>
             <span class="p">)</span>
             <span class="n">out_dtype</span> <span class="o">=</span> <span class="p">(</span>
                 <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">d_alpha_t</span><span class="p">,</span> <span class="n">x_0</span><span class="p">)</span>
-                <span class="k">if</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">d_alpha_t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">or</span> <span class="n">both_scalar</span><span class="p">)</span> <span class="ow">and</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span>
                 <span class="k">else</span> <span class="n">x_0</span><span class="o">.</span><span class="n">dtype</span>
             <span class="p">)</span>
             <span class="n">acc_dtype</span> <span class="o">=</span> <span class="p">(</span>
@@ -666,13 +739,19 @@
             <span class="p">)</span>
             <span class="n">dx_t</span> <span class="o">=</span> <span class="p">(</span><span class="n">da_w</span> <span class="o">*</span> <span class="n">u_w</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
-                <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_t</span>
+                <span class="n">safe_a</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">alpha_t</span><span class="o">.</span><span class="n">detach</span><span class="p">()),</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
+                <span class="p">)</span>
+                <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="p">(</span><span class="mf">0.0</span> <span class="o">*</span> <span class="n">safe_a</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dx_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">dx_t</span>
         <span class="n">u</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">logmap</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">)</span>
         <span class="n">x_t</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">expmap</span><span class="p">(</span><span class="n">x_0</span><span class="p">,</span> <span class="n">alpha_t</span> <span class="o">*</span> <span class="n">u</span><span class="p">)</span>
         <span class="n">dx_t</span> <span class="o">=</span> <span class="n">d_alpha_t</span> <span class="o">*</span> <span class="n">u</span>
         <span class="k">if</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">requires_grad</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">d_alpha_t</span><span class="o">.</span><span class="n">requires_grad</span><span class="p">:</span>
-            <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">alpha_t</span>
+            <span class="n">safe_a</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">alpha_t</span><span class="o">.</span><span class="n">detach</span><span class="p">()),</span> <span class="n">alpha_t</span><span class="p">,</span> <span class="n">alpha_t</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
+            <span class="p">)</span>
+            <span class="n">dx_t</span> <span class="o">=</span> <span class="n">dx_t</span> <span class="o">+</span> <span class="p">(</span><span class="mf">0.0</span> <span class="o">*</span> <span class="n">safe_a</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">dx_t</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">dx_t</span></div>
 </div>
 

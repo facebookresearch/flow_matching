@@ -413,7 +413,10 @@
     <span class="k">if</span> <span class="n">d1</span><span class="o">.</span><span class="n">is_complex</span> <span class="ow">or</span> <span class="n">d2</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
         <span class="k">return</span> <span class="p">(</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">complex128</span>
-            <span class="k">if</span> <span class="p">(</span><span class="n">d1</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex128</span> <span class="ow">or</span> <span class="n">d2</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex128</span><span class="p">)</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="n">d1</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">complex128</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+                <span class="ow">or</span> <span class="n">d2</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">complex128</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+            <span class="p">)</span>
             <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex64</span>
         <span class="p">)</span>
     <span class="k">if</span> <span class="n">d1</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">d2</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">:</span>
@@ -436,6 +439,10 @@
     <span class="n">uc</span> <span class="o">=</span> <span class="n">u_cond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="n">uu</span> <span class="o">=</span> <span class="n">u_uncond</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">mode</span> <span class="o">==</span> <span class="s2">"log_prob"</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">uc</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"mode='log_prob' requires real-valued probability tensors, got </span><span class="si">{</span><span class="n">out_dtype</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="c1"># Exact power-product semantics p_guided(i) \propto p_u(i)^(1-w) * p_c(i)^w:</span>
         <span class="c1"># - For 0 &lt; w &lt; 1, any token with p_c == 0 OR p_u == 0 has exact 0 mass whenever</span>
         <span class="c1">#   the support intersection is non-empty; on disjoint-support rows, fall back to</span>
@@ -458,13 +465,28 @@
         <span class="n">pref_has_pos</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">pref_zero</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">mask_zero</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">pref_has_pos</span><span class="p">,</span> <span class="n">pref_zero</span><span class="p">,</span> <span class="n">both_zero</span> <span class="o">&amp;</span> <span class="n">union_has_pos</span><span class="p">)</span>
         <span class="n">tiny</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">finfo</span><span class="p">(</span><span class="n">acc_dtype</span><span class="p">)</span><span class="o">.</span><span class="n">tiny</span><span class="p">)</span>
-        <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">))</span>
-        <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">uu</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">tiny</span><span class="p">))</span>
+        <span class="n">tiny_t</span> <span class="o">=</span> <span class="n">uc</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="n">tiny</span><span class="p">)</span>
+        <span class="c1"># (u &lt;= 0.0) is False for NaN so NaNs propagate; valid positive subnormals</span>
+        <span class="c1"># keep exact log values while exact zeros keep a bounded finite placeholder</span>
+        <span class="c1"># so float32 softmax underflowed tail tokens never hijack guided mass.</span>
+        <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">tiny_t</span><span class="p">,</span> <span class="n">uc</span><span class="p">))</span>
+        <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">,</span> <span class="n">tiny_t</span><span class="p">,</span> <span class="n">uu</span><span class="p">))</span>
+        <span class="c1"># Detach subnormal log entries (&lt; finfo.tiny) so 1/p does not overflow fp32</span>
+        <span class="c1"># backward into NaN while keeping forward outputs bitwise identical.</span>
+        <span class="n">log_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uc</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_c</span><span class="p">,</span> <span class="n">log_c</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+        <span class="n">log_u</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">uu</span> <span class="o">&gt;=</span> <span class="n">tiny</span><span class="p">,</span> <span class="n">log_u</span><span class="p">,</span> <span class="n">log_u</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">log_u</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">log_c</span> <span class="o">-</span> <span class="n">log_u</span><span class="p">)</span>
         <span class="n">guided_logits</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">mask_zero</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">full_like</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"-inf"</span><span class="p">)),</span> <span class="n">guided_logits</span>
         <span class="p">)</span>
         <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">guided_logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">uc</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+        <span class="c1"># Scale is real: blend real and imaginary components with the real path</span>
+        <span class="c1"># so complex inputs inherit exact +/-inf handling and equal-endpoint parity.</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex</span><span class="p">(</span>
+            <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">real</span><span class="p">,</span> <span class="n">uu</span><span class="o">.</span><span class="n">real</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="n">mode</span><span class="p">),</span>
+            <span class="n">_blend_cfg</span><span class="p">(</span><span class="n">uc</span><span class="o">.</span><span class="n">imag</span><span class="p">,</span> <span class="n">uu</span><span class="o">.</span><span class="n">imag</span><span class="p">,</span> <span class="n">scale</span><span class="p">,</span> <span class="n">mode</span><span class="p">),</span>
+        <span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
     <span class="c1"># Preserve shared (-inf, -inf) / (+inf, +inf) masks AND unilateral masked infs</span>
     <span class="c1"># using exact coefficient signs (avoiding both (-inf)+(+inf)=NaN and tiny-w</span>
     <span class="c1"># fp32 underflow 0.0 * inf = NaN, e.g. w=1e-50), while letting opposite-sign</span>
@@ -476,10 +498,25 @@
     <span class="n">special_inf</span> <span class="o">=</span> <span class="n">both_neginf</span> <span class="o">|</span> <span class="n">both_posinf</span> <span class="o">|</span> <span class="n">uncond_only_inf</span> <span class="o">|</span> <span class="n">cond_only_inf</span>
     <span class="n">safe_uc</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">special_inf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">uc</span><span class="p">),</span> <span class="n">uc</span><span class="p">)</span>
     <span class="n">safe_uu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">special_inf</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">uu</span><span class="p">),</span> <span class="n">uu</span><span class="p">)</span>
-    <span class="c1"># For convex weights 0 &lt;= w &lt;= 1, (1 - w)*uu + w*uc avoids (uc - uu) overflow on large</span>
-    <span class="c1"># opposite-sign finite inputs (e.g. -3e38 and +3e38 at w=0.5 -&gt; 0.0, not +inf).</span>
+    <span class="c1"># For convex weights 0 &lt;= w &lt;= 1, use (1 - w)*uu + w*uc on distinct endpoints</span>
+    <span class="c1"># (preserving exact convex-hull bounds near w = 1, e.g. uu = 1e8, uc = 1,</span>
+    <span class="c1"># w = 1 - 1e-8 -&gt; 2.0, and preventing +/-3e38 subtraction overflow), while</span>
+    <span class="c1"># anchoring equal endpoints at the nearer side (uu + w*(uc - uu) for w &lt;= 0.5,</span>
+    <span class="c1"># uc + (1 - w)*(uu - uc) for w &gt; 0.5) so equal endpoints stay bitwise exact</span>
+    <span class="c1"># AND preserve exact independent gradients (1 - w, w) even near w = 1.</span>
     <span class="k">if</span> <span class="mf">0.0</span> <span class="o">&lt;=</span> <span class="n">scale</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">:</span>
-        <span class="n">blended</span> <span class="o">=</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">scale</span><span class="p">)</span> <span class="o">*</span> <span class="n">safe_uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">safe_uc</span>
+        <span class="n">eq</span> <span class="o">=</span> <span class="n">safe_uu</span> <span class="o">==</span> <span class="n">safe_uc</span>
+        <span class="k">if</span> <span class="n">scale</span> <span class="o">&lt;=</span> <span class="mf">0.5</span><span class="p">:</span>
+            <span class="n">eq_diff</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">eq</span><span class="p">,</span> <span class="n">safe_uc</span> <span class="o">-</span> <span class="n">safe_uu</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">safe_uu</span><span class="p">))</span>
+            <span class="n">eq_val</span> <span class="o">=</span> <span class="n">safe_uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">eq_diff</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">eq_diff</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">eq</span><span class="p">,</span> <span class="n">safe_uu</span> <span class="o">-</span> <span class="n">safe_uc</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">safe_uc</span><span class="p">))</span>
+            <span class="n">eq_val</span> <span class="o">=</span> <span class="n">safe_uc</span> <span class="o">+</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">scale</span><span class="p">)</span> <span class="o">*</span> <span class="n">eq_diff</span>
+        <span class="n">blended</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">eq</span><span class="p">,</span>
+            <span class="n">eq_val</span><span class="p">,</span>
+            <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">scale</span><span class="p">)</span> <span class="o">*</span> <span class="n">safe_uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="n">safe_uc</span><span class="p">,</span>
+        <span class="p">)</span>
     <span class="k">else</span><span class="p">:</span>
         <span class="n">blended</span> <span class="o">=</span> <span class="n">safe_uu</span> <span class="o">+</span> <span class="n">scale</span> <span class="o">*</span> <span class="p">(</span><span class="n">safe_uc</span> <span class="o">-</span> <span class="n">safe_uu</span><span class="p">)</span>
     <span class="n">uncond_inf_val</span> <span class="o">=</span> <span class="n">uc</span> <span class="k">if</span> <span class="n">scale</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="k">else</span> <span class="p">(</span><span class="n">uu</span> <span class="k">if</span> <span class="n">scale</span> <span class="o">&lt;</span> <span class="mf">1.0</span> <span class="k">else</span> <span class="o">-</span><span class="n">uu</span><span class="p">)</span>
@@ -491,6 +528,15 @@
     <span class="k">return</span> <span class="n">blended</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dtype</span><span class="p">)</span>
 
 
+<span class="k">class</span><span class="w"> </span><span class="nc">_BufferRef</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Placeholder pointing to a registered nested tensor buffer name."""</span>
+
+    <span class="vm">__slots__</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"name"</span><span class="p">,)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">name</span> <span class="o">=</span> <span class="n">name</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_contains_tensor</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
         <span class="k">return</span> <span class="kc">True</span>
@@ -499,6 +545,21 @@
     <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="p">(</span><span class="nb">list</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)):</span>
         <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="n">_contains_tensor</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="p">)</span>
     <span class="k">return</span> <span class="kc">False</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_materialize_nested</span><span class="p">(</span><span class="n">obj</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">buffers</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Tensor</span><span class="p">]])</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="n">_BufferRef</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">buffers</span><span class="p">[</span><span class="n">obj</span><span class="o">.</span><span class="n">name</span><span class="p">]</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+        <span class="k">return</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="n">_materialize_nested</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">buffers</span><span class="p">)</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+        <span class="k">return</span> <span class="p">[</span><span class="n">_materialize_nested</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">buffers</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="p">]</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+        <span class="n">items</span> <span class="o">=</span> <span class="p">[</span><span class="n">_materialize_nested</span><span class="p">(</span><span class="n">v</span><span class="p">,</span> <span class="n">buffers</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">obj</span><span class="p">]</span>
+        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">obj</span><span class="p">,</span> <span class="s2">"_fields"</span><span class="p">):</span>
+            <span class="k">return</span> <span class="nb">type</span><span class="p">(</span><span class="n">obj</span><span class="p">)(</span><span class="o">*</span><span class="n">items</span><span class="p">)</span>
+        <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">items</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">obj</span>
 
 
 <div class="viewcode-block" id="CFGModelWrapper">
@@ -538,9 +599,12 @@
 <span class="sd">        uncond_kwargs (Mapping[str, Any]): Required non-empty mapping of</span>
 <span class="sd">            keyword arguments that replace conditional entries in ``**extras``</span>
 <span class="sd">            when evaluating the unconditional branch (for example</span>
-<span class="sd">            ``{"y": null_labels}`` or ``{"y": None}``). Tensor values are</span>
-<span class="sd">            registered as persistent buffers so ``.to(device)`` and</span>
-<span class="sd">            ``state_dict()`` transfer them cleanly.</span>
+<span class="sd">            ``{"y": null_labels}`` or ``{"y": None}``). Top-level tensor values</span>
+<span class="sd">            are registered as persistent buffers so ``.to(device)`` and</span>
+<span class="sd">            ``state_dict()`` transfer them cleanly; tensor leaves nested inside</span>
+<span class="sd">            ``dict``/``list``/``tuple`` values are registered as non-persistent</span>
+<span class="sd">            buffers so ``.to(device)`` moves them without altering checkpoint</span>
+<span class="sd">            ``state_dict()`` keys.</span>
 <span class="sd">        guidance_scale (float): Default CFG scale :math:`w`. Can be overridden</span>
 <span class="sd">            per call via ``guidance_scale=...`` in ``forward``. Defaults to</span>
 <span class="sd">            ``1.0``.</span>
@@ -565,7 +629,12 @@
 <span class="sd">            Defaults to ``True``.</span>
 <span class="sd">        mode (str): Guidance combination mode: ``"linear"`` (for continuous</span>
 <span class="sd">            velocities or logits) or ``"log_prob"`` (for discrete probability</span>
-<span class="sd">            posteriors on the simplex). Defaults to ``"linear"``.</span>
+<span class="sd">            posteriors on the simplex). For ``"log_prob"`` on subnormal</span>
+<span class="sd">            ``float32`` probabilities (e.g. ``softmax(-100)``), intermediate</span>
+<span class="sd">            probability derivatives ``1 / p`` exceed ``float32`` range; callers</span>
+<span class="sd">            needing gradients in that regime should return ``float64``</span>
+<span class="sd">            probabilities from the model or apply ``"linear"`` guidance directly</span>
+<span class="sd">            to logits. Defaults to ``"linear"``.</span>
 <span class="sd">        batched_extras (Optional[Sequence[str]]): Optional names of unreplaced</span>
 <span class="sd">            non-scalar tensor extras whose leading dimension ``0`` is batch-aligned</span>
 <span class="sd">            and safe to concatenate along dimension ``0`` when ``batched=True``.</span>
@@ -635,13 +704,46 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">_batched_extras</span><span class="p">:</span> <span class="n">FrozenSet</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">batched_extra_set</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">uncond_kwargs</span><span class="p">):</span>
             <span class="n">val</span> <span class="o">=</span> <span class="n">uncond_kwargs</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
+            <span class="n">key_hex</span> <span class="o">=</span> <span class="n">key</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">)</span><span class="o">.</span><span class="n">hex</span><span class="p">()</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">val</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
-                <span class="n">buf_name</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"_cfg_uncond_buf_</span><span class="si">{</span><span class="n">key</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s1">'utf-8'</span><span class="p">)</span><span class="o">.</span><span class="n">hex</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span>
+                <span class="n">buf_name</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"_cfg_uncond_buf_</span><span class="si">{</span><span class="n">key_hex</span><span class="si">}</span><span class="s2">"</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="n">buf_name</span><span class="p">,</span> <span class="n">val</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">())</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">buf_name</span>
+            <span class="k">elif</span> <span class="n">_contains_tensor</span><span class="p">(</span><span class="n">val</span><span class="p">):</span>
+                <span class="n">leaf_idx</span> <span class="o">=</span> <span class="p">[</span><span class="mi">0</span><span class="p">]</span>
+
+                <span class="k">def</span><span class="w"> </span><span class="nf">_reg_leaf</span><span class="p">(</span><span class="n">node</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+                        <span class="n">bname</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"_cfg_uncond_buf_</span><span class="si">{</span><span class="n">key_hex</span><span class="si">}</span><span class="s2">_leaf_</span><span class="si">{</span><span class="n">leaf_idx</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span>
+                        <span class="n">leaf_idx</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span>
+                            <span class="n">bname</span><span class="p">,</span> <span class="n">node</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span> <span class="n">persistent</span><span class="o">=</span><span class="kc">False</span>
+                        <span class="p">)</span>
+                        <span class="k">return</span> <span class="n">_BufferRef</span><span class="p">(</span><span class="n">bname</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
+                        <span class="c1"># Register leaf buffers in canonical sorted-key order so</span>
+                        <span class="c1"># state_dict() / load_state_dict() stay insertion-order</span>
+                        <span class="c1"># independent, then rebuild the template in caller order!</span>
+                        <span class="n">refs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="n">Any</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+                        <span class="k">for</span> <span class="n">dk</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span>
+                            <span class="n">node</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span> <span class="n">key</span><span class="o">=</span><span class="k">lambda</span> <span class="n">x</span><span class="p">:</span> <span class="p">(</span><span class="nb">type</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">x</span><span class="p">))</span>
+                        <span class="p">):</span>
+                            <span class="n">refs</span><span class="p">[</span><span class="n">dk</span><span class="p">]</span> <span class="o">=</span> <span class="n">_reg_leaf</span><span class="p">(</span><span class="n">node</span><span class="p">[</span><span class="n">dk</span><span class="p">])</span>
+                        <span class="k">return</span> <span class="p">{</span><span class="n">dk</span><span class="p">:</span> <span class="n">refs</span><span class="p">[</span><span class="n">dk</span><span class="p">]</span> <span class="k">for</span> <span class="n">dk</span> <span class="ow">in</span> <span class="n">node</span><span class="p">}</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">list</span><span class="p">):</span>
+                        <span class="k">return</span> <span class="p">[</span><span class="n">_reg_leaf</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">node</span><span class="p">]</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">):</span>
+                        <span class="n">items</span> <span class="o">=</span> <span class="p">[</span><span class="n">_reg_leaf</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">node</span><span class="p">]</span>
+                        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="s2">"_fields"</span><span class="p">):</span>
+                            <span class="k">return</span> <span class="nb">type</span><span class="p">(</span><span class="n">node</span><span class="p">)(</span><span class="o">*</span><span class="n">items</span><span class="p">)</span>
+                        <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">items</span><span class="p">)</span>
+                    <span class="k">return</span> <span class="n">node</span>
+
+                <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">_reg_leaf</span><span class="p">(</span><span class="n">val</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
 
@@ -671,6 +773,8 @@
         <span class="n">out</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">buf_name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="n">out</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_buffers</span><span class="p">[</span><span class="n">buf_name</span><span class="p">]</span>
+        <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">tmpl</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+            <span class="n">out</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">_materialize_nested</span><span class="p">(</span><span class="n">tmpl</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_buffers</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">out</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_build_uncond_extras</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">extras</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
@@ -679,6 +783,8 @@
             <span class="n">uncond_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span>
         <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">buf_name</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="n">uncond_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_buffers</span><span class="p">[</span><span class="n">buf_name</span><span class="p">]</span>
+        <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">tmpl</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+            <span class="n">uncond_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span> <span class="o">=</span> <span class="n">_materialize_nested</span><span class="p">(</span><span class="n">tmpl</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_buffers</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">uncond_extras</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_try_batched_forward</span><span class="p">(</span>
@@ -714,7 +820,9 @@
         <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">cond_val</span> <span class="ow">in</span> <span class="n">extras</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="n">uncond_val</span> <span class="o">=</span> <span class="n">uncond_extras</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
             <span class="n">is_replaced</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span> <span class="ow">or</span> <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span>
+                <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span>
+                <span class="ow">or</span> <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span>
+                <span class="ow">or</span> <span class="n">key</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span>
             <span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">is_replaced</span><span class="p">:</span>
                 <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">cond_val</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
@@ -790,6 +898,7 @@
             <span class="n">k</span>
             <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="p">(</span>
                 <span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_uncond_buffer_map</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span>
+                <span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_uncond_nested_templates</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span>
                 <span class="o">*</span><span class="bp">self</span><span class="o">.</span><span class="n">_uncond_non_tensor_kwargs</span><span class="o">.</span><span class="n">keys</span><span class="p">(),</span>
             <span class="p">)</span>
             <span class="k">if</span> <span class="n">k</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">call_extras</span>

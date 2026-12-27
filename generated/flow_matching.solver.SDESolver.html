@@ -565,13 +565,19 @@ Brownian increments. Defaults to <code class="docutils literal notranslate"><spa
 step times <code class="docutils literal notranslate"><span class="pre">t</span></code> passed to <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> / <code class="docutils literal notranslate"><span class="pre">score_model</span></code>.
 When <code class="docutils literal notranslate"><span class="pre">None</span></code> (default) or <code class="docutils literal notranslate"><span class="pre">False</span></code>, casts <code class="docutils literal notranslate"><span class="pre">t</span></code> to
 <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> (matching models that concatenate <code class="docutils literal notranslate"><span class="pre">x</span></code> and
-<code class="docutils literal notranslate"><span class="pre">t</span></code> into a low-precision layer). Note that casting
-near-endpoint times to <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> / <code class="docutils literal notranslate"><span class="pre">float16</span></code> can round
-values such as <code class="docutils literal notranslate"><span class="pre">0.999</span></code> up to <code class="docutils literal notranslate"><span class="pre">1.0</span></code> (causing singularities
-or marginal bias for endpoint-sensitive half-precision models);
-pass <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code> to keep <code class="docutils literal notranslate"><span class="pre">t</span></code> in the solver’s
-accumulation dtype (at least <code class="docutils literal notranslate"><span class="pre">float32</span></code>, preserving <code class="docutils literal notranslate"><span class="pre">float64</span></code>
-<code class="docutils literal notranslate"><span class="pre">time_grid</span></code>). Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></li>
+<code class="docutils literal notranslate"><span class="pre">t</span></code> into a low-precision layer). When <code class="docutils literal notranslate"><span class="pre">True</span></code>, keeps <code class="docutils literal notranslate"><span class="pre">t</span></code> in
+the solver’s accumulation dtype (at least <code class="docutils literal notranslate"><span class="pre">float32</span></code>,
+preserving <code class="docutils literal notranslate"><span class="pre">float64</span></code> <code class="docutils literal notranslate"><span class="pre">time_grid</span></code>). Pass
+<code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code> to differentiate with respect to a
+<code class="docutils literal notranslate"><span class="pre">time_grid</span></code> wider than <code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code> (for example a
+<code class="docutils literal notranslate"><span class="pre">float32</span></code> grid with <code class="docutils literal notranslate"><span class="pre">float16</span></code> states): through the cast, the
+model’s backward pass rounds the time gradient to
+<code class="docutils literal notranslate"><span class="pre">x_init.dtype</span></code>, which can overflow to <code class="docutils literal notranslate"><span class="pre">inf</span></code> in <code class="docutils literal notranslate"><span class="pre">float16</span></code>.
+Note that casting near-endpoint times to <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> /
+<code class="docutils literal notranslate"><span class="pre">float16</span></code> can round values such as <code class="docutils literal notranslate"><span class="pre">0.999</span></code> up to <code class="docutils literal notranslate"><span class="pre">1.0</span></code>
+(causing singularities or marginal bias for endpoint-sensitive
+half-precision models); pass <code class="docutils literal notranslate"><span class="pre">preserve_time_dtype=True</span></code> to
+prevent that rounding. Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>.</p></li>
 <li><p><strong>**model_extras</strong> (<em>Any</em>) – Additional keyword arguments forwarded to
 <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> (and <code class="docutils literal notranslate"><span class="pre">score_model</span></code> if provided).</p></li>
 </ul>

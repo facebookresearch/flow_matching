@@ -284,7 +284,7 @@ Keep these contracts in mind when writing custom models:
    * - ``SDESolver``
      - 0-D scalar ``()``
      - Velocity tensor matching ``x.shape`` (plus optional score tensor)
-     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with ``preserve_time_dtype: bool = False``), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion skips score calls in eager mode under both ``enable_grad=False`` and ``enable_grad=True``).
+     - Integrates continuous-time SDEs over ``[0.0, 1.0]`` by default (or any strictly increasing finite ``time_grid``, with ``preserve_time_dtype: Optional[bool] = None``, which casts ``t`` to ``x_init.dtype``; pass ``True`` for ``time_grid`` gradients with half-precision states), using either an explicit ``score_model`` or affine ``velocity_to_score`` via ``scheduler`` (which requires an independent standard Gaussian source :math:`X_0 \sim \mathcal{N}(0, I)` independent of :math:`X_1`, Guide §4.8.3; after OT coupling, pass an explicit ``score_model`` for nonzero diffusion; zero diffusion skips score calls in eager mode under both ``enable_grad=False`` and ``enable_grad=True``).
    * - ``RiemannianODESolver``
      - 0-D scalar ``()``
      - Tangent velocity matching ``x.shape``

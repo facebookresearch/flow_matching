@@ -510,6 +510,17 @@ the original model’s behavior.</p>
 <span class="p">)</span>
 </pre></div>
 </div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>When <code class="docutils literal notranslate"><span class="pre">original_scheduler</span></code> has positive initial SNR (<code class="docutils literal notranslate"><span class="pre">snr(0)</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>,
+for example <a class="reference internal" href="flow_matching.path.scheduler.VPScheduler.html#flow_matching.path.scheduler.VPScheduler" title="flow_matching.path.scheduler.VPScheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">VPScheduler</span></code></a>) and <code class="docutils literal notranslate"><span class="pre">new_scheduler</span></code> starts at
+<code class="docutils literal notranslate"><span class="pre">snr(0)</span> <span class="pre">==</span> <span class="pre">0</span></code> (for example <a class="reference internal" href="flow_matching.path.scheduler.PolynomialConvexScheduler.html#flow_matching.path.scheduler.PolynomialConvexScheduler" title="flow_matching.path.scheduler.PolynomialConvexScheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">PolynomialConvexScheduler</span></code></a>,
+<a class="reference internal" href="flow_matching.path.scheduler.CondOTScheduler.html#flow_matching.path.scheduler.CondOTScheduler" title="flow_matching.path.scheduler.CondOTScheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">CondOTScheduler</span></code></a>, or <a class="reference internal" href="flow_matching.path.scheduler.CosineScheduler.html#flow_matching.path.scheduler.CosineScheduler" title="flow_matching.path.scheduler.CosineScheduler"><code class="xref py py-class docutils literal notranslate"><span class="pre">CosineScheduler</span></code></a>), the scale-time
+transform has a <code class="docutils literal notranslate"><span class="pre">1/r</span></code> singularity at <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">=</span> <span class="pre">0</span></code> (returning <code class="docutils literal notranslate"><span class="pre">NaN</span></code> at
+<code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">=</span> <span class="pre">0</span></code>). Start sampling at <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> (for example <code class="docutils literal notranslate"><span class="pre">time_grid[0]</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>)
+when transforming from a positive-initial-SNR schedule to a zero-initial-SNR
+schedule.</p>
+</div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

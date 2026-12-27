@@ -493,8 +493,7 @@ norms, keeping 1st- and 2nd-order derivatives finite at <span class="math">\(u =
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
 <dd class="field-even"><p>Resulting point on <span class="math">\(\mathbb{S}^{D-1}\)</span> (<code class="docutils literal notranslate"><span class="pre">NaN</span></code> on rows
-where <code class="docutils literal notranslate"><span class="pre">u</span></code> is non-finite or <span class="math">\(\|u\|^2\)</span> overflows; non-finite
-<code class="docutils literal notranslate"><span class="pre">x</span></code> entries propagate element-wise).</p>
+where <code class="docutils literal notranslate"><span class="pre">x</span></code> or <code class="docutils literal notranslate"><span class="pre">u</span></code> is non-finite or <span class="math">\(\|u\|^2\)</span> overflows).</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tensor</p>
@@ -539,11 +538,16 @@ gradients.</p>
 <dd><p>Project <code class="docutils literal notranslate"><span class="pre">x</span></code> onto the unit hypersphere <span class="math">\(\mathbb{S}^{D-1}\)</span> by L2 normalization.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – Ambient point tensor.</p>
+<dd class="field-odd"><p><strong>x</strong> (<em>Tensor</em>) – Ambient point tensor (integer inputs promote to the
+default floating-point dtype; complex inputs raise
+<code class="docutils literal notranslate"><span class="pre">TypeError</span></code>).</p>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
-<dd class="field-even"><p>Unit-norm projection along the last dimension for inputs with
-finite nonzero representable L2 norms.</p>
+<dd class="field-even"><p>Unit-norm projection along the last dimension for inputs
+with finite nonzero representable L2 norms (full representable range
+in <code class="docutils literal notranslate"><span class="pre">float16</span></code>/<code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>/<code class="docutils literal notranslate"><span class="pre">float32</span></code>; approximately
+<code class="docutils literal notranslate"><span class="pre">1e-154</span></code> to <code class="docutils literal notranslate"><span class="pre">1e154</span></code> in <code class="docutils literal notranslate"><span class="pre">float64</span></code> where direct squared norms
+stay finite and normal).</p>
 </dd>
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>Tensor</p>
@@ -608,7 +612,8 @@ Defaults to <code class="docutils literal notranslate"><span class="pre">False</
 <p>Evaluates <span class="math">\(x_t = \cos(\theta) x_0 + \alpha_t \operatorname{sinc}(\theta / \pi) u\)</span>
 and its time derivative <span class="math">\(\dot{x}_t\)</span> where <span class="math">\(u = \log_{x_0}(x_1)\)</span>
 and <span class="math">\(\theta = \alpha_t \|u\|\)</span> (delegating to
-<code class="docutils literal notranslate"><span class="pre">super().geodesic_and_velocity</span></code> for subclasses or instance <code class="docutils literal notranslate"><span class="pre">EPS</span></code> overrides).</p>
+<code class="docutils literal notranslate"><span class="pre">super().geodesic_and_velocity</span></code> for subclasses or instance <code class="docutils literal notranslate"><span class="pre">EPS</span></code> or
+<code class="docutils literal notranslate"><span class="pre">expmap</span></code> overrides).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

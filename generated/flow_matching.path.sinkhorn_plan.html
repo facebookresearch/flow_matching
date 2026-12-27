@@ -505,13 +505,17 @@ to <code class="docutils literal notranslate"><span class="pre">&quot;sq_euclide
 <li><p><strong>normalize_cost</strong> (<em>bool</em>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code>, divide the pairwise cost matrix by
 its mean (when positive, keeping normalization differentiable) so
 <code class="docutils literal notranslate"><span class="pre">reg</span></code> is scale-invariant across data scales. With <code class="docutils literal notranslate"><span class="pre">False</span></code> and
-<code class="docutils literal notranslate"><span class="pre">cost=&quot;sq_euclidean&quot;</span></code>, row and column minima are removed per
-feature in float64 (float32 on MPS) when this needs at most 8
-chunks of <code class="docutils literal notranslate"><span class="pre">2_000_000</span> <span class="pre">//</span> <span class="pre">B**2</span></code> features; larger inputs use
-whole-matrix minima in the input precision, as in earlier
-versions. On the per-feature path, plans after a finite
-<code class="docutils literal notranslate"><span class="pre">num_iters</span></code> can differ from earlier versions; converged plans
-are the same. Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
+<code class="docutils literal notranslate"><span class="pre">cost=&quot;sq_euclidean&quot;</span></code>, costs are centered and smoothly blended
+between scaled squared differences and the pure cross-term
+<code class="docutils literal notranslate"><span class="pre">-2</span> <span class="pre">a</span> <span class="pre">&#64;</span> <span class="pre">b^T</span></code>; they are computed in float64 (float32 on MPS) when
+<code class="docutils literal notranslate"><span class="pre">x_0</span></code> has at most 1M elements or <code class="docutils literal notranslate"><span class="pre">B</span> <span class="pre">*</span> <span class="pre">B</span> <span class="pre">*</span> <span class="pre">D</span> <span class="pre">&lt;=</span> <span class="pre">16M</span></code>, and in the
+input precision otherwise (float32 for half or float32 inputs).
+A <code class="docutils literal notranslate"><span class="pre">make_fx(...,</span> <span class="pre">tracing_mode=&quot;symbolic&quot;)</span></code> trace has a symbolic
+batch size, so it always uses the per-coordinate path: it
+materializes a <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">B,</span> <span class="pre">D)</span></code> float64 tensor, and after a finite
+<code class="docutils literal notranslate"><span class="pre">num_iters</span></code> its plan can differ from eager when eager uses the
+whole-matrix path (more than 8 chunks of <code class="docutils literal notranslate"><span class="pre">2_000_000</span> <span class="pre">//</span> <span class="pre">B**2</span></code>
+features). Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>

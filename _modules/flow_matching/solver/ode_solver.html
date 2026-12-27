@@ -389,7 +389,7 @@
     <span class="n">_ODEINT_SOLVERS</span> <span class="o">=</span> <span class="kc">None</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">Solver</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_in_transform</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.solver.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">_is_compiling</span><span class="p">,</span> <span class="n">_is_in_transform</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">flow_matching.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">gradient</span><span class="p">,</span> <span class="n">ModelWrapper</span>
 
 <span class="n">_EXACT_DIVERGENCE_CHUNK_SIZE</span> <span class="o">=</span> <span class="mi">64</span>
@@ -431,7 +431,12 @@
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"step_size must be a positive real number or None, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
-    <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">step_size</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OverflowError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">or</span> <span class="n">val</span> <span class="o">&lt;=</span> <span class="mf">0.0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"step_size must be positive and finite, got </span><span class="si">{</span><span class="n">step_size</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">val</span>
@@ -485,7 +490,12 @@
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be a non-negative finite real number, tensor, array, or tuple, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">."</span>
         <span class="p">)</span>
-    <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="n">val</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
+    <span class="k">except</span> <span class="ne">OverflowError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be non-negative and finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">val</span><span class="p">)</span> <span class="ow">or</span> <span class="n">val</span> <span class="o">&lt;</span> <span class="mf">0.0</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be non-negative and finite, got </span><span class="si">{</span><span class="n">value</span><span class="si">}</span><span class="s2">."</span><span class="p">)</span>
     <span class="k">return</span> <span class="n">val</span><span class="p">,</span> <span class="n">val</span> <span class="o">==</span> <span class="mf">0.0</span>
@@ -599,15 +609,12 @@
         <span class="k">return</span> <span class="p">(</span><span class="n">tol_val</span><span class="p">,)</span> <span class="o">*</span> <span class="n">expected_tuple_len</span>
 
     <span class="k">for</span> <span class="n">tol_name</span><span class="p">,</span> <span class="n">tol_val</span> <span class="ow">in</span> <span class="p">((</span><span class="s2">"atol"</span><span class="p">,</span> <span class="n">atol_v</span><span class="p">),</span> <span class="p">(</span><span class="s2">"rtol"</span><span class="p">,</span> <span class="n">rtol_v</span><span class="p">)):</span>
-        <span class="k">if</span> <span class="p">(</span>
-            <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span>
-            <span class="ow">and</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span>
-            <span class="ow">and</span> <span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_tuple_len</span>
-        <span class="p">):</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tol_name</span><span class="si">}</span><span class="s2"> iterable for augmented state must have length "</span>
-                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">expected_tuple_len</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
-            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">tol_val</span><span class="p">,</span> <span class="p">(</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">))</span> <span class="ow">and</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">&gt;=</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">tol_val</span><span class="o">.</span><span class="n">ndim</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="nb">len</span><span class="p">(</span><span class="n">tol_val</span><span class="p">)</span> <span class="o">!=</span> <span class="n">expected_tuple_len</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tol_name</span><span class="si">}</span><span class="s2"> iterable for augmented state must be 1-D with length "</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">expected_tuple_len</span><span class="si">}</span><span class="s2">, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">tol_val</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
     <span class="k">if</span> <span class="p">(</span>
         <span class="nb">isinstance</span><span class="p">(</span><span class="n">atol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span>
         <span class="ow">or</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">rtol_v</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">)</span>
@@ -629,6 +636,61 @@
 <span class="n">_TOLERANCE_FREE_METHODS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
     <span class="p">{</span><span class="s2">"euler"</span><span class="p">,</span> <span class="s2">"midpoint"</span><span class="p">,</span> <span class="s2">"rk4"</span><span class="p">,</span> <span class="s2">"heun2"</span><span class="p">,</span> <span class="s2">"heun3"</span><span class="p">,</span> <span class="s2">"explicit_adams"</span><span class="p">}</span>
 <span class="p">)</span>
+
+
+<span class="n">_ADAPTIVE_RK_METHODS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span>
+    <span class="p">{</span><span class="s2">"dopri8"</span><span class="p">,</span> <span class="s2">"dopri5"</span><span class="p">,</span> <span class="s2">"bosh3"</span><span class="p">,</span> <span class="s2">"fehlberg2"</span><span class="p">,</span> <span class="s2">"adaptive_heun"</span><span class="p">}</span>
+<span class="p">)</span>
+
+
+<span class="k">class</span><span class="w"> </span><span class="nc">_AdaptiveProgressGuard</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Enforce ``torchdiffeq`` RK adaptive underflow/finiteness checks under ``python -O``.</span>
+
+<span class="sd">    ``torchdiffeq``'s ``RKAdaptiveStepsizeODESolver`` checks ``t0 + dt &gt; t0`` and</span>
+<span class="sd">    ``torch.isfinite(y0).all()`` with ``assert`` immediately after invoking</span>
+<span class="sd">    ``callback_step(t0, y0, dt)`` in internal ``float64`` step coordinates.</span>
+<span class="sd">    Wrapping concrete eager adaptive RK calls under ``not __debug__`` raises</span>
+<span class="sd">    ``FloatingPointError`` on step-size underflow or non-finite states without</span>
+<span class="sd">    false positives on valid small-step float32-grid integrations or</span>
+<span class="sd">    ``scipy_solver``, and with zero overhead or host syncs in normal Python.</span>
+<span class="sd">    """</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">func</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="o">*</span><span class="p">,</span> <span class="n">descending</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">func</span> <span class="o">=</span> <span class="n">func</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">descending</span> <span class="o">=</span> <span class="n">descending</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">callback_step</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t0</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y0</span><span class="p">:</span> <span class="n">Any</span><span class="p">,</span> <span class="n">dt</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">t0</span><span class="p">)</span> <span class="ow">or</span> <span class="p">(</span>
+            <span class="n">t0</span><span class="o">.</span><span class="n">is_cuda</span> <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">cuda</span><span class="o">.</span><span class="n">is_current_stream_capturing</span><span class="p">()</span>
+        <span class="p">):</span>
+            <span class="k">return</span>
+        <span class="c1"># For descending grids, torchdiffeq._ReverseFunc negates internal t0 back to</span>
+        <span class="c1"># user coordinates before callback_step while keeping dt positive; undo the</span>
+        <span class="c1"># sign flip so the progress test matches torchdiffeq's internal float64 check</span>
+        <span class="c1"># even at power-of-2 boundaries where ULP(t+) != ULP(t-).</span>
+        <span class="n">t_check</span> <span class="o">=</span> <span class="o">-</span><span class="n">t0</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">descending</span> <span class="k">else</span> <span class="n">t0</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">((</span><span class="n">t_check</span> <span class="o">+</span> <span class="n">dt</span> <span class="o">&gt;</span> <span class="n">t_check</span><span class="p">)</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
+            <span class="k">raise</span> <span class="ne">FloatingPointError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Adaptive ODE solver step size underflowed at t=</span><span class="si">{</span><span class="nb">float</span><span class="p">(</span><span class="n">t0</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="si">}</span><span class="s2">, "</span>
+                <span class="sa">f</span><span class="s2">"dt=</span><span class="si">{</span><span class="nb">float</span><span class="p">(</span><span class="n">dt</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="si">}</span><span class="s2">; the velocity is likely non-finite (NaN/inf)."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">y0</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">):</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">y0</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()):</span>
+                <span class="k">raise</span> <span class="ne">FloatingPointError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"Adaptive ODE solver encountered non-finite state at t=</span><span class="si">{</span><span class="nb">float</span><span class="p">(</span><span class="n">t0</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="si">}</span><span class="s2">."</span>
+                <span class="p">)</span>
+        <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">y0</span><span class="p">,</span> <span class="p">(</span><span class="nb">tuple</span><span class="p">,</span> <span class="nb">list</span><span class="p">)):</span>
+            <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">y0</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">item</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">(</span>
+                    <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">item</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
+                <span class="p">):</span>
+                    <span class="k">raise</span> <span class="ne">FloatingPointError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"Adaptive ODE solver encountered non-finite state at t=</span><span class="si">{</span><span class="nb">float</span><span class="p">(</span><span class="n">t0</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="si">}</span><span class="s2">."</span>
+                    <span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">Any</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">func</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_check_initial_adaptive_scale</span><span class="p">(</span>
@@ -684,8 +746,33 @@
             <span class="p">)</span>
 
 
-<span class="k">def</span><span class="w"> </span><span class="nf">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-    <span class="n">t_dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">promote_types</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+<span class="c1"># torchdiffeq's ``explicit_adams`` defaults to ``max_order=12``; Adams-Bashforth of</span>
+<span class="c1"># that order is unstable for typical step sizes (errors grow with more steps), so</span>
+<span class="c1"># use the stable fourth-order variant (``max_order=5`` keeps 4 history terms).</span>
+<span class="n">_EXPLICIT_ADAMS_MAX_ORDER</span> <span class="o">=</span> <span class="mi">5</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_ode_options</span><span class="p">(</span>
+    <span class="n">method</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">step_size</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Union</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]]</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
+    <span class="n">opts</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="n">method</span> <span class="o">==</span> <span class="s2">"explicit_adams"</span><span class="p">:</span>
+        <span class="n">opts</span><span class="p">[</span><span class="s2">"max_order"</span><span class="p">]</span> <span class="o">=</span> <span class="n">_EXPLICIT_ADAMS_MAX_ORDER</span>
+    <span class="k">return</span> <span class="n">opts</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_promote_ode_time_grid</span><span class="p">(</span>
+    <span class="n">time_grid</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
+    <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+    <span class="n">state_dtype</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
+    <span class="c1"># Avoid torch.promote_types (unsupported by PyTorch 2.1 Dynamo), and build</span>
+    <span class="c1"># fixed-step grids in float64 for float64 states (matching SDESolver).</span>
+    <span class="n">t_dtype</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+        <span class="k">if</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span> <span class="ow">or</span> <span class="n">state_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+        <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+    <span class="p">)</span>
     <span class="k">return</span> <span class="n">time_grid</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">t_dtype</span><span class="p">)</span>
 
 
@@ -751,7 +838,10 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"Likelihood computation requires batched states with at least 2 dimensions (B, D, ...), got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_start</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_inference_mode_enabled</span><span class="p">():</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="ow">not</span> <span class="p">(</span><span class="n">_is_compiling</span><span class="p">()</span> <span class="ow">and</span> <span class="n">x_start</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span>
+            <span class="ow">and</span> <span class="n">torch</span><span class="o">.</span><span class="n">is_inference_mode_enabled</span><span class="p">()</span>
+        <span class="p">):</span>
             <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
                 <span class="s2">"Likelihood computation requires autograd for divergence; "</span>
                 <span class="s2">"use torch.no_grad() instead of torch.inference_mode()."</span>
@@ -888,7 +978,7 @@
                 <span class="n">div</span> <span class="o">=</span> <span class="n">div</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
             <span class="k">return</span> <span class="n">ut</span><span class="p">,</span> <span class="n">div</span>
 
-        <span class="n">ode_opts</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
+        <span class="n">ode_opts</span> <span class="o">=</span> <span class="n">_ode_options</span><span class="p">(</span><span class="n">method</span><span class="p">,</span> <span class="n">step_size</span><span class="p">)</span>
 
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">x_init_compute</span> <span class="o">=</span> <span class="p">(</span>
@@ -903,10 +993,23 @@
                 <span class="p">),</span>
             <span class="p">)</span>
             <span class="n">_check_initial_adaptive_scale</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="n">y_init</span><span class="p">,</span> <span class="n">method</span><span class="p">)</span>
+            <span class="n">use_progress_guard</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">__debug__</span>
+                <span class="ow">and</span> <span class="n">method</span> <span class="ow">in</span> <span class="n">_ADAPTIVE_RK_METHODS</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">x_start</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+            <span class="p">)</span>
             <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
-                <span class="n">dynamics_func</span><span class="p">,</span>
+                <span class="p">(</span>
+                    <span class="n">_AdaptiveProgressGuard</span><span class="p">(</span>
+                        <span class="n">dynamics_func</span><span class="p">,</span>
+                        <span class="n">descending</span><span class="o">=</span><span class="nb">bool</span><span class="p">((</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">item</span><span class="p">()),</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">use_progress_guard</span>
+                    <span class="k">else</span> <span class="n">dynamics_func</span>
+                <span class="p">),</span>
                 <span class="n">y_init</span><span class="p">,</span>
-                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
+                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_start</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">compute_dtype</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
@@ -1055,8 +1158,8 @@
 <span class="sd">            x_init (Tensor): initial conditions (e.g., source samples :math:`X_0 \sim p`). Shape: [batch_size, ...].</span>
 <span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.</span>
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.</span>
-<span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.</span>
-<span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.</span>
+<span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
+<span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. When ``log_p0`` is provided, a tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
 <span class="sd">            time_grid (Tensor): The process is solved in the interval [min(time_grid), max(time_grid)] and if step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). May specify a descending time_grid to solve in the reverse direction (when ``log_p0`` is None). When ``log_p0`` is provided, must start at 0.0 and end at 1.0. Defaults to torch.tensor([0.0, 1.0]).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to compute gradients during sampling. Defaults to False.</span>
@@ -1064,9 +1167,16 @@
 <span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator when ``log_p0`` is provided. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</span>
 <span class="sd">            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) when ``log_p0`` is provided instead of raising ``RuntimeError``. Defaults to False.</span>
 <span class="sd">            batched_divergence (bool): If True and ``exact_divergence=True`` when ``log_p0`` is provided, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</span>
-<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype ``x_model.dtype`` (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, widening with ``x_model`` if ``widen_model_input=True`` and the velocity returns a wider dtype); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.</span>
+<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), passes ``t`` in the current model input dtype (``x_init.dtype`` in likelihood paths and Step 0 of plain sampling, keeping the integration ``t`` dtype once ``widen_model_input=True`` widens ``x_model``); ``False`` always casts ``t`` to ``x_init.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``), so pass ``preserve_time_dtype=True`` when high-precision stage times or gradients with respect to ``time_grid`` / ``step_size`` are required, and note that ``float16``/``bfloat16`` states accumulate in ``float32`` until cast back on return. Defaults to None.</span>
 <span class="sd">            widen_model_input (bool): When integrating ``float16``/``bfloat16`` states in ``float32`` during plain sampling (``log_p0 is None``), controls whether ``x`` passed to ``velocity_model`` widens to ``float32`` after Step 0 if the model returns a wider dtype. Set ``False`` for half-precision models (such as ``nn.Linear.half()``) that require half-precision inputs even when returning ``float32``. Defaults to True.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            If ``velocity_model`` uses CUDA graphs (for example</span>
+<span class="sd">            ``torch.compile(..., mode="reduce-overhead")``), return a fresh</span>
+<span class="sd">            tensor from each call (such as ``out.clone()``) when using</span>
+<span class="sd">            multi-stage methods that hold earlier stage outputs across calls</span>
+<span class="sd">            (for example ``"rk4"`` and ``"dopri5"``). Under ``python -O``, adaptive RK methods raise ``FloatingPointError`` if the step size underflows or the state becomes non-finite.</span>
 
 <span class="sd">        Raises:</span>
 <span class="sd">            TypeError: If ``x_init`` is not a floating-point or complex ``Tensor`` (or is complex when ``log_p0`` is provided),</span>
@@ -1142,10 +1252,17 @@
             <span class="p">)</span>
         <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">log_p0</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span><span class="p">):</span>
-                <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
-                    <span class="sa">f</span><span class="s2">"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
+            <span class="c1"># Skip the data-dependent endpoint check only for empty states under</span>
+            <span class="c1"># transforms (no integration runs); keep it under torch.compile otherwise.</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_init</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
+                <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span>
+            <span class="p">):</span>
+                <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="s2">"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling."</span>
+                    <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span>
+                    <span class="k">else</span> <span class="sa">f</span><span class="s2">"Time grid must start at 0.0 and end at 1.0 when computing likelihoods during sampling. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
                 <span class="p">)</span>
+                <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
             <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_init</span><span class="o">.</span><span class="n">dtype</span>
             <span class="n">narrow_t</span> <span class="o">=</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">True</span>
             <span class="n">sol</span><span class="p">,</span> <span class="n">log_det</span><span class="p">,</span> <span class="n">compute_dtype</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_integrate_with_divergence</span><span class="p">(</span>
@@ -1217,9 +1334,12 @@
                 <span class="k">if</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="kc">True</span><span class="p">:</span>
                     <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span>
                 <span class="k">elif</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
-                    <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
+                    <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">state_dtype</span> <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">state_dtype</span><span class="p">)</span>
                 <span class="k">else</span><span class="p">:</span>
-                    <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x_model</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+                    <span class="n">t_dt</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">compute_dtype</span> <span class="k">if</span> <span class="n">x_model</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">state_dtype</span> <span class="k">else</span> <span class="n">state_dtype</span>
+                    <span class="p">)</span>
+                    <span class="n">t_model</span> <span class="o">=</span> <span class="n">t</span> <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">t_dt</span> <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">t_dt</span><span class="p">)</span>
                 <span class="n">ut</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span>
                     <span class="n">x</span><span class="o">=</span><span class="n">x_model</span><span class="p">,</span>
                     <span class="n">t</span><span class="o">=</span><span class="n">t_model</span><span class="p">,</span>
@@ -1237,7 +1357,7 @@
             <span class="k">def</span><span class="w"> </span><span class="nf">ode_func</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">x</span><span class="p">):</span>
                 <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">velocity_model</span><span class="p">(</span><span class="n">x</span><span class="o">=</span><span class="n">x</span><span class="p">,</span> <span class="n">t</span><span class="o">=</span><span class="n">t</span><span class="p">,</span> <span class="o">**</span><span class="n">model_extras</span><span class="p">)</span>
 
-        <span class="n">ode_opts</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"step_size"</span><span class="p">:</span> <span class="n">step_size_val</span><span class="p">}</span> <span class="k">if</span> <span class="n">step_size_val</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">{}</span>
+        <span class="n">ode_opts</span> <span class="o">=</span> <span class="n">_ode_options</span><span class="p">(</span><span class="n">effective_method</span><span class="p">,</span> <span class="n">step_size_val</span><span class="p">)</span>
 
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">set_grad_enabled</span><span class="p">(</span><span class="n">enable_grad</span><span class="p">):</span>
             <span class="n">x_start</span> <span class="o">=</span> <span class="p">(</span>
@@ -1247,10 +1367,22 @@
             <span class="p">)</span>
             <span class="n">_check_initial_adaptive_scale</span><span class="p">(</span><span class="n">atol</span><span class="p">,</span> <span class="n">rtol</span><span class="p">,</span> <span class="p">(</span><span class="n">x_start</span><span class="p">,),</span> <span class="n">effective_method</span><span class="p">)</span>
             <span class="c1"># Approximate ODE solution with numerical ODE solver</span>
+            <span class="n">use_progress_guard</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">__debug__</span>
+                <span class="ow">and</span> <span class="n">effective_method</span> <span class="ow">in</span> <span class="n">_ADAPTIVE_RK_METHODS</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">x_start</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
+            <span class="p">)</span>
             <span class="n">sol</span> <span class="o">=</span> <span class="n">odeint</span><span class="p">(</span>
-                <span class="n">ode_func</span><span class="p">,</span>
+                <span class="p">(</span>
+                    <span class="n">_AdaptiveProgressGuard</span><span class="p">(</span>
+                        <span class="n">ode_func</span><span class="p">,</span> <span class="n">descending</span><span class="o">=</span><span class="nb">bool</span><span class="p">((</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">])</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+                    <span class="p">)</span>
+                    <span class="k">if</span> <span class="n">use_progress_guard</span>
+                    <span class="k">else</span> <span class="n">ode_func</span>
+                <span class="p">),</span>
                 <span class="n">x_start</span><span class="p">,</span>
-                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">),</span>
+                <span class="n">_promote_ode_time_grid</span><span class="p">(</span><span class="n">time_grid</span><span class="p">,</span> <span class="n">x_init</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">compute_dtype</span><span class="p">),</span>
                 <span class="n">method</span><span class="o">=</span><span class="n">effective_method</span><span class="p">,</span>
                 <span class="n">options</span><span class="o">=</span><span class="n">ode_opts</span><span class="p">,</span>
                 <span class="n">atol</span><span class="o">=</span><span class="n">atol</span><span class="p">,</span>
@@ -1292,15 +1424,15 @@
 <span class="sd">            log_p0 (Callable[[Tensor], Tensor]): Log probability function of the source distribution.</span>
 <span class="sd">            step_size (Optional[Union[float, np.floating, np.integer, np.ndarray, Tensor]]): The step size (a positive real scalar or single-element real Tensor/ndarray). Must be None for adaptive step solvers.</span>
 <span class="sd">            method (str): A method supported by torchdiffeq. Defaults to "euler". Other commonly used solvers are "dopri5", "midpoint" and "heun3". For a complete list, see torchdiffeq.</span>
-<span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.</span>
-<span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers.</span>
+<span class="sd">            atol (_Tolerance): Absolute tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
+<span class="sd">            rtol (_Tolerance): Relative tolerance (real scalar, tensor, array, or tuple), used for adaptive step solvers. A tensor or array must be 0-D or 1-D with 2 entries (state and log-likelihood tolerances).</span>
 <span class="sd">            time_grid (Tensor): If step_size is None with a fixed-step solver then time discretization is set by time_grid (adaptive solvers choose their own internal steps). Must start at 1.0 and end at 0.0, otherwise the likelihood computation is not valid. Defaults to torch.tensor([1.0, 0.0]).</span>
 <span class="sd">            return_intermediates (bool, optional): If True then return intermediate time steps according to time_grid. Otherwise only return the final sample. Defaults to False.</span>
 <span class="sd">            exact_divergence (bool): Whether to compute the exact divergence or use the Hutchinson estimator. Exact divergence assumes independent batch elements (each output sample depends only on its own input sample, not cross-batch ops such as batch-mean subtraction or BatchNorm in training mode). Defaults to False.</span>
 <span class="sd">            enable_grad (bool, optional): Whether to retain gradients through likelihood evaluation. Defaults to False.</span>
 <span class="sd">            allow_unused_x (bool): If True, allows x-independent velocity fields (zero spatial Jacobian) instead of raising ``RuntimeError``. Defaults to False.</span>
 <span class="sd">            batched_divergence (bool): If True and ``exact_divergence=True``, computes coordinate VJPs in chunks using ``torch.autograd.grad(..., is_grads_batched=True)``. Faster on dense neural networks; requires ops compatible with batched VJPs (not sparse tensors or non-vmappable hooks). Defaults to False.</span>
-<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default) or ``False``, casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box (note that half precision can round interior times near endpoints, e.g. ``bfloat16(0.999) == 1.0``). Pass ``True`` to keep ``t`` in the ``float32``/``float64`` integration dtype. Defaults to None.</span>
+<span class="sd">            preserve_time_dtype (Optional[bool]): Controls the dtype of scalar step times ``t`` passed to ``velocity_model`` when integrating ``float16``/``bfloat16`` states in ``float32``. If ``None`` (default), casts ``t`` to ``x_1.dtype`` so half-precision models receive matching dtypes out of the box; ``False`` always casts ``t`` to ``x_1.dtype``; ``True`` always keeps ``t`` in the ``float32``/``float64`` integration dtype. Note that half precision can round interior times near endpoints (e.g. ``bfloat16(0.999) == 1.0``) or overflow gradients with respect to ``time_grid`` / ``step_size``, so pass ``preserve_time_dtype=True`` when high-precision stage times or time gradients are required. Defaults to None.</span>
 <span class="sd">            **model_extras: Additional input for the model.</span>
 
 <span class="sd">        Raises:</span>
@@ -1358,10 +1490,15 @@
                 <span class="sa">f</span><span class="s2">"time_grid must be a non-empty 1-D tensor, got shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">time_grid</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
         <span class="n">_validate_time_grid_values</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span><span class="p">):</span>
-            <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Time grid must start at 1.0 and end at 0.0. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">_is_in_transform</span><span class="p">(</span><span class="n">time_grid</span><span class="p">)</span> <span class="ow">and</span> <span class="n">x_1</span><span class="o">.</span><span class="n">numel</span><span class="p">()</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span>
+            <span class="n">time_grid</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">==</span> <span class="mf">1.0</span> <span class="ow">and</span> <span class="n">time_grid</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">==</span> <span class="mf">0.0</span>
+        <span class="p">):</span>
+            <span class="n">msg</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="s2">"Time grid must start at 1.0 and end at 0.0."</span>
+                <span class="k">if</span> <span class="n">_is_compiling</span><span class="p">()</span>
+                <span class="k">else</span> <span class="sa">f</span><span class="s2">"Time grid must start at 1.0 and end at 0.0. Got </span><span class="si">{</span><span class="n">time_grid</span><span class="si">}</span><span class="s2">"</span>
             <span class="p">)</span>
+            <span class="k">raise</span> <span class="ne">AssertionError</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
 
         <span class="n">state_dtype</span> <span class="o">=</span> <span class="n">x_1</span><span class="o">.</span><span class="n">dtype</span>
         <span class="n">narrow_t</span> <span class="o">=</span> <span class="n">preserve_time_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">True</span>

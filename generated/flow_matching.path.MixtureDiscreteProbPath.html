@@ -534,7 +534,7 @@ selection probabilities (a coordinate with <span class="math">\(X_0^i = X_1^i\)<
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>posterior_logits</strong> (<em>Tensor</em>) – logits of the x_1 posterior conditional on x_t, shape (…, vocab size).</p></li>
 <li><p><strong>x_t</strong> (<em>Tensor</em>) – path sample at time t, shape (…).</p></li>
-<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1].</p></li>
+<li><p><strong>t</strong> (<em>Tensor</em>) – time in [0,1]: a scalar, shape <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> for batch axis 0, or a shape that broadcasts with <code class="docutils literal notranslate"><span class="pre">(*batch_shape,</span> <span class="pre">1)</span></code> (extra leading axes broadcast, e.g. <code class="docutils literal notranslate"><span class="pre">(K,</span> <span class="pre">1,</span> <span class="pre">1)</span></code> with batch shape <code class="docutils literal notranslate"><span class="pre">(B,)</span></code> gives <code class="docutils literal notranslate"><span class="pre">(K,</span> <span class="pre">B,</span> <span class="pre">vocab</span> <span class="pre">size)</span></code>).</p></li>
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
