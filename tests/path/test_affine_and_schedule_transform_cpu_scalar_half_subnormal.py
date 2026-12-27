@@ -480,6 +480,24 @@ class TestAffineAndScheduleTransformEdgeCases(unittest.TestCase):
         (gr_inc,) = torch.autograd.grad(stm_inc(x, r_inc).sum(), (r_inc,))
         self.assertEqual(gr_inc.item(), 0.0)
 
+        # Quotient-derivative overflow (k^2 underflows while dk/k is finite): r=1e-308 & r=1e-200
+        stm_lvp = ScheduleTransformedModel(
+            vel, PolynomialConvexScheduler(2.0), LinearVPScheduler()
+        )
+        x2_q = torch.ones((2, 1), dtype=torch.float64)
+        r_308 = torch.tensor([1e-308, 0.5], dtype=torch.float64, requires_grad=True)
+        y_308 = stm_lvp(x2_q, r_308)
+        (g_308_sib,) = torch.autograd.grad(y_308[1, 0], (r_308,), retain_graph=True)
+        self.assertEqual(g_308_sib[0].item(), 0.0)
+        (g_308_sel,) = torch.autograd.grad(y_308[0, 0], (r_308,))
+        self.assertEqual(g_308_sel[0].item(), 0.0)
+        r_200 = torch.tensor([1e-200], dtype=torch.float64, requires_grad=True)
+        y_200 = stm_lvp(torch.ones((1, 1), dtype=torch.float64), r_200)
+        (g_200,) = torch.autograd.grad(y_200.sum(), (r_200,))
+        torch.testing.assert_close(
+            g_200.item(), -0.25 * (1e-200**-1.5), rtol=1e-6, atol=0.0
+        )
+
     def test_vp_beta_min_zero_epsilon_to_velocity_float64_near_t1(self) -> None:
         """VP(0, B) epsilon_to_velocity stays within a few float64 eps inside the small-T series."""
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])

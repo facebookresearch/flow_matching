@@ -1104,7 +1104,13 @@ class ScheduleTransformedModel(ModelWrapper):
                                 )
                             else:
                                 dk_over_k_det = d_kappa_p.detach() / safe_k.detach()
-                                use_alt = (~k_mask) & torch.isinf(dk_over_k_det)
+                                # Route to k^(1/n - 1) * d_kappa whenever either d_kappa/k
+                                # or its quotient derivative d_kappa/k^2 overflows (e.g.
+                                # FP64 r = 1e-308 or 1e-200), avoiding 0/0 NaN in backward.
+                                use_alt = (~k_mask) & (
+                                    torch.isinf(dk_over_k_det)
+                                    | (~torch.isfinite(dk_over_k_det / safe_k.detach()))
+                                )
                                 k_main = torch.where(
                                     use_alt, torch.ones_like(safe_k), safe_k
                                 )
