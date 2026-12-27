@@ -226,41 +226,22 @@ def _endpoint_limit_3(c1: Tensor, c2: Tensor, c3: Tensor, *, k: float = 2.0) -> 
 
     Compares the two Richardson extrapolations ``E12 = (k*c1 - c2) / (k - 1)``
     and ``E23 = (k*c2 - c3) / (k - 1)`` so any smooth ``c0 + c1*h + O(h^2)``
-    limit resolves accurately regardless of linear slope or small ``|c0|``.
-    Also detects consistent power-law zero limits ``A * h^p`` (``p > 0``) via
-    matching decay ratios ``|c1|/|c2| ≈ |c2|/|c3| < 0.92``, returning ``NaN``
-    for divergent, oscillating, or unresolved limits.
+    limit resolves accurately regardless of linear slope or small ``|c0|``, and
+    returns ``NaN`` where they disagree: divergent, oscillating, and fractional-power
+    limits (including zero limits such as ``A * h^p`` with ``0 < p < 1``, which finite
+    precision cannot tell apart from a small nonzero limit) stay unresolved.
     """
     finite_all = torch.isfinite(c1) & torch.isfinite(c2) & torch.isfinite(c3)
     inv_km1 = 1.0 / (k - 1.0)
     e12 = (k * c1 - c2) * inv_km1
     e23 = (k * c2 - c3) * inv_km1
-    abs1, abs2, abs3 = c1.abs(), c2.abs(), c3.abs()
     scale = torch.maximum(
         torch.maximum(e12.abs(), e23.abs()),
-        torch.maximum(abs1, torch.maximum(abs2, abs3)),
+        torch.maximum(c1.abs(), torch.maximum(c2.abs(), c3.abs())),
     )
     tol = 2e-3 if c1.dtype == torch.float32 else 1e-3
     agree = finite_all & ((e12 - e23).abs() <= tol * scale + 1e-7)
-    # Power-law zero limit A * h^p (p > 0): consistent monotonic decay across both
-    # ratios without needing an arbitrary magnitude threshold.
-    same_sign = (c1 * c2 > 0) & (c2 * c3 > 0)
-    safe2 = torch.where(same_sign, abs2, torch.ones_like(abs2))
-    safe3 = torch.where(same_sign, abs3, torch.ones_like(abs3))
-    r12 = abs1 / safe2
-    r23 = abs2 / safe3
-    to_zero = (
-        finite_all
-        & same_sign
-        & (r12 < 0.92)
-        & (r23 < 0.92)
-        & ((r12 - r23).abs() <= 0.08 * r23 + 1e-3)
-    )
-    return torch.where(
-        agree,
-        e12,
-        torch.where(to_zero, torch.zeros_like(c1), torch.full_like(c1, float("nan"))),
-    )
+    return torch.where(agree, e12, torch.full_like(c1, float("nan")))
 
 
 def _primal_zero_tangent(t: Tensor) -> Tensor:
@@ -531,8 +512,9 @@ class ScheduleTransformedModel(ModelWrapper):
         ``NaN`` where it is infinite or the samples do not resolve it (note that
         this numerical estimate assumes well-separated endpoint orders and cannot
         distinguish nearly equal powers such as :math:`t^{1.999}` vs :math:`t^2`
-        from constants in finite precision). The derivative with respect to ``t``
-        at that exact endpoint is not extrapolated.
+        from constants in finite precision). The derivatives with respect to ``t``
+        and to the parameters of a custom scheduler at that exact endpoint are not
+        extrapolated (they are zero there).
 
         Args:
             x (Tensor): :math:`x_t`, the input tensor.
@@ -1241,57 +1223,49 @@ class ScheduleTransformedModel(ModelWrapper):
                             # trainable parameters never receive probe NaN gradients).
                             dt_unknown = torch.full_like(kappa_p, float("nan"))
                             if not new_kind:
-                                with torch.no_grad():
-                                    eps_p = torch.finfo(acc_dtype).eps
-                                    h_pf = (
-                                        math.sqrt(eps_p)
-                                        if acc_dtype == torch.float32
-                                        else eps_p**0.375
+                                eps_p = torch.finfo(acc_dtype).eps
+                                h_pf = math.sqrt(eps_p)
+                                h_pw = (
+                                    0.04 if acc_dtype == torch.float32 else eps_p**0.25
+                                )
+
+                                def _poly_dt_probe(step: float) -> Tensor:
+                                    r_pr = _primal_zero_tangent(r).new_full(
+                                        r.shape, step, dtype=acc_dtype
                                     )
-                                    h_pw = (
-                                        0.04
-                                        if acc_dtype == torch.float32
-                                        else eps_p**0.25
+                                    a_i, sg_i, da_i, dsg_i, _ = _eval_new_scheduler(
+                                        self.new_scheduler, r_pr, new_kind
+                                    )
+                                    a_i = a_i.detach().to(dtype=poly_acc_dtype)
+                                    sg_i = sg_i.detach().to(dtype=poly_acc_dtype)
+                                    da_i = da_i.detach().to(dtype=poly_acc_dtype)
+                                    dsg_i = dsg_i.detach().to(dtype=poly_acc_dtype)
+                                    s_i = a_i + sg_i
+                                    k_i = a_i / s_i
+                                    dk_i = (sg_i * da_i - a_i * dsg_i) / (s_i * s_i)
+                                    k_pos = k_i > 0
+                                    safe_ki = torch.where(
+                                        k_pos, k_i, torch.ones_like(k_i)
+                                    )
+                                    return torch.where(
+                                        k_pos,
+                                        inv_n * torch.pow(safe_ki, dt_exp) * dk_i,
+                                        torch.full_like(k_i, float("nan")),
                                     )
 
-                                    def _poly_dt_probe(step: float) -> Tensor:
-                                        r_pr = _primal_zero_tangent(r).new_full(
-                                            r.shape, step, dtype=acc_dtype
-                                        )
-                                        a_i, sg_i, da_i, dsg_i, _ = _eval_new_scheduler(
-                                            self.new_scheduler, r_pr, new_kind
-                                        )
-                                        a_i = a_i.to(dtype=poly_acc_dtype)
-                                        sg_i = sg_i.to(dtype=poly_acc_dtype)
-                                        s_i = a_i + sg_i
-                                        k_i = a_i / s_i
-                                        dk_i = (
-                                            sg_i * da_i.to(dtype=poly_acc_dtype)
-                                            - a_i * dsg_i.to(dtype=poly_acc_dtype)
-                                        ) / (s_i * s_i)
-                                        k_pos = k_i > 0
-                                        safe_ki = torch.where(
-                                            k_pos, k_i, torch.ones_like(k_i)
-                                        )
-                                        return torch.where(
-                                            k_pos,
-                                            inv_n * torch.pow(safe_ki, dt_exp) * dk_i,
-                                            torch.full_like(k_i, float("nan")),
-                                        )
-
-                                    dt_lf = _endpoint_limit_3(
-                                        _poly_dt_probe(h_pf),
-                                        _poly_dt_probe(2.0 * h_pf),
-                                        _poly_dt_probe(4.0 * h_pf),
-                                    )
-                                    dt_lw = _endpoint_limit_3(
-                                        _poly_dt_probe(h_pw),
-                                        _poly_dt_probe(2.0 * h_pw),
-                                        _poly_dt_probe(4.0 * h_pw),
-                                    )
-                                    dt_unknown = torch.where(
-                                        torch.isfinite(dt_lf), dt_lf, dt_lw
-                                    )
+                                dt_lf = _endpoint_limit_3(
+                                    _poly_dt_probe(h_pf),
+                                    _poly_dt_probe(2.0 * h_pf),
+                                    _poly_dt_probe(4.0 * h_pf),
+                                )
+                                dt_lw = _endpoint_limit_3(
+                                    _poly_dt_probe(h_pw),
+                                    _poly_dt_probe(2.0 * h_pw),
+                                    _poly_dt_probe(4.0 * h_pw),
+                                )
+                                dt_unknown = torch.where(
+                                    torch.isfinite(dt_lf), dt_lf, dt_lw
+                                ).detach()
                             dt_p = torch.where(
                                 k_mask,
                                 torch.where(
@@ -1339,7 +1313,7 @@ class ScheduleTransformedModel(ModelWrapper):
                     dsg_r: Tensor,
                     *,
                     isolate_zero_div: bool = False,
-                ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                ) -> "tuple[Tensor, Tensor, Tensor, Tensor]":
                     z0_in: Optional[Tensor] = None
                     t_d_const: Optional[Tensor] = None
                     is_dynamo_compiling = (
@@ -1361,30 +1335,29 @@ class ScheduleTransformedModel(ModelWrapper):
                         # nor forward AD evaluates 0 / sqrt(0) = NaN. Smooth zero-slope
                         # new -> nonzero-slope original rows (e.g. k=t -> Poly(2)) stay
                         # completely live.
-                        with torch.no_grad():
-                            a_d = _primal_zero_tangent(a_r)
-                            sg_d = _primal_zero_tangent(sg_r)
-                            da_d = _primal_zero_tangent(da_r)
-                            dsg_d = _primal_zero_tangent(dsg_r)
-                            if (
-                                isinstance(self.original_scheduler, ConvexScheduler)
-                                and self._uses_default_convex_snr_inverse
-                            ):
-                                t_d = self.original_scheduler.kappa_inverse(
-                                    kappa=a_d / (a_d + sg_d)
-                                )
-                            elif orig_kind == "cosine":
-                                t_d = (2.0 / torch.pi) * torch.atan2(a_d, sg_d)
-                            else:
-                                t_d = self.original_scheduler.snr_inverse(a_d / sg_d)
-                            orig_d = self.original_scheduler(t=t_d)
-                            dt_num_d = sg_d * da_d - a_d * dsg_d
-                            dt_den_d = (
-                                orig_d.sigma_t * orig_d.d_alpha_t
-                                - orig_d.alpha_t * orig_d.d_sigma_t
+                        a_d = _primal_zero_tangent(a_r)
+                        sg_d = _primal_zero_tangent(sg_r)
+                        da_d = _primal_zero_tangent(da_r)
+                        dsg_d = _primal_zero_tangent(dsg_r)
+                        if (
+                            isinstance(self.original_scheduler, ConvexScheduler)
+                            and self._uses_default_convex_snr_inverse
+                        ):
+                            t_d = self.original_scheduler.kappa_inverse(
+                                kappa=a_d / (a_d + sg_d)
                             )
-                            z0_in = (dt_num_d == 0) & (dt_den_d == 0)
-                            t_d_const = _primal_zero_tangent(t_d)
+                        elif orig_kind == "cosine":
+                            t_d = (2.0 / torch.pi) * torch.atan2(a_d, sg_d)
+                        else:
+                            t_d = self.original_scheduler.snr_inverse(a_d / sg_d)
+                        t_d_const = _primal_zero_tangent(t_d)
+                        orig_d = self.original_scheduler(t=t_d_const)
+                        dt_num_d = sg_d * da_d - a_d * dsg_d
+                        dt_den_d = (
+                            orig_d.sigma_t.detach() * orig_d.d_alpha_t.detach()
+                            - orig_d.alpha_t.detach() * orig_d.d_sigma_t.detach()
+                        )
+                        z0_in = (dt_num_d == 0) & (dt_den_d == 0)
                         half_c = torch.full(
                             a_r.shape, 0.5, dtype=a_r.dtype, device=a_r.device
                         )
@@ -1480,52 +1453,58 @@ class ScheduleTransformedModel(ModelWrapper):
                     # the first-order formulas above give 0 / 0. Probe under no_grad
                     # at r's exact shape with 3 geometric steps (h, 2h, 4h) and a
                     # wider fallback step; replace only NaN coefficients per entry.
-                    with torch.no_grad():
-                        eps_g = torch.finfo(acc_dtype).eps
-                        h_fine = (
-                            math.sqrt(eps_g)
-                            if acc_dtype == torch.float32
-                            else eps_g**0.375
-                        )
-                        h_wide = 0.04 if acc_dtype == torch.float32 else eps_g**0.25
-                        r_primal = _primal_zero_tangent(r)
-                        is_end1 = r_primal == 1.0
-                        is_end = (r_primal == 0.0) | is_end1
+                    eps_g = torch.finfo(acc_dtype).eps
+                    # Probes just inside r = 0 are exact (h, 2h, 4h); probes at 1 - k h
+                    # round with an absolute error of about eps, so the r = 1 side
+                    # uses a larger fine step in float64.
+                    h_fine0 = math.sqrt(eps_g)
+                    h_fine1 = (
+                        math.sqrt(eps_g) if acc_dtype == torch.float32 else eps_g**0.375
+                    )
+                    h_wide = 0.04 if acc_dtype == torch.float32 else eps_g**0.25
+                    r_primal = _primal_zero_tangent(r)
+                    is_end1 = r_primal == 1.0
+                    is_end = (r_primal == 0.0) | is_end1
 
-                        def _probe_triple(step: float) -> tuple[Tensor, Tensor, Tensor]:
-                            cs_s: list[Tensor] = []
-                            cs_dt: list[Tensor] = []
-                            cs_dl: list[Tensor] = []
-                            for mult in (1.0, 2.0, 4.0):
-                                r_p = torch.where(
-                                    is_end1,
-                                    r_primal.new_full(
-                                        r.shape, 1.0 - mult * step, dtype=acc_dtype
-                                    ),
-                                    r_primal.new_full(
-                                        r.shape, mult * step, dtype=acc_dtype
-                                    ),
-                                )
-                                a_i, sg_i, da_i, dsg_i, _ = _eval_new_scheduler(
-                                    self.new_scheduler, r_p, new_kind
-                                )
-                                _, s_i, dt_i, dl_i = _generic_coeffs(
-                                    a_i, sg_i, da_i, dsg_i
-                                )
-                                cs_s.append(s_i)
-                                cs_dt.append(dt_i)
-                                cs_dl.append(dl_i)
-                            return (
-                                _endpoint_limit_3(cs_s[0], cs_s[1], cs_s[2]),
-                                _endpoint_limit_3(cs_dt[0], cs_dt[1], cs_dt[2]),
-                                _endpoint_limit_3(cs_dl[0], cs_dl[1], cs_dl[2]),
+                    def _probe_triple(
+                        step0: float, step1: float
+                    ) -> "tuple[Tensor, Tensor, Tensor]":
+                        cs_s: list[Tensor] = []
+                        cs_dt: list[Tensor] = []
+                        cs_dl: list[Tensor] = []
+                        for mult in (1.0, 2.0, 4.0):
+                            r_p = torch.where(
+                                is_end1,
+                                r_primal.new_full(
+                                    r.shape, 1.0 - mult * step1, dtype=acc_dtype
+                                ),
+                                r_primal.new_full(
+                                    r.shape, mult * step0, dtype=acc_dtype
+                                ),
                             )
+                            a_i, sg_i, da_i, dsg_i, _ = _eval_new_scheduler(
+                                self.new_scheduler, r_p, new_kind
+                            )
+                            _, s_i, dt_i, dl_i = _generic_coeffs(
+                                a_i.detach(),
+                                sg_i.detach(),
+                                da_i.detach(),
+                                dsg_i.detach(),
+                            )
+                            cs_s.append(s_i.detach())
+                            cs_dt.append(dt_i.detach())
+                            cs_dl.append(dl_i.detach())
+                        return (
+                            _endpoint_limit_3(cs_s[0], cs_s[1], cs_s[2]),
+                            _endpoint_limit_3(cs_dt[0], cs_dt[1], cs_dt[2]),
+                            _endpoint_limit_3(cs_dl[0], cs_dl[1], cs_dl[2]),
+                        )
 
-                        s_lf, dt_lf, dl_lf = _probe_triple(h_fine)
-                        s_lw, dt_lw, dl_lw = _probe_triple(h_wide)
-                        s_lim = torch.where(torch.isfinite(s_lf), s_lf, s_lw)
-                        dt_lim = torch.where(torch.isfinite(dt_lf), dt_lf, dt_lw)
-                        dl_lim = torch.where(torch.isfinite(dl_lf), dl_lf, dl_lw)
+                    s_lf, dt_lf, dl_lf = _probe_triple(h_fine0, h_fine1)
+                    s_lw, dt_lw, dl_lw = _probe_triple(h_wide, h_wide)
+                    s_lim = torch.where(torch.isfinite(s_lf), s_lf, s_lw).detach()
+                    dt_lim = torch.where(torch.isfinite(dt_lf), dt_lf, dt_lw).detach()
+                    dl_lim = torch.where(torch.isfinite(dl_lf), dl_lf, dl_lw).detach()
 
                     s_r = torch.where(is_end & torch.isnan(s_r), s_lim, s_r)
                     dt_r = torch.where(is_end & torch.isnan(dt_r), dt_lim, dt_r)

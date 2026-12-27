@@ -279,7 +279,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     _XPlusT(), override_sched, CondOTScheduler()
                 )
                 _ = st_ov(x=x, t=torch.tensor([0.5], dtype=torch.float64, device=dev))
-                self.assertGreaterEqual(override_sched.snr_inverse_calls, 1)
+                # Custom pair: 1 call for r, 1 detached call that finds the 0 / 0 endpoint rows,
+                # and 6 endpoint probes (h, 2h, 4h at a fine and a wide step).
+                self.assertEqual(override_sched.snr_inverse_calls, 8)
 
                 # Subclassed PolynomialConvexScheduler must not hit exact-type fast path.
                 sub_poly = _SubclassedPoly()
@@ -287,7 +289,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     _XPlusT(), sub_poly, CondOTScheduler()
                 )
                 _ = st_sub(x=x, t=torch.tensor([0.5], dtype=torch.float64, device=dev))
-                self.assertGreaterEqual(sub_poly.call_count, 1)
+                # Custom pair: 1 call for r, 1 detached call that finds the 0 / 0 endpoint rows,
+                # and 6 endpoint probes (h, 2h, 4h at a fine and a wide step).
+                self.assertEqual(sub_poly.call_count, 8)
 
                 # Keyword-only kappa_inverse(*, kappa) must work via kappa= keyword arg.
                 class _KwOnlyKappa(CondOTScheduler):
@@ -318,7 +322,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                     _XPlusT(), inst_ov, CondOTScheduler()
                 )
                 _ = st_inst(x=x, t=torch.tensor([0.5], dtype=torch.float64, device=dev))
-                self.assertGreaterEqual(inst_ov.calls, 1)
+                # Custom pair: 1 call for r, 1 detached call that finds the 0 / 0 endpoint rows,
+                # and 6 endpoint probes (h, 2h, 4h at a fine and a wide step).
+                self.assertEqual(inst_ov.calls, 8)
 
     def test_negative_power_poly_vp_overflow_and_unselected_r_zero_guards(self) -> None:
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -730,8 +736,9 @@ class TestScheduleTransformRound2Fixes(unittest.TestCase):
                 out_unk = st_unk(x=x, t=r)
                 # _CustomQuadConvex matches Poly(2) identically, so the limit at r=0 is exact identity.
                 torch.testing.assert_close(
-                    out_unk, _XPlusT()(x=x, t=r), rtol=1e-5, atol=1e-5
+                    out_unk, _XPlusT()(x=x, t=r), rtol=0.0, atol=1e-12
                 )
+                self.assertTrue(torch.isfinite(out_unk[1]).all())
 
             with self.subTest(device=dev, case="fp16_overflow_preserved"):
                 st_ov = ScheduleTransformedModel(
