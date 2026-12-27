@@ -7,11 +7,14 @@
 import argparse
 import copy
 import datetime
+import errno
 import json
 import logging
 import os
 import socket
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -213,10 +216,60 @@ def _local_fid_sample_count(total_samples: int, world_size: int) -> int:
     return per_rank + (1 if distributed_mode.get_rank() < remainder else 0)
 
 
+def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    """Serialize JSON first and replace ``path`` atomically without following leaf symlinks."""
+    serialized = json.dumps(payload, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=os.fspath(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            fd = -1
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
 def _append_log(output_dir: str, log_stats: Dict) -> None:
     if output_dir and distributed_mode.is_main_process():
-        with open(os.path.join(output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
-            f.write(json.dumps(log_stats) + "\n")
+        line = json.dumps(log_stats) + "\n"
+        log_path = os.path.join(output_dir, "log.txt")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            fd = os.open(log_path, flags, 0o666)
+        except OSError as exc:
+            if exc.errno == errno.ENXIO:
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                ) from exc
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(
+                    f"Refusing to append to non-regular log file: {log_path!r}."
+                )
+            if hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            with os.fdopen(fd, mode="a", encoding="utf-8") as f:
+                fd = -1
+                f.write(line)
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 def main(args: argparse.Namespace) -> None:
@@ -373,8 +426,7 @@ def _run(args: argparse.Namespace) -> None:
         if not args.eval_only:
             args_filepath = Path(args.output_dir) / "args.json"
             logger.info("Saving args to %s", args_filepath)
-            with open(args_filepath, "w", encoding="utf-8") as f:
-                json.dump(_serialized_args(args), f, indent=2)
+            _write_json_atomic(args_filepath, _serialized_args(args))
 
     local_fid_samples = _local_fid_sample_count(args.fid_samples, world_size)
     if args.eval_only:

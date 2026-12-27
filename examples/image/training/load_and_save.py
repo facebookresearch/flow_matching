@@ -33,7 +33,12 @@ _IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
 _SIIT_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_USE_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
-_DISALLOWED_HOSTNAMES = ("localhost", "metadata.google.internal")
+_DISALLOWED_HOSTNAMES = (
+    "localhost",
+    "metadata.google.internal",
+    "metadata",
+    "metadata.goog",
+)
 
 
 def _serialized_args(args: Any) -> Dict[str, Any]:
@@ -78,7 +83,21 @@ def _is_disallowed_ip(
         ):
             candidates.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     for cand in candidates:
-        if cand.is_loopback or cand.is_link_local or cand.is_unspecified:
+        is_v4_wrapper = isinstance(cand, ipaddress.IPv6Address) and (
+            cand.ipv4_mapped is not None
+            or cand in _IPV4_COMPAT_NET
+            or cand in _SIIT_TRANSLATED_NET
+            or cand in _NAT64_WELL_KNOWN_NET
+        )
+        if (
+            cand.is_loopback
+            or cand.is_link_local
+            or cand.is_unspecified
+            or cand.is_multicast
+            or (cand.is_reserved and not is_v4_wrapper)
+        ):
+            return True
+        if isinstance(cand, ipaddress.IPv6Address) and cand.is_site_local:
             return True
         if isinstance(cand, ipaddress.IPv4Address) and (
             cand in _THIS_NETWORK_V4 or cand in _METADATA_V4
@@ -106,9 +125,11 @@ def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"Checkpoint URL must not contain credentials: {redacted!r}")
-    if not allow_query and (parsed.query or parsed.fragment):
+    if not allow_query and (
+        parsed.query or parsed.fragment or parsed.params or ";" in parsed.path
+    ):
         raise ValueError(
-            "Checkpoint URL must not contain query parameters or fragments "
+            "Checkpoint URL must not contain query parameters, path parameters, or fragments "
             f"(to prevent credential leakage): {redacted!r}"
         )
     try:
@@ -150,7 +171,8 @@ def _validate_checkpoint_url(url: str, *, allow_query: bool = False) -> str:
     ip = _parse_ip_literal(host_lower)
     if ip is not None and _is_disallowed_ip(ip):
         raise ValueError(
-            f"Loopback, link-local, metadata, or unspecified IP is not allowed: {hostname!r}"
+            "Loopback, link-local, metadata, multicast, reserved, site-local, or "
+            f"unspecified IP is not allowed: {hostname!r}"
         )
     return url
 
@@ -180,6 +202,16 @@ def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
         raise
 
 
+def _expected_url_hash_prefix(url: str) -> Optional[str]:
+    from training.checkpoint_download import _extract_safe_filename, _HASH_REGEX
+
+    filename = _extract_safe_filename(url)
+    matches = list(_HASH_REGEX.finditer(filename))
+    marked = [m for m in matches if m.group(0)[:8].lower() == "-sha256-"]
+    match = (marked or matches)[0] if matches else None
+    return match.group(1).lower() if match else None
+
+
 def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
     resume_str = os.fspath(resume)
     # Allow argparse.Namespace so checkpoints saved by earlier versions still load
@@ -198,15 +230,31 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
             )
 
             _validate_checkpoint_url(resume_str)
+            expected_hash_prefix = _expected_url_hash_prefix(resume_str)
             dist_ready = (
                 torch.distributed.is_available() and torch.distributed.is_initialized()
             )
             if not dist_ready:
-                cached_path = download_https_checkpoint(
+                raw_dl = download_https_checkpoint(
                     resume_str,
                     url_validator=_validate_download_hop,
                     ip_checker=_is_disallowed_ip,
                 )
+                # Open once with O_NOFOLLOW | O_NONBLOCK + S_ISREG and verify any pinned
+                # SHA-256 prefix on that exact file descriptor before torch.load() (zero TOCTOU).
+                dl_path = raw_dl.parent.resolve() / raw_dl.name
+                with _open_regular_checkpoint_readonly(dl_path) as fp:
+                    if expected_hash_prefix is not None:
+                        actual_digest = _sha256_stream(fp)
+                        if not actual_digest.startswith(expected_hash_prefix):
+                            raise RuntimeError(
+                                f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                                f"failed SHA256 check on load (expected prefix "
+                                f"{expected_hash_prefix!r}, got "
+                                f"{actual_digest[:len(expected_hash_prefix)]!r})."
+                            )
+                        fp.seek(0)
+                    return torch.load(fp, map_location="cpu", weights_only=True)
             else:
                 status: List[Any] = [None, None, None, None]
                 rank0_exc: Optional[BaseException] = None
@@ -226,6 +274,16 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             rank0_fp = _open_regular_checkpoint_readonly(dl_path)
                             st0 = os.fstat(rank0_fp.fileno())
                             digest0 = _sha256_stream(rank0_fp)
+                            if (
+                                expected_hash_prefix is not None
+                                and not digest0.startswith(expected_hash_prefix)
+                            ):
+                                raise RuntimeError(
+                                    f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                                    f"failed SHA256 check on rank 0 load (expected prefix "
+                                    f"{expected_hash_prefix!r}, got "
+                                    f"{digest0[:len(expected_hash_prefix)]!r})."
+                                )
                             rank0_fp.seek(0)
                             status[0] = str(dl_path)
                             status[1] = digest0
@@ -362,7 +420,6 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                         f"Distributed checkpoint load returned no data for {_redact_checkpoint_url(resume_str)!r}."
                     )
                 return loaded
-            return torch.load(cached_path, map_location="cpu", weights_only=True)
         return torch.load(resume_str, map_location="cpu", weights_only=True)
 
 
