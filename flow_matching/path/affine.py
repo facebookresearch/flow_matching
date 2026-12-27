@@ -85,6 +85,26 @@ def _align_sample_axes(x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
     return x, y
 
 
+def _scalar_time_on_device(t: Tensor, ref: Tensor) -> Tensor:
+    """Move a 0-D CPU ``t`` next to a non-CPU ``ref`` (PyTorch's CPU-scalar rule).
+
+    Coefficients derived from ``t`` get explicit rank-alignment axes, which would
+    turn a CPU scalar into a non-scalar CPU tensor that cannot mix with CUDA/MPS
+    operands. The conversions also apply this to a 0-D CPU ``x_t``. The copy is
+    non-blocking, so it adds no host sync (a CPU scalar never needed one).
+    """
+    if t.ndim == 0 and t.device.type == "cpu" and ref.device.type != "cpu":
+        return t.to(device=ref.device, non_blocking=True)
+    return t
+
+
+def _should_narrow_half_output(t: Tensor, *coeffs: Tensor) -> bool:
+    """Return True when promoted half ``t`` produced float32 coefficients to narrow back."""
+    return t.dtype in (torch.float16, torch.bfloat16) and all(
+        c.dtype == torch.float32 for c in coeffs
+    )
+
+
 def _align_conversion_axes(x: Tensor, y: Tensor, t: Tensor) -> tuple[Tensor, Tensor]:
     """Align a lower-rank operand to batch axis 0 only when that is the one valid reading."""
     if t.ndim == 0 or x.ndim == y.ndim or x.ndim == 0 or y.ndim == 0:
@@ -579,13 +599,22 @@ def _combine(
 
 
 def _combine_div(
-    num_coeff: Tensor, x: Tensor, y: Tensor, denom: Tensor, t: Tensor
+    num_coeff: Tensor,
+    x: Tensor,
+    y: Tensor,
+    denom: Tensor,
+    t: Tensor,
+    *,
+    half_source: Optional[Tensor] = None,
 ) -> Tensor:
     x, y = _align_conversion_axes(x, y, t)
     target_shape = _pair_shape(x, y)
     c_r = _align_coef_to_rank(num_coeff, target_shape)
     d_r = _align_coef_to_rank(denom, target_shape)
-    out_dt = _half_target_dtype(c_r, x, y, d_r)
+    if half_source is not None:
+        out_dt = _half_target_dtype(half_source, half_source, x, y)
+    else:
+        out_dt = _half_target_dtype(c_r, x, y, d_r)
     if out_dt is not None:
         c_w = c_r.to(dtype=torch.float32)
         x_w = x.to(dtype=torch.float32)
@@ -1010,10 +1039,15 @@ class AffineProbPath(ProbPath[PathSample]):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         state = dict(state)
-        if "scheduler" in state and "_scheduler" not in state:
-            state["_scheduler"] = state.pop("scheduler")
-        self.__dict__.update(state)
-        self._builtin_scheduler_kind = _builtin_kind(self._scheduler)
+        if self._uses_default_scheduler_property:
+            if "scheduler" in state and "_scheduler" not in state:
+                state["_scheduler"] = state.pop("scheduler")
+            self.__dict__.update(state)
+            self._builtin_scheduler_kind = _builtin_kind(self._scheduler)
+        else:
+            # Subclasses overriding ``scheduler`` (property or plain attribute) may
+            # store it in ``__dict__["scheduler"]`` or elsewhere; keep state intact.
+            self.__dict__.update(state)
 
     def sample(self, x_0: Tensor, x_1: Tensor, t: Tensor) -> PathSample:
         r"""Sample from the affine probability path:
@@ -1467,6 +1501,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: velocity.
         """
+        x_t = _scalar_time_on_device(x_t, x_1)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_sigma_t = -d_alpha_t:
@@ -1490,7 +1526,8 @@ class AffineProbPath(ProbPath[PathSample]):
                 x_1, x_t, sched_out.d_alpha_t, sched_out.sigma_t, t, half_source=t_f
             )
 
-        scheduler_output = sched(t)
+        half_t = t.dtype in (torch.float16, torch.bfloat16)
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t else t)
 
         alpha_t = scheduler_output.alpha_t
         d_alpha_t = scheduler_output.d_alpha_t
@@ -1525,7 +1562,14 @@ class AffineProbPath(ProbPath[PathSample]):
             a_t = d_sigma_t / sigma_t
             b_t = (d_alpha_t * sigma_t - d_sigma_t * alpha_t) / sigma_t
 
-        return _combine(a_t, x_t, b_t, x_1, t)
+        return _combine(
+            a_t,
+            x_t,
+            b_t,
+            x_1,
+            t,
+            half_source=t if _should_narrow_half_output(t, a_t, b_t) else None,
+        )
 
     def epsilon_to_velocity(self, epsilon: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from epsilon representation to velocity.
@@ -1541,6 +1585,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: velocity.
         """
+        x_t = _scalar_time_on_device(x_t, epsilon)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, d_alpha_t = -d_sigma_t = n*t^(n-1):
@@ -1570,7 +1616,172 @@ class AffineProbPath(ProbPath[PathSample]):
                 half_source=t_f,
             )
 
-        scheduler_output = sched(t)
+        if kind == "vp":
+            # For VPScheduler, alpha_t cancels identically:
+            #   a_t = d_alpha_t / alpha_t = 0.5 * beta(t)
+            #   b_t = (d_sigma_t * alpha_t - d_alpha_t * sigma_t) / alpha_t = -0.5 * beta(t) / sigma_t.
+            # This stays finite even when alpha_t = exp(-T/2) underflows to 0.
+            t_f = (
+                t
+                if (t.dtype.is_floating_point or t.dtype.is_complex)
+                else t.to(dtype=torch.get_default_dtype())
+            )
+            half_t_vp = t_f.dtype in (torch.float16, torch.bfloat16)
+            t_w = t_f.to(dtype=torch.float32) if half_t_vp else t_f
+            beta_min = float(sched.beta_min)  # type: ignore[attr-defined]
+            beta_max = float(sched.beta_max)  # type: ignore[attr-defined]
+            max_beta = max(abs(beta_min), abs(beta_max))
+            widen_vp_f64 = (
+                t_w.dtype == torch.float32
+                and t_w.device.type != "mps"
+                and (max_beta > 1e30 or (0.0 < max_beta < 1e-30))
+            )
+            if widen_vp_f64:
+                t_w = t_w.to(dtype=torch.float64)
+            one_minus_t = 1.0 - t_w
+            if beta_min == 0.0 and not t_w.dtype.is_complex:
+                # For beta_min == 0, avoid 0.0 * t_w (NaN for t = +-inf) and mask
+                # one_minus_t == 0 before multiplying by huge beta_max (e.g. 1e40 in
+                # float32) so t = 1 yields the exact finite limit -sqrt(beta_max / 2).
+                at_one = one_minus_t == 0.0
+                nonfin_t = ~torch.isfinite(t_w)
+                mask_om = (
+                    (at_one | nonfin_t)
+                    if beta_max > torch.finfo(t_w.dtype).max
+                    else nonfin_t
+                )
+                safe_om = torch.where(
+                    mask_om, torch.zeros_like(one_minus_t), one_minus_t
+                )
+                sqrt_half_B = math.sqrt(0.5 * beta_max)
+                half_sqrt_B_om = sqrt_half_B * safe_om
+                T_t = torch.where(
+                    nonfin_t,
+                    torch.full_like(t_w, float("nan")),
+                    torch.where(
+                        mask_om,
+                        torch.zeros_like(t_w),
+                        half_sqrt_B_om * half_sqrt_B_om,
+                    ),
+                )
+                om_for_beta = (
+                    safe_om.detach()
+                    if beta_max > torch.finfo(t_w.dtype).max
+                    else safe_om
+                )
+                beta_t = torch.where(
+                    nonfin_t,
+                    torch.full_like(t_w, float("nan")),
+                    torch.where(mask_om, torch.zeros_like(t_w), beta_max * om_for_beta),
+                )
+                half_beta = 0.5 * beta_t
+                small = (~nonfin_t) & (at_one | (T_t.abs() < 1e-2))
+                T_s = torch.where(small, T_t, torch.zeros_like(T_t))
+                # (1 - exp(-T)) / T to T^6: the truncation error T^7 / 8! stays
+                # below float64 eps / 2 for T < 1e-2 (T^5 / 6! does not).
+                ratio_s = 1.0 + T_s * (
+                    -0.5
+                    + T_s
+                    * (
+                        1.0 / 6.0
+                        + T_s
+                        * (
+                            -1.0 / 24.0
+                            + T_s * (1.0 / 120.0 + T_s * (-1.0 / 720.0 + T_s / 5040.0))
+                        )
+                    )
+                )
+                b_small = sqrt_half_B / torch.sqrt(ratio_s)
+                b_small = torch.where(t_w > 1.0, b_small, -b_small)
+                posinf_T = torch.isposinf(T_t)
+                bad_large = (
+                    small | nonfin_t | posinf_T | (T_t <= 0) | (~torch.isfinite(T_t))
+                )
+                safe_T_l = torch.where(bad_large, torch.ones_like(T_t), T_t)
+                sigma_l = torch.where(
+                    posinf_T,
+                    torch.ones_like(T_t),
+                    torch.sqrt(-torch.expm1(-safe_T_l)),
+                )
+                safe_hb_l = torch.where(
+                    small | nonfin_t | (T_t <= 0) | (~torch.isfinite(half_beta)),
+                    torch.zeros_like(half_beta),
+                    half_beta,
+                )
+                b_large = torch.where(
+                    torch.isfinite(half_beta),
+                    -safe_hb_l / sigma_l,
+                    -half_beta.detach() / sigma_l.detach(),
+                )
+                b_vp = torch.where(
+                    nonfin_t,
+                    torch.full_like(t_w, float("nan")),
+                    torch.where(small, b_small, b_large),
+                )
+            elif not t_w.dtype.is_complex:
+                # Cancellation-free forms for both rising and declining VP schedules:
+                beta_t = beta_min * t_w + beta_max * one_minus_t
+                T_t = 0.5 * one_minus_t * (beta_min + beta_t)
+                half_beta = 0.5 * beta_t
+                posinf_T = torch.isposinf(T_t)
+                zero_T = T_t == 0
+                bad_T = (T_t <= 0) | (~torch.isfinite(T_t))
+                if _needs_grad(T_t):
+                    safe_T = torch.where(bad_T, torch.ones_like(T_t), T_t)
+                    sigma_w = torch.where(
+                        zero_T,
+                        torch.zeros_like(T_t),
+                        torch.where(
+                            posinf_T,
+                            torch.ones_like(T_t),
+                            torch.where(
+                                bad_T,
+                                torch.full_like(T_t, float("nan")),
+                                torch.sqrt(-torch.expm1(-safe_T)),
+                            ),
+                        ),
+                    )
+                else:
+                    sigma_w = torch.sqrt(-torch.expm1(-T_t))
+                if _needs_grad(half_beta, sigma_w):
+                    bad_vp = (
+                        (T_t <= 0)
+                        | ((~torch.isfinite(T_t)) & (~posinf_T))
+                        | (sigma_w == 0)
+                        | (~torch.isfinite(sigma_w))
+                        | (~torch.isfinite(half_beta))
+                    )
+                    safe_sw = torch.where(bad_vp, torch.ones_like(sigma_w), sigma_w)
+                    safe_hb = torch.where(
+                        bad_vp, torch.zeros_like(half_beta), half_beta
+                    )
+                    b_vp = torch.where(
+                        bad_vp,
+                        -half_beta.detach() / sigma_w.detach(),
+                        -safe_hb / safe_sw,
+                    )
+                else:
+                    b_vp = -half_beta / sigma_w
+            else:
+                beta_t = beta_min * t_w + beta_max * one_minus_t
+                T_t = 0.5 * one_minus_t * (beta_min + beta_t)
+                half_beta = 0.5 * beta_t
+                sigma_w = torch.sqrt(-torch.expm1(-T_t))
+                b_vp = -half_beta / sigma_w
+            if widen_vp_f64:
+                half_beta = half_beta.to(dtype=torch.float32)
+                b_vp = b_vp.to(dtype=torch.float32)
+            return _combine(
+                half_beta,
+                x_t,
+                b_vp,
+                epsilon,
+                t,
+                half_source=t_f if half_t_vp else None,
+            )
+
+        half_t = t.dtype in (torch.float16, torch.bfloat16)
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t else t)
 
         alpha_t = scheduler_output.alpha_t
         d_alpha_t = scheduler_output.d_alpha_t
@@ -1605,7 +1816,14 @@ class AffineProbPath(ProbPath[PathSample]):
             a_t = d_alpha_t / alpha_t
             b_t = (d_sigma_t * alpha_t - d_alpha_t * sigma_t) / alpha_t
 
-        return _combine(a_t, x_t, b_t, epsilon, t)
+        return _combine(
+            a_t,
+            x_t,
+            b_t,
+            epsilon,
+            t,
+            half_source=t if _should_narrow_half_output(t, a_t, b_t) else None,
+        )
 
     def velocity_to_target(self, velocity: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from velocity to x_1 representation.
@@ -1628,6 +1846,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: target data point.
         """
+        x_t = _scalar_time_on_device(x_t, velocity)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind == "linear_vp":
             # alpha_t = t, d_alpha_t = 1, sigma_t^2 = 1 - t^2 -> exact smooth
@@ -1736,7 +1956,8 @@ class AffineProbPath(ProbPath[PathSample]):
                     b_t = sg_o / da_o
             return _combine(a_t, x_t, b_t, velocity, t, coefs_finite=(n <= 1.0))
 
-        scheduler_output = sched(t)
+        half_t_v2t = t.dtype in (torch.float16, torch.bfloat16) and kind != "vp"
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t_v2t else t)
 
         alpha_t = scheduler_output.alpha_t
         d_alpha_t = scheduler_output.d_alpha_t
@@ -1844,7 +2065,16 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = torch.where(rem_sing, 1.0 / safe_alpha, a_gen)
         b_t = torch.where(rem_sing, torch.zeros_like(sigma_t), b_gen)
 
-        return _combine(a_t, x_t, b_t, velocity, t)
+        return _combine(
+            a_t,
+            x_t,
+            b_t,
+            velocity,
+            t,
+            half_source=(
+                t if (half_t_v2t and _should_narrow_half_output(t, a_t, b_t)) else None
+            ),
+        )
 
     def epsilon_to_target(self, epsilon: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from epsilon representation to x_1 representation.
@@ -1860,6 +2090,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: target data point.
         """
+        x_t = _scalar_time_on_device(x_t, epsilon)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # CondOT uses the short classical fast path (with float32 promotion for half
@@ -1884,12 +2116,20 @@ class AffineProbPath(ProbPath[PathSample]):
                 epsilon, x_t, out_w.sigma_t, out_w.alpha_t, t, half_source=t_f
             )
 
-        scheduler_output = sched(t)
+        half_t = t.dtype in (torch.float16, torch.bfloat16)
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t else t)
 
         alpha_t = scheduler_output.alpha_t
         sigma_t = scheduler_output.sigma_t
 
-        return _combine_div(sigma_t, x_t, epsilon, alpha_t, t)
+        return _combine_div(
+            sigma_t,
+            x_t,
+            epsilon,
+            alpha_t,
+            t,
+            half_source=t if _should_narrow_half_output(t, alpha_t, sigma_t) else None,
+        )
 
     def velocity_to_epsilon(self, velocity: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from velocity to noise representation.
@@ -1912,6 +2152,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: noise in the path sample.
         """
+        x_t = _scalar_time_on_device(x_t, velocity)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # For alpha_t = t^n, sigma_t = 1 - t^n, the factor -n * t^(n - 1)
@@ -1926,11 +2168,22 @@ class AffineProbPath(ProbPath[PathSample]):
                 if kind == "condot"
                 else float(sched.n)  # type: ignore[attr-defined]
             )
-            a_t = torch.ones_like(t_f)
-            b_t = -t_f / n
-            return _combine(a_t, x_t, b_t, velocity, t, coefs_finite=True)
+            t_w = (
+                t_f.to(dtype=torch.float32)
+                if t_f.dtype in (torch.float16, torch.bfloat16)
+                else t_f
+            )
+            a_t = torch.ones_like(t_w)
+            b_t = -t_w / n
+            return _combine(
+                a_t, x_t, b_t, velocity, t, half_source=t_f, coefs_finite=True
+            )
 
-        scheduler_output = sched(t)
+        half_t_v2e = t.dtype in (torch.float16, torch.bfloat16) and kind not in (
+            "linear_vp",
+            "vp",
+        )
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t_v2e else t)
 
         alpha_t = scheduler_output.alpha_t
         d_alpha_t = scheduler_output.d_alpha_t
@@ -2076,7 +2329,16 @@ class AffineProbPath(ProbPath[PathSample]):
         a_t = torch.where(rem_sing, 1.0 / safe_sigma, a_gen)
         b_t = torch.where(rem_sing, torch.zeros_like(alpha_t), b_gen)
 
-        return _combine(a_t, x_t, b_t, velocity, t)
+        return _combine(
+            a_t,
+            x_t,
+            b_t,
+            velocity,
+            t,
+            half_source=(
+                t if (half_t_v2e and _should_narrow_half_output(t, a_t, b_t)) else None
+            ),
+        )
 
     def target_to_epsilon(self, x_1: Tensor, x_t: Tensor, t: Tensor) -> Tensor:
         r"""Convert from x_1 representation to epsilon.
@@ -2092,6 +2354,8 @@ class AffineProbPath(ProbPath[PathSample]):
         Returns:
             Tensor: noise in the path sample.
         """
+        x_t = _scalar_time_on_device(x_t, x_1)
+        t = _scalar_time_on_device(t, x_t)
         sched, kind = self._active_scheduler()
         if kind in ("condot", "poly"):
             # CondOT uses the short classical fast path (with float32 promotion for half
@@ -2114,12 +2378,20 @@ class AffineProbPath(ProbPath[PathSample]):
                 x_1, x_t, out_w.alpha_t, out_w.sigma_t, t, half_source=t_f
             )
 
-        scheduler_output = sched(t)
+        half_t = t.dtype in (torch.float16, torch.bfloat16)
+        scheduler_output = sched(t.to(dtype=torch.float32) if half_t else t)
 
         alpha_t = scheduler_output.alpha_t
         sigma_t = scheduler_output.sigma_t
 
-        return _combine_div(alpha_t, x_t, x_1, sigma_t, t)
+        return _combine_div(
+            alpha_t,
+            x_t,
+            x_1,
+            sigma_t,
+            t,
+            half_source=t if _should_narrow_half_output(t, alpha_t, sigma_t) else None,
+        )
 
 
 class CondOTProbPath(AffineProbPath):

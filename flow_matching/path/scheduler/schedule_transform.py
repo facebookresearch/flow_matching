@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import sys
 from fractions import Fraction
 from typing import Any, cast, Optional
 
@@ -463,6 +464,11 @@ class ScheduleTransformedModel(ModelWrapper):
         Returns:
             Tensor: The transformed velocity.
         """
+        if t.ndim == 0 and t.device.type == "cpu" and x.device.type != "cpu":
+            # A 0-D CPU time (e.g. from iterating over a CPU time grid) acts as a scalar
+            # in PyTorch ops with device tensors; the coefficient reshapes below would
+            # turn it into a (1, ..., 1) CPU tensor, so move it to x.device first.
+            t = t.to(device=x.device, non_blocking=True)
         r_orig = t
         # Compute scale/time coefficients in >= float32 for reduced-precision inputs
         # so large spatial reductions do not overflow intermediate backward terms
@@ -1079,6 +1085,78 @@ class ScheduleTransformedModel(ModelWrapper):
                                 torch.zeros_like(kappa_p),
                                 torch.pow(safe_k, inv_n),
                             )
+                            # d_kappa / kappa overflows for float64-subnormal kappa
+                            # even where t_p * d_kappa / kappa = k^(1/n - 1) * d_kappa
+                            # is finite. Mask safe_k per branch so unselected branches
+                            # never divide by subnormal kappa in backward, and detach
+                            # k^(1/n - 1) when its derivative k^(1/n - 2) overflows.
+                            if not torch.is_grad_enabled() and (
+                                safe_k.dtype != torch.float64
+                                or (
+                                    torch.autograd.forward_ad._current_level < 0
+                                    and not (
+                                        "torch._dynamo" in sys.modules
+                                        and torch._dynamo.is_compiling()
+                                    )
+                                    and not torch._C._functorch.is_functorch_wrapped_tensor(
+                                        safe_k
+                                    )
+                                )
+                            ):
+                                # Without autograd only the values matter: fall back to
+                                # k^(1/n - 1) * d_kappa / n where d_kappa / kappa overflows.
+                                dk_over_k = d_kappa_p / safe_k
+                                use_alt = (~k_mask) & torch.isinf(dk_over_k)
+                                dt_k = torch.where(
+                                    use_alt,
+                                    inv_n * torch.pow(safe_k, dt_exp) * d_kappa_p,
+                                    inv_n * t_p * dk_over_k,
+                                )
+                            else:
+                                dk_over_k_det = d_kappa_p.detach() / safe_k.detach()
+                                # Route to k^(1/n - 1) * d_kappa whenever either d_kappa/k
+                                # or its quotient derivative d_kappa/k^2 overflows (e.g.
+                                # FP64 r = 1e-308 or 1e-200), avoiding 0/0 NaN in backward.
+                                use_alt = (~k_mask) & (
+                                    torch.isinf(dk_over_k_det)
+                                    | (~torch.isfinite(dk_over_k_det / safe_k.detach()))
+                                )
+                                k_main = torch.where(
+                                    use_alt, torch.ones_like(safe_k), safe_k
+                                )
+                                dt_main = inv_n * t_p * (d_kappa_p / k_main)
+                                k_alt = torch.where(
+                                    use_alt, safe_k, torch.ones_like(safe_k)
+                                )
+                                alt_grad_ok = torch.isfinite(
+                                    torch.pow(k_alt.detach(), dt_exp - 1.0)
+                                )
+                                k_alt_live = torch.where(
+                                    alt_grad_ok, k_alt, torch.ones_like(k_alt)
+                                )
+                                dk_alt_live = torch.where(
+                                    alt_grad_ok,
+                                    d_kappa_p,
+                                    torch.zeros_like(d_kappa_p),
+                                )
+                                dt_alt_live = (
+                                    inv_n * torch.pow(k_alt_live, dt_exp) * dk_alt_live
+                                )
+                                dt_alt_det = (
+                                    inv_n
+                                    * torch.pow(k_alt.detach(), dt_exp)
+                                    * d_kappa_p.detach()
+                                )
+                                dt_alt = torch.where(
+                                    alt_grad_ok, dt_alt_live, dt_alt_det
+                                )
+                                dt_k = torch.where(use_alt, dt_alt, dt_main)
+                                r_grad_bad = use_alt & (~alt_grad_ok)
+                                s_p = torch.where(r_grad_bad, s_p.detach(), s_p)
+                                d_log_s_p = torch.where(
+                                    r_grad_bad, d_log_s_p.detach(), d_log_s_p
+                                )
+                                t_p = torch.where(r_grad_bad, t_p.detach(), t_p)
                             dt_p = torch.where(
                                 k_mask,
                                 torch.where(
@@ -1091,7 +1169,7 @@ class ScheduleTransformedModel(ModelWrapper):
                                         d_kappa_p,
                                     ),
                                 ),
-                                inv_n * t_p * (d_kappa_p / safe_k),
+                                dt_k,
                             )
                         elif 0.0 < dt_exp < 1.0:
                             k_zero = kappa_p == 0
