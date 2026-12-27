@@ -11,10 +11,10 @@ import errno
 import json
 import logging
 import os
+import secrets
 import socket
 import stat
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -217,24 +217,30 @@ def _local_fid_sample_count(total_samples: int, world_size: int) -> int:
 
 
 def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
-    """Serialize JSON first and replace ``path`` atomically without following leaf symlinks."""
+    """Serialize JSON first, then replace ``path`` (or leaf symlink target) atomically.
+
+    An existing file keeps its permission bits and a new file gets the umask default,
+    matching ``open(path, "w")``.
+    """
     serialized = json.dumps(payload, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=os.fspath(path.parent), prefix=f".{path.name}.", suffix=".tmp"
-    )
+    target = Path(os.path.realpath(path)) if path.is_symlink() else path
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
-            fd = -1
+        old_mode: Optional[int] = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        old_mode = None
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        # Mode "x" is O_CREAT | O_EXCL: never opens a planted name and respects umask.
+        with open(tmp_path, "x", encoding="utf-8") as tmp_file:
+            if old_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(tmp_file.fileno(), old_mode)
             tmp_file.write(serialized)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.replace(tmp_name, path)
+        os.replace(tmp_path, target)
     except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        tmp_path.unlink(missing_ok=True)
         raise
 
 
@@ -242,15 +248,26 @@ def _append_log(output_dir: str, log_stats: Dict) -> None:
     if output_dir and distributed_mode.is_main_process():
         line = json.dumps(log_stats) + "\n"
         log_path = os.path.join(output_dir, "log.txt")
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_APPEND
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
+        # Follow a leaf symlink (logs on shared storage), respect process umask when
+        # creating a new log file (via exclusive open("x"), avoiding permissive os.open
+        # mode literals), and never block on or write to a FIFO or device.
+        flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(log_path, flags, 0o600)
+            fd = os.open(log_path, flags)
+        except FileNotFoundError:
+            try:
+                with open(log_path, "x", encoding="utf-8"):
+                    pass
+            except FileExistsError:
+                pass
+            try:
+                fd = os.open(log_path, flags)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    raise ValueError(
+                        f"Refusing to append to non-regular log file: {log_path!r}."
+                    ) from exc
+                raise
         except OSError as exc:
             if exc.errno == errno.ENXIO:
                 raise ValueError(

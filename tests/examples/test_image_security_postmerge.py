@@ -202,6 +202,103 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                     q.cancel_join_thread()
                     q.close()
 
+    def test_pinned_cache_hit_is_hashed_once_and_swaps_or_changes_still_fail(
+        self,
+    ) -> None:
+        with (
+            _scoped_sys_path(_IMAGE_DIR, ("training", "models")),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            cd_mod = importlib.import_module("training.checkpoint_download")
+            ls_mod = importlib.import_module("training.load_and_save")
+
+            good_buf = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([1.0])}, "epoch": 1}, good_buf)
+            good_bytes = good_buf.getvalue()
+            evil_buf = io.BytesIO()
+            torch.save({"model": {"w": torch.tensor([999.0])}, "epoch": 99}, evil_buf)
+            evil_bytes = evil_buf.getvalue()
+            name = f"model-sha256-{hashlib.sha256(good_bytes).hexdigest()[:16]}.pth"
+            url = f"https://example.org/run/{name}"
+            url_key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+            cached = pathlib.Path(tmpdir) / "checkpoints" / url_key / name
+
+            def _fresh_cache() -> None:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_bytes(good_bytes)
+
+            real_stream = cd_mod._sha256_stream
+            real_dl = cd_mod.download_https_checkpoint
+            real_load = torch.load
+            with patch.object(torch.hub, "get_dir", return_value=tmpdir):
+                # 1. A real pinned cache hit hashes the file once (no second full read).
+                _fresh_cache()
+                with patch.object(
+                    cd_mod, "_sha256_stream", side_effect=real_stream
+                ) as spy:
+                    loaded = ls_mod._load_checkpoint(url)
+                self.assertEqual(loaded["epoch"], 1)
+                self.assertEqual(spy.call_count, 1)
+
+                # 2. A swap right after the verified download is still rejected.
+                def _dl_then_swap(*args: Any, **kwargs: Any) -> pathlib.Path:
+                    path = real_dl(*args, **kwargs)
+                    swap = path.parent / "swap.tmp"
+                    swap.write_bytes(evil_bytes)
+                    os.replace(swap, path)
+                    return path
+
+                _fresh_cache()
+                with (
+                    patch.object(
+                        cd_mod, "download_https_checkpoint", side_effect=_dl_then_swap
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "failed SHA256 check on load"),
+                ):
+                    ls_mod._load_checkpoint(url)
+
+                # 3. An in-place change to the same inode while torch.load reads it fails loud.
+                def _load_then_append(*args: Any, **kwargs: Any) -> Any:
+                    out = real_load(*args, **kwargs)
+                    with open(cached, "ab") as f:
+                        f.write(b"tamper")
+                    return out
+
+                _fresh_cache()
+                with (
+                    patch.object(ls_mod.torch, "load", side_effect=_load_then_append),
+                    self.assertRaisesRegex(
+                        RuntimeError, "changed while it was being loaded"
+                    ),
+                ):
+                    ls_mod._load_checkpoint(url)
+
+                # 4. torch.load reads the verified open file: replacing the path just
+                # before the load must not change what is loaded.
+                def _swap_then_load(f: Any, *args: Any, **kwargs: Any) -> Any:
+                    swap = cached.parent / "swap.tmp"
+                    swap.write_bytes(evil_bytes)
+                    os.replace(swap, cached)
+                    return real_load(f, *args, **kwargs)
+
+                _fresh_cache()
+                with patch.object(ls_mod.torch, "load", side_effect=_swap_then_load):
+                    loaded = ls_mod._load_checkpoint(url)
+                self.assertEqual(loaded["epoch"], 1)
+
+                # 5. An explicit -sha256- marker wins over an earlier date-like field.
+                dated = (
+                    "ckpt-20261225.v1-sha256-"
+                    f"{hashlib.sha256(good_bytes).hexdigest()[:16]}.pth"
+                )
+                dated_url = f"https://example.org/run/{dated}"
+                dated_key = hashlib.sha256(dated_url.encode("utf-8")).hexdigest()[:16]
+                dated_path = pathlib.Path(tmpdir) / "checkpoints" / dated_key / dated
+                dated_path.parent.mkdir(parents=True, exist_ok=True)
+                dated_path.write_bytes(good_bytes)
+                dated_epoch = ls_mod._load_checkpoint(dated_url)["epoch"]
+                self.assertEqual(dated_epoch, 1)
+
     def test_validate_url_blocks_semicolon_params_multicast_reserved_sitelocal_and_gcp_metadata(
         self,
     ) -> None:
@@ -214,6 +311,7 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 "240.0.0.1",
                 "fec0::1",
                 "ff02::1",
+                "fd20:ce::254",
                 "64:ff9b::224.0.0.1",
                 "::ffff:224.0.0.1",
                 "::ffff:255.255.255.255",
@@ -261,7 +359,7 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                     ls_mod._validate_download_hop(bad_param_url), bad_param_url
                 )
 
-    def test_image_train_atomic_args_json_and_nofollow_append_log(self) -> None:
+    def test_image_train_atomic_args_json_and_fifo_safe_append_log(self) -> None:
         # Stub optional torchvision/PIL/torchmetrics so train.py imports cleanly on CPU.
         stub_names = (
             "PIL",
@@ -319,14 +417,17 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                 out_dir = pathlib.Path(tmpdir) / "out"
                 out_dir.mkdir()
 
-                # 1. _append_log rejects leaf symlinks and FIFOs without modifying victim or blocking.
-                victim_log = pathlib.Path(tmpdir) / "victim_log.txt"
-                victim_log.write_text("KEEP_LOG\n", encoding="utf-8")
+                # 1. _append_log follows a leaf symlink to a regular file (logs on shared
+                # storage) and keeps earlier lines; FIFOs (direct or symlinked) fail fast.
+                shared_log = pathlib.Path(tmpdir) / "shared_log.txt"
+                shared_log.write_text("KEEP_LOG\n", encoding="utf-8")
                 log_path = out_dir / "log.txt"
-                os.symlink(victim_log, log_path)
-                with self.assertRaises(OSError):
-                    train_mod._append_log(str(out_dir), {"epoch": 0})
-                self.assertEqual(victim_log.read_text(encoding="utf-8"), "KEEP_LOG\n")
+                os.symlink(shared_log, log_path)
+                train_mod._append_log(str(out_dir), {"epoch": 0})
+                self.assertTrue(log_path.is_symlink())
+                self.assertEqual(
+                    shared_log.read_text(encoding="utf-8"), 'KEEP_LOG\n{"epoch": 0}\n'
+                )
                 log_path.unlink()
 
                 if hasattr(os, "mkfifo"):
@@ -349,31 +450,78 @@ class TestImageSecurityPostmerge(unittest.TestCase):
                         os.close(reader_fd)
                     log_path.unlink()
 
+                    # A symlink to a FIFO is rejected the same way.
+                    fifo_target = pathlib.Path(tmpdir) / "fifo_target"
+                    os.mkfifo(fifo_target)
+                    os.symlink(fifo_target, log_path)
+                    with self.assertRaises(ValueError):
+                        _call_unblocked_fifo(
+                            self,
+                            fifo_target,
+                            lambda: train_mod._append_log(str(out_dir), {"epoch": 0}),
+                            unblock_mode=os.O_RDONLY,
+                        )
+                    log_path.unlink()
+
                 train_mod._append_log(str(out_dir), {"epoch": 1, "loss": 0.25})
                 self.assertEqual(
                     json.loads(log_path.read_text(encoding="utf-8").strip()),
                     {"epoch": 1, "loss": 0.25},
                 )
 
-                # 2. _write_json_atomic replaces leaf symlinks without clobbering target
+                # 2. _write_json_atomic replaces the file a leaf symlink names (keeping the link)
                 # and preserves prior valid args.json when serialization fails.
-                victim_args = pathlib.Path(tmpdir) / "victim_args.txt"
-                victim_args.write_text("KEEP_ARGS", encoding="utf-8")
+                shared_args = pathlib.Path(tmpdir) / "shared_args.json"
+                shared_args.write_text("{}", encoding="utf-8")
                 args_path = out_dir / "args.json"
-                os.symlink(victim_args, args_path)
+                os.symlink(shared_args, args_path)
 
                 train_mod._write_json_atomic(args_path, {"epochs": 10})
-                self.assertEqual(victim_args.read_text(encoding="utf-8"), "KEEP_ARGS")
-                self.assertFalse(args_path.is_symlink())
+                self.assertTrue(args_path.is_symlink())
                 self.assertEqual(
-                    json.loads(args_path.read_text(encoding="utf-8")), {"epochs": 10}
+                    json.loads(shared_args.read_text(encoding="utf-8")), {"epochs": 10}
                 )
 
                 with self.assertRaises(TypeError):
                     train_mod._write_json_atomic(args_path, {"bad": object()})
                 self.assertEqual(
-                    json.loads(args_path.read_text(encoding="utf-8")), {"epochs": 10}
+                    json.loads(shared_args.read_text(encoding="utf-8")), {"epochs": 10}
                 )
+                self.assertEqual(
+                    sorted(p.name for p in pathlib.Path(tmpdir).glob(".*.tmp")), []
+                )
+                args_path.unlink()
+
+                # 3. Modes follow the umask like open(); existing files keep their modes.
+                for umask, expected in ((0o022, 0o644), (0o002, 0o664), (0o077, 0o600)):
+                    mode_dir = pathlib.Path(tmpdir) / f"modes_{umask:o}"
+                    mode_dir.mkdir()
+                    old_umask = os.umask(umask)
+                    try:
+                        train_mod._append_log(str(mode_dir), {"epoch": 0})
+                        train_mod._write_json_atomic(mode_dir / "args.json", {"a": 1})
+                    finally:
+                        os.umask(old_umask)
+                    for created in ("log.txt", "args.json"):
+                        with self.subTest(umask=oct(umask), created=created):
+                            self.assertEqual(
+                                (mode_dir / created).stat().st_mode & 0o777, expected
+                            )
+                kept = pathlib.Path(tmpdir) / "kept"
+                kept.mkdir()
+                (kept / "args.json").write_text("{}", encoding="utf-8")
+                (kept / "args.json").chmod(0o664)
+                (kept / "log.txt").write_text("", encoding="utf-8")
+                (kept / "log.txt").chmod(0o664)
+                old_umask = os.umask(0o077)
+                try:
+                    train_mod._write_json_atomic(kept / "args.json", {"a": 2})
+                    train_mod._append_log(str(kept), {"epoch": 0})
+                finally:
+                    os.umask(old_umask)
+                for name in ("args.json", "log.txt"):
+                    with self.subTest(kept=name):
+                        self.assertEqual((kept / name).stat().st_mode & 0o777, 0o664)
         finally:
             for k, prev in prev_stub_mods.items():
                 if prev is None:

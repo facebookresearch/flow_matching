@@ -28,7 +28,12 @@ _STALE_TMP_MAX_AGE_SECONDS = 3600.0
 _EPOCH_CKPT_NAME_RE = re.compile(r"^checkpoint(?:-[0-9]+)?\.pth$")
 _THIS_NETWORK_V4 = ipaddress.IPv4Network("0.0.0.0/8")
 _METADATA_V4 = frozenset({ipaddress.IPv4Address("100.100.100.200")})
-_METADATA_V6 = frozenset({ipaddress.IPv6Address("fd00:ec2::254")})
+_METADATA_V6 = frozenset(
+    {
+        ipaddress.IPv6Address("fd00:ec2::254"),
+        ipaddress.IPv6Address("fd20:ce::254"),
+    }
+)
 _IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
 _SIIT_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
@@ -226,8 +231,26 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
         if is_url:
             from training.checkpoint_download import (
                 _sha256_stream,
+                _stat_identity,
                 download_https_checkpoint,
+                VerifiedCheckpointPath,
             )
+
+            def _content_stamp(fileobj: BinaryIO) -> Any:
+                # Size and mtime change when the open inode is rewritten in place.
+                # (ctime also changes when the path is merely replaced, which is harmless.)
+                st = os.fstat(fileobj.fileno())
+                return (st.st_size, st.st_mtime_ns)
+
+            def _verified_digest(raw: Path, opened: Any) -> Optional[str]:
+                # Reuse the digest download_https_checkpoint computed if `opened` is that
+                # exact unchanged inode (avoids a second full read); otherwise re-hash.
+                if (
+                    isinstance(raw, VerifiedCheckpointPath)
+                    and raw.verified_stat == opened
+                ):
+                    return raw.sha256
+                return None
 
             _validate_checkpoint_url(resume_str)
             expected_hash_prefix = _expected_url_hash_prefix(resume_str)
@@ -240,12 +263,17 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                     url_validator=_validate_download_hop,
                     ip_checker=_is_disallowed_ip,
                 )
-                # Open once with O_NOFOLLOW | O_NONBLOCK + S_ISREG and verify any pinned
-                # SHA-256 prefix on that exact file descriptor before torch.load() (zero TOCTOU).
+                # Open once with O_NOFOLLOW | O_NONBLOCK + S_ISREG, reuse the verified
+                # digest when the inode is unchanged, and verify content stamp after load.
                 dl_path = raw_dl.parent.resolve() / raw_dl.name
                 with _open_regular_checkpoint_readonly(dl_path) as fp:
+                    opened = _stat_identity(os.fstat(fp.fileno()))
+                    stamp = _content_stamp(fp)
                     if expected_hash_prefix is not None:
-                        actual_digest = _sha256_stream(fp)
+                        actual_digest = _verified_digest(raw_dl, opened)
+                        if actual_digest is None:
+                            actual_digest = _sha256_stream(fp)
+                            fp.seek(0)
                         if not actual_digest.startswith(expected_hash_prefix):
                             raise RuntimeError(
                                 f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
@@ -253,8 +281,13 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                 f"{expected_hash_prefix!r}, got "
                                 f"{actual_digest[:len(expected_hash_prefix)]!r})."
                             )
-                        fp.seek(0)
-                    return torch.load(fp, map_location="cpu", weights_only=True)
+                    loaded_nd = torch.load(fp, map_location="cpu", weights_only=True)
+                    if _content_stamp(fp) != stamp:
+                        raise RuntimeError(
+                            f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                            "changed while it was being loaded."
+                        )
+                    return loaded_nd
             else:
                 status: List[Any] = [None, None, None, None]
                 rank0_exc: Optional[BaseException] = None
@@ -273,7 +306,12 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             dl_path = raw_dl.parent.resolve() / raw_dl.name
                             rank0_fp = _open_regular_checkpoint_readonly(dl_path)
                             st0 = os.fstat(rank0_fp.fileno())
-                            digest0 = _sha256_stream(rank0_fp)
+                            known0 = _verified_digest(raw_dl, _stat_identity(st0))
+                            if known0 is not None:
+                                digest0 = known0
+                            else:
+                                digest0 = _sha256_stream(rank0_fp)
+                                rank0_fp.seek(0)
                             if (
                                 expected_hash_prefix is not None
                                 and not digest0.startswith(expected_hash_prefix)
@@ -284,7 +322,6 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                                     f"{expected_hash_prefix!r}, got "
                                     f"{digest0[:len(expected_hash_prefix)]!r})."
                                 )
-                            rank0_fp.seek(0)
                             status[0] = str(dl_path)
                             status[1] = digest0
                             status[2] = (
@@ -316,6 +353,14 @@ def _load_checkpoint(resume: Union[str, os.PathLike]) -> Dict[str, Any]:
                             loaded = torch.load(
                                 rank0_fp, map_location="cpu", weights_only=True
                             )
+                            if _content_stamp(rank0_fp) != (
+                                st0.st_size,
+                                st0.st_mtime_ns,
+                            ):
+                                raise RuntimeError(
+                                    f"Downloaded checkpoint {_redact_checkpoint_url(resume_str)!r} "
+                                    "changed while rank 0 was loading it."
+                                )
                         else:
                             reused_path = status[0] is not None and os.path.isfile(
                                 status[0]
