@@ -11,8 +11,11 @@ from torch import Tensor
 
 from flow_matching.utils.manifolds import Manifold
 from flow_matching.utils.manifolds.manifold import (
+    _euclidean_half_disp,
+    _euclidean_interp,
     _promoted_float_dtype,
     _promoted_geodesic_dtype,
+    Euclidean,
 )
 from flow_matching.utils.manifolds.poincare import PoincareBall
 from flow_matching.utils.manifolds.product import ProductManifold
@@ -62,13 +65,12 @@ def geodesic(
     Returns:
         Callable[[Tensor], Tensor]: a function that takes in :math:`t` and outputs the geodesic at time :math:`t`.
     """
-
+    is_plain_euclidean = (
+        type(manifold) is Euclidean and manifold._has_default_expmap_logmap()
+    )
     deferred_disp = manifold._build_geodesic_endpoints(start_point, end_point)
     both_int = not start_point.is_floating_point() and not end_point.is_floating_point()
-    # Promote half-precision endpoints to float32 before logmap so large boundary
-    # tangents (e.g. near-boundary PoincareBall antipodes or large fp16 Euclidean
-    # spans) are not quantized or overflowed before evaluating at time t.
-    promote_half = (
+    has_half_endpoint = (
         deferred_disp is None
         and start_point.is_floating_point()
         and end_point.is_floating_point()
@@ -77,7 +79,15 @@ def geodesic(
             or end_point.dtype in (torch.float16, torch.bfloat16)
         )
     )
-    if deferred_disp is not None:
+    promote_half = not is_plain_euclidean and has_half_endpoint
+    if is_plain_euclidean:
+        # Reject complex endpoints eagerly; defer subtraction until t's dtype is
+        # known so float64 t promotes float32 endpoints before computing y - x.
+        _promoted_float_dtype(start_point, end_point)
+        shooting_tangent_vec = (
+            deferred_disp if deferred_disp is not None else start_point
+        )
+    elif deferred_disp is not None:
         shooting_tangent_vec = deferred_disp
     elif promote_half:
         pt_work_dtype = (
@@ -98,13 +108,84 @@ def geodesic(
             t (Tensor): 0-D scalar or 1-D tensor of times at which to compute points of the geodesic.
 
         Raises:
+            TypeError: If ``t`` has a complex dtype.
             ValueError: If ``t`` has more than 1 dimension.
 
         Returns:
             Tensor: geodesic path evaluated at time t.
         """
+        if t.dtype.is_complex:
+            raise TypeError(
+                f"Manifold operations do not support complex tensors, got t with dtype {t.dtype}."
+            )
+        if t.ndim > 1:
+            raise ValueError(
+                f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
+            )
+        if (
+            is_plain_euclidean
+            and isinstance(manifold, Euclidean)
+            and manifold._has_default_expmap_logmap()
+        ):
+            out_euc_dtype = (
+                _promoted_float_dtype(t, t)
+                if both_int
+                else _promoted_geodesic_dtype(start_point, end_point, t, t)
+            )
+            acc_euc_dtype = (
+                torch.float64 if out_euc_dtype == torch.float64 else torch.float32
+            )
+            x0_e = start_point.to(dtype=acc_euc_dtype)
+            x1_e = end_point.to(dtype=acc_euc_dtype)
+            half_e = (
+                deferred_disp.to(dtype=acc_euc_dtype) * 0.5
+                if deferred_disp is not None
+                else _euclidean_half_disp(x0_e, x1_e)
+            )
+            t_e = t.to(dtype=acc_euc_dtype)
+            if t.ndim == 0:
+                out_e = _euclidean_interp(x0_e, x1_e, t_e, half_e)
+            else:
+                out_e = _euclidean_interp(
+                    x0_e.unsqueeze(-2),
+                    x1_e.unsqueeze(-2),
+                    t_e.unsqueeze(-1),
+                    half_e.unsqueeze(-2),
+                )
+            return (
+                out_e.to(dtype=out_euc_dtype) if out_e.dtype != out_euc_dtype else out_e
+            )
+
         out_dtype = None
-        if deferred_disp is not None:
+        if is_plain_euclidean:
+            # An instance override (e.g. manifold.expmap/logmap = ...) was attached
+            # AFTER geodesic() created this closure; fall back to manifold.logmap /
+            # expmap, preserving half-precision promotion when endpoints are fp16/bf16.
+            has_default_log = (
+                isinstance(manifold, Euclidean) and manifold._has_default_logmap()
+            )
+            if deferred_disp is not None and has_default_log:
+                acc_dtype = (
+                    _promoted_float_dtype(t, t)
+                    if both_int
+                    else _promoted_geodesic_dtype(start_point, end_point, t, t)
+                )
+                base_pt = start_point.to(dtype=acc_dtype)
+                tangent = deferred_disp.to(dtype=acc_dtype)
+                t_eval = t.to(dtype=acc_dtype)
+            elif has_half_endpoint:
+                out_dtype = _promoted_geodesic_dtype(start_point, end_point, t, t)
+                acc_dtype = (
+                    torch.float64 if out_dtype == torch.float64 else torch.float32
+                )
+                base_pt = start_point.to(dtype=acc_dtype)
+                tangent = manifold.logmap(base_pt, end_point.to(dtype=acc_dtype))
+                t_eval = t.to(dtype=acc_dtype)
+            else:
+                base_pt = start_point
+                tangent = manifold.logmap(start_point, end_point)
+                t_eval = t
+        elif deferred_disp is not None:
             acc_dtype = (
                 _promoted_float_dtype(t, t)
                 if both_int
@@ -131,10 +212,6 @@ def geodesic(
                 if out_dtype in (torch.float16, torch.bfloat16):
                     out = _reproj_half_output(manifold, out)
             return out
-        if t.ndim != 1:
-            raise ValueError(
-                f"t must be a 0-D scalar or 1-D tensor, got shape {tuple(t.shape)}."
-            )
         tangent_vecs = torch.einsum("i,...k->...ik", t_eval, tangent)
         points_at_time_t = manifold.expmap(base_pt.unsqueeze(-2), tangent_vecs)
         if out_dtype is not None:

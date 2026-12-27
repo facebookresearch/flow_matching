@@ -445,6 +445,51 @@ class _TrackedOverrideMixin:
                 )
 
 
+def _euclidean_half_disp(x_0: Tensor, x_1: Tensor) -> Tensor:
+    """Return ``(x_1 - x_0) / 2``, which cannot overflow for finite endpoints.
+
+    Halving each endpoint is exact for normal floats, so the result equals the
+    correctly rounded ``x_1 - x_0`` times ``0.5`` whenever that difference is finite.
+    """
+    return torch.add(x_1 * 0.5, x_0, alpha=-0.5)
+
+
+def _euclidean_interp(
+    x_0: Tensor, x_1: Tensor, alpha: Tensor, half_u: Tensor
+) -> Tensor:
+    """Interpolate ``x_0 -> x_1`` anchored at the nearer endpoint.
+
+    Evaluates ``x_0 + alpha * u`` for ``alpha <= 0.5`` and ``x_1 - (1 - alpha) * u``
+    for ``alpha > 0.5`` from ``half_u = u / 2`` (``u = x_1 - x_0``): exact ``x_0`` /
+    ``x_1`` endpoints and ``x_0 == x_1`` parity, no overflow on ``0 <= alpha <= 1``
+    for finite endpoints, and NaN propagation for every ``alpha``.
+    """
+    a = alpha.to(dtype=half_u.dtype)
+    near_end = a > 0.5
+    base = torch.where(near_end, x_1, x_0)
+    raw_c = torch.where(near_end, a - 1.0, a)
+    big_c = raw_c.abs() > (0.25 * float(torch.finfo(half_u.dtype).max))
+    c_first = torch.where(big_c, raw_c, raw_c * 2.0)
+    c_post = torch.where(big_c, raw_c.new_full((), 2.0), raw_c.new_ones(()))
+    return base + (c_first * half_u) * c_post
+
+
+def _euclidean_vel(x_0: Tensor, x_1: Tensor, d_alpha: Tensor, half_u: Tensor) -> Tensor:
+    """Compute ``d_alpha * (x_1 - x_0)`` with one full-size product.
+
+    Points with ``|d_alpha| <= 0.5`` use ``(2 * d_alpha) * half_u``, which stays
+    finite where ``x_1 - x_0`` overflows and whose VJP never exceeds the cotangent.
+    Other points use ``d_alpha * (x_1 - x_0)`` (exact VJP for any ``d_alpha``;
+    for ``0.5 < |d_alpha| < 1`` with ``|x_1 - x_0| > finfo.max``, velocity remains
+    ``+-inf`` as before). For normal values both forms equal the correctly rounded
+    ``d_alpha * (x_1 - x_0)``, and only the per-point coefficient selects the form.
+    """
+    da = d_alpha.to(dtype=half_u.dtype)
+    small = da.abs() <= 0.5
+    coef = torch.where(small, da * 2.0, da)
+    return coef * torch.where(small, half_u, x_1 - x_0)
+
+
 class Euclidean(_TrackedOverrideMixin, Manifold):
     """The Euclidean manifold.
 
@@ -456,9 +501,27 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
     _TRACKED_ATTR = "logmap"
     _TRACKED_FLAG = "_has_instance_logmap"
     _has_instance_logmap: bool = False
+    _has_instance_expmap: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "expmap":
+            object.__setattr__(self, "_has_instance_expmap", True)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        if name == "expmap" and "_has_instance_expmap" in self.__dict__:
+            object.__delattr__(self, "_has_instance_expmap")
 
     def _has_default_logmap(self) -> bool:
         return type(self).logmap is Euclidean.logmap and not self._has_instance_logmap
+
+    def _has_default_expmap_logmap(self) -> bool:
+        return (
+            self._has_default_logmap()
+            and type(self).expmap is Euclidean.expmap
+            and not self._has_instance_expmap
+        )
 
     def _build_geodesic_endpoints(
         self, start_point: Tensor, end_point: Tensor
@@ -582,8 +645,8 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
 
         Evaluates :math:`x_t = x_0 + \alpha_t (x_1 - x_0)` and
         :math:`\dot{x}_t = \dot{\alpha}_t (x_1 - x_0)` (delegating to
-        ``super().geodesic_and_velocity`` for subclasses or instance ``logmap``
-        overrides).
+        ``super().geodesic_and_velocity`` for subclasses or instance
+        ``logmap``/``expmap`` overrides).
 
         Args:
             x_0 (Tensor): Source point.
@@ -600,23 +663,20 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
             manifold point or does not broadcast cleanly to the point batch
             shape.
         """
-        if type(self) is not Euclidean or not self._has_default_logmap():
+        if type(self) is not Euclidean or not self._has_default_expmap_logmap():
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
+        # Reject complex coefficients up front (TypeError, matching other built-ins).
+        _promoted_float_dtype(alpha_t, d_alpha_t)
         if not x_0.is_floating_point() or not x_1.is_floating_point():
             acc_dtype = _promoted_geodesic_dtype(x_0, x_1, alpha_t, d_alpha_t)
             u = _exact_diff_to_float64(x_0, x_1).to(dtype=acc_dtype)
             x_0_base = x_0.to(dtype=acc_dtype)
-            x_t = x_0_base + alpha_t * u
-            dx_t = d_alpha_t * u
-        elif x_0.dtype in (torch.float16, torch.bfloat16) or x_1.dtype in (
-            torch.float16,
-            torch.bfloat16,
-        ):
-            # Promote half-precision endpoints to float32 before subtracting x_1 - x_0
-            # so fp16 opposite-sign spans (e.g. -60000 -> +60000) never overflow u to inf
-            # and bf16 keeps full float32 mantissa precision, while matching exact PyTorch
-            # scalar-tensor dtype promotion rules.
+            x_1_base = x_1.to(dtype=acc_dtype)
+            a_w = alpha_t.to(dtype=acc_dtype)
+            x_t = _euclidean_interp(x_0_base, x_1_base, a_w, u * 0.5)
+            dx_t = d_alpha_t.to(dtype=acc_dtype) * u
+        else:
             pt_dtype = _promoted_float_dtype(x_0, x_1)
             out_x_dtype = (
                 _promoted_float_dtype(x_0.new_empty((), dtype=pt_dtype), alpha_t)
@@ -628,19 +688,39 @@ class Euclidean(_TrackedOverrideMixin, Manifold):
                 if d_alpha_t.ndim > 0 or pt_dtype == torch.float64
                 else pt_dtype
             )
-            work_dtype = (
-                torch.float64
-                if (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
-                else torch.float32
+            need_promote = (
+                x_0.dtype in (torch.float16, torch.bfloat16)
+                or x_1.dtype in (torch.float16, torch.bfloat16)
+                or (
+                    pt_dtype != torch.float64
+                    and (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
+                )
             )
-            x_0_f = x_0.to(dtype=work_dtype)
-            u_f = x_1.to(dtype=work_dtype) - x_0_f
-            x_t = (x_0_f + alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_x_dtype)
-            dx_t = (d_alpha_t.to(dtype=work_dtype) * u_f).to(dtype=out_dx_dtype)
-        else:
-            u = x_1 - x_0
-            x_t = x_0 + alpha_t * u
-            dx_t = d_alpha_t * u
+            if need_promote:
+                # Promote before subtracting x_1 - x_0 when endpoints are half precision
+                # (preventing fp16 -60000 -> +60000 overflow) or when float64 schedule
+                # coefficients widen float32 endpoints (preventing -3e38 -> +3e38 overflow).
+                work_dtype = (
+                    torch.float64
+                    if (out_x_dtype == torch.float64 or out_dx_dtype == torch.float64)
+                    else torch.float32
+                )
+                x_0_f = x_0.to(dtype=work_dtype)
+                x_1_f = x_1.to(dtype=work_dtype)
+                a_f = alpha_t.to(dtype=work_dtype)
+                half_u_f = _euclidean_half_disp(x_0_f, x_1_f)
+                x_t = _euclidean_interp(x_0_f, x_1_f, a_f, half_u_f).to(
+                    dtype=out_x_dtype
+                )
+                dx_t = _euclidean_vel(x_0_f, x_1_f, d_alpha_t, half_u_f).to(
+                    dtype=out_dx_dtype
+                )
+            else:
+                x_0_p = x_0.to(dtype=pt_dtype)
+                x_1_p = x_1.to(dtype=pt_dtype)
+                half_u = _euclidean_half_disp(x_0_p, x_1_p)
+                x_t = _euclidean_interp(x_0_p, x_1_p, alpha_t, half_u)
+                dx_t = _euclidean_vel(x_0_p, x_1_p, d_alpha_t, half_u)
         if alpha_t.requires_grad and not d_alpha_t.requires_grad:
             dx_t = dx_t + 0.0 * alpha_t
         return x_t, dx_t

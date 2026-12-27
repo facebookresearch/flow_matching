@@ -1263,6 +1263,367 @@ class TestManifoldNumerics(unittest.TestCase):
                     torch.tensor([[1.0]], device=dev),
                 )
                 self.assertTrue(torch.equal(xt_eq, x_eq))
+                # 1b. Euclidean exact endpoint t=1.0 (a=1e8 -> b=1.0), FP32 -3e38 -> +3e38
+                #     with FP64 t (no premature FP32 subtraction overflow), instance expmap
+                #     override dispatch, and complex t rejection across manifolds!
+                a_1e8 = torch.full((3, 1), 1e8, device=dev)
+                b_1 = torch.ones_like(a_1e8)
+                t_051 = torch.tensor([0.0, 0.5, 1.0], device=dev)
+                g_euc = GeodesicProbPath(CondOTScheduler(), euc)
+                s_1e8 = g_euc.sample(a_1e8, b_1, t_051)
+                self.assertEqual(float(s_1e8.x_t[-1, 0].item()), 1.0)
+                self.assertEqual(float(s_1e8.x_t[0, 0].item()), 1e8)
+                geo_1e8 = geodesic(euc, a_1e8[0], b_1[0])(t_051)
+                self.assertEqual(float(geo_1e8[-1, 0].item()), 1.0)
+                self.assertEqual(float(geo_1e8[0, 0].item()), 1e8)
+
+                a_3e38 = torch.full((3, 1), -3e38, dtype=torch.float32, device=dev)
+                b_3e38 = torch.full((3, 1), 3e38, dtype=torch.float32, device=dev)
+                t_64 = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64, device=dev)
+                s_3e38 = g_euc.sample(a_3e38, b_3e38, t_64)
+                torch.testing.assert_close(
+                    s_3e38.x_t.flatten(),
+                    torch.tensor([-3e38, 0.0, 3e38], dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                torch.testing.assert_close(
+                    s_3e38.dx_t.flatten(),
+                    torch.full(
+                        (3,),
+                        float(
+                            b_3e38[0, 0].double().item() - a_3e38[0, 0].double().item()
+                        ),
+                        dtype=torch.float64,
+                        device=dev,
+                    ),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+                geo_3e38 = geodesic(euc, a_3e38[0], b_3e38[0])(t_64)
+                torch.testing.assert_close(
+                    geo_3e38.flatten(),
+                    torch.tensor([-3e38, 0.0, 3e38], dtype=torch.float64, device=dev),
+                    rtol=1e-6,
+                    atol=0.0,
+                )
+
+                m_ex = Euclidean()
+                setattr(m_ex, "expmap", lambda x, u: x + 2.0 * u)
+                s_ex = GeodesicProbPath(CondOTScheduler(), m_ex).sample(
+                    torch.zeros(1, 2, device=dev),
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor([0.25], device=dev),
+                )
+                torch.testing.assert_close(
+                    s_ex.x_t, torch.full((1, 2), 0.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                torch.testing.assert_close(
+                    s_ex.dx_t, torch.full((1, 2), 2.0, device=dev), rtol=1e-6, atol=1e-6
+                )
+                geo_ex = geodesic(
+                    m_ex, torch.zeros(2, device=dev), torch.ones(2, device=dev)
+                )(torch.tensor([0.25], device=dev))
+                torch.testing.assert_close(
+                    geo_ex, torch.full((1, 2), 0.5, device=dev), rtol=1e-6, atol=1e-6
+                )
+                delattr(m_ex, "expmap")
+                self.assertNotIn("_has_instance_expmap", m_ex.__dict__)
+                # Post-creation instance expmap override on a cached geodesic closure
+                # is observed cleanly, same-dtype +-0.75*finfo.max spans stay finite
+                # across [0, 0.125, 0.5, 0.75, 1], and bool alpha_t still works!
+                m_late = Euclidean()
+                g_late = geodesic(
+                    m_late, torch.zeros(2, device=dev), torch.ones(2, device=dev)
+                )
+                setattr(m_late, "expmap", lambda x, u: x + 2.0 * u)
+                torch.testing.assert_close(
+                    g_late(torch.tensor([0.25], device=dev)),
+                    torch.full((1, 2), 0.5, device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                for dt_ov in (torch.bfloat16, torch.float32, torch.float64):
+                    mag = 0.75 * float(torch.finfo(dt_ov).max)
+                    a_ov = torch.full((5, 1), mag, dtype=dt_ov, device=dev)
+                    t_ov = torch.tensor(
+                        [0.0, 0.125, 0.5, 0.75, 1.0], dtype=dt_ov, device=dev
+                    )
+                    s_ov = g_euc.sample(a_ov, -a_ov, t_ov)
+                    exp_ov = torch.tensor(
+                        [mag, 0.75 * mag, 0.0, -0.5 * mag, -mag],
+                        dtype=dt_ov,
+                        device=dev,
+                    )
+                    torch.testing.assert_close(
+                        s_ov.x_t.flatten(), exp_ov, rtol=1e-2, atol=0.0
+                    )
+                    geo_ov = geodesic(euc, a_ov[0], -a_ov[0])(t_ov)
+                    torch.testing.assert_close(
+                        geo_ov.flatten(), exp_ov, rtol=1e-2, atol=0.0
+                    )
+                xt_b, dx_b = euc.geodesic_and_velocity(
+                    torch.zeros(1, 2, device=dev),
+                    torch.ones(1, 2, device=dev),
+                    torch.tensor([True], device=dev),
+                    torch.tensor([True], device=dev),
+                )
+                torch.testing.assert_close(xt_b, torch.ones(1, 2, device=dev))
+                torch.testing.assert_close(dx_b, torch.ones(1, 2, device=dev))
+                # Late FP16 expmap override keeps float32 promotion (-60000 -> +60000),
+                # AND Poly(2) velocity with +-0.75*finfo.max stays finite & isolates sibling grad!
+                m_late_h = Euclidean()
+                g_late_h = geodesic(
+                    m_late_h,
+                    torch.tensor([-60000.0], dtype=torch.float16, device=dev),
+                    torch.tensor([60000.0], dtype=torch.float16, device=dev),
+                )
+                setattr(m_late_h, "expmap", lambda x, u: x + u)
+                torch.testing.assert_close(
+                    g_late_h(
+                        torch.tensor([0.0, 0.5, 1.0], dtype=torch.float16, device=dev)
+                    ).flatten(),
+                    torch.tensor(
+                        [-60000.0, 0.0, 60000.0], dtype=torch.float16, device=dev
+                    ),
+                    rtol=1e-3,
+                    atol=1e-3,
+                )
+                from flow_matching.path.scheduler import PolynomialConvexScheduler
+
+                for dt_v in (torch.float32, torch.float64):
+                    b_v = 0.75 * float(torch.finfo(dt_v).max)
+                    z_v = torch.tensor(0.0, dtype=dt_v, device=dev, requires_grad=True)
+                    t_v = torch.tensor([0.125, 0.25], dtype=dt_v, device=dev) + z_v
+                    s_v = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=2.0), euc
+                    ).sample(
+                        torch.tensor([[-b_v], [0.0]], dtype=dt_v, device=dev),
+                        torch.tensor([[b_v], [2.0]], dtype=dt_v, device=dev),
+                        t_v,
+                    )
+                    torch.testing.assert_close(
+                        s_v.dx_t[0, 0],
+                        torch.tensor(0.5 * b_v, dtype=dt_v, device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                    gz_v = torch.autograd.grad(s_v.dx_t[1, 0], z_v)[0]
+                    torch.testing.assert_close(
+                        gz_v,
+                        torch.tensor(4.0, dtype=dt_v, device=dev),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                # Extrapolation beyond [0, 1] with overflowing u stays accurate, and
+                # late logmap override on integer geodesic() is observed dynamically!
+                fmax32 = float(torch.finfo(torch.float32).max)
+                g_ext = geodesic(
+                    euc,
+                    torch.tensor([0.75 * fmax32], device=dev),
+                    torch.tensor([-0.375 * fmax32], device=dev),
+                )(torch.tensor([0.5, 1.0, 1.25], device=dev))
+                torch.testing.assert_close(
+                    g_ext.flatten() / fmax32,
+                    torch.tensor([0.1875, -0.375, -0.65625], device=dev),
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+                m_late_log = Euclidean()
+                g_late_int = geodesic(
+                    m_late_log,
+                    torch.tensor([1], device=dev),
+                    torch.tensor([5], device=dev),
+                )
+                setattr(m_late_log, "logmap", lambda x, y: 2.0 * (y - x))
+                torch.testing.assert_close(
+                    g_late_int(torch.tensor(0.25, device=dev)),
+                    torch.tensor([3.0], device=dev),
+                    rtol=1e-6,
+                    atol=1e-6,
+                )
+                # Non-finite endpoints (NaN / +inf) must propagate through Euclidean
+                # interpolation rather than collapsing via safe_u = 0!
+                a_nf = torch.tensor([[1.0], [float("nan")]], device=dev)
+                b_nf = a_nf.flip(0)
+                t_nf = torch.tensor([0.25, 0.75], device=dev)
+                self.assertTrue(
+                    torch.isnan(g_euc.sample(a_nf, b_nf, t_nf).x_t).all().item()
+                )
+                self.assertTrue(
+                    torch.isnan(
+                        geodesic(euc, a_nf[0], b_nf[0])(torch.tensor(0.25, device=dev))
+                    )
+                    .all()
+                    .item()
+                )
+                a_inf = torch.tensor([[1.0], [float("inf")]], device=dev)
+                self.assertTrue(
+                    torch.isposinf(g_euc.sample(a_inf, a_inf.flip(0), t_nf).x_t)
+                    .all()
+                    .item()
+                )
+                # 0-D complex coefficients raise TypeError (no silent imaginary drop)!
+                with self.assertRaises(TypeError):
+                    euc.geodesic_and_velocity(
+                        torch.zeros(1, 2, device=dev),
+                        torch.ones(1, 2, device=dev),
+                        torch.tensor(0.5 + 0.5j, device=dev),
+                        torch.tensor(0.5 + 0.5j, device=dev),
+                    )
+                # 0-D geodesic() endpoint, FP64 promotion on float32 endpoints, and
+                # integer-endpoint anchoring (kills all 4 precision/anchoring mutants)!
+                geo_0d = geodesic(euc, a_1e8[0], b_1[0])(torch.tensor(1.0, device=dev))
+                self.assertEqual(float(geo_0d.item()), 1.0)
+                x_a = torch.ones(1, 1, device=dev)
+                x_b = torch.full((1, 1), 2.0**-30, device=dev)
+                half64 = torch.full((1, 1), 0.5, dtype=torch.float64, device=dev)
+                xt_p, dx_p = euc.geodesic_and_velocity(
+                    x_a, x_b, half64, torch.ones_like(half64)
+                )
+                self.assertEqual(xt_p.item(), 0.5 + 2.0**-31)
+                self.assertEqual(dx_p.item(), 2.0**-30 - 1.0)
+                geo_p = geodesic(euc, x_a[0], x_b[0])(
+                    torch.tensor(0.5, dtype=torch.float64, device=dev)
+                )
+                self.assertEqual(geo_p.item(), 0.5 + 2.0**-31)
+                one64 = torch.ones(1, 1, dtype=torch.float64, device=dev)
+                xt_i, _ = euc.geodesic_and_velocity(
+                    torch.tensor([[2**60]], device=dev),
+                    torch.tensor([[1]], device=dev),
+                    one64,
+                    one64,
+                )
+                self.assertEqual(xt_i.item(), 1.0)
+                # Huge d_alpha (0.75 * finfo.max on b=[0.25, 0.0]) AND fp16 d_alpha=40000
+                # with fp32 points must NOT overflow d_alpha * 2 -> inf -> inf * 0 = NaN!
+                for dt_hd in (torch.float32, torch.float64):
+                    n_hd = 0.75 * float(torch.finfo(dt_hd).max)
+                    z_hd = torch.zeros(1, 2, dtype=dt_hd, device=dev)
+                    b_hd = torch.tensor([[0.25, 0.0]], dtype=dt_hd, device=dev)
+                    s_hd = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=n_hd), euc
+                    ).sample(z_hd, b_hd, torch.ones(1, dtype=dt_hd, device=dev))
+                    torch.testing.assert_close(
+                        s_hd.dx_t,
+                        torch.tensor([[0.25 * n_hd, 0.0]], dtype=dt_hd, device=dev),
+                        rtol=1e-5,
+                        atol=0.0,
+                    )
+                x_h32 = torch.zeros(
+                    1, 2, dtype=torch.float32, device=dev, requires_grad=True
+                )
+                _, dx_h32 = euc.geodesic_and_velocity(
+                    x_h32,
+                    torch.tensor([[0.25, 0.0]], dtype=torch.float32, device=dev),
+                    torch.tensor([[0.25]], dtype=torch.float16, device=dev),
+                    torch.tensor([[40000.0]], dtype=torch.float16, device=dev),
+                )
+                torch.testing.assert_close(
+                    dx_h32,
+                    torch.tensor([[10000.0, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                (gx_h32,) = torch.autograd.grad(dx_h32[0, 0], (x_h32,))
+                torch.testing.assert_close(
+                    gx_h32,
+                    torch.tensor([[-40000.0, 0.0]], dtype=torch.float32, device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                # Huge extrapolation t = 2^127 on 0 -> 0.25 stays exact 2^125 (no inf)!
+                geo_big_t = geodesic(
+                    euc,
+                    torch.tensor([0.0], device=dev),
+                    torch.tensor([0.25], device=dev),
+                )(torch.tensor(2.0**127, device=dev))
+                torch.testing.assert_close(
+                    geo_big_t,
+                    torch.tensor([2.0**125], device=dev),
+                    rtol=1e-5,
+                    atol=0.0,
+                )
+                # Finite VJPs for huge d_alpha (2^127 / 2^1023), huge upstream
+                # cotangent (0.75 * finfo.max), and subnormal Poly(0.75*fmax) dx_t!
+                for dt_vj, big_da_v in (
+                    (torch.float32, 2.0**127),
+                    (torch.float64, 2.0**1023),
+                ):
+                    x_vj = torch.zeros(
+                        1, 2, dtype=dt_vj, device=dev, requires_grad=True
+                    )
+                    y_vj = torch.tensor([[0.25, 0.0]], dtype=dt_vj, device=dev)
+                    _, v_vj = euc.geodesic_and_velocity(
+                        x_vj,
+                        y_vj,
+                        torch.tensor([[0.25]], dtype=dt_vj, device=dev),
+                        torch.tensor([[big_da_v]], dtype=dt_vj, device=dev),
+                    )
+                    (gx_vj,) = torch.autograd.grad(v_vj[0, 0], (x_vj,))
+                    self.assertEqual(float(gx_vj[0, 0].item()), -big_da_v)
+                    a_up = torch.zeros(
+                        1, 1, dtype=dt_vj, device=dev, requires_grad=True
+                    )
+                    b_up = torch.ones(1, 1, dtype=dt_vj, device=dev, requires_grad=True)
+                    g_up = 0.75 * float(torch.finfo(dt_vj).max)
+                    s_up = g_euc.sample(
+                        a_up, b_up, torch.tensor([0.5], dtype=dt_vj, device=dev)
+                    )
+                    ga_up, gb_up = torch.autograd.grad(
+                        s_up.dx_t.sum() * g_up, (a_up, b_up)
+                    )
+                    torch.testing.assert_close(
+                        ga_up,
+                        torch.tensor([[-g_up]], dtype=dt_vj, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    torch.testing.assert_close(
+                        gb_up,
+                        torch.tensor([[g_up]], dtype=dt_vj, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+                    sub_b = torch.nextafter(
+                        torch.zeros(1, 1, dtype=dt_vj, device=dev),
+                        torch.ones(1, 1, dtype=dt_vj, device=dev),
+                    )
+                    s_sub_v = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=g_up), euc
+                    ).sample(
+                        torch.zeros_like(sub_b),
+                        sub_b,
+                        torch.ones(1, dtype=dt_vj, device=dev),
+                    )
+                    self.assertGreater(float(s_sub_v.dx_t.item()), 0.0)
+                # Translation invariance on offset adjacent floats (1e8->1e8+8 FP32,
+                # 1e16->1e16+2 FP64 under Poly(2) at t=0.35 -> 5.6 and 1.4, NOT 8 / 1)!
+                for dt_ti, base_ti, delta_ti in (
+                    (torch.float32, 1e8, 8.0),
+                    (torch.float64, 1e16, 2.0),
+                ):
+                    s_ti = GeodesicProbPath(
+                        PolynomialConvexScheduler(n=2.0), euc
+                    ).sample(
+                        torch.tensor([[base_ti]], dtype=dt_ti, device=dev),
+                        torch.tensor([[base_ti + delta_ti]], dtype=dt_ti, device=dev),
+                        torch.tensor([0.35], dtype=dt_ti, device=dev),
+                    )
+                    torch.testing.assert_close(
+                        s_ti.dx_t,
+                        torch.tensor([[0.7 * delta_ti]], dtype=dt_ti, device=dev),
+                        rtol=1e-6,
+                        atol=0.0,
+                    )
+
+                for man_ct in (euc, FlatTorus(), sp, ball):
+                    p0_ct = man_ct.projx(torch.tensor([0.1, 0.2, 0.3], device=dev))
+                    p1_ct = man_ct.projx(torch.tensor([0.2, 0.1, 0.3], device=dev))
+                    with self.assertRaises(TypeError):
+                        geodesic(man_ct, p0_ct, p1_ct)(
+                            torch.tensor([0.5 + 1j], device=dev)
+                        )
 
                 # 2. Sphere.proju FP16 & FP32 large tangent vectors + small-component & grad preservation!
                 x_sp = torch.full((4,), 0.5, dtype=torch.float16, device=dev)
