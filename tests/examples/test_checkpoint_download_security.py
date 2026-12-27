@@ -550,7 +550,22 @@ class TestCheckpointDownloadSecurity(unittest.TestCase):
                 self.assertTrue(fake_proxy_sock.closed)
 
                 fake_priv = _FakePrivateSock()
-                with patch.object(socket, "create_connection", return_value=fake_priv):
+                with (
+                    patch.object(
+                        socket,
+                        "getaddrinfo",
+                        return_value=[
+                            (
+                                socket.AF_INET,
+                                socket.SOCK_STREAM,
+                                6,
+                                "",
+                                ("10.0.0.5", 443),
+                            )
+                        ],
+                    ),
+                    patch.object(socket, "create_connection", return_value=fake_priv),
+                ):
                     res_sock = conn._checked_create_connection(("private.local", 443))
                 self.assertIs(res_sock, fake_priv)
                 self.assertFalse(fake_priv.closed)
