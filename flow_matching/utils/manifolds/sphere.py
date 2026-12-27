@@ -20,19 +20,17 @@ from flow_matching.utils.manifolds.manifold import (
 def _promoted_sphere_geodesic_dtype(
     x_0: Tensor, x_1: Tensor, alpha_t: Tensor, d_alpha_t: Tensor
 ) -> torch.dtype:
-    """Promote floating dtypes across endpoints and geodesic coefficients without leaking default_dtype on integer coefficients."""
-    for t in (x_0, x_1, alpha_t, d_alpha_t):
+    """Promote endpoint and coefficient dtypes; integer coefficients do not widen the endpoint dtype."""
+    point_dtype = _promoted_float_dtype(x_0, x_1)
+    for t in (alpha_t, d_alpha_t):
         if t.dtype.is_complex:
             raise TypeError("Manifold operations do not support complex tensors.")
-    float_dtypes = [
-        t.dtype for t in (x_0, x_1, alpha_t, d_alpha_t) if t.dtype.is_floating_point
+    dtypes = [point_dtype] + [
+        t.dtype for t in (alpha_t, d_alpha_t) if t.dtype.is_floating_point
     ]
-    if not float_dtypes:
-        return torch.get_default_dtype()
-    if torch.float64 in float_dtypes:
+    if torch.float64 in dtypes:
         return torch.float64
-    first = float_dtypes[0]
-    return first if all(dt == first for dt in float_dtypes) else torch.float32
+    return point_dtype if all(dt == point_dtype for dt in dtypes) else torch.float32
 
 
 def _are_functorch_transforms_active() -> bool:
@@ -59,6 +57,25 @@ def _is_eager_no_grad(*tensors: Tensor) -> bool:
     return all(
         torch.autograd.forward_ad.unpack_dual(t).tangent is None for t in tensors
     )
+
+
+def _nonfinite_rows(t: Tensor) -> Tensor:
+    """Return a detached ``(..., 1)`` mask of rows with a non-finite entry.
+
+    Uses one NaN-propagating max-abs reduction (``abs().amax()`` on CPU, fused
+    ``vector_norm(..., ord=inf)`` on CUDA) instead of full-size ``isfinite``
+    masks; other devices (e.g. MPS, where ``ord=inf`` ignores ``NaN``) use
+    explicit ``isfinite`` reductions.
+    """
+    t = t.detach()
+    last = t.ndim - 1
+    if t.device.type == "cpu":
+        return ~torch.isfinite(t.abs().amax(dim=last, keepdim=True))
+    if t.device.type == "cuda":
+        return ~torch.isfinite(
+            torch.linalg.vector_norm(t, ord=float("inf"), dim=last, keepdim=True)
+        )
+    return (~torch.isfinite(t)).any(dim=last, keepdim=True)
 
 
 class Sphere(_TrackedOverrideMixin, Manifold):
@@ -175,9 +192,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             u_norm_sq = (u_acc * u_acc).sum(dim=last_dim, keepdim=True)
             norm_u = torch.sqrt(u_norm_sq)
             del u_norm_sq
-            bad = (~torch.isfinite(norm_u)) | (~torch.isfinite(x_acc)).any(
-                dim=last_dim, keepdim=True
-            )
+            bad = (~torch.isfinite(norm_u)) | _nonfinite_rows(x_acc)
             cond = (~bad) & (norm_u > eps)
             safe_norm_u = torch.where(cond, norm_u, norm_u.new_ones(()))
             retr = x_acc + u_acc
@@ -190,15 +205,14 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             return retr.to(dtype=out_dtype)
 
         # Detect non-finite x/u or norm-square-overflowing rows on detached tensors
-        # and mask safe_x/safe_u BEFORE squaring, trig, or retraction so bad rows
-        # return NaN without leaking 0 * inf = NaN into shared broadcast gradients
-        # in 1st/2nd order AD. Use an even-power Taylor series in ||u||^2 for
+        # and mask safe_u BEFORE squaring, trig, or retraction so bad rows return
+        # NaN without leaking 0 * inf = NaN into shared broadcast gradients in
+        # 1st/2nd order AD. Use an even-power Taylor series in ||u||^2 for
         # r <= 0.02 so second-order derivatives match -sin(r) without 1/r^3 cancellation.
         u_det = u_acc.detach()
         bad = (~torch.isfinite((u_det * u_det).sum(dim=-1, keepdim=True))) | (
-            ~torch.isfinite(x_acc.detach())
-        ).any(dim=-1, keepdim=True)
-        safe_x = torch.where(bad, x_acc.new_zeros(()), x_acc)
+            _nonfinite_rows(x_acc)
+        )
         safe_u = torch.where(bad, u_acc.new_zeros(()), u_acc)
         u_norm_sq = (safe_u * safe_u).sum(dim=-1, keepdim=True)
         r_det = torch.sqrt(u_norm_sq.detach())
@@ -220,11 +234,11 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             ),
             1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 / 5040.0)),
         )
-        exp = safe_x * cos_c + safe_u * sinc_c
+        exp = x_acc * cos_c + safe_u * sinc_c
 
         # Guard unselected retraction against x + u == 0 (0 / 0) and non-finite
         # rows (0 * inf) in backward so valid broadcast sibling gradients stay exact.
-        x_plus_u = torch.where(cond | bad, safe_x.new_zeros(()), safe_x + safe_u)
+        x_plus_u = torch.where(cond | bad, x_acc.new_zeros(()), x_acc + safe_u)
         xpu_sq = (x_plus_u * x_plus_u).sum(dim=-1, keepdim=True)
         retr = x_plus_u / torch.sqrt(
             torch.where(cond | bad, xpu_sq.new_ones(()), xpu_sq)
@@ -376,9 +390,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             x32 = x.to(dtype=torch.float32)
             u32 = u.to(dtype=torch.float32)
             if not eager_ng:
-                bad = (~torch.isfinite(x32.detach())).any(dim=-1, keepdim=True) | (
-                    ~torch.isfinite(u32.detach())
-                ).any(dim=-1, keepdim=True)
+                bad = _nonfinite_rows(x32) | _nonfinite_rows(u32)
                 sx = torch.where(bad, x32.new_zeros(()), x32)
                 su = torch.where(bad, u32.new_zeros(()), u32)
                 res = su - (sx * su).sum(dim=-1, keepdim=True) * sx
@@ -394,9 +406,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             x32 = x if x.dtype == torch.float32 else x.to(dtype=torch.float32)
             u32 = u if u.dtype == torch.float32 else u.to(dtype=torch.float32)
             if not eager_ng:
-                bad = (~torch.isfinite(x32.detach())).any(dim=-1, keepdim=True) | (
-                    ~torch.isfinite(u32.detach())
-                ).any(dim=-1, keepdim=True)
+                bad = _nonfinite_rows(x32) | _nonfinite_rows(u32)
                 sx = torch.where(bad, x32.new_zeros(()), x32)
                 su = torch.where(bad, u32.new_zeros(()), u32)
                 dot64 = (sx * su).sum(dim=-1, keepdim=True, dtype=torch.float64)
@@ -426,9 +436,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             x64 = x if x.dtype == torch.float64 else x.to(dtype=torch.float64)
             u64 = u if u.dtype == torch.float64 else u.to(dtype=torch.float64)
             if not eager_ng:
-                bad = (~torch.isfinite(x64.detach())).any(dim=-1, keepdim=True) | (
-                    ~torch.isfinite(u64.detach())
-                ).any(dim=-1, keepdim=True)
+                bad = _nonfinite_rows(x64) | _nonfinite_rows(u64)
                 sx = torch.where(bad, x64.new_zeros(()), x64)
                 su = torch.where(bad, u64.new_zeros(()), u64)
                 dot64 = (sx * su).sum(dim=-1, keepdim=True)
@@ -446,9 +454,7 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         dim_t = torch.full((), dim, device=u_acc.device, dtype=out_dtype).clamp_min(2.0)
         pow2_d = torch.pow(2.0, torch.ceil(torch.log2(dim_t)))
         if not eager_ng:
-            bad = (~torch.isfinite(x_acc.detach())).any(dim=-1, keepdim=True) | (
-                ~torch.isfinite(u_acc.detach())
-            ).any(dim=-1, keepdim=True)
+            bad = _nonfinite_rows(x_acc) | _nonfinite_rows(u_acc)
             sx = torch.where(bad, x_acc.new_zeros(()), x_acc)
             su_clean = torch.where(bad, u_acc.new_zeros(()), u_acc)
             su = su_clean.detach().abs().amax(dim=-1, keepdim=True)
@@ -681,8 +687,8 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         Evaluates :math:`x_t = \cos(\theta) x_0 + \alpha_t \operatorname{sinc}(\theta / \pi) u`
         and its time derivative :math:`\dot{x}_t` where :math:`u = \log_{x_0}(x_1)`
         and :math:`\theta = \alpha_t \|u\|` (delegating to
-        ``super().geodesic_and_velocity`` for subclasses or instance ``EPS``,
-        ``expmap``, or ``logmap`` overrides).
+        ``super().geodesic_and_velocity`` for subclasses or instance ``EPS`` or
+        ``expmap`` overrides).
 
         Args:
             x_0 (Tensor): Source point on :math:`\mathbb{S}^{D-1}`.
@@ -700,11 +706,12 @@ class Sphere(_TrackedOverrideMixin, Manifold):
             manifold point or does not broadcast cleanly to the point batch
             shape.
         """
+        # The closed form below calls self.logmap, so it is exact for instance logmap
+        # overrides; only expmap overrides need the generic jvp path.
         if (
             type(self) is not Sphere
             or self._has_instance_eps
             or self._has_instance_expmap
-            or self._has_instance_logmap
         ):
             return super().geodesic_and_velocity(x_0, x_1, alpha_t, d_alpha_t)
         self._validate_geodesic_coefficients(x_0, x_1, alpha_t, d_alpha_t)
@@ -716,31 +723,32 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         x_1_acc = x_1.to(dtype=acc_dtype)
         alpha_acc = alpha_t.to(dtype=acc_dtype)
         d_alpha_acc = d_alpha_t.to(dtype=acc_dtype)
-        u_acc = self.logmap(x_0_acc, x_1_acc)
+        # Branch on the flag so torch.compile re-traces after a late instance logmap
+        # override; both branches call the active logmap.
+        if self._has_instance_logmap:
+            u_acc = self.logmap(x_0_acc, x_1_acc)
+        else:
+            u_acc = Sphere.logmap(self, x_0_acc, x_1_acc)
+        u_norm_sq_raw = (u_acc * u_acc).sum(dim=-1, keepdim=True)
 
-        # Isolate non-finite inputs and theta_sq overflows (e.g. alpha_t = 2e19 in fp32)
-        # before squaring and trig so bad rows return NaN without poisoning broadcast
-        # sibling gradients. Use a 3-term even Taylor series for theta <= 0.02 (matching
-        # Sphere.expmap) to avoid 1/theta^3 cancellation in 2nd-order fp32 derivatives.
-        u_det = u_acc.detach()
+        # Sphere.logmap returns NaN rows for non-finite or overflowing endpoints, so
+        # one (..., 1)-sized check of theta^2 = alpha^2 * ||u||^2 flags every bad row
+        # (non-finite endpoints or alpha_t, and overflow such as alpha_t = 2e19 in
+        # fp32) without full-size masks. Masking only the (..., 1) factors keeps all
+        # bad-row intermediates finite, so bad rows return NaN without poisoning
+        # broadcast sibling gradients. Use a 3-term even Taylor series for theta <= 0.02.
         a_det = alpha_acc.detach()
-        u_norm_sq_det = (u_det * u_det).sum(dim=-1, keepdim=True)
-        bad_pos = (
-            (~torch.isfinite(x_0_acc.detach())).any(dim=-1, keepdim=True)
-            | (~torch.isfinite(x_1_acc.detach())).any(dim=-1, keepdim=True)
-            | (~torch.isfinite(u_norm_sq_det))
-            | (~torch.isfinite(a_det))
-            | (~torch.isfinite((a_det * a_det) * u_norm_sq_det))
-        )
+        bad_pos = ~torch.isfinite((a_det * a_det) * u_norm_sq_raw.detach())
         bad_vel = bad_pos | (~torch.isfinite(d_alpha_acc.detach()))
 
-        zero = x_0_acc.new_zeros(())
-        safe_x0 = torch.where(bad_pos, zero, x_0_acc)
-        safe_u = torch.where(bad_pos, zero, u_acc)
+        zero = u_norm_sq_raw.new_zeros(())
+        nan_val = u_norm_sq_raw.new_full((), float("nan"))
+        u_norm_sq = torch.where(bad_pos, zero, u_norm_sq_raw)
         safe_a = torch.where(bad_pos, zero, alpha_acc)
         safe_da = torch.where(bad_vel, zero, d_alpha_acc)
+        nan_pos = torch.where(bad_pos, nan_val, zero)
+        nan_vel = torch.where(bad_vel, nan_val, zero)
 
-        u_norm_sq = (safe_u * safe_u).sum(dim=-1, keepdim=True)
         theta_sq = (safe_a * safe_a) * u_norm_sq
         eps = self._get_eps(out_dtype)
         thresh = max(eps, 2e-2)
@@ -763,13 +771,11 @@ class Sphere(_TrackedOverrideMixin, Manifold):
         # Exact great-circle geodesic and its derivative w.r.t. t:
         #   x_t  = cos(theta) * x_0 + alpha * sinc(theta/pi) * u
         #   dx_t = d_alpha * (-alpha * ||u||^2 * sinc(theta/pi) * x_0 + cos(theta) * u)
-        # Both branches use even polynomials in theta_sq near 0 so first and second
-        # reverse-mode gradients w.r.t. (x_0, x_1, t) remain finite at coincident points.
-        x_t = cos_theta * safe_x0 + (safe_a * sinc_theta) * safe_u
+        # Add the (..., 1) NaN row markers inside fused multiply-adds, so bad rows
+        # return NaN without extra full-size kernels.
+        x_t = torch.addcmul(nan_pos, cos_theta, x_0_acc) + (safe_a * sinc_theta) * u_acc
         dx_t = safe_da * (
-            -(safe_a * u_norm_sq * sinc_theta) * safe_x0 + cos_theta * safe_u
+            torch.addcmul(nan_vel, -(safe_a * u_norm_sq * sinc_theta), x_0_acc)
+            + cos_theta * u_acc
         )
-        nan_val = x_0_acc.new_full((), float("nan"))
-        x_t = torch.where(bad_pos, nan_val, x_t)
-        dx_t = torch.where(bad_vel, nan_val, dx_t)
         return x_t.to(dtype=out_dtype), dx_t.to(dtype=out_dtype)
