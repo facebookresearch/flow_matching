@@ -4,10 +4,11 @@
 # This source code is licensed under the CC-by-NC license found in the
 # LICENSE file in the root directory of this source tree.
 
+import contextlib
 import math
 import numbers
 import sys
-from typing import Callable, cast, List, Optional, Tuple, Union
+from typing import Callable, cast, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -310,7 +311,12 @@ class RiemannianODESolver(Solver):
                     f"step_size must be a real number or None, got {type(step_size).__name__}."
                 )
             else:
-                step_size = float(step_size)
+                try:
+                    step_size = float(step_size)
+                except OverflowError as exc:
+                    raise ValueError(
+                        f"step_size must be finite and positive, got {step_size}."
+                    ) from exc
             if not math.isfinite(step_size) or not step_size > 0:
                 raise ValueError(
                     f"step_size must be finite and positive, got {step_size}."
@@ -352,16 +358,11 @@ class RiemannianODESolver(Solver):
         with torch.set_grad_enabled(enable_grad):
             t0s = t_discretization[:-1]
 
-        if verbose:
-            if not TQDM_AVAILABLE:
-                raise ImportError(
-                    "tqdm is required for verbose mode. Please install it."
-                )
-            t0s = tqdm(t0s)
+        if verbose and not TQDM_AVAILABLE:
+            raise ImportError("tqdm is required for verbose mode. Please install it.")
 
-        if return_intermediates:
-            xts = []
-            i_ret = 0
+        xts: List[Tensor] = []
+        i_ret = 0
 
         # For return_intermediates=True with a fixed, non-differentiable explicit
         # grid:
@@ -571,171 +572,42 @@ class RiemannianODESolver(Solver):
                     else:
                         snap_1pt = xt
                     xts = [snap_1pt.clone() for _ in range(len(time_grid))]
-            for step_idx, (t0, t1) in enumerate(zip(t0s, t_discretization[1:])):
-                if (
-                    (use_cpu_plan and step_idx > last_plan_step)
-                    or (
-                        use_eager_while and not use_cpu_plan and i_ret >= len(time_grid)
-                    )
-                    or (
-                        skip_zero_steps_cpu is not None
-                        and skip_zero_steps_cpu[step_idx]
-                    )
+
+            def _run_steps(t0_iter: Iterable[Tensor]) -> None:
+                nonlocal xt, i_ret
+                for step_idx, (t0, t1) in enumerate(
+                    zip(t0_iter, t_discretization[1:])  # type: ignore[arg-type]
                 ):
-                    # Every requested timestamp is emitted (or step is zero-width);
-                    # skip without breaking so verbose tqdm finishes at 100%.
-                    continue
-                dt = t1 - t0
-                if mask_zero_width:
-                    is_zero = dt == 0
-                    safe_xt = torch.where(is_zero, xt_init_safe, xt)
-                    safe_t0 = torch.where(is_zero, t_discretization[0].detach(), t0)
-                    safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
-                    xt_next = step_fn(
-                        velocity_func,
-                        safe_xt,
-                        safe_t0,
-                        safe_dt,
-                        manifold=self.manifold,
-                        projx=projx,
-                        proju=proju,
-                    )
-                    if projx:
-                        frac_zero_t = cast(Tensor, frac_zero)
-                        snap_dtype = (
-                            xt_next.new_empty(1) + frac_zero_t
-                            if xt_next.dtype != frac_zero_t.dtype
-                            else frac_zero_t
-                        ).dtype
-                        proj_xt_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
-                            dtype=xt_next.dtype
+                    if (
+                        (use_cpu_plan and step_idx > last_plan_step)
+                        or (
+                            use_eager_while
+                            and not use_cpu_plan
+                            and i_ret >= len(time_grid)
                         )
-                    else:
-                        proj_xt_step = xt
-                    xt_next = torch.where(is_zero, proj_xt_step, xt_next)
-                elif use_cpu_plan and plan_zero_width[step_idx]:
-                    # Zero-width step on non-differentiable explicit grid:
-                    # skip step_fn so singular endpoints (e.g. time_grid=ones(2))
-                    # never compute 0 * inf = NaN, and project carried state if needed.
-                    xt_next = xt
-                    if correct_zero_width and projx:
-                        frac_zero_t = cast(Tensor, frac_zero)
-                        snap_dtype = (
-                            xt.new_empty(1) + frac_zero_t
-                            if xt.dtype != frac_zero_t.dtype
-                            else frac_zero_t
-                        ).dtype
-                        if xt.dtype != snap_dtype:
-                            xt_next = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
-                                dtype=xt.dtype
-                            )
-                else:
-                    xt_next = step_fn(
-                        velocity_func,
-                        xt,
-                        t0,
-                        dt,
-                        manifold=self.manifold,
-                        projx=projx,
-                        proju=proju,
-                    )
-                    if correct_zero_width:
-                        frac_zero_t = cast(Tensor, frac_zero)
-                        snap_dtype = (
-                            xt_next.new_empty(1) + frac_zero_t
-                            if xt_next.dtype != frac_zero_t.dtype
-                            else frac_zero_t
-                        ).dtype
-                        if xt_next.dtype != snap_dtype:
-                            # Project zero-width steps in promoted snapshot precision
-                            # (avoiding FP16 FlatTorus 2*pi rounding on carried state
-                            # and snapshots) while preserving exact xt_next derivatives.
-                            is_zero_proj = dt == 0
-                            proj_step = self.manifold.projx(xt.to(dtype=snap_dtype)).to(
-                                dtype=xt_next.dtype
-                            ).detach() + (xt_next - xt_next.detach())
-                            xt_next = torch.where(is_zero_proj, proj_step, xt_next)
-                if return_intermediates:
-                    if use_cpu_plan:
-                        for q_idx, kind in step_checkpoints[step_idx]:
-                            if kind == 0:
-                                frac_zero_t = cast(Tensor, frac_zero)
-                                snap_dtype = (
-                                    xt_next.new_empty(1) + frac_zero_t
-                                    if xt_next.dtype != frac_zero_t.dtype
-                                    else frac_zero_t
-                                ).dtype
-                                base = (
-                                    xt.to(dtype=snap_dtype)
-                                    if xt.dtype != snap_dtype
-                                    else xt
-                                )
-                                xts.append(
-                                    self.manifold.projx(base)
-                                    if step_idx == 0
-                                    else base.clone()
-                                )
-                            elif kind == 1:
-                                frac_zero_t = cast(Tensor, frac_zero)
-                                snap_dtype = (
-                                    xt_next.new_empty(1) + frac_zero_t
-                                    if xt_next.dtype != frac_zero_t.dtype
-                                    else frac_zero_t
-                                ).dtype
-                                xts.append(
-                                    xt_next.to(dtype=snap_dtype)
-                                    if xt_next.dtype != snap_dtype
-                                    else xt_next.clone()
-                                )
-                            elif kind == 3:
-                                # Live snap + (interp(q) - interp(t1)) cancels primal
-                                # and pure state/param terms from interp at q == t1
-                                # while keeping integrated-state, parameter, query-time,
-                                # and mixed 2nd-order (d^2/dp dq) derivatives exact.
-                                interp_q = interp(
-                                    self.manifold,
-                                    xt,
-                                    xt_next,
-                                    t0,
-                                    t1,
-                                    time_grid[q_idx],
-                                )
-                                interp_b = interp(
-                                    self.manifold, xt, xt_next, t0, t1, t1
-                                )
-                                snap = xt_next.to(dtype=interp_q.dtype)
-                                xts.append(snap + (interp_q - interp_b))
-                            elif kind == 4:
-                                interp_q = interp(
-                                    self.manifold,
-                                    xt,
-                                    xt_next,
-                                    t0,
-                                    t1,
-                                    time_grid[q_idx],
-                                )
-                                interp_b = interp(
-                                    self.manifold, xt, xt_next, t0, t1, t0
-                                )
-                                base = xt.to(dtype=interp_q.dtype)
-                                snap = (
-                                    self.manifold.projx(base) if step_idx == 0 else base
-                                )
-                                xts.append(snap + (interp_q - interp_b))
-                            elif plan_zero_width[step_idx]:
-                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
-                            else:
-                                xts.append(
-                                    interp(
-                                        self.manifold,
-                                        xt,
-                                        xt_next,
-                                        t0,
-                                        t1,
-                                        time_grid[q_idx],
-                                    )
-                                )
-                    elif not use_eager_while:
+                        or (
+                            skip_zero_steps_cpu is not None
+                            and skip_zero_steps_cpu[step_idx]
+                        )
+                    ):
+                        # Every requested timestamp is emitted (or step is zero-width);
+                        # skip without breaking so verbose tqdm finishes at 100%.
+                        continue
+                    dt = t1 - t0
+                    if mask_zero_width:
+                        is_zero = dt == 0
+                        safe_xt = torch.where(is_zero, xt_init_safe, xt)
+                        safe_t0 = torch.where(is_zero, t_discretization[0].detach(), t0)
+                        safe_dt = torch.where(is_zero, torch.zeros_like(dt), dt)
+                        xt_next = step_fn(
+                            velocity_func,
+                            safe_xt,
+                            safe_t0,
+                            safe_dt,
+                            manifold=self.manifold,
+                            projx=projx,
+                            proju=proju,
+                        )
                         if projx:
                             frac_zero_t = cast(Tensor, frac_zero)
                             snap_dtype = (
@@ -743,29 +615,142 @@ class RiemannianODESolver(Solver):
                                 if xt_next.dtype != frac_zero_t.dtype
                                 else frac_zero_t
                             ).dtype
-                            if i_ret == 0:
-                                xts.append(self.manifold.projx(xt.to(dtype=snap_dtype)))
-                                i_ret = 1
-                            xts.append(xt_next.to(dtype=snap_dtype))
+                            proj_xt_step = self.manifold.projx(
+                                xt.to(dtype=snap_dtype)
+                            ).to(dtype=xt_next.dtype)
                         else:
-                            if i_ret == 0:
-                                xts.append(interp(self.manifold, xt, xt, t0, t0, t0))
-                                i_ret = 1
-                            xts.append(interp(self.manifold, xt, xt_next, t0, t1, t1))
-                        i_ret += 1
+                            proj_xt_step = xt
+                        xt_next = torch.where(is_zero, proj_xt_step, xt_next)
+                    elif use_cpu_plan and plan_zero_width[step_idx]:
+                        # Zero-width step on non-differentiable explicit grid:
+                        # skip step_fn so singular endpoints (e.g. time_grid=ones(2))
+                        # never compute 0 * inf = NaN, and project carried state if needed.
+                        xt_next = xt
+                        if correct_zero_width and projx:
+                            frac_zero_t = cast(Tensor, frac_zero)
+                            snap_dtype = (
+                                xt.new_empty(1) + frac_zero_t
+                                if xt.dtype != frac_zero_t.dtype
+                                else frac_zero_t
+                            ).dtype
+                            if xt.dtype != snap_dtype:
+                                xt_next = self.manifold.projx(
+                                    xt.to(dtype=snap_dtype)
+                                ).to(dtype=xt.dtype)
                     else:
-                        while (
-                            i_ret < len(time_grid)
-                            and t0 <= time_grid[i_ret]
-                            and time_grid[i_ret] <= t1
-                        ):
-                            if projx and (
-                                step_size is None
-                                or (
-                                    step_idx == len(t0s) - 1
-                                    and i_ret == len(time_grid) - 1
+                        xt_next = step_fn(
+                            velocity_func,
+                            xt,
+                            t0,
+                            dt,
+                            manifold=self.manifold,
+                            projx=projx,
+                            proju=proju,
+                        )
+                        if correct_zero_width:
+                            frac_zero_t = cast(Tensor, frac_zero)
+                            snap_dtype = (
+                                xt_next.new_empty(1) + frac_zero_t
+                                if xt_next.dtype != frac_zero_t.dtype
+                                else frac_zero_t
+                            ).dtype
+                            if xt_next.dtype != snap_dtype:
+                                # Project zero-width steps in promoted snapshot precision
+                                # (avoiding FP16 FlatTorus 2*pi rounding on carried state
+                                # and snapshots) while preserving exact xt_next derivatives.
+                                is_zero_proj = dt == 0
+                                proj_step = self.manifold.projx(
+                                    xt.to(dtype=snap_dtype)
+                                ).to(dtype=xt_next.dtype).detach() + (
+                                    xt_next - xt_next.detach()
                                 )
-                            ):
+                                xt_next = torch.where(is_zero_proj, proj_step, xt_next)
+                    if return_intermediates:
+                        if use_cpu_plan:
+                            for q_idx, kind in step_checkpoints[step_idx]:
+                                if kind == 0:
+                                    frac_zero_t = cast(Tensor, frac_zero)
+                                    snap_dtype = (
+                                        xt_next.new_empty(1) + frac_zero_t
+                                        if xt_next.dtype != frac_zero_t.dtype
+                                        else frac_zero_t
+                                    ).dtype
+                                    base = (
+                                        xt.to(dtype=snap_dtype)
+                                        if xt.dtype != snap_dtype
+                                        else xt
+                                    )
+                                    xts.append(
+                                        self.manifold.projx(base)
+                                        if step_idx == 0
+                                        else base.clone()
+                                    )
+                                elif kind == 1:
+                                    frac_zero_t = cast(Tensor, frac_zero)
+                                    snap_dtype = (
+                                        xt_next.new_empty(1) + frac_zero_t
+                                        if xt_next.dtype != frac_zero_t.dtype
+                                        else frac_zero_t
+                                    ).dtype
+                                    xts.append(
+                                        xt_next.to(dtype=snap_dtype)
+                                        if xt_next.dtype != snap_dtype
+                                        else xt_next.clone()
+                                    )
+                                elif kind == 3:
+                                    # Live snap + (interp(q) - interp(t1)) cancels primal
+                                    # and pure state/param terms from interp at q == t1
+                                    # while keeping integrated-state, parameter, query-time,
+                                    # and mixed 2nd-order (d^2/dp dq) derivatives exact.
+                                    interp_q = interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[q_idx],
+                                    )
+                                    interp_b = interp(
+                                        self.manifold, xt, xt_next, t0, t1, t1
+                                    )
+                                    snap = xt_next.to(dtype=interp_q.dtype)
+                                    xts.append(snap + (interp_q - interp_b))
+                                elif kind == 4:
+                                    interp_q = interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[q_idx],
+                                    )
+                                    interp_b = interp(
+                                        self.manifold, xt, xt_next, t0, t1, t0
+                                    )
+                                    base = xt.to(dtype=interp_q.dtype)
+                                    snap = (
+                                        self.manifold.projx(base)
+                                        if step_idx == 0
+                                        else base
+                                    )
+                                    xts.append(snap + (interp_q - interp_b))
+                                elif plan_zero_width[step_idx]:
+                                    xts.append(
+                                        interp(self.manifold, xt, xt, t0, t0, t0)
+                                    )
+                                else:
+                                    xts.append(
+                                        interp(
+                                            self.manifold,
+                                            xt,
+                                            xt_next,
+                                            t0,
+                                            t1,
+                                            time_grid[q_idx],
+                                        )
+                                    )
+                        elif not use_eager_while:
+                            if projx:
                                 frac_zero_t = cast(Tensor, frac_zero)
                                 snap_dtype = (
                                     xt_next.new_empty(1) + frac_zero_t
@@ -776,43 +761,96 @@ class RiemannianODESolver(Solver):
                                     xts.append(
                                         self.manifold.projx(xt.to(dtype=snap_dtype))
                                     )
-                                else:
-                                    xts.append(xt_next.to(dtype=snap_dtype))
+                                    i_ret = 1
+                                xts.append(xt_next.to(dtype=snap_dtype))
                             else:
-                                interp_val = interp(
-                                    self.manifold,
-                                    xt,
-                                    xt_next,
-                                    t0,
-                                    t1,
-                                    time_grid[i_ret],
-                                )
-                                if projx:
-                                    interp_b_r = interp(
-                                        self.manifold, xt, xt_next, t0, t1, t1
+                                if i_ret == 0:
+                                    xts.append(
+                                        interp(self.manifold, xt, xt, t0, t0, t0)
                                     )
-                                    interp_b_l = interp(
-                                        self.manifold, xt, xt_next, t0, t1, t0
+                                    i_ret = 1
+                                snap_z = interp(self.manifold, xt, xt_next, t0, t1, t1)
+                                if mask_zero_width or (
+                                    step_size is None
+                                    and is_compiling
+                                    and not (
+                                        enable_grad and raw_time_grid.requires_grad
                                     )
-                                    snap_r = xt_next.to(dtype=interp_val.dtype)
-                                    st_r = snap_r + (interp_val - interp_b_r)
-                                    base_l = xt.to(dtype=interp_val.dtype)
-                                    snap_l = (
-                                        self.manifold.projx(base_l)
-                                        if step_idx == 0
-                                        else base_l
+                                    and (
+                                        not _CAN_QUERY_COMPILED_FUNCTORCH_DEPTH
+                                        or not torch._C._are_functorch_transforms_active()
                                     )
-                                    st_l = snap_l + (interp_val - interp_b_l)
-                                    interp_val = torch.where(
-                                        time_grid[i_ret] == t1,
-                                        st_r,
-                                        torch.where(
-                                            time_grid[i_ret] == t0, st_l, interp_val
-                                        ),
-                                    )
-                                xts.append(interp_val)
+                                    and (torch.autograd.forward_ad._current_level < 0)
+                                ):
+                                    snap_z = torch.where(t1 == t0, xts[-1], snap_z)
+                                xts.append(snap_z)
                             i_ret += 1
-                xt = xt_next
+                        else:
+                            while (
+                                i_ret < len(time_grid)
+                                and t0 <= time_grid[i_ret]
+                                and time_grid[i_ret] <= t1
+                            ):
+                                if projx and (
+                                    step_size is None
+                                    or (
+                                        step_idx == len(t0s) - 1
+                                        and i_ret == len(time_grid) - 1
+                                    )
+                                ):
+                                    frac_zero_t = cast(Tensor, frac_zero)
+                                    snap_dtype = (
+                                        xt_next.new_empty(1) + frac_zero_t
+                                        if xt_next.dtype != frac_zero_t.dtype
+                                        else frac_zero_t
+                                    ).dtype
+                                    if i_ret == 0:
+                                        xts.append(
+                                            self.manifold.projx(xt.to(dtype=snap_dtype))
+                                        )
+                                    else:
+                                        xts.append(xt_next.to(dtype=snap_dtype))
+                                else:
+                                    interp_val = interp(
+                                        self.manifold,
+                                        xt,
+                                        xt_next,
+                                        t0,
+                                        t1,
+                                        time_grid[i_ret],
+                                    )
+                                    if projx:
+                                        interp_b_r = interp(
+                                            self.manifold, xt, xt_next, t0, t1, t1
+                                        )
+                                        interp_b_l = interp(
+                                            self.manifold, xt, xt_next, t0, t1, t0
+                                        )
+                                        snap_r = xt_next.to(dtype=interp_val.dtype)
+                                        st_r = snap_r + (interp_val - interp_b_r)
+                                        base_l = xt.to(dtype=interp_val.dtype)
+                                        snap_l = (
+                                            self.manifold.projx(base_l)
+                                            if step_idx == 0
+                                            else base_l
+                                        )
+                                        st_l = snap_l + (interp_val - interp_b_l)
+                                        interp_val = torch.where(
+                                            time_grid[i_ret] == t1,
+                                            st_r,
+                                            torch.where(
+                                                time_grid[i_ret] == t0, st_l, interp_val
+                                            ),
+                                        )
+                                    xts.append(interp_val)
+                                i_ret += 1
+                    xt = xt_next
+
+            if verbose:
+                with contextlib.closing(tqdm(t0s)) as t0_pbar:
+                    _run_steps(t0_pbar)
+            else:
+                _run_steps(t0s)
 
             if return_intermediates:
                 out = torch.stack(xts, dim=0)
