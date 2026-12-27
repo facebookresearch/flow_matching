@@ -9,6 +9,7 @@ import gc
 import importlib
 import importlib.util
 import io
+import json
 import math
 import os
 import pathlib
@@ -264,17 +265,31 @@ class TestImageOvernightFixes(unittest.TestCase):
                     ema_fp.update_ema()
                     self.assertTrue(torch.equal(ema_fp.shadow_params[0], before_fp))
 
+                    # decay == 0.0 copies live weight exactly without finite-precision
+                    # cancellation even when initial shadow is 0.75 * fmax and live weight is 1.0!
+                    m_z = nn.Linear(1, 1, bias=False, dtype=dt)
+                    with torch.no_grad():
+                        m_z.weight.fill_(0.75 * fmax)
+                    ema_z = ema_mod.EMA(m_z, decay=0.0)
+                    with torch.no_grad():
+                        m_z.weight.fill_(1.0)
+                    ema_z.update_ema()
+                    self.assertEqual(float(ema_z.shadow_params[0].item()), 1.0)
+
                 # 2) assign=True loading overlapping views (live=buf[1:], shadow=buf[:-1])
-                #    isolates shadow so update_ema() mutates 0 live entries!
+                #    or overlapping model buffers isolates shadow so update_ema()
+                #    mutates 0 live parameter OR buffer entries!
                 class _Vec(nn.Module):
                     def __init__(self) -> None:
                         super().__init__()
                         self.w = nn.Parameter(torch.zeros(16))
+                        self.register_buffer("running", torch.zeros(4))
 
                 ema_ov = ema_mod.EMA(_Vec(), decay=0.5)
                 buf = torch.arange(17, dtype=torch.float32)
                 sd_ov = {
                     "model.w": buf[1:],
+                    "model.running": torch.zeros(4),
                     "shadow_params.0": buf[:-1],
                     "num_updates": torch.tensor(10),
                 }
@@ -282,6 +297,59 @@ class TestImageOvernightFixes(unittest.TestCase):
                 live_before = ema_ov.model.w.detach().clone()
                 ema_ov.update_ema()
                 self.assertTrue(torch.equal(ema_ov.model.w.detach(), live_before))
+
+                # Buffer/shadow overlap across weights_only=True save/load
+                class _BufModel(nn.Module):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.w = nn.Parameter(torch.arange(4.0))
+                        self.register_buffer("running", torch.zeros(4))
+
+                ema_buf = ema_mod.EMA(_BufModel(), decay=0.5)
+                shared_v = torch.arange(5.0) + 10.0
+                sd_buf_raw = {
+                    "model.w": torch.arange(4.0),
+                    "model.running": shared_v[1:],
+                    "shadow_params.0": shared_v[:4],
+                    "num_updates": torch.tensor(10),
+                }
+                bb = io.BytesIO()
+                torch.save(sd_buf_raw, bb)
+                bb.seek(0)
+                sd_buf_loaded = torch.load(bb, map_location="cpu", weights_only=True)
+                ema_buf.load_state_dict(sd_buf_loaded, strict=True, assign=True)
+                run_before = ema_buf.model.running.detach().clone()
+                ema_buf.update_ema()
+                self.assertTrue(torch.equal(ema_buf.model.running.detach(), run_before))
+
+                # 2c) 0-element CPU parameter does not crash _foreach_norm(..., inf)
+                empty_m = nn.ParameterList(
+                    [
+                        nn.Parameter(torch.empty(0, dtype=torch.float32)),
+                        nn.Parameter(torch.ones(4, dtype=torch.float32)),
+                    ]
+                )
+                ema_empty = ema_mod.EMA(empty_m, decay=0.999)
+                ema_empty.update_ema()
+
+                # 2b) CPU foreach update_ema keeps O(1) dispatched ops (not O(num_params))
+                from torch.utils._python_dispatch import TorchDispatchMode
+
+                class _OpCounter(TorchDispatchMode):
+                    def __init__(self) -> None:
+                        self.count = 0
+
+                    def __torch_dispatch__(
+                        self, func: Any, types: Any, args: Any = (), kwargs: Any = None
+                    ) -> Any:
+                        self.count += 1
+                        return func(*args, **(kwargs or {}))
+
+                deep_lin = nn.Sequential(*[nn.Linear(32, 32) for _ in range(16)])
+                ema_deep = ema_mod.EMA(deep_lin, decay=0.999)
+                with _OpCounter() as cnt:
+                    ema_deep.update_ema()
+                self.assertLessEqual(cnt.count, 16)
 
                 # 3) Frozen-parameter mismatch rejected via state_dict _metadata across weights_only=True!
                 class _TwoParams(nn.Module):
@@ -474,6 +542,51 @@ class TestImageOvernightFixes(unittest.TestCase):
                 for ex in spy_uncond.seen_extras:
                     self.assertEqual(ex, {})
 
+                # 2b) --dataset imagenet --class_drop_prob 1.0 defaults --cfg_scale to 0.0
+                #     and rejects explicit non-zero --cfg_scale in CLI & eval_model;
+                #     load_model_checkpoint.ipynb mirrors both guards.
+                parser_u = ap_mod.get_args_parser()
+                parsed_u = parser_u.parse_args(
+                    ["--dataset", "imagenet", "--class_drop_prob", "1.0"]
+                )
+                self.assertEqual(parsed_u.cfg_scale, 0.0)
+                with self.assertRaises(SystemExit):
+                    parser_u.parse_args(
+                        [
+                            "--dataset",
+                            "imagenet",
+                            "--class_drop_prob",
+                            "1.0",
+                            "--cfg_scale",
+                            "0.2",
+                        ]
+                    )
+                bad_uncond_args = argparse.Namespace(
+                    **{**vars(uncond_args), "cfg_scale": 0.2}
+                )
+                with self.assertRaisesRegex(ValueError, "cfg_scale must be 0.0"):
+                    el_mod.eval_model(
+                        _ClassCondSpy(),
+                        dl_small,
+                        torch.device("cpu"),
+                        0,
+                        2,
+                        bad_uncond_args,
+                    )
+                nb_src = "\n".join(
+                    "".join(c.get("source", []))
+                    for c in json.loads(
+                        (
+                            _REPO_ROOT
+                            / "examples"
+                            / "image"
+                            / "load_model_checkpoint.ipynb"
+                        ).read_text(encoding="utf-8")
+                    )["cells"]
+                )
+                self.assertIn("adaptive_methods", nb_src)
+                self.assertIn("class_drop_prob", nb_src)
+
                 # 3) --save_fid_samples cleans stale PNGs when re-evaluating with a different batch size!
                 fid_out = pathlib.Path(td) / "fid_run"
                 save_args = argparse.Namespace(
@@ -495,7 +608,22 @@ class TestImageOvernightFixes(unittest.TestCase):
                 el_mod.eval_model(
                     _ClassCondSpy(), dl_b4, torch.device("cpu"), 0, 8, save_args
                 )
-                self.assertEqual(len(list((fid_out / "fid_samples").glob("*.png"))), 8)
+                fid_dir = fid_out / "fid_samples"
+                ref_png = fid_dir / "reference.png"
+                ref_png.write_bytes(b"user-png")
+                self.assertEqual(
+                    len(
+                        [p for p in fid_dir.glob("*.png") if p.name != "reference.png"]
+                    ),
+                    8,
+                )
+
+                # Empty loader must preserve BOTH reference.png AND prior 0_0_0.png!
+                el_mod.eval_model(
+                    _ClassCondSpy(), [], torch.device("cpu"), 0, 1, save_args
+                )
+                self.assertTrue(ref_png.is_file())
+                self.assertTrue((fid_dir / "0_0_0.png").is_file())
 
                 dl_b2 = [
                     (torch.zeros(2, 3, 4, 4), torch.zeros(2, dtype=torch.long))
@@ -504,8 +632,9 @@ class TestImageOvernightFixes(unittest.TestCase):
                 el_mod.eval_model(
                     _ClassCondSpy(), dl_b2, torch.device("cpu"), 1, 8, save_args
                 )
+                self.assertTrue(ref_png.is_file())
                 pngs_after = sorted(
-                    p.name for p in (fid_out / "fid_samples").glob("*.png")
+                    p.name for p in fid_dir.glob("*.png") if p.name != "reference.png"
                 )
                 self.assertEqual(
                     len(pngs_after), 8, f"Stale FID PNGs left: {pngs_after}"

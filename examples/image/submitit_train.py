@@ -202,15 +202,23 @@ def main() -> None:
         args.output_dir = args.job_dir
 
     # Ensure submitit worker subprocesses launched from outside examples/image/
-    # can resolve local modules ('train', 'models', 'training') during unpickling.
+    # can resolve local modules ('train', 'models', 'training') during unpickling,
+    # while restoring the caller's os.environ immediately after submission.
     script_dir = str(Path(__file__).resolve().parent)
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    pp_entries = existing_pp.split(os.pathsep) if existing_pp else []
-    if script_dir not in pp_entries:
+    prev_pp = os.environ.get("PYTHONPATH")
+    pp_entries = prev_pp.split(os.pathsep) if prev_pp else []
+    changed_pp = script_dir not in pp_entries
+    if changed_pp:
         os.environ["PYTHONPATH"] = os.pathsep.join([script_dir, *pp_entries])
-
-    trainer = Trainer(args)
-    job = executor.submit(trainer)
+    try:
+        trainer = Trainer(args)
+        job = executor.submit(trainer)
+    finally:
+        if changed_pp:
+            if prev_pp is None:
+                os.environ.pop("PYTHONPATH", None)
+            else:
+                os.environ["PYTHONPATH"] = prev_pp
     logger.info("Submitted job %s", job.job_id)
 
 

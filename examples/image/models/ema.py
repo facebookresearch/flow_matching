@@ -794,18 +794,23 @@ def _ema_post_load_state_dict(module: "EMA", _incompatible_keys) -> None:
             with torch.inference_mode(False), torch.no_grad():
                 module.num_updates = module.num_updates.detach().clone()
         # Isolate any shadow parameter that shares underlying storage with a
-        # live model parameter or another shadow parameter (e.g. overlapping
-        # views installed by load_state_dict(..., assign=True)) so update_ema()
-        # never mutates live parameters in place.
+        # live model parameter, model buffer, num_updates, or another shadow
+        # parameter (e.g. overlapping views installed by load_state_dict(assign=True))
+        # so update_ema() never mutates live parameters or buffers in place.
         live_storage_keys: Set[Tuple[torch.device, int]] = set()
-        for live_p in module.model.parameters():
+        for live_t in (
+            *module.model.parameters(),
+            *module.model.buffers(),
+            module.num_updates,
+        ):
             if (
-                live_p.layout == torch.strided
-                and live_p.numel() > 0
-                and not live_p.is_meta
+                live_t is not None
+                and live_t.layout == torch.strided
+                and live_t.numel() > 0
+                and not live_t.is_meta
             ):
                 live_storage_keys.add(
-                    (live_p.device, live_p.untyped_storage().data_ptr())
+                    (live_t.device, live_t.untyped_storage().data_ptr())
                 )
         seen_shadow_storages: Set[Tuple[torch.device, int]] = set()
         swap_fn = getattr(torch.utils, "swap_tensors", None)
@@ -1068,48 +1073,102 @@ class EMA(Module):
                             sc: List[torch.Tensor],
                             pc: List[torch.Tensor],
                             _low: bool = is_low_prec,
+                            _dev: torch.device = dev,
+                            _zero_decay: bool = (self.decay == 0.0),
                             _d: Union[float, torch.Tensor] = d_grp,
                             _w: Union[float, torch.Tensor] = w_grp,
                         ) -> None:
+                            if _zero_decay:
+                                # With decay == 0.0, shadow = 0 * s + 1 * p = p
+                                # exactly without finite-precision cancellation.
+                                if hasattr(torch, "_foreach_copy_"):
+                                    torch._foreach_copy_(sc, pc)
+                                else:
+                                    for dst, src in zip(sc, pc):
+                                        dst.copy_(src)
+                                return
                             if _low:
                                 s_f32 = [t.float() for t in sc]
                                 p_f32 = [t.float() for t in pc]
                                 diffs = torch._foreach_sub(s_f32, p_f32)
-                                ov_masks = [
-                                    (~torch.isfinite(d))
-                                    & torch.isfinite(s)
-                                    & torch.isfinite(p)
-                                    for s, p, d in zip(s_f32, p_f32, diffs)
-                                ]
-                                cvx_vals = [
-                                    s * _d + p * _w for s, p in zip(s_f32, p_f32)
-                                ]
+                                needs_ov_guard = True
+                                if _dev.type == "cpu":
+                                    non_empty = [d for d in diffs if d.numel() > 0]
+                                    if non_empty:
+                                        norms = torch._foreach_norm(
+                                            non_empty, ord=float("inf")
+                                        )
+                                        needs_ov_guard = not bool(
+                                            torch.isfinite(torch.stack(norms))
+                                            .all()
+                                            .item()
+                                        )
+                                    else:
+                                        needs_ov_guard = False
+                                if needs_ov_guard:
+                                    ov_masks = [
+                                        (~torch.isfinite(d))
+                                        & torch.isfinite(s)
+                                        & torch.isfinite(p)
+                                        for s, p, d in zip(s_f32, p_f32, diffs)
+                                    ]
+                                    cvx_vals = torch._foreach_mul(s_f32, _d)
+                                    torch._foreach_add_(
+                                        cvx_vals, torch._foreach_mul(p_f32, _w)
+                                    )
                                 torch._foreach_mul_(diffs, _w)
                                 torch._foreach_sub_(s_f32, diffs)
-                                for dst, s_cur, ov_m, cvx in zip(
-                                    sc, s_f32, ov_masks, cvx_vals
-                                ):
-                                    dst.copy_(torch.where(ov_m, cvx, s_cur))
-                                del s_f32, p_f32, diffs, ov_masks, cvx_vals
+                                if needs_ov_guard:
+                                    for dst, s_cur, ov_m, cvx in zip(
+                                        sc, s_f32, ov_masks, cvx_vals
+                                    ):
+                                        dst.copy_(torch.where(ov_m, cvx, s_cur))
+                                    del ov_masks, cvx_vals
+                                elif hasattr(torch, "_foreach_copy_"):
+                                    torch._foreach_copy_(sc, s_f32)
+                                else:
+                                    for dst, src in zip(sc, s_f32):
+                                        dst.copy_(src)
+                                del s_f32, p_f32, diffs
                             else:
                                 # Standard foreach diff-update matches reference
                                 # r - w*(r - p) bitwise on normal inputs; where
                                 # (s - p) overflows for finite (s, p) (e.g.
                                 # ±0.75 * fmax), restore convex decay*s + w*p
-                                # with zero CUDA D2H syncs.
+                                # with zero CUDA D2H syncs and O(1) CPU dispatches.
                                 diffs = torch._foreach_sub(sc, pc)
-                                ov_masks = [
-                                    (~torch.isfinite(d))
-                                    & torch.isfinite(s)
-                                    & torch.isfinite(p)
-                                    for s, p, d in zip(sc, pc, diffs)
-                                ]
-                                cvx_vals = [s * _d + p * _w for s, p in zip(sc, pc)]
+                                needs_ov_guard = True
+                                if _dev.type == "cpu":
+                                    non_empty = [d for d in diffs if d.numel() > 0]
+                                    if non_empty:
+                                        norms = torch._foreach_norm(
+                                            non_empty, ord=float("inf")
+                                        )
+                                        needs_ov_guard = not bool(
+                                            torch.isfinite(torch.stack(norms))
+                                            .all()
+                                            .item()
+                                        )
+                                    else:
+                                        needs_ov_guard = False
+                                if needs_ov_guard:
+                                    ov_masks = [
+                                        (~torch.isfinite(d))
+                                        & torch.isfinite(s)
+                                        & torch.isfinite(p)
+                                        for s, p, d in zip(sc, pc, diffs)
+                                    ]
+                                    cvx_vals = torch._foreach_mul(sc, _d)
+                                    torch._foreach_add_(
+                                        cvx_vals, torch._foreach_mul(pc, _w)
+                                    )
                                 torch._foreach_mul_(diffs, _w)
                                 torch._foreach_sub_(sc, diffs)
-                                for s_cur, ov_m, cvx in zip(sc, ov_masks, cvx_vals):
-                                    s_cur.copy_(torch.where(ov_m, cvx, s_cur))
-                                del diffs, ov_masks, cvx_vals
+                                if needs_ov_guard:
+                                    for s_cur, ov_m, cvx in zip(sc, ov_masks, cvx_vals):
+                                        s_cur.copy_(torch.where(ov_m, cvx, s_cur))
+                                    del ov_masks, cvx_vals
+                                del diffs
 
                         s_chunk: List[torch.Tensor] = []
                         p_chunk: List[torch.Tensor] = []
@@ -1134,7 +1193,9 @@ class EMA(Module):
                     if (param.is_inference() and not shadow.is_inference())
                     else param
                 )
-                if shadow.dtype in (torch.float16, torch.bfloat16):
+                if self.decay == 0.0:
+                    shadow.copy_(param_val.to(device=shadow.device, dtype=shadow.dtype))
+                elif shadow.dtype in (torch.float16, torch.bfloat16):
                     d_local: Union[float, torch.Tensor]
                     w_local: Union[float, torch.Tensor]
                     if weight_host is not None:
