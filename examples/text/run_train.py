@@ -6,6 +6,7 @@
 # Part of this implementation is adapted from https://github.com/louaaron/Score-Entropy-Discrete-Diffusion
 # which is released under MIT license
 
+import importlib.util
 import math
 import os
 import secrets
@@ -22,6 +23,35 @@ from omegaconf.dictconfig import DictConfig
 from train import run_mp_training
 from utils import checkpointing
 from utils.dist_utils import find_free_port as _find_free_port
+
+
+def _validate_cfg_if_wandb_enabled(cfg: Any, extra_cfg: Any = None) -> None:
+    """Validate OmegaConf resolvers before resolving sections when W&B may be enabled."""
+    try:
+        from utils.config_validation import validate_if_wandb_enabled
+    except ModuleNotFoundError:
+        cv_path = Path(__file__).resolve().parent / "utils" / "config_validation.py"
+        spec = importlib.util.spec_from_file_location(
+            "_fm_text_config_validation", cv_path
+        )
+        if spec is None or spec.loader is None:
+            raise
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        validate_if_wandb_enabled = mod.validate_if_wandb_enabled
+
+    validate_if_wandb_enabled(cfg, extra_cfg=extra_cfg, omegaconf_module=OmegaConf)
+
+
+def _resolve_hydra_output_dir(hydra_cfg: Any) -> str:
+    """Prefer resolved runtime.output_dir (safe under hydra.job.chdir=true)."""
+    runtime = getattr(hydra_cfg, "runtime", None)
+    runtime_out = getattr(runtime, "output_dir", None) if runtime is not None else None
+    if isinstance(runtime_out, str) and runtime_out:
+        return runtime_out
+    if hydra_cfg.mode == RunMode.RUN:
+        return str(hydra_cfg.run.dir)
+    return os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
 
 
 def _snapshot_struct_flags(
@@ -225,6 +255,7 @@ def _snapshot_protected_sections(cfg: Any) -> Optional[Dict[str, Any]]:
     """Return resolved snapshots of protected sections (flow, data, non-compile model)."""
     if not isinstance(cfg, DictConfig) or not hasattr(OmegaConf, "to_container"):
         return None
+    _validate_cfg_if_wandb_enabled(cfg)
     snapshot: Dict[str, Any] = {}
     for section in ("flow", "data", "model"):
         if section not in cfg:
@@ -246,6 +277,7 @@ def _freeze_protected_sections_for_snapshot(cfg: DictConfig) -> DictConfig:
     """Return a copy of cfg with protected sections (flow, data, non-compile model) resolved."""
     if not hasattr(OmegaConf, "to_container") or not hasattr(OmegaConf, "create"):
         return cfg
+    _validate_cfg_if_wandb_enabled(cfg)
     raw_container = OmegaConf.to_container(cfg, resolve=False)
     if not isinstance(raw_container, dict):
         return cfg
@@ -367,6 +399,7 @@ def resolve_resume_config(
             f"Explicit resume checkpoint does not exist: {ckpt_path}"
         )
     loaded_cfg = checkpointing.load_cfg_from_path(work_dir)
+    _validate_cfg_if_wandb_enabled(loaded_cfg, extra_cfg=cfg)
     loaded_cfg, _ = _apply_resume_overrides(loaded_cfg, task_overrides=task_overrides)
     return loaded_cfg, work_dir
 
@@ -484,6 +517,10 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                     cli_optim_overrides.append(opt_field)
         return cli_optim_overrides
 
+    # Validate unsafe resolvers BEFORE reading compute.ngpus, optim.*, load_dir, or
+    # snapshotting protected sections whenever W&B may be enabled.
+    _validate_cfg_if_wandb_enabled(cfg)
+
     hydra_cfg = HydraConfig.get()
     is_resume = "load_dir" in cfg
     if is_resume:
@@ -494,14 +531,24 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
             raise ValueError(
                 f"load_dir must be a non-empty path when specified, got {raw_load_dir!r}."
             )
+        # Resolve relative load_dir against Hydra's original launch cwd so
+        # hydra.job.chdir=true does not look inside the newly created output dir.
+        runtime = getattr(hydra_cfg, "runtime", None)
+        orig_cwd = getattr(runtime, "cwd", None) if runtime is not None else None
+        if (
+            isinstance(raw_load_dir, str)
+            and not os.path.isabs(raw_load_dir)
+            and isinstance(orig_cwd, str)
+            and orig_cwd
+        ):
+            resolved_load_dir = os.path.normpath(os.path.join(orig_cwd, raw_load_dir))
+            if os.path.exists(resolved_load_dir) or not os.path.exists(raw_load_dir):
+                with open_dict(cfg):
+                    cfg.load_dir = resolved_load_dir
     cli_optim_overrides: list = []
     if is_resume:
         if hasattr(RunMode, "RUN") and hasattr(hydra_cfg, "mode"):
-            hydra_output_dir = (
-                hydra_cfg.run.dir
-                if hydra_cfg.mode == RunMode.RUN
-                else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
-            )
+            hydra_output_dir = _resolve_hydra_output_dir(hydra_cfg)
             root_dir, _ = checkpointing._resolve_root_and_checkpoint(cfg.load_dir)
             saved_run_cfg_path = root_dir / "checkpoints" / "run_config.yaml"
             if (
@@ -518,11 +565,7 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
             cfg, task_overrides=hydra_cfg.overrides.task
         )
     else:
-        work_dir = (
-            hydra_cfg.run.dir
-            if hydra_cfg.mode == RunMode.RUN
-            else os.path.join(hydra_cfg.sweep.dir, hydra_cfg.sweep.subdir)
-        )
+        work_dir = _resolve_hydra_output_dir(hydra_cfg)
         os.makedirs(work_dir, exist_ok=True)
         work_path = Path(work_dir)
         existing_ckpt = work_path / "checkpoints" / "checkpoint.pth"
@@ -597,6 +640,7 @@ def _run_with_cfg(cfg: DictConfig, cli_mode: bool = False) -> None:
                         f"Invalid value {cfg.optim.eps!r} for optim.eps (must be > 0)."
                     )
             if isinstance(cfg, DictConfig) and hasattr(OmegaConf, "to_yaml"):
+                _validate_cfg_if_wandb_enabled(cfg)
                 frozen_snapshot = _freeze_protected_sections_for_snapshot(cfg)
                 _write_text_atomic(
                     saved_run_cfg_path, OmegaConf.to_yaml(frozen_snapshot)
@@ -656,7 +700,8 @@ def main(cfg: Any = None):
             ):
                 quoted_sub = checkpointing._quote_omegaconf_resolver_arg(str(raw_sub))
                 wrapped = (
-                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},{quoted_sub}}}"
+                    f"${{{resolver_name}:${{hydra.runtime.output_dir}},"
+                    f"{quoted_sub},${{oc.select:load_dir,null}}}}"
                 )
                 quoted_override = checkpointing._quote_hydra_single_override(wrapped)
                 with open_dict(composed):
