@@ -27,6 +27,8 @@ To train a discrete flow matching model on fine-web-edu, run:
 python run_train.py data.cache_dir=${CACHE_DIR} hydra_dir=${HYDRA_RUN_DIR}
 ```
 
+Weights & Biases logging is off by default. To enable it, add `logging.enable_wandb=True`, and `logging.entity=<your W&B entity>` to log to a team (the default `null` uses your default entity).
+
 To use `slurm`, modify the `slurm` config according to the cluster you are working on, and run:
 ```bash
 python run_train.py data.cache_dir=${CACHE_DIR} hydra_dir=${HYDRA_RUN_DIR} -m &

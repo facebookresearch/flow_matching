@@ -1033,6 +1033,7 @@ class EMA(Module):
                     and shadow.device == param.device
                     and shadow.device.type in ("cpu", "cuda")
                     and shadow.dtype == param.dtype
+                    and shadow.shape == param.shape
                     and shadow.dtype.is_floating_point
                 ):
                     key = (shadow.device, shadow.dtype)
@@ -1066,10 +1067,14 @@ class EMA(Module):
                                 d_grp = decay_t.to(device=dev, dtype=work_dt)
                             w_grp = weight_t.to(device=dev, dtype=work_dt)
                         # Budget temporary buffers at max(64 MiB, largest single
-                        # tensor's working scratch): 3 working copies (half_s,
-                        # half_p, diffs) for both fp32/fp64 and fp16/bf16 (12 B/elem).
+                        # tensor's working scratch): diffs only on the default
+                        # fp32/fp64 path (shadows are halved in place), 3 working
+                        # copies on the small-decay path, 12 B/elem for fp16/bf16.
                         bytes_per_elem = (
-                            12 if is_low_prec else 3 * shadows_grp[0].element_size()
+                            12
+                            if is_low_prec
+                            else (3 if small_decay else 1)
+                            * shadows_grp[0].element_size()
                         )
 
                         def _flush_chunk(
@@ -1089,6 +1094,21 @@ class EMA(Module):
                                 else:
                                     for dst, src in zip(sc, pc):
                                         dst.copy_(src)
+                                return
+                            if not _low and not _small_decay:
+                                # Default fp32/fp64 path: halve the shadows in place
+                                # (no copies). 0.5 * p is exact for normal p, so the
+                                # alpha=0.5 subtraction rounds once, like (s - p) / 2.
+                                # Always restore scale by 2.0 in finally so mid-update
+                                # OOM or interrupts never leave shadow_params halved.
+                                torch._foreach_mul_(sc, 0.5)
+                                try:
+                                    diffs = torch._foreach_sub(sc, pc, alpha=0.5)
+                                    torch._foreach_mul_(diffs, _w)
+                                    torch._foreach_sub_(sc, diffs)
+                                    del diffs
+                                finally:
+                                    torch._foreach_mul_(sc, 2.0)
                                 return
                             # Evaluate on halved operands and double back: scaling
                             # by 0.5 / 2 is exact for normal values (bitwise equal

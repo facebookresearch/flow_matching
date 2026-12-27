@@ -390,6 +390,22 @@ class TestImageOvernightFixes(unittest.TestCase):
                         f"EMA update_ema dispatched {cnt.count} ops on {op_dev}",
                     )
 
+                # 2d) Mid-update exception (e.g. OOM in _foreach_sub) must never
+                #     leave in-place halved shadow_params at 0.5x scale!
+                m_oom = nn.Linear(4, 4, bias=False, dtype=torch.float32)
+                with torch.no_grad():
+                    m_oom.weight.fill_(3.0)
+                ema_oom = ema_mod.EMA(m_oom, decay=0.999)
+                sh_before = ema_oom.shadow_params[0].detach().clone()
+                with patch.object(
+                    torch, "_foreach_sub", side_effect=RuntimeError("simulated OOM")
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "simulated OOM"):
+                        ema_oom.update_ema()
+                self.assertTrue(
+                    torch.equal(ema_oom.shadow_params[0].detach(), sh_before)
+                )
+
                 # 3) Frozen-parameter mismatch rejected via state_dict _metadata across weights_only=True!
                 class _TwoParams(nn.Module):
                     def __init__(self) -> None:
@@ -809,35 +825,127 @@ class TestImageOvernightFixes(unittest.TestCase):
             emb = pe.embedding_table(x_nonempty)
             ref = emb.movedim(-1, 2).reshape(2, -1, 8, 8)
             self.assertTrue(torch.equal(pe(x_nonempty), ref))
-            # Verify DiscreteUNetModel's embedding + output unflatten path on B = 0
-            # independently of AttentionBlock in unet.py.
+            # Verify real DiscreteUNetModel (including AttentionBlock in unet.py)
+            # and shipped cifar10_discrete config handle B = 0 forward & backward.
             m_disc = disc_mod.DiscreteUNetModel(
                 vocab_size=16,
                 in_channels=1,
                 out_channels=1,
                 model_channels=32,
                 num_res_blocks=1,
-                attention_resolutions=(),
-                channel_mult=(1,),
+                attention_resolutions=(2,),
+                channel_mult=(1, 2),
             )
-
-            class _PassthroughUNet(nn.Module):
-                def forward(
-                    self, x: torch.Tensor, t: torch.Tensor, extra: Any
-                ) -> torch.Tensor:
-                    return torch.zeros(
-                        (x.shape[0], 16, *x.shape[2:]),
-                        dtype=x.dtype,
-                        device=x.device,
-                        requires_grad=True,
-                    )
-
-            m_disc.unet = _PassthroughUNet()  # type: ignore[assignment]
             out0 = m_disc(
                 torch.zeros((0, 1, 8, 8), dtype=torch.long), torch.zeros(0), {}
             )
             self.assertEqual(tuple(out0.shape), (0, 1, 8, 8, 16))
             out0.sum().backward()
+
+            mc_mod = importlib.import_module("models.model_configs")
+            c10_disc = mc_mod.instantiate_model(
+                architecture="cifar10", is_discrete=True, use_ema=False
+            )
+            out_c10 = c10_disc(
+                torch.zeros((0, 3, 32, 32), dtype=torch.long), torch.zeros(0), {}
+            )
+            self.assertEqual(tuple(out_c10.shape), (0, 3, 32, 32, 257))
+            out_c10.sum().backward()
+
+    @unittest.skipUnless(
+        _HAS_TORCHVISION and _HAS_PIL and _HAS_TORCHMETRICS,
+        "Requires torchvision, Pillow, and torchmetrics",
+    )
+    def test_edm_schedule_rejects_uniform_step_adams_solvers_across_cli_eval_and_notebook(
+        self,
+    ) -> None:
+        with _scoped_image_env():
+            ap_mod = importlib.import_module("train_arg_parser")
+            el_mod = importlib.import_module("training.eval_loop")
+            parser = ap_mod.get_args_parser()
+
+            nb = json.loads(
+                (
+                    _REPO_ROOT / "examples" / "image" / "load_model_checkpoint.ipynb"
+                ).read_text(encoding="utf-8")
+            )
+            sample_cell = "".join(
+                [c for c in nb["cells"] if c["cell_type"] == "code"][2]["source"]
+            )
+
+            class _ZeroVel(nn.Module):
+                def forward(
+                    self, x: torch.Tensor, t: torch.Tensor, extra: Any = None
+                ) -> torch.Tensor:
+                    return torch.zeros_like(x)
+
+            solver = el_mod._build_solver(
+                el_mod.CFGScaledModel(_ZeroVel()),
+                torch.device("cpu"),
+                argparse.Namespace(discrete_flow_matching=False),
+            )
+            with torch.random.fork_rng(devices=[]):
+                for method in ("explicit_adams", "implicit_adams", "fixed_adams"):
+                    with self.subTest(method=method):
+                        with self.assertRaises(SystemExit):
+                            parser.parse_args(
+                                [
+                                    "--class_drop_prob",
+                                    "1.0",
+                                    "--edm_schedule",
+                                    "--ode_method",
+                                    method,
+                                    "--ode_options",
+                                    '{"nfe": 10}',
+                                ]
+                            )
+                        with self.assertRaisesRegex(
+                            ValueError, "non-uniform time grid"
+                        ):
+                            el_mod._sample_batch(
+                                solver=solver,
+                                sample_shape=torch.Size((2, 3, 4, 4)),
+                                labels=torch.zeros(2, dtype=torch.long),
+                                device=torch.device("cpu"),
+                                args=argparse.Namespace(
+                                    discrete_flow_matching=False,
+                                    edm_schedule=True,
+                                    ode_method=method,
+                                    ode_options={"nfe": 10},
+                                    cfg_scale=0.0,
+                                    class_drop_prob=1.0,
+                                ),
+                            )
+                        nb_ns: Dict[str, Any] = {
+                            "torch": torch,
+                            "is_discrete": False,
+                            "batch_size": 2,
+                            "sample_resolution": 4,
+                            "device": torch.device("cpu"),
+                            "model": _ZeroVel(),
+                            "CFGScaledModel": el_mod.CFGScaledModel,
+                            "ODESolver": importlib.import_module(
+                                "flow_matching.solver.ode_solver"
+                            ).ODESolver,
+                            "validate_edm_options": importlib.import_module(
+                                "training.edm_time_discretization"
+                            ).validate_edm_options,
+                            "get_time_discretization": importlib.import_module(
+                                "training.edm_time_discretization"
+                            ).get_time_discretization,
+                            "args_dict": {
+                                "dataset": "cifar10",
+                                "class_drop_prob": 1.0,
+                                "cfg_scale": 0.0,
+                                "edm_schedule": True,
+                                "ode_method": method,
+                                "ode_options": {"nfe": 10},
+                            },
+                        }
+                        with self.assertRaisesRegex(
+                            ValueError, "non-uniform time grid"
+                        ):
+                            exec(sample_cell, nb_ns)
 
 
 if __name__ == "__main__":

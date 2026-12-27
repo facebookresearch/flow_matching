@@ -231,6 +231,16 @@ def _apply_resume_optim_state(
 
 
 def run_train(rank: int, cfg: OmegaConf) -> None:
+    raw_optimizer = (
+        cfg.optim.get("optimizer", "AdamW")
+        if hasattr(cfg.optim, "get")
+        else getattr(cfg.optim, "optimizer", "AdamW")
+    )
+    if type(raw_optimizer) is not str or raw_optimizer != "AdamW":
+        raise ValueError(
+            f"Unsupported optim.optimizer {raw_optimizer!r}; only 'AdamW' is supported."
+        )
+
     torch.manual_seed(cfg.training.seed + rank)
 
     # Logging and configuration
@@ -279,6 +289,9 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
         )
 
     logger = logging.TrainLogger(log_dir=work_dirs.root, rank=rank, cfg=cfg)
+    train_iter: Any = None
+    eval_iter: Any = None
+    failed = False
     try:
         logger.info(work_dirs)
         logger.info(cfg)
@@ -509,8 +522,22 @@ def run_train(rank: int, cfg: OmegaConf) -> None:
                 device=device,
             )
     except BaseException:
+        failed = True
         logger.finish(exit_code=1)
         raise
+    finally:
+        close_err: Any = None
+        for loader_iter in (train_iter, eval_iter):
+            close_fn = getattr(loader_iter, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except BaseException as exc:
+                    if close_err is None:
+                        close_err = exc
+        if close_err is not None and not failed:
+            logger.finish(exit_code=1)
+            raise close_err
     logger.finish()
 
 

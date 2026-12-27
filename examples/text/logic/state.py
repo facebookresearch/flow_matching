@@ -11,7 +11,12 @@ import secrets
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 from data import DataState
@@ -19,6 +24,26 @@ from torch import nn
 from torch.optim import Optimizer
 
 CHECKPOINT_FORMAT_VERSION = 2
+
+
+def _open_regular_checkpoint_readonly(path: Path) -> BinaryIO:
+    # Follow symlinks (users commonly link checkpoints into run dirs), but never
+    # block on or read from a FIFO or device: O_NONBLOCK returns immediately and
+    # fstat() rejects any non-regular file (direct or via symlink).
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Checkpoint at {path} must be a regular file.")
+        if fcntl is not None and hasattr(os, "O_NONBLOCK"):
+            cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_flags & os.O_NONBLOCK:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _validate_cpu_rng_tensor(val: Any) -> Optional[torch.Tensor]:
@@ -183,139 +208,155 @@ class TrainState:
         require_exists: bool = False,
     ) -> None:
         ckpt_path = Path(ckpt_dir)
-        if ckpt_path.exists():
-            loaded_state = torch.load(ckpt_path, map_location=device, weights_only=True)
-            if not isinstance(loaded_state, dict):
-                raise ValueError(
-                    f"Checkpoint at {ckpt_path} must be a dict, got "
-                    f"{type(loaded_state).__name__}."
+        loaded_state: Optional[Any] = None
+        try:
+            with _open_regular_checkpoint_readonly(ckpt_path) as ckpt_fp:
+                loaded_state = torch.load(
+                    ckpt_fp, map_location=device, weights_only=True
                 )
-
-            version = loaded_state.get("checkpoint_version")
-            if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
-                raise ValueError(
-                    f"Checkpoint at {ckpt_path} has unsupported format version "
-                    f"{version!r} (expected exact v{CHECKPOINT_FORMAT_VERSION})."
-                )
-
-            saved_world_size = loaded_state.get("world_size")
-            current_world_size = self._current_world_size()
-            if type(saved_world_size) is not int or saved_world_size <= 0:
-                raise ValueError(
-                    f"Checkpoint at {ckpt_path} has invalid world_size "
-                    f"{saved_world_size!r}; expected a positive integer."
-                )
-            if saved_world_size != current_world_size:
-                raise ValueError(
-                    f"Checkpoint at {ckpt_path} was saved with "
-                    f"world_size={saved_world_size}, but current run has "
-                    f"world_size={current_world_size}; changing rank count on resume "
-                    "would replay or skip partitioned data."
-                )
-
-            saved_step = loaded_state.get("step")
-            if type(saved_step) is not int or saved_step < 1:
-                raise ValueError(
-                    f"Checkpoint at {ckpt_path} has invalid step {saved_step!r}; "
-                    "expected a positive integer."
-                )
-
-            self.optimizer.load_state_dict(loaded_state["optimizer"])
-            self._unwrap_model().load_state_dict(loaded_state["model"])
-            self.step = saved_step
-            self._data_state.test.sampler.load_state_dict(loaded_state["test_sampler"])
-            self._data_state.train.sampler.load_state_dict(
-                loaded_state["train_sampler"]
-            )
-            if self._scaler is not None and loaded_state.get("scaler"):
-                self._scaler.load_state_dict(loaded_state["scaler"])
-            saved_schedule = loaded_state.get("optim_schedule")
-            if isinstance(saved_schedule, dict):
-                self._optim_schedule = dict(saved_schedule)
-            rng_state = loaded_state.get("rng_state")
-            cuda_available = torch.cuda.is_available()
-            per_rank_rng = loaded_state.get("rng_state_per_rank")
-            own_cpu_t: Optional[torch.Tensor] = None
-            own_cuda_t: Optional[torch.Tensor] = None
-            own_rng_valid = False
-            if (
-                isinstance(per_rank_rng, list)
-                and len(per_rank_rng) == current_world_size
-                and type(rank) is int
-                and 0 <= rank < len(per_rank_rng)
-                and isinstance(per_rank_rng[rank], dict)
-            ):
-                candidate = per_rank_rng[rank]
-                cand_cpu = _validate_cpu_rng_tensor(candidate.get("cpu"))
-                raw_cuda = candidate.get("cuda")
-                cand_cuda = (
-                    None
-                    if raw_cuda is None
-                    else _validate_cuda_rng_tensor(raw_cuda, device=device)
-                )
-                if cand_cpu is not None and (raw_cuda is None or cand_cuda is not None):
-                    own_cpu_t = cand_cpu
-                    own_cuda_t = cand_cuda
-                    own_rng_valid = True
-
-            if own_rng_valid and own_cpu_t is not None:
-                torch.set_rng_state(own_cpu_t)
-                if cuda_available and own_cuda_t is not None:
-                    if device.type == "cuda":
-                        torch.cuda.set_rng_state(own_cuda_t, device=device)
-                    else:
-                        torch.cuda.set_rng_state(own_cuda_t)
-            elif isinstance(rng_state, dict):
-                cpu_rng = rng_state.get("cpu")
-                if rank == 0:
-                    valid_cpu = _validate_cpu_rng_tensor(cpu_rng)
-                    if valid_cpu is not None:
-                        torch.set_rng_state(valid_cpu)
-                    cuda_rng = rng_state.get("cuda")
-                    if cuda_available:
-                        valid_cuda = _validate_cuda_rng_tensor(cuda_rng, device=device)
-                        if valid_cuda is not None:
-                            if device.type == "cuda":
-                                torch.cuda.set_rng_state(valid_cuda, device=device)
-                            else:
-                                torch.cuda.set_rng_state(valid_cuda)
-                        elif (
-                            isinstance(cuda_rng, list)
-                            and len(cuda_rng) == torch.cuda.device_count()
-                        ):
-                            validated_all = [
-                                _validate_cuda_rng_tensor(
-                                    s, device=torch.device(f"cuda:{i}")
-                                )
-                                for i, s in enumerate(cuda_rng)
-                            ]
-                            if all(s is not None for s in validated_all):
-                                torch.cuda.set_rng_state_all(
-                                    [s for s in validated_all if s is not None]
-                                )
-                else:
-                    # Derive a distinct deterministic per-(step, rank) seed so non-zero
-                    # ranks stay independent and advance across repeated resumes.
-                    base = (
-                        int(cpu_rng.to(torch.int64).sum().item())
-                        if isinstance(cpu_rng, torch.Tensor)
-                        else 0
-                    )
-                    derived_seed = (
-                        base + 1_000_003 * int(self.step) + 9_973 * int(rank)
-                    ) & 0x7FFFFFFF
-                    torch.manual_seed(derived_seed)
-        else:
+        except FileNotFoundError:
             if require_exists:
                 raise FileNotFoundError(
                     f"Explicit resume checkpoint does not exist: {ckpt_path}"
-                )
+                ) from None
             ckpt_path.parent.mkdir(exist_ok=True, parents=True)
 
             if rank == 0:
                 logging.getLogger(__name__).warning(
                     f"No checkpoint found at {ckpt_path}. Returned the same state as input"
                 )
+            return
+
+        if not isinstance(loaded_state, dict):
+            raise ValueError(
+                f"Checkpoint at {ckpt_path} must be a dict, got "
+                f"{type(loaded_state).__name__}."
+            )
+
+        version = loaded_state.get("checkpoint_version")
+        if type(version) is not int or version != CHECKPOINT_FORMAT_VERSION:
+            raise ValueError(
+                f"Checkpoint at {ckpt_path} has unsupported format version "
+                f"{version!r} (expected exact v{CHECKPOINT_FORMAT_VERSION})."
+            )
+
+        saved_world_size = loaded_state.get("world_size")
+        current_world_size = self._current_world_size()
+        if type(saved_world_size) is not int or saved_world_size <= 0:
+            raise ValueError(
+                f"Checkpoint at {ckpt_path} has invalid world_size "
+                f"{saved_world_size!r}; expected a positive integer."
+            )
+        if saved_world_size != current_world_size:
+            raise ValueError(
+                f"Checkpoint at {ckpt_path} was saved with "
+                f"world_size={saved_world_size}, but current run has "
+                f"world_size={current_world_size}; changing rank count on resume "
+                "would replay or skip partitioned data."
+            )
+
+        saved_step = loaded_state.get("step")
+        if type(saved_step) is not int or saved_step < 1:
+            raise ValueError(
+                f"Checkpoint at {ckpt_path} has invalid step {saved_step!r}; "
+                "expected a positive integer."
+            )
+
+        # Preflight both sampler states before mutating optimizer, model, step,
+        # or either sampler so a dataset_len or cursor mismatch leaves state intact.
+        for key, sampler in (
+            ("test_sampler", self._data_state.test.sampler),
+            ("train_sampler", self._data_state.train.sampler),
+        ):
+            if key not in loaded_state:
+                raise KeyError(key)
+            validate_fn = getattr(sampler, "validate_state_dict", None)
+            if callable(validate_fn):
+                validate_fn(loaded_state[key])
+
+        self.optimizer.load_state_dict(loaded_state["optimizer"])
+        self._unwrap_model().load_state_dict(loaded_state["model"])
+        self.step = saved_step
+        self._data_state.test.sampler.load_state_dict(loaded_state["test_sampler"])
+        self._data_state.train.sampler.load_state_dict(loaded_state["train_sampler"])
+        if self._scaler is not None and loaded_state.get("scaler"):
+            self._scaler.load_state_dict(loaded_state["scaler"])
+        saved_schedule = loaded_state.get("optim_schedule")
+        if isinstance(saved_schedule, dict):
+            self._optim_schedule = dict(saved_schedule)
+        rng_state = loaded_state.get("rng_state")
+        cuda_available = torch.cuda.is_available()
+        per_rank_rng = loaded_state.get("rng_state_per_rank")
+        own_cpu_t: Optional[torch.Tensor] = None
+        own_cuda_t: Optional[torch.Tensor] = None
+        own_rng_valid = False
+        if (
+            isinstance(per_rank_rng, list)
+            and len(per_rank_rng) == current_world_size
+            and type(rank) is int
+            and 0 <= rank < len(per_rank_rng)
+            and isinstance(per_rank_rng[rank], dict)
+        ):
+            candidate = per_rank_rng[rank]
+            cand_cpu = _validate_cpu_rng_tensor(candidate.get("cpu"))
+            raw_cuda = candidate.get("cuda")
+            cand_cuda = (
+                None
+                if raw_cuda is None
+                else _validate_cuda_rng_tensor(raw_cuda, device=device)
+            )
+            if cand_cpu is not None and (raw_cuda is None or cand_cuda is not None):
+                own_cpu_t = cand_cpu
+                own_cuda_t = cand_cuda
+                own_rng_valid = True
+
+        if own_rng_valid and own_cpu_t is not None:
+            torch.set_rng_state(own_cpu_t)
+            if cuda_available and own_cuda_t is not None:
+                if device.type == "cuda":
+                    torch.cuda.set_rng_state(own_cuda_t, device=device)
+                else:
+                    torch.cuda.set_rng_state(own_cuda_t)
+        elif isinstance(rng_state, dict):
+            cpu_rng = rng_state.get("cpu")
+            if rank == 0:
+                valid_cpu = _validate_cpu_rng_tensor(cpu_rng)
+                if valid_cpu is not None:
+                    torch.set_rng_state(valid_cpu)
+                cuda_rng = rng_state.get("cuda")
+                if cuda_available:
+                    valid_cuda = _validate_cuda_rng_tensor(cuda_rng, device=device)
+                    if valid_cuda is not None:
+                        if device.type == "cuda":
+                            torch.cuda.set_rng_state(valid_cuda, device=device)
+                        else:
+                            torch.cuda.set_rng_state(valid_cuda)
+                    elif (
+                        isinstance(cuda_rng, list)
+                        and len(cuda_rng) == torch.cuda.device_count()
+                    ):
+                        validated_all = [
+                            _validate_cuda_rng_tensor(
+                                s, device=torch.device(f"cuda:{i}")
+                            )
+                            for i, s in enumerate(cuda_rng)
+                        ]
+                        if all(s is not None for s in validated_all):
+                            torch.cuda.set_rng_state_all(
+                                [s for s in validated_all if s is not None]
+                            )
+            else:
+                # Derive a distinct deterministic per-(step, rank) seed so non-zero
+                # ranks stay independent and advance across repeated resumes.
+                base = (
+                    int(cpu_rng.to(torch.int64).sum().item())
+                    if isinstance(cpu_rng, torch.Tensor)
+                    else 0
+                )
+                derived_seed = (
+                    base + 1_000_003 * int(self.step) + 9_973 * int(rank)
+                ) & 0x7FFFFFFF
+                torch.manual_seed(derived_seed)
 
     def save_checkpoint(
         self,
