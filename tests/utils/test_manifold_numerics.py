@@ -2198,6 +2198,284 @@ class TestManifoldNumerics(unittest.TestCase):
                 finally:
                     torch._dynamo.reset()
 
+    def test_sphere_projx_int_complex_logmap_empty_gv_precision_overrides_and_nonfinite_isolation(
+        self,
+    ) -> None:
+        """Verify Sphere projx int/complex, logmap broadcast empty dim, half-endpoint gv accuracy, 2nd-order Taylor, overrides, and sibling grad isolation."""
+        sp = Sphere()
+        # 1. projx promotes integers (incl. D=0) and rejects complex tensors
+        torch.testing.assert_close(
+            sp.projx(torch.tensor([[3, 4]], dtype=torch.int64)),
+            torch.tensor([[0.6, 0.8]]),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        self.assertEqual(
+            sp.projx(torch.empty((2, 0), dtype=torch.int64)).dtype,
+            torch.get_default_dtype(),
+        )
+        with self.assertRaises(TypeError):
+            sp.projx(torch.tensor([[1.0 + 1.0j, 0.0j]]))
+
+        # 2. logmap handles broadcastable empty event dimension (x.shape[-1]==1, y.shape[-1]==0)
+        lm_e = sp.logmap(torch.ones((2, 1)), torch.empty((2, 0)))
+        self.assertEqual(tuple(lm_e.shape), (2, 0))
+
+        # 3. Half-precision endpoints with fp32 coefficients keep fp32 geodesic accuracy (no bf16/fp16 logmap rounding)
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(0)
+            p0_raw = sp.projx(torch.randn(16, 8, dtype=torch.float64))
+            p1_raw = sp.projx(torch.randn(16, 8, dtype=torch.float64))
+        a32 = torch.full((16, 1), 0.37, dtype=torch.float32)
+        da32 = torch.ones((16, 1), dtype=torch.float32)
+        for half_dt in (torch.float16, torch.bfloat16):
+            p0_h = p0_raw.to(dtype=half_dt)
+            p1_h = p1_raw.to(dtype=half_dt)
+            xt_ref, dxt_ref = sp.geodesic_and_velocity(
+                p0_h.double(), p1_h.double(), a32.double(), da32.double()
+            )
+            xt_got, dxt_got = sp.geodesic_and_velocity(p0_h, p1_h, a32, da32)
+            self.assertEqual(xt_got.dtype, torch.float32)
+            self.assertEqual(dxt_got.dtype, torch.float32)
+            torch.testing.assert_close(xt_got, xt_ref.float(), rtol=0.0, atol=1e-5)
+            torch.testing.assert_close(dxt_got, dxt_ref.float(), rtol=0.0, atol=1e-5)
+
+        # 4. fp32 2nd-order geodesic derivative near theta=2e-4 avoids 1/theta^3 cancellation
+        x0_s = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+        x1_s = torch.tensor(
+            [[math.cos(2e-4), math.sin(2e-4), 0.0]], dtype=torch.float32
+        )
+        a_s = torch.tensor([[0.8]], dtype=torch.float32, requires_grad=True)
+        xt_s, _ = sp.geodesic_and_velocity(x0_s, x1_s, a_s, torch.ones(1, 1))
+        (g1_s,) = torch.autograd.grad(xt_s[0, 1], (a_s,), create_graph=True)
+        (g2_s,) = torch.autograd.grad(g1_s, (a_s,))
+        expected_g2 = -((2e-4) ** 2) * math.sin(0.8 * 2e-4)
+        torch.testing.assert_close(g2_s.item(), expected_g2, rtol=1e-3, atol=1e-15)
+
+        # 5. Instance expmap/logmap overrides respected in geodesic_and_velocity (+ delattr restores fast path)
+        sp_ov = Sphere()
+        sp_ov.expmap = lambda x, u: Sphere.expmap(sp_ov, x, 2.0 * u)  # type: ignore[method-assign]
+        p0_o = torch.tensor([[1.0, 0.0, 0.0]])
+        p1_o = torch.tensor([[0.0, 1.0, 0.0]])
+        xt_ov, _ = sp_ov.geodesic_and_velocity(
+            p0_o, p1_o, torch.tensor([[0.25]]), torch.tensor([[1.0]])
+        )
+        torch.testing.assert_close(
+            xt_ov,
+            sp_ov.expmap(p0_o, 0.25 * sp_ov.logmap(p0_o, p1_o)),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        del sp_ov.expmap
+        sp_ov.logmap = lambda x, y: 0.5 * Sphere.logmap(sp_ov, x, y)  # type: ignore[method-assign]
+        xt_ov2, _ = sp_ov.geodesic_and_velocity(
+            p0_o, p1_o, torch.tensor([[0.5]]), torch.tensor([[1.0]])
+        )
+        torch.testing.assert_close(
+            xt_ov2,
+            sp_ov.expmap(p0_o, 0.5 * sp_ov.logmap(p0_o, p1_o)),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        del sp_ov.logmap
+        self.assertFalse(sp_ov._has_instance_expmap)
+        self.assertFalse(sp_ov._has_instance_logmap)
+
+        # 6. Integer alpha_t/d_alpha_t do not leak default_dtype into geodesic_and_velocity output
+        orig_def = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            xt_i, dxt_i = sp.geodesic_and_velocity(
+                p0_o, p1_o, torch.tensor([[1]]), torch.tensor([[1]])
+            )
+            self.assertEqual(xt_i.dtype, torch.float32)
+            self.assertEqual(dxt_i.dtype, torch.float32)
+            xt_ii, _ = sp.geodesic_and_velocity(
+                torch.tensor([[1, 0, 0]]),
+                torch.tensor([[0, 1, 0]]),
+                torch.tensor([[1]]),
+                torch.tensor([[1]]),
+            )
+            self.assertEqual(xt_ii.dtype, torch.float64)
+        finally:
+            torch.set_default_dtype(orig_def)
+
+        # 7. Non-finite x in expmap/proju and non-finite/overflowing alpha_t in geodesic_and_velocity isolate sibling grads
+        with self.assertRaises(TypeError):
+            sp.geodesic_and_velocity(
+                torch.tensor([[1.0 + 0.0j, 0.0, 0.0]]),
+                torch.tensor([[0.0, 1.0 + 0.0j, 0.0]]),
+                torch.tensor([[0.5]]),
+                torch.tensor([[1.0]]),
+            )
+        devs = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        for dev in devs:
+            for dt_nf in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            ):
+                x_nf = torch.tensor(
+                    [[float("nan"), 0.0, 0.0], [1.0, 0.0, 0.0]],
+                    dtype=dt_nf,
+                    device=dev,
+                    requires_grad=True,
+                )
+                u_sh = torch.tensor(
+                    [[0.0, 0.5, 0.0]], dtype=dt_nf, device=dev, requires_grad=True
+                )
+                gu_exp = torch.autograd.grad(sp.expmap(x_nf, u_sh)[1].sum(), (u_sh,))[0]
+                gu_prj = torch.autograd.grad(sp.proju(x_nf, u_sh)[1].sum(), (u_sh,))[0]
+                self.assertTrue(torch.isfinite(gu_exp).all())
+                self.assertTrue(torch.isfinite(gu_prj).all())
+                # Exact no_grad == grad == compile == vmap parity on non-finite proju rows
+                for xv, uv in (
+                    ([[float("inf"), 0.0, 0.0]], [[1.0, 0.5, 0.0]]),
+                    ([[0.6, 0.8, 0.0]], [[0.0, float("inf"), 0.0]]),
+                    (
+                        [[float("inf"), float("inf"), float("inf")]],
+                        [[1.0, 1.0, 1.0]],
+                    ),
+                ):
+                    xp = torch.tensor(xv, dtype=dt_nf, device=dev)
+                    up = torch.tensor(uv, dtype=dt_nf, device=dev)
+                    with torch.no_grad():
+                        out_ng = sp.proju(xp, up)
+                    out_g = sp.proju(xp.clone().requires_grad_(True), up).detach()
+                    out_v = torch.func.vmap(sp.proju)(xp, up)
+                    self.assertTrue(torch.isnan(out_ng).all())
+                    self.assertTrue(torch.isnan(out_g).all())
+                    self.assertTrue(torch.isnan(out_v).all())
+                try:
+                    xp0 = torch.tensor(
+                        [[float("inf"), 0.0, 0.0]], dtype=dt_nf, device=dev
+                    )
+                    up0 = torch.tensor([[1.0, 0.5, 0.0]], dtype=dt_nf, device=dev)
+                    out_c = torch.compile(
+                        lambda a, b: sp.proju(a, b),
+                        fullgraph=True,
+                        backend="aot_eager",
+                    )(xp0, up0)
+                    self.assertTrue(torch.isnan(out_c).all())
+                finally:
+                    torch._dynamo.reset()
+
+        x0_sh = torch.tensor([[1.0, 0.0, 0.0]], requires_grad=True)
+        x1_nf = torch.tensor([[0.0, 1.0, 0.0], [float("nan"), 0.0, 0.0]])
+        gx0_nf = torch.autograd.grad(
+            sp.geodesic_and_velocity(
+                x0_sh, x1_nf, torch.full((2, 1), 0.5), torch.ones(2, 1)
+            )[0][0].sum(),
+            (x0_sh,),
+        )[0]
+        self.assertTrue(torch.isfinite(gx0_nf).all())
+
+        x1_ok = torch.tensor([[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+        gx0_ov = torch.autograd.grad(
+            sp.geodesic_and_velocity(
+                x0_sh, x1_ok, torch.tensor([[2e19], [0.5]]), torch.ones(2, 1)
+            )[0][1].sum(),
+            (x0_sh,),
+        )[0]
+        self.assertTrue(torch.isfinite(gx0_ov).all())
+
+    def test_sphere_override_closed_form_compile_and_nonfinite_row_values(self) -> None:
+        """Instance logmap overrides keep the compilable closed form; bad rows return NaN in every mode."""
+        sp = Sphere()
+        try:
+            out_int = sp.projx(torch.tensor([[3, 4]], dtype=torch.int64))
+        except TypeError as exc:
+            self.fail(f"Sphere.projx rejected integer points: {exc}")
+        torch.testing.assert_close(
+            out_int, torch.tensor([[0.6, 0.8]]), rtol=0.0, atol=1e-7
+        )
+
+        # Integer endpoints with half-precision coefficients return float32 (matching Euclidean/FlatTorus/main).
+        for half_dt in (torch.float16, torch.bfloat16):
+            xt_ih, dxt_ih = sp.geodesic_and_velocity(
+                torch.tensor([[1, 0, 0]]),
+                torch.tensor([[0, 1, 0]]),
+                torch.tensor([[0.5]], dtype=half_dt),
+                torch.ones(1, 1, dtype=half_dt),
+            )
+            self.assertEqual(xt_ih.dtype, torch.float32)
+            self.assertEqual(dxt_ih.dtype, torch.float32)
+
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(276)
+            x0 = F.normalize(torch.randn(6, 3), dim=-1)
+            x1 = F.normalize(torch.randn(6, 3), dim=-1)
+            t = torch.rand(6)
+
+        # 1. An instance logmap override is used by the closed form (exact against
+        #    jvp of expmap(x0, alpha * log)), and the path compiles with fullgraph=True
+        #    on every supported PyTorch version (no vmap/jvp fallback).
+        sp_log = Sphere()
+        sp_log.logmap = lambda x, y: 0.5 * Sphere.logmap(sp_log, x, y)  # type: ignore[method-assign]
+        u = sp_log.logmap(x0, x1)
+        a = t.unsqueeze(-1)
+        ref = torch.func.jvp(
+            lambda aa: Sphere.expmap(sp_log, x0, aa * u), (a,), (torch.ones_like(a),)
+        )
+        ref_xt, ref_dxt = ref[0], ref[1]
+        path = GeodesicProbPath(scheduler=CondOTScheduler(), manifold=sp_log)
+        eager = path.sample(x_0=x0, x_1=x1, t=t)
+        torch.testing.assert_close(eager.x_t, ref_xt, rtol=0.0, atol=1e-6)
+        torch.testing.assert_close(eager.dx_t, ref_dxt, rtol=0.0, atol=1e-6)
+        try:
+            compiled = torch.compile(
+                lambda a0, a1, tt: path.sample(x_0=a0, x_1=a1, t=tt).x_t,
+                backend="aot_eager",
+                fullgraph=True,
+            )
+            try:
+                xt_c = compiled(x0, x1, t)
+            except Exception as exc:
+                self.fail(
+                    f"compiled sample with an instance logmap override failed: {exc}"
+                )
+            torch.testing.assert_close(xt_c, eager.x_t, rtol=0.0, atol=1e-6)
+        finally:
+            torch._dynamo.reset()
+
+        # 2. del removes the tracking key, so ProductManifold batches the factor again.
+        sp_exp = Sphere()
+        sp_exp.expmap = lambda x, u: Sphere.expmap(sp_exp, x, u)  # type: ignore[method-assign]
+        del sp_exp.expmap
+        self.assertNotIn("_has_instance_expmap", sp_exp.__dict__)
+
+        # 3. expmap returns the same NaN rows with and without autograd.
+        x_nf = torch.tensor([[float("inf"), 0.0, 0.0], [1.0, 0.0, 0.0]])
+        u_nf = torch.tensor([[0.0, 0.5, 0.0], [0.0, 0.5, 0.0]])
+        with torch.no_grad():
+            out_ng = sp.expmap(x_nf, u_nf)
+        out_g = sp.expmap(x_nf.clone().requires_grad_(True), u_nf).detach()
+        self.assertTrue(bool(torch.isnan(out_ng[0]).all()))
+        self.assertTrue(torch.equal(torch.isnan(out_ng), torch.isnan(out_g)))
+        torch.testing.assert_close(out_ng[1], out_g[1], rtol=0.0, atol=1e-7)
+
+        # 4. geodesic_and_velocity returns NaN on bad rows and finite values elsewhere.
+        e1 = torch.tensor([[1.0, 0.0, 0.0]])
+        x1_rows = torch.tensor(
+            [
+                [0.0, 1.0, 0.0],
+                [float("nan"), 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ]
+        )
+        a_rows = torch.tensor([[0.5], [0.5], [2e19], [0.5]])
+        da_rows = torch.tensor([[1.0], [1.0], [1.0], [float("inf")]])
+        xt_r, dxt_r = sp.geodesic_and_velocity(e1, x1_rows, a_rows, da_rows)
+        self.assertTrue(
+            bool(torch.isfinite(xt_r[0]).all() and torch.isfinite(dxt_r[0]).all())
+        )
+        self.assertTrue(
+            bool(torch.isnan(xt_r[1:3]).all() and torch.isnan(dxt_r[1:]).all())
+        )
+        self.assertTrue(bool(torch.isfinite(xt_r[3]).all()))
+
 
 if __name__ == "__main__":
     unittest.main()
