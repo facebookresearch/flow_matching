@@ -18,6 +18,17 @@ from flow_matching.path.scheduler import (
     VPScheduler,
 )
 from torch import Tensor
+from torch.utils._python_dispatch import TorchDispatchMode
+
+
+class _CountOps(TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.count += 1
+        return func(*args, **(kwargs or {}))
 
 
 class TestScheduler(unittest.TestCase):
@@ -231,6 +242,63 @@ class TestScheduler(unittest.TestCase):
                     rtol=0.0,
                     atol=1e-10,
                 )
+
+    def test_vp_tail_limits_without_output_masks(self) -> None:
+        """Default VP: tail and infinite t give the T >= 1600 limits with zero gradients,
+        NaN t stays NaN, and the call stays free of per-output tail masks (it runs on
+        every VP sample() and conversion)."""
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                t = torch.tensor(
+                    [float("-inf"), -20.0, 20.0, 1e38, float("inf"), float("nan")],
+                    dtype=dtype,
+                    requires_grad=True,
+                )
+                out = VPScheduler()(t)
+                tail = slice(0, 5)
+                for value, limit in (
+                    (out.alpha_t, 0.0),
+                    (out.sigma_t, 1.0),
+                    (out.d_alpha_t, 0.0),
+                    (out.d_sigma_t, 0.0),
+                ):
+                    torch.testing.assert_close(
+                        value[tail].detach(),
+                        torch.full((5,), limit, dtype=dtype),
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                    self.assertTrue(torch.isnan(value[5]))
+                for value in (out.alpha_t, out.sigma_t, out.d_alpha_t, out.d_sigma_t):
+                    (grad,) = torch.autograd.grad(value.sum(), (t,), retain_graph=True)
+                    torch.testing.assert_close(
+                        grad[tail], torch.zeros(5, dtype=dtype), rtol=0.0, atol=0.0
+                    )
+                    self.assertTrue(torch.isnan(grad[5]))
+        # Before the tail handling, both schedulers dispatched 29 ops;
+        # per-output tail masks raised this to 48 for VP(0.1, 20) and 41 for VP(1, 1).
+        for (beta_min, beta_max), limit in (((0.1, 20.0), 36), ((1.0, 1.0), 29)):
+            for dtype in (torch.float32, torch.float64):
+                with self.subTest(beta_min=beta_min, beta_max=beta_max, dtype=dtype):
+                    scheduler = VPScheduler(beta_min, beta_max)
+                    t = torch.linspace(0.0, 1.0, 8, dtype=dtype)
+                    with _CountOps() as counter:
+                        scheduler(t)
+                    self.assertLessEqual(counter.count, limit)
+
+        # Extreme huge-beta and subnormal-beta schedules keep exact tail limits via mask_tail=True.
+        for dtype in (torch.float32, torch.float64):
+            finfo = torch.finfo(dtype)
+            m_max = float(finfo.max)
+            q_sub = float(finfo.tiny) * float(finfo.eps)
+            for b_min, b_max in ((0.5 * m_max, 0.75 * m_max), (q_sub, 2.0 * q_sub)):
+                with self.subTest(dtype=dtype, b_min=b_min, b_max=b_max):
+                    t_ext = torch.tensor([float("-inf"), 0.5], dtype=dtype)
+                    out_ext = VPScheduler(b_min, b_max)(t_ext)
+                    self.assertEqual(out_ext.alpha_t[0].item(), 0.0)
+                    self.assertEqual(out_ext.sigma_t[0].item(), 1.0)
+                    self.assertEqual(out_ext.d_alpha_t[0].item(), 0.0)
+                    self.assertEqual(out_ext.d_sigma_t[0].item(), 0.0)
 
     def test_scheduler_vp_linear(self) -> None:
         scheduler = LinearVPScheduler()
