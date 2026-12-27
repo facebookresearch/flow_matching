@@ -498,6 +498,18 @@ class TestMixturePathGeneralizedKL(unittest.TestCase):
                     self.assertTrue(torch.equal(g_lg[2], torch.zeros_like(g_lg[2])))
                     self.assertTrue(torch.isnan(g_lg[3]).all())
                     self.assertTrue(torch.isnan(g_lg[4]).all())
+                    # NaN rows keep main's bits: masked_fill_ converts the NaN scalar on
+                    # the host (0x7FC0 in bfloat16, where a CUDA cast gives 0x7FFF).
+                    # float16 gradients are cast from a float32 buffer, as on main.
+                    if dt != torch.float16:
+                        bits_dt = {
+                            torch.bfloat16: torch.int16,
+                            torch.float32: torch.int32,
+                            torch.float64: torch.int64,
+                        }[dt]
+                        nan_bits = torch.full_like(g_lg[3], float("nan")).view(bits_dt)
+                        self.assertTrue(torch.equal(g_lg[3].view(bits_dt), nan_bits))
+                        self.assertTrue(torch.equal(g_lg[4].view(bits_dt), nan_bits))
 
                     # Valid rows (0, 1) match pure reference accurately!
                     lg_ref = lg[:2].detach().clone().requires_grad_(True)
