@@ -146,7 +146,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
-          twine check dist/*
+          twine check --strict dist/*
           python - <<'EOF'
           import glob
           import tarfile
@@ -171,8 +171,10 @@ jobs:
                   "README.md",
                   "CHANGELOG.md",
                   "MANIFEST.in",
+                  "pyproject.toml",
                   "setup.py",
                   "flow_matching/py.typed",
+                  "flow_matching/loss/cfm_loss.py",
               ):
                   assert required_entry in sdist_names, f"Missing {required_entry} in sdist"
           print(f"Verified sdist contents: {sdists[0]} ({len(sdist_names)} entries)")
@@ -221,13 +223,19 @@ jobs:
           trap 'rm -rf "$VENV_DIR"' EXIT
           python -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
           "$VENV_DIR/bin/python" -m pip install dist/*.whl
           cd "$VENV_DIR"
           "$VENV_DIR/bin/python" - <<'EOF'
           import torch
-          from flow_matching.loss import MixturePathGeneralizedKL
-          from flow_matching.path import AffineProbPath, CondOTProbPath, MixtureDiscreteProbPath
+          from flow_matching.loss import ConditionalFlowMatchingLoss, MixturePathGeneralizedKL
+          from flow_matching.path import (
+              AffineProbPath,
+              CondOTProbPath,
+              MixtureDiscreteProbPath,
+              sample_ot_coupling,
+              sinkhorn_plan,
+          )
           from flow_matching.path.scheduler import (
               CondOTScheduler,
               PolynomialConvexScheduler,
@@ -236,11 +244,13 @@ jobs:
           )
           from flow_matching.solver import ODESolver, SDESolver
           from flow_matching.utils import CFGModelWrapper, ModelWrapper
-          from flow_matching.utils.manifolds import PoincareBall, SO3
+          from flow_matching.utils.manifolds import FlatTorus, PoincareBall, ProductManifold, SO3, Sphere
 
           path = CondOTProbPath()
           sample = path.sample(x_0=torch.zeros(2, 3), x_1=torch.ones(2, 3), t=torch.tensor([0.25, 0.75]))
           assert sample.x_t.shape == (2, 3)
+          cfm_loss = ConditionalFlowMatchingLoss(path=path)(torch.zeros(2, 3), sample)
+          assert torch.isfinite(cfm_loss)
 
           class ZeroModel(ModelWrapper):
               def forward(self, x, t, **extras):
@@ -286,6 +296,11 @@ jobs:
           assert torch.allclose(SO3().projx(so3_eye), so3_eye)
           pb_zero = torch.zeros(2, 3)
           assert torch.allclose(PoincareBall().projx(pb_zero), pb_zero)
+          pm = ProductManifold((Sphere(), 3), (FlatTorus(), 1))
+          assert pm.projx(torch.tensor([[1.0, 0.0, 0.0, 0.5]])).shape == (1, 4)
+          ot_plan = sinkhorn_plan(torch.zeros(4, 2), torch.ones(4, 2))
+          ot_x0, ot_x1 = sample_ot_coupling(torch.zeros(4, 2), torch.ones(4, 2))
+          assert ot_plan.shape == (4, 4) and ot_x0.shape == (4, 2) and ot_x1.shape == (4, 2)
           print("Installed wheel smoke test passed.")
           EOF
 

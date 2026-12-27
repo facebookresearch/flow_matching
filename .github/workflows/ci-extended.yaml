@@ -429,7 +429,7 @@ jobs:
           echo "SDIST_VENV_DIR=$VENV_DIR" >> "$GITHUB_ENV"
           python -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --upgrade pip
-          "$VENV_DIR/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          "$VENV_DIR/bin/python" -m pip install -c .github/ci-constraints.txt --index-url https://download.pytorch.org/whl/cpu torch
           "$VENV_DIR/bin/python" -m pip install dist/*.tar.gz
           cd "$VENV_DIR"
           "$VENV_DIR/bin/python" - <<'EOF'
@@ -437,7 +437,7 @@ jobs:
           import importlib.util
           import torch
           import flow_matching
-          from flow_matching.loss import MixturePathGeneralizedKL
+          from flow_matching.loss import ConditionalFlowMatchingLoss, MixturePathGeneralizedKL
           from flow_matching.path import (
               CondOTProbPath,
               GeodesicProbPath,
@@ -536,6 +536,13 @@ jobs:
           ot_plan = sinkhorn_plan(torch.zeros(4, 2), torch.ones(4, 2))
           ot_x0, ot_x1 = sample_ot_coupling(torch.zeros(4, 2), torch.ones(4, 2))
           assert ot_plan.shape == (4, 4) and ot_x0.shape == (4, 2) and ot_x1.shape == (4, 2)
+          cfm_sample = CondOTProbPath().sample(
+              x_0=torch.zeros(2, 3), x_1=torch.ones(2, 3), t=torch.tensor([0.25, 0.75])
+          )
+          cfm_loss = ConditionalFlowMatchingLoss(path=CondOTProbPath())(
+              torch.zeros(2, 3), cfm_sample
+          )
+          assert torch.isfinite(cfm_loss)
           print("Source tarball (sdist) install without optional dependencies passed.")
           EOF
 
@@ -601,6 +608,10 @@ jobs:
           numpy<2
           torchdiffeq==0.2.4
           EOF
+          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS" || {
+            echo "Missing mypy== pin in .github/ci-constraints.txt" >&2
+            exit 1
+          }
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.1.2"
           python -m pip install --no-build-isolation -c "$FLOOR_CONSTRAINTS" .
@@ -608,9 +619,11 @@ jobs:
 
       - name: Run core library tests against PyTorch 2.1.2 floor without optional tqdm (dynamic discovery)
         run: |
+          SMOKE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/min_deps_smoke.XXXXXX")
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
           (
-          cd /tmp
-          python - <<'EOF'
+          cd "$SMOKE_DIR"
+          python -I - <<'EOF'
           import importlib.util
           import pathlib
           import numpy as np
@@ -668,9 +681,21 @@ jobs:
 
       - name: Install examples minimum floor (Python 3.10, PyTorch 2.5.1, NumPy 1.x, torchdiffeq 0.2.4)
         run: |
+          FLOOR_CONSTRAINTS=$(mktemp "${RUNNER_TEMP:-/tmp}/min_deps_examples_constraints.XXXXXX")
+          trap 'rm -f "$FLOOR_CONSTRAINTS"' EXIT
+          cat <<'EOF' > "$FLOOR_CONSTRAINTS"
+          torch==2.5.1
+          torchvision==0.20.1
+          numpy<2
+          torchdiffeq==0.2.4
+          EOF
+          grep -E '^mypy==' .github/ci-constraints.txt >> "$FLOOR_CONSTRAINTS" || {
+            echo "Missing mypy== pin in .github/ci-constraints.txt" >&2
+            exit 1
+          }
           python -m pip install --upgrade pip setuptools
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.1" "torchvision==0.20.1"
-          python -m pip install \
+          python -m pip install -c "$FLOOR_CONSTRAINTS" \
             "numpy<2" "torchdiffeq==0.2.4" tqdm \
             "torchmetrics[image]" Pillow einops omegaconf hydra-core submitit mypy sphinx
           python -m pip install --no-deps --no-build-isolation -e .
@@ -708,6 +733,8 @@ jobs:
           mypy --version
           ruff --version
           ruff check --select F,E9,W605,C4,PIE,S,A flow_matching
+          ruff check --select F,E9,W605 --extend-exclude '*.ipynb' tests examples docs setup.py
+          ruff check --select F821,E9,W605 examples
           mypy --ignore-missing-imports --follow-imports=silent \
             --check-untyped-defs --warn-redundant-casts --no-implicit-optional \
             --strict-equality --warn-unused-configs flow_matching/

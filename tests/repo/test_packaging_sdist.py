@@ -21,24 +21,29 @@ _CONSTRAINED_JOB_SCOPES: dict[
 ] = {
     "ci.yaml": {
         "test-cpu": ((10, 11, 12, 13), ("torch", "mypy")),
+        "package": ((12,), ("torch",)),
         "docs": ((10,), ("torch",)),
     },
     "ci-extended.yaml": {
         "static-hygiene": ((10,), ("ruff",)),
         "examples-full": ((12,), ("torch", "torchvision")),
         "test-isolation-and-warnings": ((12,), ("torch", "torchvision", "mypy")),
+        "sdist-and-docs-snippets": ((12,), ("torch",)),
     },
 }
 _CONSTRAINT_RE = re.compile(
     r"(?P<name>[A-Za-z0-9._-]+)==(?P<version>\d+(?:\.\d+)+)"
     r'(?:\s*;\s*python_version\s*(?P<op><|>=)\s*"3\.(?P<minor>[0-9]+)")?'
 )
-_PIP_INSTALL_RE = re.compile(
-    r"\bpip[0-9.]*(?:\s+-[A-Za-z0-9_=./-]+(?:\s+[^-\s]\S*)?)*\s+install\b"
+_PIP_INSTALL_RE = re.compile(r"\bpip[0-9.]*[\"']?(?:\s+\S+)*?\s+install\b")
+_YAML_METADATA_LINE_RE = re.compile(
+    r"^-?\s*(?:name|uses|if|with|id|working-directory|shell)\s*:"
 )
 _BOOTSTRAP_INSTALL_RE = re.compile(
-    r"python -m pip install "
-    r"(?:--upgrade pip(?: setuptools)?|--no-deps --no-build-isolation -e \.)"
+    r'(?:python|"\$VENV_DIR/bin/python") -m pip install '
+    r"(?:--upgrade pip(?: setuptools| build(?: twine)?)?|"
+    r"--no-deps --no-build-isolation -e \.|"
+    r"dist/\*\.(?:whl|tar\.gz))"
 )
 _DRY_RUN_DEV_RE = re.compile(
     r'python -m pip install --dry-run --no-build-isolation "\.\[dev\]"'
@@ -112,6 +117,13 @@ def _split_shell_commands(line: str) -> list[str]:
             buf = []
             idx += 2
             continue
+        if ch in ("|", "&"):
+            part = "".join(buf).strip()
+            if part:
+                parts.append(part)
+            buf = []
+            idx += 1
+            continue
         buf.append(ch)
         idx += 1
     tail = "".join(buf).strip()
@@ -154,7 +166,10 @@ def _extract_pip_installs(text: str) -> list[str]:
     joined = re.sub(r"\\\n\s*", " ", "\n".join(cleaned_lines))
     installs: list[str] = []
     for raw_line in joined.splitlines():
-        stripped = re.sub(r"^run:\s+", "", raw_line.strip())
+        stripped = raw_line.strip()
+        if _YAML_METADATA_LINE_RE.match(stripped):
+            continue
+        stripped = re.sub(r"^run:\s+", "", stripped)
         for cmd in _split_shell_commands(stripped):
             if (
                 _PIP_INSTALL_RE.search(cmd)
@@ -163,6 +178,51 @@ def _extract_pip_installs(text: str) -> list[str]:
             ):
                 installs.append(cmd)
     return installs
+
+
+def _validate_floor_job_constraints(
+    floor_block: str,
+    scope_label: str,
+    expected_pins: tuple[str, ...],
+) -> None:
+    heredoc_match = re.search(
+        r"cat\s+<<'EOF'\s*>\s*\"\$FLOOR_CONSTRAINTS\"\n(.*?)\n\s*EOF\b",
+        floor_block,
+        re.S,
+    )
+    if heredoc_match is None:
+        raise AssertionError(f"{scope_label}: missing $FLOOR_CONSTRAINTS heredoc block")
+    heredoc_lines = {
+        line.strip() for line in heredoc_match.group(1).splitlines() if line.strip()
+    }
+    for pin in expected_pins:
+        if pin not in heredoc_lines:
+            raise AssertionError(
+                f"{scope_label}: $FLOOR_CONSTRAINTS missing expected pin {pin!r}"
+            )
+    grep_marker = (
+        "grep -E '^mypy==' .github/ci-constraints.txt >> \"$FLOOR_CONSTRAINTS\""
+    )
+    if grep_marker not in floor_block:
+        raise AssertionError(
+            f"{scope_label}: must append mypy pin from .github/ci-constraints.txt to $FLOOR_CONSTRAINTS"
+        )
+    normalized_block = re.sub(r"\\\n\s*", " ", floor_block)
+    grep_pos = normalized_block.index(grep_marker)
+    mypy_installs = [
+        cmd for cmd in _extract_pip_installs(floor_block) if re.search(r"\bmypy\b", cmd)
+    ]
+    if not mypy_installs:
+        raise AssertionError(f"{scope_label}: no pip install command for mypy found")
+    for cmd in mypy_installs:
+        if '-c "$FLOOR_CONSTRAINTS"' not in cmd:
+            raise AssertionError(
+                f"{scope_label}: mypy install missing '-c \"$FLOOR_CONSTRAINTS\"': {cmd}"
+            )
+        if grep_pos >= normalized_block.index(cmd):
+            raise AssertionError(
+                f"{scope_label}: mypy pin must be written before mypy install: {cmd}"
+            )
 
 
 def _parse_constraints(constraints_text: str) -> list[re.Match[str]]:
@@ -256,7 +316,14 @@ class TestPackagingAndManifest(unittest.TestCase):
             if line.strip() and not line.strip().startswith("#")
         ]
         joined = "\n".join(lines)
-        for token in ("LICENSE", "README.md", "CHANGELOG.md", "setup.py", "py.typed"):
+        for token in (
+            "LICENSE",
+            "README.md",
+            "CHANGELOG.md",
+            "pyproject.toml",
+            "setup.py",
+            "py.typed",
+        ):
             self.assertIn(token, joined, f"MANIFEST.in missing {token}")
         for pruned in ("prune tests", "prune examples", "prune docs"):
             self.assertIn(pruned, lines, f"MANIFEST.in must contain '{pruned}'")
@@ -462,6 +529,105 @@ class TestPackagingAndManifest(unittest.TestCase):
                         'python-version: "3.11"\n' "pip --timeout 90 install torch\n"
                     )
                 },
+            )
+        c_flag = "-c .github/ci-constraints.txt"
+        for unconstrained in (
+            f"python -m pip install {c_flag} numpy; python -m pip install torch\n",
+            f"python -m pip install {c_flag} numpy || python -m pip install torch\n",
+            f"python -m pip install torch & python -m pip install {c_flag} numpy\n",
+            f"python -m pip install {c_flag} numpy | python -m pip install torch\n",
+            f"python -m pip install {c_flag} numpy\n"
+            "python -m pip --proxy=http://h:3128 install torch\n",
+            f"python -m pip install {c_flag} numpy\n"
+            'python -m pip --cache-dir "/a b" install torch\n',
+            f"python -m pip install {c_flag} numpy\n"
+            '"$VENV_DIR/bin/pip" install torch\n',
+        ):
+            with self.assertRaisesRegex(
+                AssertionError, r"pip install missing .*install torch$"
+            ):
+                _validate_ci_constraints(
+                    constraints_text,
+                    {"sample.yaml": 'python-version: "3.11"\n' + unconstrained},
+                )
+        scoped_wf = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - name: Set up pip and install dependencies\n"
+            "        run: |\n"
+            f"          python -m pip install {c_flag} torch\n"
+            "          python -m pip install mypy\n"
+        )
+        with self.assertRaisesRegex(AssertionError, r"scoped\.yaml:build: pip install"):
+            _validate_ci_constraints(
+                constraints_text,
+                {"scoped.yaml": scoped_wf},
+                job_scopes={"scoped.yaml": {"build": ((11,), ("torch",))}},
+            )
+        with self.assertRaisesRegex(AssertionError, r"missing exact pin for black"):
+            _validate_ci_constraints(
+                constraints_text,
+                {
+                    "scoped.yaml": scoped_wf.replace(
+                        "install mypy", f"install {c_flag} mypy"
+                    )
+                },
+                job_scopes={"scoped.yaml": {"build": ((11,), ("black",))}},
+            )
+        # Positive fixture: step name mentioning "pip ... install" must not trigger a false positive.
+        _validate_ci_constraints(
+            constraints_text,
+            {
+                "scoped.yaml": scoped_wf.replace(
+                    "install mypy", f"install {c_flag} mypy"
+                )
+            },
+            job_scopes={"scoped.yaml": {"build": ((11,), ("torch", "mypy"))}},
+        )
+        # Floor lanes must write expected floor pins and append the mypy pin before
+        # every pip install of mypy, and pass -c "$FLOOR_CONSTRAINTS" on every mypy install.
+        ext_wf = workflow_texts["ci-extended.yaml"]
+        floor_specs = {
+            "min-deps-core": ("torch==2.1.2", "numpy<2", "torchdiffeq==0.2.4"),
+            "min-deps-examples": (
+                "torch==2.5.1",
+                "torchvision==0.20.1",
+                "numpy<2",
+                "torchdiffeq==0.2.4",
+            ),
+        }
+        for floor_job, expected_pins in floor_specs.items():
+            floor_block = _extract_job_block(ext_wf, floor_job)
+            _validate_floor_job_constraints(
+                floor_block, f"ci-extended.yaml:{floor_job}", expected_pins
+            )
+        # Negative fixtures for floor-lane validation:
+        core_block = _extract_job_block(ext_wf, "min-deps-core")
+        examples_block = _extract_job_block(ext_wf, "min-deps-examples")
+        with self.assertRaisesRegex(AssertionError, "mypy install missing"):
+            _validate_floor_job_constraints(
+                core_block.replace(
+                    'python -m pip install -c "$FLOOR_CONSTRAINTS" packaging pytest mypy',
+                    "python -m pip install packaging pytest mypy",
+                ),
+                "ci-extended.yaml:min-deps-core",
+                floor_specs["min-deps-core"],
+            )
+        grep_stmt = (
+            "grep -E '^mypy==' .github/ci-constraints.txt >> \"$FLOOR_CONSTRAINTS\""
+        )
+        with self.assertRaisesRegex(AssertionError, "mypy pin must be written before"):
+            _validate_floor_job_constraints(
+                core_block.replace(grep_stmt, "") + f"\n{grep_stmt}\n",
+                "ci-extended.yaml:min-deps-core",
+                floor_specs["min-deps-core"],
+            )
+        with self.assertRaisesRegex(
+            AssertionError, r"missing expected pin 'torch==2\.5\.1'"
+        ):
+            _validate_floor_job_constraints(
+                examples_block.replace("torch==2.5.1\n", ""),
+                "ci-extended.yaml:min-deps-examples",
+                floor_specs["min-deps-examples"],
             )
         # Positive fixtures: continuation lines, --constraint flag, and comments pass.
         _validate_ci_constraints(
