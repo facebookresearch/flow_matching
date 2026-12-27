@@ -254,7 +254,7 @@ class ConvexScheduler(Scheduler):
             s_big = torch.where(big_hi, safe_hi, one_w)
             log1p_inv = torch.where(
                 big_hi,
-                F.softplus(-torch.log(s_big), threshold=40.0),
+                F.softplus(-torch.log(s_big), threshold=40),
                 torch.log1p(1.0 / s_med),
             )
             inv_n = 1.0 / n
@@ -832,7 +832,7 @@ class VPScheduler(Scheduler):
             T = torch.where(
                 is_pos_inf_snr,
                 torch.zeros_like(log_snr),
-                F.softplus(-2.0 * log_snr, threshold=40.0),
+                F.softplus(-2.0 * log_snr, threshold=40),
             )
         else:
             log_snr = torch.log(snr_calc)
