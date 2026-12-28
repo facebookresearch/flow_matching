@@ -25,7 +25,7 @@ SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 
 ## Rules for Documentation Edits
 
-1. **Sync API `.rst` files with `flow_matching/`:** Add every new public class or function to the matching `docs/source/flow_matching.*.rst` `.. autosummary::` block (preserving existing live URLs such as `path_sample.PathSample`).
+1. **Sync API `.rst` files with `flow_matching/`:** Add every new public class or function to the matching `docs/source/flow_matching.*.rst` `.. autosummary::` block (preserving existing live URLs such as `path_sample.PathSample`), and add a new module page to `modules.rst`. Use `classtemplate.rst` for classes, `inheritedclasstemplate.rst` for classes whose inherited public methods must render, and `functiontemplate.rst` for functions (a missing `:template:` falls back to the default autosummary template without a warning).
 2. **Keep Google-style docstrings clean:** CI runs `pydoclint --style=google flow_matching`; match `Args`, `Returns`, and `Raises` exactly to signatures and type hints.
 3. **Do not commit generated artifacts or symlinks:** `docs/build/`, `docs/source/generated/`, `docs/source/gen_images/`, `docs/source/notebooks/`, and `docs/source/_images/teaser.png` are generated during build.
 4. **Keep `README.md` PyPI-safe:** Use only absolute `https://` URLs for links and images in `README.md`.

@@ -25,7 +25,7 @@ Always preserve these time and direction conventions across all core modules and
 
 ## Commands (Test, Lint, Format, Docs)
 
-`pyproject.toml` declares PEP 517 `[build-system]` (`setuptools>=66.1`); `setup.py` requires Python `>=3.10.0`, `numpy` (`numpy<2` on PyTorch `2.1.2–2.2.x`), `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (`tqdm` is optional unless `verbose=True`). `.github/ci-constraints.txt` pins `torch==2.14.1` (`<3.11`), `torch==2.16.0` and `torchvision==0.29.2` (`>=3.11`), `mypy==2.5.0`, and `ruff==0.17.8` across all six PR-lane workflows (T4 GPU jobs use `cu132` on Python 3.11).
+`pyproject.toml` declares PEP 517 `[build-system]` (`setuptools>=66.1`); `setup.py` requires Python `>=3.10.0`, `numpy`, `torch>=2.1.2`, and `torchdiffeq>=0.2.4` (`tqdm` is optional unless `verbose=True`; `numpy<2` on PyTorch `2.1.2–2.2.x` is a user pin documented in `README.md`, not a `setup.py` requirement). `.github/ci-constraints.txt` pins `torch==2.14.1` (`<3.11`), `torch==2.16.0` and `torchvision==0.29.2` (`>=3.11`), `mypy==2.5.0`, and `ruff==0.17.8` across all six PR-lane workflows (T4 GPU jobs use `cu132` on Python 3.11).
 
 ```bash
 # Full unit test suite with whole-package branch coverage (exact CI command)
@@ -59,7 +59,7 @@ cd docs && SPHINXOPTS="-W --keep-going" PYTHONPATH=../:. make html
 ## Non-Negotiable Architecture & PR Rules
 
 1. **Keep `flow_matching/` minimal and composable:** Do not add heavy training frameworks or third-party dependencies (`einops`, `transformers`, `datasets`, `omegaconf`, `hydra`, `torchvision`, `torchmetrics`, `wandb`, `submitit`) to `flow_matching/`.
-2. **Respect `LICENSE` (`CC-by-NC`):** Every `.py` file in `flow_matching/` and `tests/` carries the repository license header. Keep `setup.py` `packages` restricted to `flow_matching*`.
+2. **Respect `LICENSE` (`CC-by-NC`):** Every `.py` file in `flow_matching/` and `tests/` carries the repository license header. Keep `setup.py` `packages` restricted to `flow_matching*` and the license metadata (`license="CC-by-NC"`) aligned with `LICENSE`.
 3. **One logical change per PR:** Never push directly to `main`; never commit machine-specific paths or hardcoded non-zero CUDA ordinals (`cuda:6`).
 4. **GitHub Pages deployment is CI-only:** Never push directly to `gh-pages`; `.github/workflows/ci.yaml` (`deploy-docs`) deploys automatically on `main`.
 5. **Preserve Python 3.10 syntax compatibility:** Avoid unguarded Python 3.11+ syntax (`except*`, `typing.Self`).

@@ -22,6 +22,9 @@ def _read_package_version() -> str:
     )
     with open(init_path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=init_path)
+    # Same rules as setup.py's _read_version: the last assignment wins (as at
+    # import time) and a non-string value is an error.
+    version = None
     for node in tree.body:
         value_node = None
         if isinstance(node, ast.Assign):
@@ -39,9 +42,14 @@ def _read_package_version() -> str:
             value_node = node.value
         if value_node is not None:
             parsed = ast.literal_eval(value_node)
-            if isinstance(parsed, str) and parsed.strip():
-                return parsed
-    raise RuntimeError(f"Could not find __version__ assignment in {init_path}.")
+            if not isinstance(parsed, str) or not parsed.strip():
+                raise ValueError(
+                    f"__version__ must be a non-empty string literal, got {parsed!r}."
+                )
+            version = parsed
+    if version is None:
+        raise RuntimeError(f"Could not find __version__ assignment in {init_path}.")
+    return version
 
 
 project = "Flow Matching"

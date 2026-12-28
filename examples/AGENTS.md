@@ -46,7 +46,7 @@ examples/
   - `DiscreteUNetModel` requires `(model_channels * channel_mult[0]) % in_channels == 0` (`model_channels=None` resolves to `128` when `(128 * channel_mult[0]) % in_channels == 0`, else `96`), supports `dims` in `{1, 2, 3}` and `B = 0`.
   - `zero_module` zeros residual/attention/output projections at init; `MODEL_CONFIGS` defines `imagenet`, `imagenet_discrete`, `cifar10`, `cifar10_discrete`.
   - `load_model()` returns the checkpoint `epoch` so `--eval_only` logs and snapshots use the checkpoint epoch; `checkpoint_download.py` enforces case-insensitive SHA-256 verification, single-FD TOCTOU-free verification, and SSRF/redirect/symlink protections.
-  - `timestep_embedding` and `UNetModel` default `time_factor=1.0` (pass `--time_factor 1000.0` for scaled `[0, 1]` runs); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`.
+  - `timestep_embedding` and `UNetModel` default `time_factor=1.0` (pass `--time_factor 1000.0` for scaled `[0, 1]` runs); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`, and a strict load of a legacy checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).
   - `--edm_schedule` rejects adaptive ODE solvers; fixed-step Adams solvers remain allowed with EDM at reduced accuracy due to uniform history weights.
 
 ## Text Example (`examples/text/`)
@@ -57,5 +57,5 @@ examples/
   - `StatefulDistributedSampler` validates `dataset_len` and state dicts; DDP checkpointing gathers and restores per-rank RNG state; `cycle_loader` cleans up worker iterators on exit.
 - **Precision & ELBO notes:**
   - `Transformer.forward` uses CUDA `bfloat16` autocast on FP32 models while preserving explicit half/bfloat16/float64 dtypes and outer autocast contexts; `logic/training.py` and `WrappedModel.forward` upcast `float16`/`bfloat16` logits to `float32` while preserving `float64`; `train.py` disables `GradScaler` (`enabled=False`) under CUDA `bfloat16` autocast; `generate.py` preserves `float64` logits.
-  - `run_eval` (`scripts/eval.py`) prints mean generalized KL (`nats/token`) and `exp(KL)`; `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103`.
-  - `TimestepEmbedder` defaults to `time_factor=1.0` (`configs/config.yaml` sets `1000.0`); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`.
+  - `run_eval` (`scripts/eval.py`) prints mean generalized KL (`nats/token`) and `exp(KL)`; `--elbo_data` in `scripts/run_eval.py` defaults to `wikitext103` regardless of `cfg.data.valid`.
+  - `TimestepEmbedder` defaults to `time_factor=1.0` (`configs/config.yaml` sets `1000.0`); mismatched `_time_factor` buffers raise `ValueError` even with `strict=False`, and a strict load of a legacy checkpoint without `_time_factor` into a model with `time_factor != 1.0` raises `RuntimeError` (missing key).

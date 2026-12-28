@@ -33,8 +33,8 @@ Unified ``preserve_time_dtype`` and ``widen_model_input`` Matrix
 All continuous solvers accept ``preserve_time_dtype: Optional[bool] = None``.
 Plain :meth:`~flow_matching.solver.ODESolver.sample` (with ``log_p0=None``) and
 :meth:`~flow_matching.solver.RiemannianODESolver.sample` also accept ``widen_model_input: bool = True``,
-which widens ``x`` passed to ``velocity_model`` to ``float32`` after Step 0 when integrating
-``float16`` / ``bfloat16`` states in ``float32`` and the model returns a wider or different floating dtype.
+which, after Step 0, passes ``x`` to ``velocity_model`` in the dtype the model returned (``float32`` or ``float64``)
+when ``float16`` / ``bfloat16`` states are integrated in ``float32`` and the model returns a wider or different floating dtype.
 
 The table below lists the exact ``t.dtype`` delivered to ``velocity_model`` (and ``score_model``) along
 with live ``x.dtype`` behavior:
@@ -67,7 +67,8 @@ with live ``x.dtype`` behavior:
 
 - Pass ``preserve_time_dtype=True`` when using half-precision states with models sensitive to time rounding
   near endpoints (e.g., ``bfloat16(0.999) == 1.0``) or when differentiating with respect to ``time_grid``
-  (or ``step_size`` in ``ODESolver``; ``SDESolver`` detaches tensor ``step_size`` before ``ceil``).
+  (or ``step_size`` in ``ODESolver``; ``SDESolver`` and ``RiemannianODESolver`` detach tensor ``step_size``
+  before planning).
 - For half-precision models (such as ``nn.Linear(...).half()``) that upcast their output to ``float32``
   (for example inside a steep ``ScheduleTransformedModel``), pass **both** ``preserve_time_dtype=True``
   and ``widen_model_input=False`` on plain ``ODESolver.sample`` / ``RiemannianODESolver.sample``.
@@ -89,7 +90,7 @@ Half-Precision Accumulation & Return Dtype Policy
      - At least ``float32`` across all reductions (``"mean"``, ``"sum"``, ``"none"``); ``float64`` when ``logits`` or ``t`` is ``float64``
    * - :meth:`~flow_matching.solver.ODESolver.sample` / :meth:`~flow_matching.solver.ODESolver.compute_likelihood`
      - ``float16``/``bfloat16`` states and ``log_det`` integrated in ``float32``; ``float64`` states promote ``time_grid`` to ``float64``
-     - Samples cast back to ``x_init.dtype`` / ``x_1.dtype``; ``log_likelihood`` is ``float32`` for half/``float32`` (native ``log_p0`` dtype promotion)
+     - Samples cast back to ``x_init.dtype`` / ``x_1.dtype``; ``log_likelihood`` follows native promotion of ``log_det`` (``float32`` for half/``float32`` states, ``float64`` for ``float64`` states) with ``log_p0`` (so a ``float64`` ``log_p0`` returns ``float64`` even for half ``x_1``)
    * - :meth:`~flow_matching.solver.SDESolver.sample`
      - Half states integrated in ``float32`` (``float64`` when ``time_grid`` or ``x_init`` is ``float64``)
      - Cast back to ``x_init.dtype``
@@ -115,7 +116,7 @@ Half-Precision Accumulation & Return Dtype Policy
 Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
 ---------------------------------------------------------------
 
-- **``ScheduleTransformedModel``:**
+- ``ScheduleTransformedModel``:
 
   - Built-in scheduler pairs handle removable limits analytically.
   - Transforming from a positive-initial-SNR schedule (such as ``VPScheduler``) to a zero-initial-SNR
@@ -124,11 +125,11 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
   - For custom schedulers, an exact endpoint where both schedulers produce an indeterminate ``0 / 0``
     ratio returns ``NaN`` (start at a small ``r > 0`` or stop just before such a final endpoint).
 
-- **Declining ``VPScheduler`` (``beta_min > beta_max``):** ``snr_inverse(0)`` returns ``NaN``; derivative
+- Declining ``VPScheduler`` (``beta_min > beta_max``): ``snr_inverse(0)`` returns ``NaN``; derivative
   evaluation near ``t = 0`` avoids cancellation; where ``T >= 1600``, ``alpha_t = 0, sigma_t = 1`` with
   zero derivatives.
 
-- **Singular-endpoint backward masking (``AffineProbPath``, ``GeodesicProbPath``, ``MixtureDiscreteProbPath.posterior_to_velocity``, ``MixturePathGeneralizedKL``):**
+- Singular-endpoint backward masking (``AffineProbPath``, ``GeodesicProbPath``, ``MixtureDiscreteProbPath.posterior_to_velocity``, ``MixturePathGeneralizedKL``):
 
   - Undefined endpoint divisions at ``t = 0`` or ``t = 1`` are masked in reverse-mode AD so unselected
     singular endpoint rows do not leak ``NaN`` into shared gradients (this does **not** cover low-precision
@@ -140,19 +141,20 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
     loss reaching a regular ``VPScheduler`` ``x_1`` branch or eager ``posterior_to_velocity`` with
     ``inf``/``NaN`` ``grad_out``), optimizer gradients are non-finite and ``GradScaler`` skips the step.
   - In ``MixtureDiscreteProbPath.posterior_to_velocity``, exact point-mass ``0 * inf -> 0`` applies when
-    the point mass is concentrated **at ``x_t``**; a point mass at ``j != x_t`` at ``t = 1`` yields
+    the point mass is concentrated at ``x_t``; a point mass at ``j != x_t`` at ``t = 1`` yields
     ``[-inf, +inf, NaN]``. Last-axis sums equal ``0`` for **finite** rates (up to roundoff).
 
-- **``ConditionalFlowMatchingLoss``:**
+- ``ConditionalFlowMatchingLoss``:
 
   - For endpoint predictions (``"x_1"`` / ``"x_0"``), ``loss_weight="velocity_equivalent"`` grows like
     ``1 / (1 - t)**2`` or ``1 / t**2`` on ``CondOTScheduler`` until clamped at ``eps``. Under ``float16``
     training, sample ``t`` away from the singular endpoint (for example ``[0.02, 1]`` for ``"x_0"`` or
     ``[0, 0.98]`` for ``"x_1"``) or use ``"min_snr"`` / ``"uniform"`` weighting.
-  - Custom callable ``loss_weight(t)`` receives batch times verbatim and must be finite and differentiable
-    at masked-out entries if gradients through ``t`` or callable parameters are needed.
+  - Custom callable ``loss_weight(t)`` receives 1-D batch times ``(B,)`` verbatim (squeezing 2-D
+    ``(B, 1)`` ``PathSample.t`` first) and must be finite and differentiable at masked-out entries if
+    gradients through ``t`` or callable parameters are needed.
 
-- **``sinkhorn_plan`` / ``sample_ot_coupling``:**
+- ``sinkhorn_plan`` / ``sample_ot_coupling``:
 
   - On non-finite inputs, ``sinkhorn_plan`` returns an all-``NaN`` plan everywhere; ``sample_ot_coupling``
     raises ``ValueError`` in CPU eager mode (outside functorch) and returns all-``NaN`` tensors on non-CPU
@@ -161,19 +163,21 @@ Endpoint ``NaN``, Singularities, and Backward-Masking Contracts
     shrinking in high dimensions); on CIFAR-10-sized images (``3 * 32 * 32``), ``reg ≈ 0.002`` is a useful
     starting point to tune rather than a fixed guarantee.
 
-- **``MixtureDiscreteEulerSolver`` partial vs. terminal sampling:** the final integration step
+- ``MixtureDiscreteEulerSolver`` partial vs. terminal sampling: the final integration step
   (``i == n_steps - 1``) always applies a terminal denoising jump (``x_t = x_1``), even when
   ``time_grid[-1] < 1.0``. Passing a truncated grid such as ``torch.tensor([0.0, 0.25])`` returns
   denoised target predictions rather than the path marginal at ``t = 0.25``. To sample an intermediate
-  state at ``t = 0.25``, include ``1.0`` in ``time_grid`` (e.g., ``torch.tensor([0.0, 0.25, 1.0])``)
-  with ``return_intermediates=True`` and index the intermediate checkpoint.
-- **``Sphere.projx``:** normalizes finite nonzero vectors to unit L2 norm without overflow or underflow
+  state at ``t = 0.25``, ensure the requested checkpoint maps to an integration step **before the final
+  step** — either pass an explicit grid with ``step_size=None`` and at least one later time point
+  (e.g., ``torch.tensor([0.0, 0.25, 0.5])`` or ``[0.0, 0.25, 1.0]``), or align ``step_size`` so ``0.25``
+  does not snap to the final step — with ``return_intermediates=True``, and index that checkpoint.
+- ``Sphere.projx``: normalizes finite nonzero vectors to unit L2 norm without overflow or underflow
   for input L2 norms in ``~1e-154`` to ``1e154`` in ``float64``.
 
 ODE Tolerance Validation & Fixed-Step Adams Caveat
 --------------------------------------------------
 
-- **Which methods validate ``atol`` / ``rtol``:** explicit fixed-step methods (``"euler"``, ``"midpoint"``,
+- Which methods validate ``atol`` / ``rtol``: explicit fixed-step methods (``"euler"``, ``"midpoint"``,
   ``"rk4"``, ``"heun2"``, ``"heun3"``, ``"explicit_adams"``) ignore and do not validate ``atol``/``rtol``.
   Adaptive methods (``"dopri5"``, ``"dopri8"``, ``"bosh3"``, ``"fehlberg2"``, ``"adaptive_heun"``,
   ``"scipy_solver"``), ``"implicit_adams"``, ``"fixed_adams"``, and ``method=None`` reject negative,
@@ -194,21 +198,26 @@ ODE Tolerance Validation & Fixed-Step Adams Caveat
   history weights in ``explicit_adams``, ``implicit_adams``, and ``fixed_adams``, nonuniform explicit
   grids (such as EDM grids) or a ``step_size`` that shortens the final step remain allowed but drop to
   lower order of accuracy. Use ``midpoint``, ``rk4``, ``heun2``, or ``heun3`` on nonuniform grids.
-- **``python -O`` adaptive guard:** on concrete eager calls, adaptive RK methods raise
+- ``python -O`` adaptive guard: on concrete eager calls, adaptive RK methods raise
   ``FloatingPointError`` if step size underflows or the state becomes non-finite (disabled under
   ``torch.compile`` and functorch transforms).
 
 ``torch.compile``, ``vmap``, and CUDA-Graph Tips
 ------------------------------------------------
 
-- **CUDA graphs (``torch.compile(..., mode="reduce-overhead")``):** multi-stage solvers that retain
+- CUDA graphs (``torch.compile(..., mode="reduce-overhead")``): multi-stage solvers that retain
   earlier stage outputs across calls (``ODESolver`` ``rk4`` / ``dopri5``, ``RiemannianODESolver``
-  ``midpoint`` / ``rk4``, and ``SDESolver`` ``heun``) overwrite shared static output buffers unless the
-  compiled model returns a fresh tensor (e.g., ``return out.clone()``).
-- **Dynamic ``fullgraph=True`` compilation:** core paths, schedulers, ``ConditionalFlowMatchingLoss``,
-  ``MixturePathGeneralizedKL``, ``sinkhorn_plan``, ``sample_ot_coupling``, ``SDESolver``, and built-in
-  manifolds support ``torch.compile(fullgraph=True, dynamic=True)``. Symbolic ``num_steps`` in
-  ``time_samplers`` requires PyTorch ``>= 2.6``.
+  ``midpoint`` / ``rk4``, and ``SDESolver`` ``heun``) overwrite shared static CUDA-graph output buffers
+  unless the output is cloned **outside** the compiled region — e.g., wrap the compiled callable in an
+  eager wrapper ``ODESolver(lambda x, t: compiled_model(x, t).clone())`` (putting ``return out.clone()``
+  *inside* the compiled function still writes into CUDA-graph storage and silently corrupts trajectories).
+- Dynamic ``fullgraph=True`` compilation: core paths, schedulers, ``ConditionalFlowMatchingLoss``,
+  ``MixturePathGeneralizedKL``, ``sinkhorn_plan``, ``sample_ot_coupling``, and built-in manifolds support
+  ``torch.compile(fullgraph=True, dynamic=True)``. ``SDESolver`` supports ``fullgraph=True`` with
+  ``step_size=None`` on custom grids or with a static ``step_size`` on the default ``[0, 1]`` grid;
+  pairing a custom ``time_grid`` with ``step_size`` runs host subdivision and breaks the graph (precompute
+  the grid and pass ``step_size=None``, or allow graph breaks). Symbolic ``num_steps`` in ``time_samplers``
+  requires PyTorch ``>= 2.6``.
 
 - **Instance override & constructor rules on older PyTorch:**
 
@@ -233,7 +242,7 @@ Documented Performance & Memory Trade-Offs (vs. 1.0.10 / Prior Baseline)
      - Measured Impact
      - Reason
    * - ``MixturePathGeneralizedKL``
-     - CPU small vocab ``~2.5×–2.75×`` wall time; CUDA ``fp32`` ``~1.45×`` time with ``~2.5×`` less peak memory (fused backward recovers ``~13%`` on CUDA); text training step ``+7%`` time / ``-26%`` peak memory
+     - CPU small vocab ``~1.8×–2.1×`` wall time; CUDA 32k vocab ``~2.2×–2.5×`` (``fp32``) / ``~3×–3.5×`` (``bf16``) time with ``~2.5×`` less peak memory (fused backward recovers ``~13%`` on CUDA); text training step ``+7%`` time / ``-26%`` peak memory
      - Eliminates full-vocab probability buffer, masks ``0 * (-inf)``/``inf * 0`` & ``expm1`` cancellation, returns ``>= float32``
    * - ``AffineProbPath`` grad conversions & ``Poly(n < 1)`` ``sample()``
      - Up to ``6.8×–9.5×`` slower on ``Poly(2/3)`` ``target_to_velocity`` with grad; CUDA ``Poly(n < 1)`` ``t``-grad adds ``~14%`` full-size work with lower peak HBM
@@ -243,7 +252,10 @@ Documented Performance & Memory Trade-Offs (vs. 1.0.10 / Prior Baseline)
      - Evaluates both branches elementwise for large-SNR ``log1p`` accuracy
    * - ``MixtureDiscreteProbPath.sample``
      - ``1.24×–1.71×`` (``3.2×–3.6×`` for ``Poly(n < 1)``)
-     - Draws uniforms and compares ``alpha_t`` in ``float64`` off MPS
+     - Mostly the hardened scheduler evaluation (``Poly(n < 1)`` powers in ``float64``); the ``float64`` uniforms add little on CUDA
+   * - ``AffineProbPath(VPScheduler()).sample``
+     - CUDA ``1.23×–1.26×`` time without grad (peak ``416`` vs ``512 MiB``) and ``1.30×–1.32×`` with ``x_1`` grad (peak ``1.05×``) at ``(64, 1024, 512)`` ``float32``; CPU ``~1.0×``
+     - Exact ``t = 1`` endpoint handling and singular-row gradient isolation
    * - ``ScheduleTransformedModel``
      - ``2.3×–3.7×`` wrapper overhead on CPU with a trivial model (``~1.09×`` end-to-end)
      - Analytic removable endpoint limits and extreme/declining VP stability
@@ -251,8 +263,8 @@ Documented Performance & Memory Trade-Offs (vs. 1.0.10 / Prior Baseline)
      - ``0.93×`` speed at ``65536 × 128`` and ``0.82×`` at ``262144 × 128`` on CUDA
      - Near-``t = 1`` accuracy guard
    * - ``sinkhorn_plan``
-     - Grad peak memory ``~12.5 GiB -> ~320 MiB`` at ``B=1024, D=3072``; small default-cost ``17 -> 4 MiB`` at ``B=256, D=32``; ``normalize_cost=False`` ``1.03×–1.21×`` CUDA time (up to ``+320 MiB`` at ``B=4096, D=3072``)
+     - ``normalize_cost=False`` grad peak memory ``~12.5 GiB -> ~320 MiB`` at ``B=1024, D=3072`` (the default ``normalize_cost=True`` keeps ``~12.5 GiB``); normalized ``reg < 1e-3`` ``1.2×–2.4×`` the peak memory of ``reg = 1e-3``; small default-cost ``17 -> 4 MiB`` at ``B=256, D=32``; ``normalize_cost=False`` ``1.03×–1.21×`` CUDA time (up to ``+320 MiB`` at ``B=4096, D=3072``)
      - ``O(B * D)`` custom backward + ``float64`` unnormalized ``sq_euclidean`` precision envelope
    * - ``Sphere`` / ``SO3`` / ``PoincareBall`` / ``ProductManifold``
-     - ``Sphere`` CUDA maps ``1.23×–1.30×`` of ``1.0.10``; ``SO3`` sampling ``1.25×–1.31×`` vs. its initial cuSOLVER-SVD baseline (``SO3`` is new in ``2.0``); ``PoincareBall`` moderate ``c`` cuts CUDA peak memory ``1.66×–2.35×`` (up to ``~3.4`` ULP error in ``float32`` normal range); ``ProductManifold`` batched ``SO3``/``PoincareBall`` is ``5.3×–8.0×`` faster on CUDA (up to ``7.0×``/``7.5×`` ``no_grad`` peak memory for 2–8 batched factors, ``<= 1.8×`` with autograd)
+     - ``RiemannianODESolver`` on ``Sphere`` ``1.23×–1.30×`` the ``1.0.10`` CUDA time (small launch-bound states; single ``Sphere`` maps ``1.5×–3.8×``); ``SO3`` sampling ``1.25×–1.31×`` vs. its initial cuSOLVER-SVD baseline (``SO3`` is new in ``2.0``); ``PoincareBall`` moderate ``c`` cuts CUDA peak memory ``1.66×–2.35×`` (up to ``~3.4`` ULP error in ``float32`` normal range); ``ProductManifold`` batched ``SO3``/``PoincareBall`` is ``5.3×–8.0×`` faster on CUDA (up to ``7.0×``/``7.5×`` ``no_grad`` peak memory for 2–8 batched factors, ``<= 1.8×`` with autograd)
      - Wider norm/dot accumulation, zero-sync block-Jacobi, moderate-curvature ``float32``, and batched eager factor runs
