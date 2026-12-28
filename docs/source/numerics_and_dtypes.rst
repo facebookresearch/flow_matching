@@ -33,8 +33,9 @@ Unified ``preserve_time_dtype`` and ``widen_model_input`` Matrix
 All continuous solvers accept ``preserve_time_dtype: Optional[bool] = None``.
 Plain :meth:`~flow_matching.solver.ODESolver.sample` (with ``log_p0=None``) and
 :meth:`~flow_matching.solver.RiemannianODESolver.sample` also accept ``widen_model_input: bool = True``,
-which, after Step 0, passes ``x`` to ``velocity_model`` in the dtype the model returned (``float32`` or ``float64``)
-when ``float16`` / ``bfloat16`` states are integrated in ``float32`` and the model returns a wider or different floating dtype.
+which, after Step 0, passes ``x`` to ``velocity_model`` in the live integration state dtype (typically
+``float32``, or ``float64`` when a ``float64`` velocity promotes a stage state) when ``float16`` /
+``bfloat16`` states are integrated in ``float32`` and the model returns a wider or different floating dtype.
 
 The table below lists the exact ``t.dtype`` delivered to ``velocity_model`` (and ``score_model``) along
 with live ``x.dtype`` behavior:
@@ -205,12 +206,15 @@ ODE Tolerance Validation & Fixed-Step Adams Caveat
 ``torch.compile``, ``vmap``, and CUDA-Graph Tips
 ------------------------------------------------
 
-- CUDA graphs (``torch.compile(..., mode="reduce-overhead")``): multi-stage solvers that retain
-  earlier stage outputs across calls (``ODESolver`` ``rk4`` / ``dopri5``, ``RiemannianODESolver``
-  ``midpoint`` / ``rk4``, and ``SDESolver`` ``heun``) overwrite shared static CUDA-graph output buffers
-  unless the output is cloned **outside** the compiled region — e.g., wrap the compiled callable in an
-  eager wrapper ``ODESolver(lambda x, t: compiled_model(x, t).clone())`` (putting ``return out.clone()``
-  *inside* the compiled function still writes into CUDA-graph storage and silently corrupts trajectories).
+- CUDA graphs (``torch.compile(..., mode="reduce-overhead")``): methods that keep an earlier model output
+  while they call the model again (for example ``rk4``, ``heun2``, ``heun3``, ``explicit_adams``, ``bosh3``
+  and ``dopri5`` in ``ODESolver``, ``rk4`` in ``RiemannianODESolver``, and ``heun`` in ``SDESolver``) need
+  the output cloned **outside** the compiled region, for example with
+  ``ODESolver(lambda x, t: compiled_model(x, t).clone())``. A ``clone()`` inside the compiled function is
+  itself a CUDA-graph output and does not help (depending on the graph and PyTorch version, reusing it
+  may silently overwrite earlier stage outputs or raise ``RuntimeError: Error: accessing tensor output of
+  CUDAGraphs that has been overwritten by a subsequent run``). ``euler`` and ``midpoint`` (and
+  ``SDESolver`` ``euler_maruyama``) do not need the clone.
 - Dynamic ``fullgraph=True`` compilation: core paths, schedulers, ``ConditionalFlowMatchingLoss``,
   ``MixturePathGeneralizedKL``, ``sinkhorn_plan``, ``sample_ot_coupling``, and built-in manifolds support
   ``torch.compile(fullgraph=True, dynamic=True)``. ``SDESolver`` supports ``fullgraph=True`` with

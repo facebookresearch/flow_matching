@@ -255,8 +255,8 @@ singleton axes on ``t`` as per-sample times when ``t.shape[0]`` matches ``target
   - Enforces strict ``TypeError`` / ``ValueError`` validation on ``vocabulary_size``, ``x_init``,
     ``time_grid`` within ``[0, 1]``, standard floating-point ``dtype_categorical`` (``None`` raises
     ``TypeError``), ``step_size``, ``div_free``, and ``source_distribution_p`` (note: omitting
-    ``source_distribution_p`` when ``div_free > 0`` and passing a ``step_size`` larger than the
-    ``time_grid`` span still raise ``AssertionError``).
+    ``source_distribution_p`` when ``div_free > 0`` and passing a ``step_size`` greater than or equal
+    to the ``time_grid`` span still raise ``AssertionError``).
   - Registers an ``nn.Module`` ``path.scheduler`` as ``_path_scheduler`` (legacy ``state_dict`` checkpoints
     still load cleanly via ``_version = 2``).
 
@@ -301,9 +301,13 @@ singleton axes on ``t`` as per-sample times when ``t.shape[0]`` matches ``target
 - ``examples/text/`` optimizer: ``cfg.optim.optimizer`` now requires the exact string ``"AdamW"``
   (``1.0.10`` ignored it and always used AdamW); relaunch a saved run with another value (such as ``adamw``)
   with ``optim.optimizer=AdamW``.
-- ``examples/text/`` time scaling: ``model.time_factor`` now defaults to ``1000.0`` (``1.0.10`` used unscaled
-  ``[0, 1]`` times); pass ``model.time_factor=1.0`` to resume or evaluate ``1.0.10`` checkpoints (a strict load
-  otherwise raises ``RuntimeError`` for the missing ``_time_factor`` entry).
+- ``examples/text/`` time scaling: ``configs/config.yaml`` now sets ``model.time_factor: 1000.0`` for new runs
+  (``1.0.10`` used unscaled ``[0, 1]`` times). Resuming or evaluating a ``1.0.10`` run with the example scripts
+  reads its saved config, which has no ``time_factor`` entry (so ``1.0``), and the weights load strictly as
+  before; do not pass ``model.time_factor`` on resume (``run_train.py`` rejects ``model.*`` overrides other
+  than ``model.compile``). Only a model built with ``time_factor != 1.0`` (such as the new default ``1000.0``)
+  cannot strictly load a ``1.0.10`` checkpoint (``RuntimeError`` for the missing ``_time_factor`` entry);
+  build such a model with ``time_factor=1.0``.
 - ``examples/image/`` & ``examples/text/`` ``time_factor``: mismatched ``_time_factor`` buffers in
   checkpoints raise ``ValueError`` (even with ``strict=False``).
 
