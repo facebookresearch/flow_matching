@@ -474,7 +474,9 @@ Matching Guide §4.8.3):</p>
 = \frac{\dot{\alpha}_t \, x + \sigma_t \, (\dot{\alpha}_t \sigma_t - \alpha_t \dot{\sigma}_t) \, \nabla \log p_t(x)}{\alpha_t}.\]</div>
 <p>At singular source points where <span class="math">\(\alpha_t = 0\)</span> (<span class="math">\(t = 0\)</span>),
 velocity is not uniquely identifiable from the source score alone; returns
-<code class="docutils literal notranslate"><span class="pre">NaN</span></code> on those rows while isolating gradients of finite sibling rows.</p>
+<code class="docutils literal notranslate"><span class="pre">NaN</span></code> on those rows while isolating gradients of finite sibling rows.
+<code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code> also returns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> for non-finite <code class="docutils literal notranslate"><span class="pre">t</span></code> and
+<code class="docutils literal notranslate"><span class="pre">|t|</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, where <span class="math">\(\sigma_t = \sqrt{1 - t^2}\)</span> is undefined.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

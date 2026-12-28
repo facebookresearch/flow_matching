@@ -475,11 +475,15 @@
 
 \]</div>
 <p>In eager mode, evaluates the bracket via a single <code class="docutils literal notranslate"><span class="pre">softmax</span></code> pass (native
-dtype for <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>/<code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code>, promoted to <code class="docutils literal notranslate"><span class="pre">float32</span></code> for
-<code class="docutils literal notranslate"><span class="pre">float16</span></code> to avoid subnormal underflow) with zero full-vocabulary buffers
+dtype for <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>/<code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code> with matching accumulation,
+promoted to <code class="docutils literal notranslate"><span class="pre">float32</span></code> for <code class="docutils literal notranslate"><span class="pre">float16</span></code> to avoid subnormal underflow and to
+<code class="docutils literal notranslate"><span class="pre">float64</span></code> when <code class="docutils literal notranslate"><span class="pre">t</span></code> is <code class="docutils literal notranslate"><span class="pre">float64</span></code>) with zero full-vocabulary buffers
 saved for backward and exact tail summation in <code class="docutils literal notranslate"><span class="pre">float32</span></code>/<code class="docutils literal notranslate"><span class="pre">float64</span></code> (avoiding catastrophic cancellation and
 negative KL values near <span class="math">\(p_{1|t} \to 1\)</span> and gradient underflow near
-<span class="math">\(p_{1|t} \to 0\)</span>). Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, functorch transforms, or
+<span class="math">\(p_{1|t} \to 0\)</span>). With <code class="docutils literal notranslate"><span class="pre">float64</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code>, the softmax runs in
+<code class="docutils literal notranslate"><span class="pre">float64</span></code> (about 4x the logits bytes at peak for <code class="docutils literal notranslate"><span class="pre">float32</span></code> logits and
+8x for <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> logits); pass <code class="docutils literal notranslate"><span class="pre">float32</span></code> <code class="docutils literal notranslate"><span class="pre">t</span></code> to keep the
+native-dtype pass. Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, functorch transforms, or
 forward-mode AD, evaluates the equivalent <code class="docutils literal notranslate"><span class="pre">arange</span></code>-masked pure tensor
 formulation.</p>
 <div class="admonition note">
@@ -525,8 +529,8 @@ prevent overflow from a final cast back to <code class="docutils literal notrans
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
 <dd class="field-even"><ul class="simple">
-<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">logits</span></code> is not a floating-point tensor, or if <code class="docutils literal notranslate"><span class="pre">x_1</span></code> or
-    <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is boolean or non-integer.</p></li>
+<li><p><strong>TypeError</strong> – If <code class="docutils literal notranslate"><span class="pre">logits</span></code> is not a floating-point tensor, if <code class="docutils literal notranslate"><span class="pre">x_1</span></code> or
+    <code class="docutils literal notranslate"><span class="pre">x_t</span></code> is boolean or non-integer, or if <code class="docutils literal notranslate"><span class="pre">t</span></code> is boolean or complex.</p></li>
 <li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">reduction</span></code> is invalid, <code class="docutils literal notranslate"><span class="pre">logits</span></code> has fewer than 2
     dimensions or an empty vocabulary, <code class="docutils literal notranslate"><span class="pre">x_1</span></code> / <code class="docutils literal notranslate"><span class="pre">x_t</span></code> shapes do not
     match <code class="docutils literal notranslate"><span class="pre">logits.shape[:-1]</span></code>, or <code class="docutils literal notranslate"><span class="pre">t</span></code> does not have shape <code class="docutils literal notranslate"><span class="pre">(batch,)</span></code>,

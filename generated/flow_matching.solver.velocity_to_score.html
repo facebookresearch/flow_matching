@@ -480,7 +480,9 @@ with non-vanishing terminal derivative (<code class="docutils literal notranslat
 <code class="docutils literal notranslate"><span class="pre">VPScheduler</span></code> with <code class="docutils literal notranslate"><span class="pre">beta_min</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>), remains finite at <span class="math">\(t = 1\)</span>.
 At singular terminal endpoints where the denominator vanishes (for example
 <span class="math">\(t = 1\)</span> on non-VP schedulers), returns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> on the affected rows
-while isolating gradients of finite sibling rows.</p>
+while isolating gradients of finite sibling rows. <code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code>
+also returns <code class="docutils literal notranslate"><span class="pre">NaN</span></code> for non-finite <code class="docutils literal notranslate"><span class="pre">t</span></code> and <code class="docutils literal notranslate"><span class="pre">|t|</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>, where
+<span class="math">\(\sigma_t = \sqrt{1 - t^2}\)</span> is undefined.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

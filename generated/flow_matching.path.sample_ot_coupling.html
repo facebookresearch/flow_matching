@@ -484,7 +484,12 @@ jointly without replacement from the flattened coupling <span class="math">\(P\)
 <li><p><strong>x_1</strong> (<em>Tensor</em>) – Target minibatch tensor of shape <code class="docutils literal notranslate"><span class="pre">(B,</span> <span class="pre">...)</span></code> matching
 <code class="docutils literal notranslate"><span class="pre">x_0.shape</span></code> and <code class="docutils literal notranslate"><span class="pre">x_0.device</span></code>.</p></li>
 <li><p><strong>reg</strong> (<em>float</em>) – Positive entropic regularization strength. Defaults to
-<code class="docutils literal notranslate"><span class="pre">0.05</span></code>.</p></li>
+<code class="docutils literal notranslate"><span class="pre">0.05</span></code>. With <code class="docutils literal notranslate"><span class="pre">normalize_cost=True</span></code> the cost is divided by its
+mean, so <code class="docutils literal notranslate"><span class="pre">reg</span></code> must be small compared with the relative spread of
+the pair costs. That spread shrinks as the dimension grows: on
+CIFAR-sized images (<code class="docutils literal notranslate"><span class="pre">3</span> <span class="pre">*</span> <span class="pre">32</span> <span class="pre">*</span> <span class="pre">32</span></code> values) the default plan is
+nearly uniform and the pairs are close to independent; use
+<code class="docutils literal notranslate"><span class="pre">reg</span></code> of about <code class="docutils literal notranslate"><span class="pre">0.002</span></code> there.</p></li>
 <li><p><strong>num_iters</strong> (<em>int</em>) – Number of log-domain Sinkhorn iterations. Defaults to
 <code class="docutils literal notranslate"><span class="pre">100</span></code>.</p></li>
 <li><p><strong>cost</strong> (<em>str</em>) – Ground cost metric (<code class="docutils literal notranslate"><span class="pre">&quot;sq_euclidean&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;euclidean&quot;</span></code>,

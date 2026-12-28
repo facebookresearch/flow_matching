@@ -487,14 +487,14 @@ Given <span class="math">\(X_t \sim p_t\)</span>, the algorithm of solver step f
 <p>and</p>
 <div class="math">
 \[\check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].\]</div>
-<p>The source distribution <span class="math">\(p(x^i)\)</span> is given by <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code>.</p>
+<p>The source distribution <span class="math">\(p(x^i)\)</span> is <code class="docutils literal notranslate"><span class="pre">source_distribution_p</span></code> normalized to sum to 1.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>model</strong> (<a class="reference internal" href="flow_matching.utils.model_wrapper.ModelWrapper.html#flow_matching.utils.model_wrapper.ModelWrapper" title="flow_matching.utils.model_wrapper.ModelWrapper"><em>ModelWrapper</em></a>) – trained with x-prediction, outputting posterior probabilities (in the range <span class="math">\([0,1]\)</span>), output must be […, vocabulary_size].</p></li>
 <li><p><strong>path</strong> (<a class="reference internal" href="flow_matching.path.MixtureDiscreteProbPath.html#flow_matching.path.MixtureDiscreteProbPath" title="flow_matching.path.MixtureDiscreteProbPath"><em>MixtureDiscreteProbPath</em></a>) – Probability path used for x-prediction training.</p></li>
 <li><p><strong>vocabulary_size</strong> (<em>int</em>) – size of the discrete vocabulary.</p></li>
-<li><p><strong>source_distribution_p</strong> (<em>Optional</em><em>[</em><em>Tensor</em><em>]</em><em>, </em><em>optional</em>) – Source distribution, must be of shape [vocabulary_size]. Required only when <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>. Defaults to None.</p></li>
+<li><p><strong>source_distribution_p</strong> (<em>Optional</em><em>[</em><em>Tensor</em><em>]</em><em>, </em><em>optional</em>) – Source distribution weights of shape [vocabulary_size]: finite, non-negative, with a positive sum. Sampling divides them by their sum when it differs from 1 by more than 2^-10; the buffer keeps the weights as given. Required only when <code class="docutils literal notranslate"><span class="pre">div_free</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>. Defaults to None.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>

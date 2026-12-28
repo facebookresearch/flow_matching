@@ -940,7 +940,12 @@
 <span class="sd">            approach the independent uniform plan :math:`1/B^2`; very small</span>
 <span class="sd">            ``reg`` may require more iterations for tight primal optimality</span>
 <span class="sd">            (marginals are always projected to :math:`1/B`). Defaults to</span>
-<span class="sd">            ``0.05``.</span>
+<span class="sd">            ``0.05``. With ``normalize_cost=True`` the cost is divided by its</span>
+<span class="sd">            mean, so ``reg`` must be small compared with the relative spread of</span>
+<span class="sd">            the pair costs. That spread shrinks as the dimension grows: on</span>
+<span class="sd">            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is</span>
+<span class="sd">            nearly uniform and the pairs are close to independent; use</span>
+<span class="sd">            ``reg`` of about ``0.002`` there.</span>
 <span class="sd">        num_iters (int): Number of log-domain Sinkhorn iterations (``&gt;= 1``).</span>
 <span class="sd">            Defaults to ``100``.</span>
 <span class="sd">        cost (str): Ground cost metric: ``"sq_euclidean"`` (squared L2,</span>
@@ -1035,8 +1040,24 @@
             <span class="s2">"use a larger reg or float64 inputs."</span>
         <span class="p">)</span>
     <span class="k">with</span> <span class="n">_autocast_disabled</span><span class="p">(</span><span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span><span class="p">):</span>
+        <span class="c1"># For normalized Euclidean costs at very small reg (&lt; 1e-3), 1 / reg amplifies</span>
+        <span class="c1"># float32 subtraction/normalization ULP rounding on near-ties by &gt; 1e3x; compute</span>
+        <span class="c1"># the pairwise cost, mean normalization, centering, and division by reg in float64</span>
+        <span class="c1"># off MPS (row-chunked / non-MM cdist keeps memory bounded, leaving reg &gt;= 1e-3</span>
+        <span class="c1"># bitwise unchanged).</span>
+        <span class="n">cost_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+            <span class="k">if</span> <span class="p">(</span>
+                <span class="n">normalize_cost</span>
+                <span class="ow">and</span> <span class="n">cost</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"sq_euclidean"</span><span class="p">,</span> <span class="s2">"euclidean"</span><span class="p">)</span>
+                <span class="ow">and</span> <span class="n">acc_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
+                <span class="ow">and</span> <span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">!=</span> <span class="s2">"mps"</span>
+                <span class="ow">and</span> <span class="n">reg_f</span> <span class="o">&lt;</span> <span class="mf">1e-3</span>
+            <span class="p">)</span>
+            <span class="k">else</span> <span class="n">acc_dtype</span>
+        <span class="p">)</span>
         <span class="n">scaled_cost</span><span class="p">,</span> <span class="n">deferred_log_scales</span> <span class="o">=</span> <span class="n">_pairwise_cost_matrix</span><span class="p">(</span>
-            <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">cost</span><span class="p">,</span> <span class="n">manifold</span><span class="p">,</span> <span class="n">acc_dtype</span><span class="p">,</span> <span class="n">normalize_cost</span>
+            <span class="n">x_0</span><span class="p">,</span> <span class="n">x_1</span><span class="p">,</span> <span class="n">cost</span><span class="p">,</span> <span class="n">manifold</span><span class="p">,</span> <span class="n">cost_dtype</span><span class="p">,</span> <span class="n">normalize_cost</span>
         <span class="p">)</span>
         <span class="n">raw_non_finite</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">x_0</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="o">|</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">x_1</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
         <span class="n">non_finite</span> <span class="o">=</span> <span class="n">raw_non_finite</span> <span class="o">|</span> <span class="p">(</span><span class="o">~</span><span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">scaled_cost</span><span class="p">))</span><span class="o">.</span><span class="n">any</span><span class="p">()</span>
@@ -1109,7 +1130,11 @@
                 <span class="n">rk</span> <span class="o">=</span> <span class="n">reg_init</span>
                 <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">n_anneal</span><span class="p">):</span>
                     <span class="n">rk</span> <span class="o">=</span> <span class="n">rk</span> <span class="o">*</span> <span class="n">ratio</span>
-                    <span class="n">log_k_step</span> <span class="o">=</span> <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">rk</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
+                    <span class="n">log_k_step</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">rk</span><span class="p">))</span>
+                        <span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
+                        <span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+                    <span class="p">)</span>
                     <span class="n">u</span> <span class="o">=</span> <span class="n">log_marginal</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">logsumexp</span><span class="p">(</span>
                         <span class="n">log_k_step</span> <span class="o">+</span> <span class="n">v</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span>
                     <span class="p">)</span>
@@ -1123,10 +1148,12 @@
                         <span class="n">lf_next_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span>
                             <span class="n">log_cap</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="o">-</span><span class="n">math</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">rk</span> <span class="o">*</span> <span class="n">ratio</span><span class="p">)),</span> <span class="nb">max</span><span class="o">=</span><span class="n">log_cap</span>
                         <span class="p">)</span>
-                        <span class="n">scale_uv</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">lf_next_c</span> <span class="o">-</span> <span class="n">lf_cur_c</span><span class="p">)</span>
+                        <span class="n">scale_uv</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="n">lf_next_c</span> <span class="o">-</span> <span class="n">lf_cur_c</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
                         <span class="n">u</span> <span class="o">=</span> <span class="n">u</span> <span class="o">*</span> <span class="n">scale_uv</span>
                         <span class="n">v</span> <span class="o">=</span> <span class="n">v</span> <span class="o">*</span> <span class="n">scale_uv</span>
-            <span class="n">log_k</span> <span class="o">=</span> <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">reg_f</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span>
+            <span class="n">log_k</span> <span class="o">=</span> <span class="p">(</span>
+                <span class="p">(</span><span class="n">safe_cost</span> <span class="o">*</span> <span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="n">reg_f</span><span class="p">))</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="n">min_log_k</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
+            <span class="p">)</span>
         <span class="k">if</span> <span class="n">x_0</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
             <span class="c1"># Pre-transpose once on CPU so v-updates reduce along contiguous dim=1</span>
             <span class="c1"># (1.23x-1.56x faster on CPU) without extra GPU HBM allocation.</span>
@@ -1179,7 +1206,12 @@
 <span class="sd">        x_1 (Tensor): Target minibatch tensor of shape ``(B, ...)`` matching</span>
 <span class="sd">            ``x_0.shape`` and ``x_0.device``.</span>
 <span class="sd">        reg (float): Positive entropic regularization strength. Defaults to</span>
-<span class="sd">            ``0.05``.</span>
+<span class="sd">            ``0.05``. With ``normalize_cost=True`` the cost is divided by its</span>
+<span class="sd">            mean, so ``reg`` must be small compared with the relative spread of</span>
+<span class="sd">            the pair costs. That spread shrinks as the dimension grows: on</span>
+<span class="sd">            CIFAR-sized images (``3 * 32 * 32`` values) the default plan is</span>
+<span class="sd">            nearly uniform and the pairs are close to independent; use</span>
+<span class="sd">            ``reg`` of about ``0.002`` there.</span>
 <span class="sd">        num_iters (int): Number of log-domain Sinkhorn iterations. Defaults to</span>
 <span class="sd">            ``100``.</span>
 <span class="sd">        cost (str): Ground cost metric (``"sq_euclidean"``, ``"euclidean"``,</span>

@@ -595,6 +595,22 @@ Defaults to False.</p></li>
 <dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Pre-installed instance-level <code class="docutils literal notranslate"><span class="pre">dist</span></code> overrides using plain
+functions or lambdas are used in eager and compiled calls on
+PyTorch 2.1+. Pre-installed bound <code class="docutils literal notranslate"><span class="pre">types.MethodType</span></code> overrides
+compile on PyTorch 2.1+ for <code class="docutils literal notranslate"><span class="pre">Sphere</span></code>, <code class="docutils literal notranslate"><span class="pre">FlatTorus</span></code>, <code class="docutils literal notranslate"><span class="pre">SO3</span></code>,
+<code class="docutils literal notranslate"><span class="pre">PoincareBall</span></code>, and nested <code class="docutils literal notranslate"><span class="pre">ProductManifold</span></code> factors, and on
+PyTorch 2.4+ for <code class="docutils literal notranslate"><span class="pre">Euclidean</span></code> and custom factors (on PyTorch
+2.1–2.3, compiled calls ignore <code class="docutils literal notranslate"><span class="pre">types.MethodType</span></code> overrides on
+<code class="docutils literal notranslate"><span class="pre">Euclidean</span></code> factors and return the built-in distance). After
+setting, replacing, or deleting an override on an already compiled
+function, call <code class="docutils literal notranslate"><span class="pre">torch._dynamo.reset()</span></code> on PyTorch 2.1–2.3 (and on
+PyTorch 2.4–2.5 for <code class="docutils literal notranslate"><span class="pre">Euclidean</span></code> and custom factors, or when
+replacing one bound <code class="docutils literal notranslate"><span class="pre">types.MethodType</span></code> override with another on
+PyTorch 2.5–2.11).</p>
+</div>
 </dd></dl>
 
 <dl class="py method">

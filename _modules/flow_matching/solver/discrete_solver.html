@@ -541,13 +541,13 @@
 
 <span class="sd">        \check{u}_t^i(x^i, y^i|x_1^i) = \frac{\dot{\kappa}_t}{\kappa_t}\left[ \delta_{y^i}(x^i) - p(x^i) \right].</span>
 
-<span class="sd">    The source distribution :math:`p(x^i)` is given by ``source_distribution_p``.</span>
+<span class="sd">    The source distribution :math:`p(x^i)` is ``source_distribution_p`` normalized to sum to 1.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        model (ModelWrapper): trained with x-prediction, outputting posterior probabilities (in the range :math:`[0,1]`), output must be [..., vocabulary_size].</span>
 <span class="sd">        path (MixtureDiscreteProbPath): Probability path used for x-prediction training.</span>
 <span class="sd">        vocabulary_size (int): size of the discrete vocabulary.</span>
-<span class="sd">        source_distribution_p (Optional[Tensor], optional): Source distribution, must be of shape [vocabulary_size]. Required only when ``div_free &gt; 0``. Defaults to None.</span>
+<span class="sd">        source_distribution_p (Optional[Tensor], optional): Source distribution weights of shape [vocabulary_size]: finite, non-negative, with a positive sum. Sampling divides them by their sum when it differs from 1 by more than 2^-10; the buffer keeps the weights as given. Required only when ``div_free &gt; 0``. Defaults to None.</span>
 
 <span class="sd">    Raises:</span>
 <span class="sd">        AssertionError: If ``source_distribution_p`` shape does not match ``(vocabulary_size,)``.</span>
@@ -1123,6 +1123,13 @@
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"source_distribution_p must be finite, non-negative, and have positive sum."</span>
                 <span class="p">)</span>
+            <span class="c1"># The divergence-free term needs a probability vector (its rates must</span>
+            <span class="c1"># sum to zero), so normalize the weights once, as the entrance step does.</span>
+            <span class="c1"># Weights within 2^-10 of a unit sum (normalized probabilities rounded</span>
+            <span class="c1"># to float32 or float16) are used as given, so their samples do not change.</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">bool</span><span class="p">((</span><span class="n">p0_total_f64</span> <span class="o">-</span> <span class="mf">1.0</span><span class="p">)</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span> <span class="o">&lt;=</span> <span class="mf">2.0</span><span class="o">**-</span><span class="mi">10</span><span class="p">):</span>
+                <span class="n">p0_cpu</span> <span class="o">=</span> <span class="n">p0_cpu</span> <span class="o">/</span> <span class="n">p0_total_f64</span>
+                <span class="n">p0_prefix_inc_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">p0_cpu</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
             <span class="n">p0_suffix_rev_cpu</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">p0_cpu</span><span class="o">.</span><span class="n">flip</span><span class="p">(</span><span class="mi">0</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
             <span class="c1"># Keep 1-D cumulative tables and within-side inverse-CDF sampling in</span>
             <span class="c1"># float64 (falling back to float32 only on MPS where float64 is</span>

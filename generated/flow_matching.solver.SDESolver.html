@@ -534,9 +534,10 @@ derive <span class="math">\(\nabla \log p_t(x)\)</span> from <code class="docuti
 <p>When <code class="docutils literal notranslate"><span class="pre">step_size=None</span></code>, the integration loop performs zero per-step
 CUDA host-device synchronizations (and zero total CUDA syncs when using
 <code class="docutils literal notranslate"><span class="pre">torch.compile(...,</span> <span class="pre">fullgraph=True)</span></code> or default <code class="docutils literal notranslate"><span class="pre">time_grid=None</span></code>
-with <code class="docutils literal notranslate"><span class="pre">diffusion_coeff=0.0</span></code>). Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>, runtime
-validation of <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> and callable <code class="docutils literal notranslate"><span class="pre">diffusion_coeff(t)</span></code> values
-is skipped to avoid graph breaks.</p>
+with <code class="docutils literal notranslate"><span class="pre">diffusion_coeff=0.0</span></code>). Under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code> or
+<code class="docutils literal notranslate"><span class="pre">torch.func.vmap</span></code>, runtime validation of <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> and callable
+<code class="docutils literal notranslate"><span class="pre">diffusion_coeff(t)</span></code> values is skipped (to avoid graph breaks and host
+reads of batched values).</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -582,28 +583,40 @@ prevent that rounding. Defaults to <code class="docutils literal notranslate"><s
 <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> (and <code class="docutils literal notranslate"><span class="pre">score_model</span></code> if provided).</p></li>
 </ul>
 </dd>
-<dt class="field-even">Raises<span class="colon">:</span></dt>
-<dd class="field-even"><ul class="simple">
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>If <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code> or <code class="docutils literal notranslate"><span class="pre">score_model</span></code> uses CUDA graphs (for
+example <code class="docutils literal notranslate"><span class="pre">torch.compile(...,</span> <span class="pre">mode=&quot;reduce-overhead&quot;)</span></code>), return a
+fresh tensor from each call (such as <code class="docutils literal notranslate"><span class="pre">out.clone()</span></code>) with
+<code class="docutils literal notranslate"><span class="pre">method=&quot;heun&quot;</span></code>, which holds the predictor stage output across
+model calls.</p>
+</div>
+<dl class="field-list simple">
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
 <li><p><strong>TypeError</strong> – If arguments have invalid types.</p></li>
-<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">method</span></code> is unknown, <code class="docutils literal notranslate"><span class="pre">step_size</span> <span class="pre">&lt;=</span> <span class="pre">0</span></code>,
+<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">method</span></code> is unknown, <code class="docutils literal notranslate"><span class="pre">step_size</span> <span class="pre">&lt;=</span> <span class="pre">0</span></code> (or needs
+    more than <code class="docutils literal notranslate"><span class="pre">10_000_000</span></code> substeps per <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> segment),
     <code class="docutils literal notranslate"><span class="pre">diffusion_coeff</span> <span class="pre">&lt;</span> <span class="pre">0</span></code>, <code class="docutils literal notranslate"><span class="pre">time_grid</span></code> is not 1-D strictly
     increasing finite with length <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">2</span></code>, non-zero diffusion
     lacks both <code class="docutils literal notranslate"><span class="pre">scheduler</span></code> and <code class="docutils literal notranslate"><span class="pre">score_model</span></code>, <code class="docutils literal notranslate"><span class="pre">velocity_model</span></code>
     or <code class="docutils literal notranslate"><span class="pre">score_model</span></code> returns a shape other than <code class="docutils literal notranslate"><span class="pre">x_init.shape</span></code>,
-    or score inference hits a singular endpoint with <code class="docutils literal notranslate"><span class="pre">g(t)</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>
+    or score inference hits a singular endpoint (or a
+    <code class="docutils literal notranslate"><span class="pre">LinearVPScheduler</span></code> time with <code class="docutils literal notranslate"><span class="pre">|t|</span> <span class="pre">&gt;</span> <span class="pre">1</span></code>) with <code class="docutils literal notranslate"><span class="pre">g(t)</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>
     (or uses constant <code class="docutils literal notranslate"><span class="pre">g</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> with a terminal-singular scheduler
     under <code class="docutils literal notranslate"><span class="pre">torch.compile</span></code>).</p></li>
 <li><p><strong>RuntimeError</strong> – If <code class="docutils literal notranslate"><span class="pre">generator</span></code> lives on a different device than
     <code class="docutils literal notranslate"><span class="pre">x_init</span></code>.</p></li>
 </ul>
 </dd>
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Final sample (shape <code class="docutils literal notranslate"><span class="pre">x_init.shape</span></code>) or stacked trajectory
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>Final sample (shape <code class="docutils literal notranslate"><span class="pre">x_init.shape</span></code>) or stacked trajectory
 (shape <code class="docutils literal notranslate"><span class="pre">(len(time_grid),</span> <span class="pre">*x_init.shape)</span></code> when
 <code class="docutils literal notranslate"><span class="pre">return_intermediates=True</span></code>).</p>
 </dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p>Tensor</p>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>Tensor</p>
 </dd>
 </dl>
 </dd></dl>

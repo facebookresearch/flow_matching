@@ -704,7 +704,10 @@
             <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_custom_dist</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
         <span class="p">):</span>
             <span class="k">return</span> <span class="kc">True</span>
-        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="n">ProductManifold</span><span class="p">)</span> <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_instance_dist</span><span class="p">:</span>
+        <span class="k">if</span> <span class="p">(</span>
+            <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="p">,</span> <span class="p">(</span><span class="n">ProductManifold</span><span class="p">,</span> <span class="n">Sphere</span><span class="p">,</span> <span class="n">FlatTorus</span><span class="p">))</span>
+            <span class="ow">and</span> <span class="n">manifold</span><span class="o">.</span><span class="n">_has_instance_dist</span>
+        <span class="p">):</span>
             <span class="k">return</span> <span class="kc">True</span>
         <span class="c1"># A plain function or lambda assigned on the instance (traceable on PyTorch 2.1+).</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">manifold</span><span class="o">.</span><span class="n">dist</span><span class="p">,</span> <span class="n">types</span><span class="o">.</span><span class="n">MethodType</span><span class="p">):</span>
@@ -763,6 +766,21 @@
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Tensor: Product geodesic distances with promoted floating-point dtype.</span>
+
+<span class="sd">        Note:</span>
+<span class="sd">            Pre-installed instance-level ``dist`` overrides using plain</span>
+<span class="sd">            functions or lambdas are used in eager and compiled calls on</span>
+<span class="sd">            PyTorch 2.1+. Pre-installed bound ``types.MethodType`` overrides</span>
+<span class="sd">            compile on PyTorch 2.1+ for ``Sphere``, ``FlatTorus``, ``SO3``,</span>
+<span class="sd">            ``PoincareBall``, and nested ``ProductManifold`` factors, and on</span>
+<span class="sd">            PyTorch 2.4+ for ``Euclidean`` and custom factors (on PyTorch</span>
+<span class="sd">            2.1–2.3, compiled calls ignore ``types.MethodType`` overrides on</span>
+<span class="sd">            ``Euclidean`` factors and return the built-in distance). After</span>
+<span class="sd">            setting, replacing, or deleting an override on an already compiled</span>
+<span class="sd">            function, call ``torch._dynamo.reset()`` on PyTorch 2.1–2.3 (and on</span>
+<span class="sd">            PyTorch 2.4–2.5 for ``Euclidean`` and custom factors, or when</span>
+<span class="sd">            replacing one bound ``types.MethodType`` override with another on</span>
+<span class="sd">            PyTorch 2.5–2.11).</span>
 <span class="sd">        """</span>
         <span class="n">out_dtype</span> <span class="o">=</span> <span class="n">_promoted_float_dtype</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
         <span class="n">components</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dist_components</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>

@@ -612,8 +612,10 @@
 <span class="w">    </span><span class="sd">"""Memory-bounded exact generalized-KL bracket using a single softmax pass.</span>
 
 <span class="sd">    Runs softmax in ``logits.dtype`` for ``bfloat16``/``float32``/``float64``</span>
-<span class="sd">    and in ``float32`` for ``float16`` (avoiding ``float16`` subnormal underflow</span>
-<span class="sd">    at ``6e-8`` and overflow at ``65504``), saving zero full-vocabulary buffers</span>
+<span class="sd">    when ``acc_dtype`` matches (or in ``acc_dtype`` for ``float16`` logits or</span>
+<span class="sd">    ``float64`` accumulation, avoiding ``float16`` subnormal underflow at</span>
+<span class="sd">    ``6e-8`` and overflow at ``65504`` while keeping mixed ``float64``-time</span>
+<span class="sd">    forward/backward consistent), saving zero full-vocabulary buffers</span>
 <span class="sd">    from forward to backward while computing exact ``1 - p_max`` and</span>
 <span class="sd">    ``p_xt + log(p_x1)`` tails via ``s_other`` and ``s_rest`` in ``acc_dtype``.</span>
 <span class="sd">    """</span>
@@ -626,7 +628,11 @@
         <span class="n">x_t</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
         <span class="n">acc_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tensor</span><span class="p">:</span>
-        <span class="n">p_dtype</span> <span class="o">=</span> <span class="n">acc_dtype</span> <span class="k">if</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span> <span class="k">else</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="n">p_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">acc_dtype</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span> <span class="ow">or</span> <span class="n">acc_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="p">)</span>
         <span class="n">p</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">p_dtype</span><span class="p">)</span>
         <span class="n">z_max</span><span class="p">,</span> <span class="n">argmax</span> <span class="o">=</span> <span class="n">logits</span><span class="o">.</span><span class="n">max</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="n">z_max_acc</span> <span class="o">=</span> <span class="n">z_max</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
@@ -729,10 +735,15 @@
         <span class="n">xt_is_max</span> <span class="o">=</span> <span class="n">x_t</span> <span class="o">==</span> <span class="n">am_s</span>
         <span class="n">x1_is_max</span> <span class="o">=</span> <span class="n">x_1</span> <span class="o">==</span> <span class="n">am_s</span>
         <span class="n">g</span> <span class="o">=</span> <span class="n">grad_out</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
-        <span class="c1"># Recompute single fused softmax (float32 for float16 so exp(-20) tails</span>
-        <span class="c1"># do not underflow fp16's 6e-8 floor or overflow 65504; native dtype for</span>
-        <span class="c1"># bf16/fp32/fp64 to preserve 1x HBM and peak throughput).</span>
-        <span class="n">p_dtype</span> <span class="o">=</span> <span class="n">acc_dtype</span> <span class="k">if</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span> <span class="k">else</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="c1"># Recompute single fused softmax (promote to acc_dtype for float16 or</span>
+        <span class="c1"># float64 accumulation so exp(-20) tails do not underflow fp16's 6e-8 floor</span>
+        <span class="c1"># or lose precision against float64 rates; native dtype for bf16/fp32/fp64</span>
+        <span class="c1"># with matching accumulation to preserve 1x HBM and peak throughput).</span>
+        <span class="n">p_dtype</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">acc_dtype</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">logits</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span> <span class="ow">or</span> <span class="n">acc_dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">logits</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="p">)</span>
         <span class="n">p</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">logits</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">p_dtype</span><span class="p">)</span>
         <span class="n">unaligned_f</span> <span class="o">=</span> <span class="p">(</span><span class="o">~</span><span class="n">aligned</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">)</span>
         <span class="n">scale</span> <span class="o">=</span> <span class="o">-</span><span class="p">(</span><span class="n">p_xt</span> <span class="o">+</span> <span class="n">unaligned_f</span><span class="p">)</span> <span class="o">*</span> <span class="n">g</span>
@@ -1004,15 +1015,21 @@
             <span class="n">one_minus_k</span> <span class="o">=</span> <span class="mf">1.0</span> <span class="o">-</span> <span class="n">t_w</span>
             <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span>
             <span class="k">return</span> <span class="n">d_kappa</span><span class="p">,</span> <span class="n">one_minus_k</span>
-        <span class="n">t_pos</span> <span class="o">=</span> <span class="n">t_w</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
+        <span class="c1"># Evaluate on a sanitized copy of t (non-finite rows -&gt; 0.5), then put NaN</span>
+        <span class="c1"># (with a gradient path to t) back on those rows only, so unselected</span>
+        <span class="c1"># non-finite rows send exact zero gradients to their siblings.</span>
+        <span class="n">t_det</span> <span class="o">=</span> <span class="n">t_w</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+        <span class="n">t_fin</span> <span class="o">=</span> <span class="p">(</span><span class="n">t_det</span> <span class="o">-</span> <span class="n">t_det</span><span class="p">)</span> <span class="o">==</span> <span class="mf">0.0</span>
         <span class="n">zero_w</span> <span class="o">=</span> <span class="n">t_w</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(())</span>
         <span class="n">one_w</span> <span class="o">=</span> <span class="n">t_w</span><span class="o">.</span><span class="n">new_ones</span><span class="p">(())</span>
-        <span class="n">safe_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_pos</span><span class="p">,</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">one_w</span><span class="p">)</span>
+        <span class="n">t_c</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_fin</span><span class="p">,</span> <span class="n">t_w</span><span class="p">,</span> <span class="n">t_w</span><span class="o">.</span><span class="n">new_full</span><span class="p">((),</span> <span class="mf">0.5</span><span class="p">))</span>
+        <span class="n">t_pos</span> <span class="o">=</span> <span class="n">t_c</span> <span class="o">&gt;</span> <span class="mf">0.0</span>
+        <span class="n">safe_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_pos</span><span class="p">,</span> <span class="n">t_c</span><span class="p">,</span> <span class="n">one_w</span><span class="p">)</span>
         <span class="n">log_k</span> <span class="o">=</span> <span class="n">n</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="n">safe_t</span><span class="p">)</span>
         <span class="n">near_one</span> <span class="o">=</span> <span class="n">t_pos</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">log_k</span> <span class="o">&gt;=</span> <span class="o">-</span><span class="mf">0.7</span><span class="p">)</span>
         <span class="n">safe_expm1_arg</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">log_k</span><span class="p">,</span> <span class="n">zero_w</span><span class="p">)</span>
-        <span class="n">t_zero</span> <span class="o">=</span> <span class="n">t_w</span> <span class="o">==</span> <span class="mf">0.0</span>
-        <span class="n">safe_pow_base</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span> <span class="o">|</span> <span class="n">t_zero</span><span class="p">,</span> <span class="n">one_w</span><span class="p">,</span> <span class="n">t_w</span><span class="p">)</span>
+        <span class="n">t_zero</span> <span class="o">=</span> <span class="n">t_c</span> <span class="o">==</span> <span class="mf">0.0</span>
+        <span class="n">safe_pow_base</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span> <span class="o">|</span> <span class="n">t_zero</span><span class="p">,</span> <span class="n">one_w</span><span class="p">,</span> <span class="n">t_c</span><span class="p">)</span>
         <span class="c1"># Guard safe_expm1_arg == 0.0 so t == 1.0 yields IEEE +0.0 (not -0.0</span>
         <span class="c1"># from unary -expm1(+0.0)), keeping imperfect-logit loss at +inf under</span>
         <span class="c1"># both eager execution and Inductor, while keeping a strictly monotonic</span>
@@ -1025,12 +1042,15 @@
         <span class="p">)</span>
         <span class="n">pow_one_minus</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
             <span class="n">t_zero</span><span class="p">,</span>
-            <span class="mf">1.0</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">t_w</span><span class="p">,</span>
+            <span class="mf">1.0</span> <span class="o">+</span> <span class="mf">0.0</span> <span class="o">*</span> <span class="n">t_c</span><span class="p">,</span>
             <span class="mf">1.0</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">pow</span><span class="p">(</span><span class="n">safe_pow_base</span><span class="p">,</span> <span class="n">n</span><span class="p">),</span>
         <span class="p">)</span>
-        <span class="n">one_minus_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">expm1_one_minus</span><span class="p">,</span> <span class="n">pow_one_minus</span><span class="p">)</span>
-        <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span><span class="o">.</span><span class="n">d_alpha_t</span>
-        <span class="k">return</span> <span class="n">d_kappa</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">rate_dtype</span><span class="p">),</span> <span class="n">one_minus_k</span>
+        <span class="n">nan_t</span> <span class="o">=</span> <span class="n">t_w</span> <span class="o">+</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)</span>
+        <span class="n">one_minus_k</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+            <span class="n">t_fin</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">near_one</span><span class="p">,</span> <span class="n">expm1_one_minus</span><span class="p">,</span> <span class="n">pow_one_minus</span><span class="p">),</span> <span class="n">nan_t</span>
+        <span class="p">)</span>
+        <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">t_fin</span><span class="p">,</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_c</span><span class="p">)</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">rate_dtype</span><span class="p">),</span> <span class="n">nan_t</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">d_kappa</span><span class="p">,</span> <span class="n">one_minus_k</span>
 
     <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">acc_dtype</span><span class="p">))</span>
     <span class="n">d_kappa</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">rate_dtype</span><span class="p">)</span>
@@ -1053,11 +1073,15 @@
 <span class="sd">        \right].</span>
 
 <span class="sd">    In eager mode, evaluates the bracket via a single ``softmax`` pass (native</span>
-<span class="sd">    dtype for ``bfloat16``/``float32``/``float64``, promoted to ``float32`` for</span>
-<span class="sd">    ``float16`` to avoid subnormal underflow) with zero full-vocabulary buffers</span>
+<span class="sd">    dtype for ``bfloat16``/``float32``/``float64`` with matching accumulation,</span>
+<span class="sd">    promoted to ``float32`` for ``float16`` to avoid subnormal underflow and to</span>
+<span class="sd">    ``float64`` when ``t`` is ``float64``) with zero full-vocabulary buffers</span>
 <span class="sd">    saved for backward and exact tail summation in ``float32``/``float64`` (avoiding catastrophic cancellation and</span>
 <span class="sd">    negative KL values near :math:`p_{1|t} \to 1` and gradient underflow near</span>
-<span class="sd">    :math:`p_{1|t} \to 0`). Under ``torch.compile``, functorch transforms, or</span>
+<span class="sd">    :math:`p_{1|t} \to 0`). With ``float64`` ``t``, the softmax runs in</span>
+<span class="sd">    ``float64`` (about 4x the logits bytes at peak for ``float32`` logits and</span>
+<span class="sd">    8x for ``bfloat16`` logits); pass ``float32`` ``t`` to keep the</span>
+<span class="sd">    native-dtype pass. Under ``torch.compile``, functorch transforms, or</span>
 <span class="sd">    forward-mode AD, evaluates the equivalent ``arange``-masked pure tensor</span>
 <span class="sd">    formulation.</span>
 
@@ -1098,8 +1122,8 @@
 <span class="sd">            ``bfloat16``; gradients retain the input dtypes.</span>
 
 <span class="sd">        Raises:</span>
-<span class="sd">            TypeError: If ``logits`` is not a floating-point tensor, or if ``x_1`` or</span>
-<span class="sd">                ``x_t`` is boolean or non-integer.</span>
+<span class="sd">            TypeError: If ``logits`` is not a floating-point tensor, if ``x_1`` or</span>
+<span class="sd">                ``x_t`` is boolean or non-integer, or if ``t`` is boolean or complex.</span>
 <span class="sd">            ValueError: If ``reduction`` is invalid, ``logits`` has fewer than 2</span>
 <span class="sd">                dimensions or an empty vocabulary, ``x_1`` / ``x_t`` shapes do not</span>
 <span class="sd">                match ``logits.shape[:-1]``, or ``t`` does not have shape ``(batch,)``,</span>
@@ -1135,6 +1159,10 @@
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"x_1 shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_1</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> and x_t shape </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">x_t</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> must match "</span>
                 <span class="sa">f</span><span class="s2">"logits.shape[:-1] </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">expected_shape</span><span class="p">)</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">bool</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"t must be a real floating-point or integer tensor, got dtype </span><span class="si">{</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">."</span>
             <span class="p">)</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">or</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">logits</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]))):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>

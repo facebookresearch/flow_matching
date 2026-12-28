@@ -672,7 +672,11 @@
 <span class="sd">        transform has a ``1/r`` singularity at ``r = 0`` (returning ``NaN`` at</span>
 <span class="sd">        ``r = 0``). Start sampling at ``r &gt; 0`` (for example ``time_grid[0] &gt; 0``)</span>
 <span class="sd">        when transforming from a positive-initial-SNR schedule to a zero-initial-SNR</span>
-<span class="sd">        schedule.</span>
+<span class="sd">        schedule. At an exact endpoint where both schedulers have zero slope, the</span>
+<span class="sd">        time change can be an indeterminate ``0 / 0``, and the output is then ``NaN``</span>
+<span class="sd">        (for example ``PolynomialConvexScheduler(2.0)`` to a custom scheduler with</span>
+<span class="sd">        ``alpha_t = t**2`` at ``r = 0``). Start the solver at a small ``t &gt; 0``, or</span>
+<span class="sd">        stop it just before such a final endpoint.</span>
 
 <span class="sd">    Args:</span>
 <span class="sd">        velocity_model (ModelWrapper): The original velocity model to be transformed.</span>

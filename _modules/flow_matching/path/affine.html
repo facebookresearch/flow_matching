@@ -403,6 +403,8 @@
 
 
 <span class="n">_CAN_QUERY_COMPILED_FUNCTORCH</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">5</span><span class="p">)</span>
+<span class="c1"># TorchDynamo compares tensor identity (``a is b``) from PyTorch 2.2 on.</span>
+<span class="n">_CAN_COMPARE_COMPILED_IDENTITY</span> <span class="o">=</span> <span class="n">_torch_major_minor</span><span class="p">()</span> <span class="o">&gt;=</span> <span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span>
 <span class="n">_COMPILER_IS_COMPILING</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="s2">"compiler"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="s2">"is_compiling"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
 
@@ -2146,9 +2148,49 @@
                 <span class="n">half_beta</span> <span class="o">=</span> <span class="mf">0.5</span> <span class="o">*</span> <span class="n">beta_t</span>
                 <span class="n">sigma_w</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">sqrt</span><span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="n">T_t</span><span class="p">))</span>
                 <span class="n">b_vp</span> <span class="o">=</span> <span class="o">-</span><span class="n">half_beta</span> <span class="o">/</span> <span class="n">sigma_w</span>
-            <span class="k">if</span> <span class="n">widen_vp_f64</span><span class="p">:</span>
-                <span class="n">half_beta</span> <span class="o">=</span> <span class="n">half_beta</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-                <span class="n">b_vp</span> <span class="o">=</span> <span class="n">b_vp</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">widen_vp_f64</span> <span class="ow">or</span> <span class="p">(</span>
+                <span class="ow">not</span> <span class="n">t_w</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span>
+                <span class="ow">and</span> <span class="n">t_w</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="ow">and</span> <span class="n">max_beta</span> <span class="o">&gt;</span> <span class="mf">1e30</span>
+            <span class="p">):</span>
+                <span class="c1"># Combine in float64 so coefficients beyond the float32 range still</span>
+                <span class="c1"># give a representable result, and factor half_beta * (x - eps) where</span>
+                <span class="c1"># T_t &gt;= 750 (sigma_w == 1.0 identically in float64) so Triton/Inductor</span>
+                <span class="c1"># FMA fusion cannot leak product-rounding error when x_t == epsilon.</span>
+                <span class="n">out_dt</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="p">(</span>
+                        <span class="n">t_f</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(())</span> <span class="o">+</span> <span class="n">x_t</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(())</span> <span class="o">+</span> <span class="n">epsilon</span><span class="o">.</span><span class="n">new_empty</span><span class="p">(())</span>
+                    <span class="p">)</span><span class="o">.</span><span class="n">dtype</span>
+                    <span class="k">if</span> <span class="n">widen_vp_f64</span>
+                    <span class="k">else</span> <span class="kc">None</span>
+                <span class="p">)</span>
+                <span class="n">x64_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex128</span> <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="n">e64_dt</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">complex128</span> <span class="k">if</span> <span class="n">epsilon</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="k">else</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span>
+                <span class="n">x_w</span> <span class="o">=</span> <span class="n">x_t</span> <span class="k">if</span> <span class="n">x_t</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">x64_dt</span> <span class="k">else</span> <span class="n">x_t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">x64_dt</span><span class="p">)</span>
+                <span class="n">e_w</span> <span class="o">=</span> <span class="p">(</span>
+                    <span class="n">x_w</span>
+                    <span class="k">if</span> <span class="p">(</span><span class="n">_CAN_COMPARE_COMPILED_IDENTITY</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">_is_compiling</span><span class="p">())</span>
+                    <span class="ow">and</span> <span class="n">epsilon</span> <span class="ow">is</span> <span class="n">x_t</span>
+                    <span class="k">else</span> <span class="p">(</span>
+                        <span class="n">epsilon</span> <span class="k">if</span> <span class="n">epsilon</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">e64_dt</span> <span class="k">else</span> <span class="n">epsilon</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">e64_dt</span><span class="p">)</span>
+                    <span class="p">)</span>
+                <span class="p">)</span>
+                <span class="n">res_64</span> <span class="o">=</span> <span class="n">_combine</span><span class="p">(</span><span class="n">half_beta</span><span class="p">,</span> <span class="n">x_w</span><span class="p">,</span> <span class="n">b_vp</span><span class="p">,</span> <span class="n">e_w</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">t_w</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span> <span class="ow">and</span> <span class="n">max_beta</span> <span class="o">&gt;</span> <span class="mf">1e30</span><span class="p">:</span>
+                    <span class="n">x_al</span><span class="p">,</span> <span class="n">e_al</span> <span class="o">=</span> <span class="n">_align_conversion_axes</span><span class="p">(</span><span class="n">x_w</span><span class="p">,</span> <span class="n">e_w</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+                    <span class="n">sigma_one</span> <span class="o">=</span> <span class="p">(</span>
+                        <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">t_w</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">T_t</span> <span class="o">&gt;=</span> <span class="mf">750.0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">half_beta</span><span class="p">)</span>
+                    <span class="p">)</span>
+                    <span class="n">hb_al</span> <span class="o">=</span> <span class="n">_align_coef_to_rank</span><span class="p">(</span><span class="n">half_beta</span><span class="p">,</span> <span class="n">res_64</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                    <span class="n">s1_al</span> <span class="o">=</span> <span class="n">_align_coef_to_rank</span><span class="p">(</span><span class="n">sigma_one</span><span class="p">,</span> <span class="n">res_64</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
+                    <span class="n">diff_xe</span> <span class="o">=</span> <span class="n">x_al</span> <span class="o">-</span> <span class="n">e_al</span>
+                    <span class="n">use_fact</span> <span class="o">=</span> <span class="n">s1_al</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">diff_xe</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span>
+                    <span class="n">safe_hb</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_fact</span><span class="p">,</span> <span class="n">hb_al</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">hb_al</span><span class="p">))</span>
+                    <span class="n">safe_diff</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                        <span class="n">use_fact</span><span class="p">,</span> <span class="n">diff_xe</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="n">diff_xe</span><span class="p">)</span>
+                    <span class="p">)</span>
+                    <span class="n">res_64</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">use_fact</span><span class="p">,</span> <span class="n">safe_hb</span> <span class="o">*</span> <span class="n">safe_diff</span><span class="p">,</span> <span class="n">res_64</span><span class="p">)</span>
+                <span class="k">return</span> <span class="n">res_64</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dt</span><span class="p">)</span> <span class="k">if</span> <span class="n">out_dt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">res_64</span>
             <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span>
                 <span class="n">half_beta</span><span class="p">,</span>
                 <span class="n">x_t</span><span class="p">,</span>
@@ -2337,8 +2379,13 @@
                     <span class="n">b_t</span> <span class="o">=</span> <span class="n">sg_o</span> <span class="o">/</span> <span class="n">da_o</span>
             <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">velocity</span><span class="p">,</span> <span class="n">t</span><span class="p">,</span> <span class="n">coefs_finite</span><span class="o">=</span><span class="p">(</span><span class="n">n</span> <span class="o">&lt;=</span> <span class="mf">1.0</span><span class="p">))</span>
 
-        <span class="n">half_t_v2t</span> <span class="o">=</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span> <span class="ow">and</span> <span class="n">kind</span> <span class="o">!=</span> <span class="s2">"vp"</span>
-        <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="k">if</span> <span class="n">half_t_v2t</span> <span class="k">else</span> <span class="n">t</span><span class="p">)</span>
+        <span class="n">t_v2t</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">t</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">or</span> <span class="n">t</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">is_complex</span><span class="p">)</span>
+            <span class="k">else</span> <span class="n">t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">get_default_dtype</span><span class="p">())</span>
+        <span class="p">)</span>
+        <span class="n">half_t_v2t</span> <span class="o">=</span> <span class="n">t_v2t</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+        <span class="n">scheduler_output</span> <span class="o">=</span> <span class="n">sched</span><span class="p">(</span><span class="n">t_v2t</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span> <span class="k">if</span> <span class="n">half_t_v2t</span> <span class="k">else</span> <span class="n">t</span><span class="p">)</span>
 
         <span class="n">alpha_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">alpha_t</span>
         <span class="n">d_alpha_t</span> <span class="o">=</span> <span class="n">scheduler_output</span><span class="o">.</span><span class="n">d_alpha_t</span>
@@ -2376,13 +2423,12 @@
                 <span class="n">large_mag</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">expm1</span><span class="p">(</span><span class="o">-</span><span class="mf">2.0</span> <span class="o">*</span> <span class="n">u_l</span><span class="p">))</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span>
                     <span class="n">u_l</span> <span class="o">-</span> <span class="n">torch</span><span class="o">.</span><span class="n">log</span><span class="p">(</span><span class="mf">0.5</span> <span class="o">*</span> <span class="n">B</span> <span class="o">*</span> <span class="n">abs_1mt_l</span><span class="p">)</span>
                 <span class="p">)</span>
-                <span class="n">b_w</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
+                <span class="n">b_t</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span>
                     <span class="n">small</span><span class="p">,</span>
                     <span class="n">one_minus_t</span>
                     <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">+</span> <span class="p">(</span><span class="n">u_s</span> <span class="o">*</span> <span class="n">u_s</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">/</span> <span class="mf">6.0</span> <span class="o">+</span> <span class="p">(</span><span class="n">u_s</span> <span class="o">*</span> <span class="n">u_s</span><span class="p">)</span> <span class="o">/</span> <span class="mf">120.0</span><span class="p">)),</span>
                     <span class="n">torch</span><span class="o">.</span><span class="n">copysign</span><span class="p">(</span><span class="n">large_mag</span><span class="p">,</span> <span class="n">one_minus_t</span><span class="p">),</span>
                 <span class="p">)</span>
-                <span class="n">b_t</span> <span class="o">=</span> <span class="n">b_w</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="o">=</span><span class="n">out_dt</span><span class="p">)</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="c1"># For beta_min &gt; 0, compute sigma_t^2 = -expm1(-T) directly (without</span>
                 <span class="c1"># sqrt's zero-subgradient mask at t = 1) so b_t = -expm1(-T) / d_alpha_t</span>
@@ -2423,9 +2469,16 @@
                     <span class="n">b_t</span><span class="p">,</span>
                     <span class="n">velocity</span><span class="p">,</span>
                     <span class="n">t</span><span class="p">,</span>
-                    <span class="n">half_source</span><span class="o">=</span><span class="n">a_t</span><span class="p">,</span>
+                    <span class="n">half_source</span><span class="o">=</span><span class="n">t_v2t</span> <span class="k">if</span> <span class="n">half_t_v2t</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
                 <span class="p">)</span>
-            <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span><span class="n">a_t</span><span class="p">,</span> <span class="n">x_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">,</span> <span class="n">velocity</span><span class="p">,</span> <span class="n">t</span><span class="p">)</span>
+            <span class="k">return</span> <span class="n">_combine</span><span class="p">(</span>
+                <span class="n">a_t</span><span class="p">,</span>
+                <span class="n">x_t</span><span class="p">,</span>
+                <span class="n">b_t</span><span class="p">,</span>
+                <span class="n">velocity</span><span class="p">,</span>
+                <span class="n">t</span><span class="p">,</span>
+                <span class="n">half_source</span><span class="o">=</span><span class="n">t_v2t</span> <span class="k">if</span> <span class="n">half_t_v2t</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+            <span class="p">)</span>
 
         <span class="n">rem_sing</span> <span class="o">=</span> <span class="p">(</span><span class="n">sigma_t</span> <span class="o">==</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">d_sigma_t</span><span class="p">)</span>
         <span class="n">safe_ds</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">rem_sing</span><span class="p">,</span> <span class="o">-</span><span class="n">torch</span><span class="o">.</span><span class="n">ones_like</span><span class="p">(</span><span class="n">d_sigma_t</span><span class="p">),</span> <span class="n">d_sigma_t</span><span class="p">)</span>
@@ -2453,7 +2506,9 @@
             <span class="n">velocity</span><span class="p">,</span>
             <span class="n">t</span><span class="p">,</span>
             <span class="n">half_source</span><span class="o">=</span><span class="p">(</span>
-                <span class="n">t</span> <span class="k">if</span> <span class="p">(</span><span class="n">half_t_v2t</span> <span class="ow">and</span> <span class="n">_should_narrow_half_output</span><span class="p">(</span><span class="n">t</span><span class="p">,</span> <span class="n">a_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">))</span> <span class="k">else</span> <span class="kc">None</span>
+                <span class="n">t_v2t</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">half_t_v2t</span> <span class="ow">and</span> <span class="n">_should_narrow_half_output</span><span class="p">(</span><span class="n">t_v2t</span><span class="p">,</span> <span class="n">a_t</span><span class="p">,</span> <span class="n">b_t</span><span class="p">))</span>
+                <span class="k">else</span> <span class="kc">None</span>
             <span class="p">),</span>
         <span class="p">)</span></div>
 
@@ -2604,9 +2659,9 @@
             <span class="p">)</span>
             <span class="n">b</span> <span class="o">=</span> <span class="n">sched_v2e</span><span class="o">.</span><span class="n">beta_min</span>
             <span class="n">B</span> <span class="o">=</span> <span class="n">sched_v2e</span><span class="o">.</span><span class="n">beta_max</span>
+            <span class="n">max_beta</span> <span class="o">=</span> <span class="nb">max</span><span class="p">(</span><span class="nb">abs</span><span class="p">(</span><span class="n">b</span><span class="p">),</span> <span class="nb">abs</span><span class="p">(</span><span class="n">B</span><span class="p">))</span>
             <span class="n">widen_vp0_f64</span> <span class="o">=</span> <span class="p">(</span>
-                <span class="n">b</span> <span class="o">==</span> <span class="mf">0.0</span>
-                <span class="ow">and</span> <span class="n">B</span> <span class="o">&gt;</span> <span class="mf">1e30</span>
+                <span class="p">(</span><span class="n">max_beta</span> <span class="o">&gt;</span> <span class="mf">1e30</span> <span class="ow">or</span> <span class="mf">0.0</span> <span class="o">&lt;</span> <span class="n">max_beta</span> <span class="o">&lt;</span> <span class="mf">1e-30</span><span class="p">)</span>
                 <span class="ow">and</span> <span class="n">out_dt</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
                 <span class="ow">and</span> <span class="n">t</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">!=</span> <span class="s2">"mps"</span>
             <span class="p">)</span>

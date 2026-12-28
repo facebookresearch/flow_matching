@@ -492,7 +492,12 @@ values concentrate around exact discrete OT while larger values
 approach the independent uniform plan <span class="math">\(1/B^2\)</span>; very small
 <code class="docutils literal notranslate"><span class="pre">reg</span></code> may require more iterations for tight primal optimality
 (marginals are always projected to <span class="math">\(1/B\)</span>). Defaults to
-<code class="docutils literal notranslate"><span class="pre">0.05</span></code>.</p></li>
+<code class="docutils literal notranslate"><span class="pre">0.05</span></code>. With <code class="docutils literal notranslate"><span class="pre">normalize_cost=True</span></code> the cost is divided by its
+mean, so <code class="docutils literal notranslate"><span class="pre">reg</span></code> must be small compared with the relative spread of
+the pair costs. That spread shrinks as the dimension grows: on
+CIFAR-sized images (<code class="docutils literal notranslate"><span class="pre">3</span> <span class="pre">*</span> <span class="pre">32</span> <span class="pre">*</span> <span class="pre">32</span></code> values) the default plan is
+nearly uniform and the pairs are close to independent; use
+<code class="docutils literal notranslate"><span class="pre">reg</span></code> of about <code class="docutils literal notranslate"><span class="pre">0.002</span></code> there.</p></li>
 <li><p><strong>num_iters</strong> (<em>int</em>) – Number of log-domain Sinkhorn iterations (<code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">1</span></code>).
 Defaults to <code class="docutils literal notranslate"><span class="pre">100</span></code>.</p></li>
 <li><p><strong>cost</strong> (<em>str</em>) – Ground cost metric: <code class="docutils literal notranslate"><span class="pre">&quot;sq_euclidean&quot;</span></code> (squared L2,

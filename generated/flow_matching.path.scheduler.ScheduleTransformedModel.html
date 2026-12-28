@@ -519,7 +519,11 @@ for example <a class="reference internal" href="flow_matching.path.scheduler.VPS
 transform has a <code class="docutils literal notranslate"><span class="pre">1/r</span></code> singularity at <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">=</span> <span class="pre">0</span></code> (returning <code class="docutils literal notranslate"><span class="pre">NaN</span></code> at
 <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">=</span> <span class="pre">0</span></code>). Start sampling at <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">&gt;</span> <span class="pre">0</span></code> (for example <code class="docutils literal notranslate"><span class="pre">time_grid[0]</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>)
 when transforming from a positive-initial-SNR schedule to a zero-initial-SNR
-schedule.</p>
+schedule. At an exact endpoint where both schedulers have zero slope, the
+time change can be an indeterminate <code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">/</span> <span class="pre">0</span></code>, and the output is then <code class="docutils literal notranslate"><span class="pre">NaN</span></code>
+(for example <code class="docutils literal notranslate"><span class="pre">PolynomialConvexScheduler(2.0)</span></code> to a custom scheduler with
+<code class="docutils literal notranslate"><span class="pre">alpha_t</span> <span class="pre">=</span> <span class="pre">t**2</span></code> at <code class="docutils literal notranslate"><span class="pre">r</span> <span class="pre">=</span> <span class="pre">0</span></code>). Start the solver at a small <code class="docutils literal notranslate"><span class="pre">t</span> <span class="pre">&gt;</span> <span class="pre">0</span></code>, or
+stop it just before such a final endpoint.</p>
 </div>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
